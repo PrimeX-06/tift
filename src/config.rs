@@ -757,6 +757,8 @@ pub struct SyntaxConfig {
     pub package_load_events: Vec<PackageLoadEvent>,
     #[serde(skip)]
     pub command_import_events: Vec<CommandImportEvent>,
+    #[serde(skip)]
+    pub column_import_events: Vec<ColumnImportEvent>,
     pub special: Vec<SpecialRule>,
     pub command_pattern: Option<String>,
     pub environment_pattern: Option<String>,
@@ -817,6 +819,7 @@ impl Default for SyntaxConfig {
             verbatim_environment_events: Vec::new(),
             package_load_events: Vec::new(),
             command_import_events: Vec::new(),
+            column_import_events: Vec::new(),
             special: Vec::new(),
             command_pattern: None,
             environment_pattern: None,
@@ -912,6 +915,13 @@ pub struct ImportedCommand {
     #[serde(default)]
     pub composable_environment_wrapper: bool,
     pub global: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct ColumnImportEvent {
+    pub at: usize,
+    pub loader: Option<(String, usize)>,
+    pub columns: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]

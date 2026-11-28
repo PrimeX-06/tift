@@ -93,8 +93,8 @@ pub(crate) fn preamble_edits(
             continue;
         }
         let text = &source[body.clone()];
-        let declared = declared.get_or_insert_with(|| declared_types(source, tokens));
-        let Some(columns) = layout_columns(text, declared, ray) else {
+        let declared = declared.get_or_insert_with(|| declared_types(source, tokens, config));
+        let Some(columns) = layout_columns(text, declared.at(env.begin.start), ray) else {
             continue;
         };
         if columns.len() < 2 {
@@ -369,9 +369,76 @@ impl TableSpec {
     }
 }
 
-pub(super) fn declared_types(source: &str, tokens: &[crate::syntax::Token]) -> DeclaredTypes {
+pub(crate) fn column_declaration(source: &str, end: usize) -> Option<(&str, Range<usize>)> {
+    let key = group(source, skip(source, end), b'{', b'}')?;
+    let letter = source[key.clone()].trim();
+    if letter.len() != 1 || !letter.is_ascii() {
+        return None;
+    }
+    let start = skip(source, key.end + 1);
+    let mut cursor = start;
+    for _ in 0..2 {
+        if source.as_bytes().get(cursor) == Some(&b'[') {
+            cursor = skip(source, group(source, cursor, b'[', b']')?.end + 1);
+        }
+    }
+    let body = group(source, cursor, b'{', b'}')?;
+    Some((letter, start..body.end + 1))
+}
+
+#[derive(Default)]
+pub(super) struct TypeHistory {
+    initial: DeclaredTypes,
+    changes: Vec<(usize, DeclaredTypes)>,
+}
+
+impl TypeHistory {
+    pub(super) fn at(&self, offset: usize) -> &DeclaredTypes {
+        self.changes[..self.changes.partition_point(|(at, _)| *at <= offset)]
+            .last()
+            .map_or(&self.initial, |(_, types)| types)
+    }
+}
+
+pub(super) fn declared_types(
+    source: &str,
+    tokens: &[crate::syntax::Token],
+    config: &crate::CompiledConfig,
+) -> TypeHistory {
+    use crate::source_model::SourceModel;
+    let events = &config.config.syntax.column_import_events;
+    let loaders = events
+        .iter()
+        .any(|event| event.loader.is_some())
+        .then(|| SourceModel::loader_positions(source, None));
+    let mut imports = events
+        .iter()
+        .filter_map(|event| {
+            Some((
+                SourceModel::import_offset(
+                    source,
+                    event.at,
+                    event.loader.as_ref(),
+                    loaders.as_ref(),
+                )?,
+                &event.columns,
+            ))
+        })
+        .peekable();
+    let mut history = TypeHistory::default();
     let mut declared = DeclaredTypes::default();
     for token in tokens {
+        while let Some((at, columns)) = imports.next_if(|(at, _)| *at <= token.span.start) {
+            for (letter, body) in columns {
+                let [byte] = letter.as_bytes() else { continue };
+                declared.columns.insert(*byte);
+                declared.literal_columns.remove(byte);
+                if let Some(column) = body.as_ref().and_then(|body| literal_column(body, 0)) {
+                    declared.literal_columns.insert(*byte, column);
+                }
+            }
+            history.changes.push((at, declared.clone()));
+        }
         if token.kind != crate::syntax::TokenKind::Command {
             continue;
         }
@@ -380,6 +447,9 @@ pub(super) fn declared_types(source: &str, tokens: &[crate::syntax::Token]) -> D
         };
         if matches!(name, "SetTblrInner" | "SetTblrDefault") {
             declared.tabularray_defaults = true;
+            if !events.is_empty() {
+                history.changes.push((end, declared.clone()));
+            }
         }
         let selector = matches!(name, "NewTblrChildSelector" | "NewTblrChildIndexer");
         let column = matches!(
@@ -420,9 +490,15 @@ pub(super) fn declared_types(source: &str, tokens: &[crate::syntax::Token]) -> D
                     }
                 }
             }
+            if !events.is_empty() {
+                history.changes.push((end, declared.clone()));
+            }
         }
     }
-    declared
+    if events.is_empty() {
+        history.initial = declared;
+    }
+    history
 }
 
 pub(super) fn for_environment(
@@ -734,11 +810,17 @@ fn literal_column(source: &str, start: usize) -> Option<LiteralColumn> {
     let body = &source[body];
     let mut cursor = skip(body, 0);
     let mut modifier = None;
+    let mut math_shift = false;
     while body.as_bytes().get(cursor) == Some(&b'>') {
         cursor = skip(body, cursor + 1);
         let content = group(body, cursor, b'{', b'}')?;
         let mut at = skip(body, content.start);
         while at < content.end {
+            if body.as_bytes()[at] == b'$' && !math_shift {
+                math_shift = true;
+                at = skip(body, at + 1);
+                continue;
+            }
             let (command, end) = crate::syntax::command_at(body, at)?;
             modifier = match command {
                 "raggedright" | "RaggedRight" => Some(Justification::Left),
@@ -751,7 +833,16 @@ fn literal_column(source: &str, start: usize) -> Option<LiteralColumn> {
         }
         cursor = skip(body, content.end + 1);
     }
-    let columns = parse(&body[cursor..], &DeclaredTypes::default())?;
+    let mut preamble = body[cursor..].trim_end();
+    if math_shift {
+        let suffix = preamble.rfind('<')?;
+        let closing = group(preamble, skip(preamble, suffix + 1), b'{', b'}')?;
+        if preamble[closing.clone()].trim() != "$" || closing.end + 1 != preamble.len() {
+            return None;
+        }
+        preamble = &preamble[..suffix];
+    }
+    let columns = parse(preamble, &DeclaredTypes::default())?;
     let [style] = columns.as_slice() else {
         return None;
     };

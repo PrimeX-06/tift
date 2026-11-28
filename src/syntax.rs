@@ -1669,7 +1669,7 @@ pub(crate) fn math_optional_argument_end(source: &str, start: usize) -> Option<u
     None
 }
 
-fn column_specification(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
+pub(crate) fn column_specification(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
     if matches!(name, "tabu" | "longtabu") {
         return crate::package_tables::tabu_column_spec(source, end..source.len());
     }
@@ -2775,6 +2775,7 @@ pub fn input_package(operand: &str) -> Option<&'static str> {
 #[doc(hidden)]
 pub fn project_export_reader(name: &str) -> bool {
     context_declaration_command(name)
+        || matches!(name, "newcolumntype" | "renewcolumntype")
         || name.starts_with("cs_")
         || matches!(
             name,
@@ -2805,6 +2806,9 @@ pub fn project_export_boundary(source: &str) -> bool {
             return false;
         };
         let name = name.trim_end_matches('*');
+        if matches!(name, "newcolumntype" | "renewcolumntype") {
+            return crate::alignment::column_declaration(source, end).is_some();
+        }
         if matches!(
             name,
             "NewCommandCopy" | "RenewCommandCopy" | "DeclareCommandCopy"
@@ -3023,7 +3027,77 @@ pub struct ListEnvironmentDependencies {
 }
 
 impl ListEnvironmentDependencies {
+    pub fn needed_for_source(source: &str, rules: &crate::config::SyntaxConfig) -> bool {
+        if !rules.infer_list_environments {
+            return false;
+        }
+        if rules.environment_pattern.is_some()
+            || !rules.special.is_empty()
+            || source.contains(r"\csname")
+        {
+            return true;
+        }
+        if !source.contains(r"\begin") {
+            return false;
+        }
+        if rules.item_pattern.is_some()
+            || rules.command_pattern.is_some()
+            || !rules.environment_aliases.is_empty()
+            || !rules.inferred_environment_aliases.is_empty()
+            || !rules.environment_alias_events.is_empty()
+            || source.contains("^^")
+        {
+            return true;
+        }
+        let mut environments = Vec::new();
+        for (pos, _) in source.match_indices(r"\begin") {
+            let tail = source[pos + r"\begin".len()..].trim_start_matches([' ', '\t', '\r', '\n']);
+            let Some(group) = tail.strip_prefix('{') else {
+                return true;
+            };
+            let Some(end) = group.find(['}', '\\', '{', '%']) else {
+                return true;
+            };
+            if group.as_bytes()[end] != b'}' {
+                return true;
+            }
+            let name = group[..end].trim();
+            if !environments.contains(&name)
+                && !rules.list_environments.iter().any(|known| known == name)
+            {
+                environments.push(name);
+                if environments.len() > 8 {
+                    return true;
+                }
+            }
+        }
+        !environments.is_empty()
+            && memchr::memchr_iter(b'\\', source.as_bytes()).any(|pos| {
+                command_at(source, pos).is_some_and(|(command, _)| {
+                    let name = command.trim_end_matches('*');
+                    rules.items.iter().any(|item| item == name)
+                        || environments.iter().any(|env| {
+                            crate::package_environments::is_package_item(name, env)
+                                || crate::packages::is_package_item(name, env)
+                        })
+                })
+            })
+    }
+
     pub fn from_source(source: &str, config: &crate::CompiledConfig) -> Self {
+        let rules = &config.config.syntax;
+        if !source.contains(r"\end")
+            && !source.contains(r"\newlist")
+            && !source.contains(r"\csname")
+            && !source.contains("^^")
+            && rules.environment_pattern.is_none()
+            && rules.special.is_empty()
+            && rules.environment_aliases.is_empty()
+            && rules.inferred_environment_aliases.is_empty()
+            && rules.environment_alias_events.is_empty()
+        {
+            return Self::default();
+        }
         macro_definitions(source, &config.config).map_or_else(
             |_| Self::default(),
             |definitions| {
@@ -3253,7 +3327,8 @@ fn format_macro_definitions_parsed(
     let inner = crate::CompiledConfig::new(options)
         .map_err(|error| FormatError::Syntax(error.to_string()))?;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    for definition in definitions {
+    let mut pending: Vec<_> = definitions.into_iter().rev().collect();
+    while let Some(definition) = pending.pop() {
         // An inline declaration shares its line's indentation with preceding
         // executable text. Reindenting its closing line would move the next
         // declaration's apparent base and cause cascading changes on later
@@ -3292,13 +3367,24 @@ fn format_macro_definitions_parsed(
             markers.push((begin, end, start..finish));
         }
         synthetic.push_str("}\n");
-        let Ok(protected) = protected_ranges(&synthetic, &inner.config) else {
+        let mut parsing = crate::parse_context::ParseContext::new(&inner);
+        let Ok(parsed) = parsing.snapshot(&synthetic, true, true) else {
+            if definition.bodies.len() > 1 && definition.environment.is_some() {
+                for body in &definition.bodies {
+                    if source[body.clone()].contains('\n') {
+                        pending.push(MacroDefinition {
+                            bodies: vec![body.clone()],
+                            ..definition.clone()
+                        });
+                    }
+                }
+            }
             continue;
         };
-        let Ok((tokens, blocks)) = shared_blocks_with_ranges(&synthetic, &inner, &protected) else {
-            continue;
-        };
-        let mut opaque_lines = protected.clone();
+        let protected = parsed.protected.clone();
+        let tokens = parsed.tokens.as_deref().expect("requested macro tokens");
+        let blocks = parsed.blocks.as_deref().expect("requested macro blocks");
+        let mut opaque_lines = Vec::new();
         let risky = tokens
             .iter()
             .filter(|token| token.kind == TokenKind::Command)
@@ -3364,7 +3450,13 @@ fn format_macro_definitions_parsed(
             continue;
         }
         let opaque_lines = crate::code_layout::merged(opaque_lines);
-        let Ok(formatted) = crate::format(&synthetic, crate::FileKind::Tex, &inner) else {
+        let Ok(formatted) = crate::layout::indent_after_arguments(
+            &synthetic,
+            &inner,
+            crate::FileKind::Tex,
+            &mut parsing,
+            &[],
+        ) else {
             continue;
         };
         let declaration_line = &source[line_start(source, definition.start)..definition.start];
@@ -3374,16 +3466,14 @@ fn format_macro_definitions_parsed(
             definition.bodies.iter().zip(markers).enumerate()
         {
             let Some(begin_at) = formatted
-                .text
                 .find(&begin_marker)
                 .map(|pos| pos + begin_marker.len() + 1)
             else {
                 continue;
             };
             let Some(end_at) = formatted
-                .text
                 .find(&end_marker)
-                .map(|pos| line_start(&formatted.text, pos).saturating_sub(1))
+                .map(|pos| line_start(&formatted, pos).saturating_sub(1))
             else {
                 continue;
             };
@@ -3391,7 +3481,7 @@ fn format_macro_definitions_parsed(
                 continue;
             }
             let original = &source[body.clone()];
-            let replacement = &formatted.text[begin_at..end_at];
+            let replacement = &formatted[begin_at..end_at];
             let old_lines: Vec<_> = original.split_inclusive('\n').collect();
             let mut new_lines: Vec<_> = replacement.split_inclusive('\n').collect();
             if old_lines.last().is_some_and(|line| {
@@ -3407,7 +3497,9 @@ fn format_macro_definitions_parsed(
             let mut offset = synthetic_body.start;
             for (index, (&old, &new)) in old_lines.iter().zip(&new_lines).enumerate() {
                 let inline_start = index == 0 && !original.starts_with('\n');
-                let raw = overlaps(&(offset..offset + old.len()), &opaque_lines);
+                let leading = old.len() - old.trim_start_matches([' ', '\t']).len();
+                let raw = overlaps(&(offset..offset + old.len()), &opaque_lines)
+                    || is_protected(offset + leading, &protected);
                 let content = new.trim_start_matches([' ', '\t']);
                 if inline_start || raw || old.trim_start_matches([' ', '\t']) != content {
                     text.push_str(old);

@@ -44,11 +44,44 @@ pub(super) fn intertext_end(source: &str, start: usize, end: usize) -> Option<us
 
 #[derive(Clone, Copy)]
 pub(super) struct Layout<'a> {
-    pub(super) limit: usize,
-    pub(super) opaque: &'a [Range<usize>],
+    limit: usize,
+    opaque: &'a [Range<usize>],
+    enabled: [bool; 5],
 }
 
-impl Layout<'_> {
+const COMMANDS: [&str; 5] = ["label", "tag", "tag*", "notag", "nonumber"];
+
+pub(crate) fn annotation_name(text: &str) -> Option<&str> {
+    syntax::command_at(text, 0)
+        .map(|(name, _)| name)
+        .filter(|name| COMMANDS.contains(name))
+}
+
+fn may_contain_annotation(text: &str) -> bool {
+    [r"\label", r"\tag", r"\notag", r"\nonumber"]
+        .iter()
+        .any(|&prefix| text.contains(prefix))
+}
+
+impl<'s> Layout<'s> {
+    pub(super) fn new(
+        body: &str,
+        limit: usize,
+        opaque: &'s [Range<usize>],
+        overridden: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        if !may_contain_annotation(body) {
+            return None;
+        }
+        let enabled =
+            COMMANDS.map(|name| !overridden(name) && (name != "tag*" || !overridden("tag")));
+        enabled.iter().any(|&allowed| allowed).then_some(Self {
+            limit,
+            opaque,
+            enabled,
+        })
+    }
+
     pub(super) fn extract<'a>(
         self,
         rows: &mut [MeasuredRow<'a>],
@@ -69,13 +102,13 @@ impl Layout<'_> {
             let Cow::Borrowed(text) = cell.text else {
                 continue;
             };
-            if !text.contains(r"\label") {
+            if !may_contain_annotation(text) {
                 continue;
             }
             let raw = &source[cell.source.clone()];
             let offset = cell.source.start + raw.len()
                 - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-            if let Some(start) = trailing_label(text, offset, self.opaque) {
+            if let Some(start) = trailing_annotations(text, offset, self.opaque, &self.enabled) {
                 let formula = trim_cell_end(&text[..start]);
                 if formula.is_empty() && row.delimiters.is_empty() {
                     continue;
@@ -95,33 +128,62 @@ impl Layout<'_> {
 
 // Consume whole control sequences and groups so a label in an argument or an
 // escaped backslash cannot be mistaken for the outer equation label.
-fn trailing_label(text: &str, offset: usize, opaque: &[Range<usize>]) -> Option<usize> {
+fn trailing_annotations(
+    text: &str,
+    offset: usize,
+    opaque: &[Range<usize>],
+    enabled: &[bool; 5],
+) -> Option<usize> {
     let mut pos = 0;
+    let mut start = None;
+    let mut numbered = false;
+    let mut labeled = false;
     let mut spans = opaque[opaque.partition_point(|r| r.end <= offset)..]
         .iter()
         .peekable();
     while pos < text.len() {
         while spans.next_if(|r| r.end <= offset + pos).is_some() {}
         if let Some(span) = spans.next_if(|r| r.start <= offset + pos) {
+            if start.is_some() {
+                return None;
+            }
             pos = span.end - offset;
             continue;
         }
         match text.as_bytes()[pos] {
-            b'{' => pos = syntax::balanced_end(text, pos, b'{', b'}')?,
+            b'{' if start.is_none() => pos = syntax::balanced_end(text, pos, b'{', b'}')?,
             b'\\' => {
                 let (name, end) = syntax::command_at(text, pos)?;
-                if name == "label" {
-                    let key = crate::trivia::skip(text, end);
-                    return (syntax::balanced_end(text, key, b'{', b'}')? == text.len())
-                        .then_some(pos);
+                if let Some(index) = COMMANDS.iter().position(|&command| command == name) {
+                    let seen = if name == "label" {
+                        &mut labeled
+                    } else {
+                        &mut numbered
+                    };
+                    if !enabled[index] || *seen {
+                        return None;
+                    }
+                    *seen = true;
+                    start.get_or_insert(pos);
+                    pos = if matches!(name, "label" | "tag" | "tag*") {
+                        let group = crate::trivia::skip(text, end);
+                        syntax::balanced_end(text, group, b'{', b'}')?
+                    } else {
+                        end
+                    };
+                } else if start.is_some() {
+                    return None;
+                } else {
+                    pos = end;
                 }
-                pos = end;
             }
+            b' ' | b'\t' => pos += 1,
             b'%' | b'}' => return None,
+            _ if start.is_some() => return None,
             _ => pos += text[pos..].chars().next()?.len_utf8(),
         }
     }
-    None
+    start
 }
 
 struct Line<'a> {
@@ -170,15 +232,23 @@ impl<'a> Labels<'a> {
     }
 
     pub(super) fn write(self, output: &mut String, settings: &AlignmentConfig) {
+        let tail_width = |line: &Line<'_>| {
+            line.label_width
+                + if line.has_break {
+                    settings.spaces_before_row_break + line.break_width
+                } else {
+                    0
+                }
+        };
         let label_column = self
             .lines
             .iter()
-            .filter(|r| r.label.is_some() && r.column + 1 + r.label_width <= self.limit)
+            .filter(|r| r.label.is_some() && r.column + 1 + tail_width(r) <= self.limit)
             .map(|r| r.column + 1)
             .max()
             .unwrap_or(0);
         let label_start = |r: &Line<'_>| {
-            if label_column + r.label_width <= self.limit {
+            if label_column + tail_width(r) <= self.limit {
                 label_column.max(r.column + 1)
             } else {
                 r.column + 1

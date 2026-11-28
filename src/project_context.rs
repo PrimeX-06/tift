@@ -188,12 +188,7 @@ impl ProjectSnapshot {
             self.sources.import(path, None)?;
             return Ok(ProjectDependency::Root(root));
         }
-        if config.config.syntax.infer_list_environments
-            && (source.contains("\\begin")
-                || source.contains("\\csname")
-                || config.config.syntax.environment_pattern.is_some()
-                || !config.config.syntax.special.is_empty())
-        {
+        if syntax::ListEnvironmentDependencies::needed_for_source(source, &config.config.syntax) {
             return Ok(ProjectDependency::Siblings(
                 path.parent().expect("absolute input").to_path_buf(),
             ));
@@ -578,11 +573,21 @@ impl FileState {
         syntax.verbatim_environment_events.clear();
         syntax.package_load_events.clear();
         syntax.command_import_events.clear();
+        syntax.column_import_events.clear();
         let updates = self
             .imports
             .iter()
             .map(|change| (change.at, change.loader.clone(), &change.delta));
         for (at, loader, delta) in std::iter::once((0, None, self.entry.as_ref())).chain(updates) {
+            if !delta.5.is_empty() {
+                syntax
+                    .column_import_events
+                    .push(tift::config::ColumnImportEvent {
+                        at,
+                        loader: loader.clone(),
+                        columns: delta.5.clone(),
+                    });
+            }
             if !delta.4.is_empty() {
                 syntax
                     .verbatim_environment_events
@@ -2251,10 +2256,22 @@ impl InputFrame {
         if !self.capture || Arc::ptr_eq(&before, &after) {
             return;
         }
-        let (before_aliases, before_arguments, before_packages, before_commands, before_verbatim) =
-            before.as_ref();
-        let (after_aliases, after_arguments, after_packages, after_commands, after_verbatim) =
-            after.as_ref();
+        let (
+            before_aliases,
+            before_arguments,
+            before_packages,
+            before_commands,
+            before_verbatim,
+            before_columns,
+        ) = before.as_ref();
+        let (
+            after_aliases,
+            after_arguments,
+            after_packages,
+            after_commands,
+            after_verbatim,
+            after_columns,
+        ) = after.as_ref();
         let commands = after_commands
             .iter()
             .filter(|(name, command)| before_commands.get(*name) != Some(command))
@@ -2276,6 +2293,7 @@ impl InputFrame {
                 packages,
                 commands,
                 changed_bindings(before_verbatim, after_verbatim),
+                changed_bindings(before_columns, after_columns),
             ),
         });
     }

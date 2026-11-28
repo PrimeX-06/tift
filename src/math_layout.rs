@@ -194,7 +194,7 @@ fn format_math_snapshot(
     if config.config.math.spacing {
         for region in &modes.regions {
             if valid_sized_delimiters(source, &region.body, &modes) {
-                editor.format_region(region.body.clone(), region.text_cases);
+                editor.format_region(region);
             }
         }
     }
@@ -304,7 +304,7 @@ fn format_documented_math(source: &str, config: &CompiledConfig) -> Result<Strin
     };
     for region in &modes.regions {
         if valid_sized_delimiters(&documentation, &region.body, &modes) {
-            editor.format_region(region.body.clone(), region.text_cases);
+            editor.format_region(region);
         }
     }
     Ok(editor.finish(source))
@@ -626,9 +626,14 @@ impl Editor<'_> {
             .is_some_and(|(_, &end)| at < end)
     }
 
-    fn format_region(&mut self, range: Range<usize>, text_cases: bool) {
+    fn format_region(&mut self, region: &modes::MathRegion) {
         let checkpoint = self.edits.len();
-        self.sequence(range, false, text_cases);
+        self.sequence(
+            region.body.clone(),
+            false,
+            region.text_cases,
+            region.align_annotations,
+        );
         if self.limit_hit {
             self.edits.truncate(checkpoint);
             self.limit_hit = false;
@@ -722,7 +727,7 @@ impl Editor<'_> {
                 body.end = body.start;
             }
         }
-        self.sequence(body, script, false);
+        self.sequence(body, script, false, false);
         self.visited.insert(original_body);
     }
 
@@ -786,16 +791,24 @@ impl Editor<'_> {
             range.end = command_end;
             let name = name.trim_end_matches('*');
             info = symbols::command_info(name);
-            barrier = matches!(name, "\\" | "cr" | "crcr");
+            barrier = matches!(name, "\\" | "cr" | "crcr" | "tabularnewline")
+                && !self.modes.is_overridden(name, cursor)
+                && !self.config.config.syntax.commands.contains_key(name);
             if barrier {
-                range.end =
-                    crate::layout::row_terminator_end(self.source, command_end, end, name == "\\");
-            }
-            if let Some(finish) = self.modes.literal_environment_end(cursor, end) {
+                if matches!(name, "\\" | "tabularnewline") {
+                    range.end =
+                        crate::layout::row_terminator_end(self.source, command_end, end, true);
+                }
+            } else if let Some(finish) = self.modes.literal_environment_end(cursor, end) {
                 range.end = finish;
                 barrier = true;
             } else if let Some(region) = self.modes.environment_at(cursor, end).cloned() {
-                self.sequence(region.body.clone(), script, region.text_cases);
+                self.sequence(
+                    region.body.clone(),
+                    script,
+                    region.text_cases,
+                    region.align_annotations,
+                );
                 range.end = region.environment.unwrap().end;
                 info.class = MathClass::Inner;
             } else if matches!(
@@ -912,7 +925,7 @@ impl Editor<'_> {
                             {
                                 self.group(argument.range.clone(), script)
                             } else {
-                                self.sequence(argument.body.clone(), script, false)
+                                self.sequence(argument.body.clone(), script, false, false)
                             }
                         } else if argument.domain == b'U'
                             && !self.inside_opaque(argument.range.start)
@@ -1056,7 +1069,18 @@ impl Editor<'_> {
                 continue;
             }
             if atom.barrier {
-                previous = MathClass::Rel;
+                let text = &self.source[atom.range.clone()];
+                let literal_operand = syntax::command_at(text, 0).is_some_and(|(name, after)| {
+                    matches!(
+                        name.trim_end_matches('*'),
+                        "verb" | "lstinline" | "mintinline"
+                    ) && syntax::inline_end(text, name, after) == Some(text.len())
+                });
+                previous = if literal_operand {
+                    MathClass::Ord
+                } else {
+                    MathClass::Rel
+                };
                 opener = false
             } else {
                 previous = atom.class;
@@ -1152,7 +1176,13 @@ impl Editor<'_> {
         keep_gap
     }
 
-    fn sequence(&mut self, range: Range<usize>, script: bool, text_cases: bool) {
+    fn sequence(
+        &mut self,
+        range: Range<usize>,
+        script: bool,
+        text_cases: bool,
+        align_annotations: bool,
+    ) {
         if self.inside_opaque(range.start) || !self.visited.insert((range.start, range.end)) {
             return;
         }
@@ -1174,6 +1204,20 @@ impl Editor<'_> {
             }
             let left_text = &self.source[left.range.clone()];
             let right_text = &self.source[right.range.clone()];
+            if align_annotations
+                && authored.contains("  ")
+                && let Some(first) = crate::alignment::annotation_name(left_text)
+                && let Some(second) = crate::alignment::annotation_name(right_text)
+                && [(first, left.range.start), (second, right.range.start)]
+                    .iter()
+                    .all(|&(name, pos)| {
+                        let base = name.trim_end_matches('*');
+                        !self.modes.is_overridden(base, pos)
+                            && !self.config.config.syntax.commands.contains_key(base)
+                    })
+            {
+                continue;
+            }
             if retained.get(index).copied().unwrap_or(false) {
                 self.collapse(gap);
                 continue;

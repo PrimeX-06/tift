@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Align trailing `\tag`, `\tag*`, `\notag` and `\nonumber` with equation labels. Adjacent annotation commands share one alignment position and keep their source order.
+
+- Skip sibling list-declaration discovery for plain environment content. Keep alignment columns after comment lines and recognize inline verbatim as an operand before a math sign.
+
+- Keep frame titles on the opening line and put inter-equation text on its own line in aligned displays.
+- Expand wide PGF settings, tabularray headers, class and package options, enumitem settings and TikZ or PGFPlots library lists at the configured column limit.
+
+- Cached results and project snapshots expire after 30 days without use. At 1 GiB per cache directory, tift removes expired files first, then the least recently used inactive files to reach 80% capacity if needed. Run `tift --clear-cache` to free space immediately; `--cache-dir PATH` selects a specific cache.
+- Join wrapped cell text before aligning explicit row endings in tables, arrays, matrices and aligned equations.
+- Preserve opening lines that contain only arguments and a label in theorem-like and custom environments. Keep intentional line breaks before recognized arguments with a trailing `%`.
+- Preserve `varwidth` placement options, format math groups at the start of subsequent rows, and indent multiline environment definitions consistently. Literal math-mode column aliases such as `>{\centering\arraybackslash$}X<{$}` retain their declared alignment across project inputs.
+
 ## 0.2.2
 
 - Large books and theses start formatting sooner. Deeply nested chapter files no longer cause a stack overflow.

@@ -41,6 +41,14 @@ impl Default for ArgumentLayoutConfig {
                 "pgfkeys",
                 "tikzset",
                 "pgfplotsset",
+                "usetikzlibrary",
+                "usepgflibrary",
+                "usepgfplotslibrary",
+                "documentclass",
+                "usepackage",
+                "begin{tblr}",
+                "begin{longtblr}",
+                "begin{talltblr}",
                 "tcbset",
                 "hypersetup",
                 "geometry",
@@ -141,13 +149,13 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
     let unstarred = name.trim_end_matches('*');
     let rule = base.rules.get(name).or_else(|| base.rules.get(unstarred));
     let default_optional = rule.is_none()
-        && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "stable" | "rewrap"
-        )
-        && unstarred == "includegraphics";
+        && (matches!(unstarred, "documentclass" | "usepackage")
+            || matches!(
+                config.config.wrap.mode.as_str(),
+                "wrap" | "stable" | "rewrap"
+            ) && unstarred == "includegraphics");
     if rule.is_none()
-        && !default_optional
+        && !(default_optional && unstarred == "includegraphics")
         && !base
             .commands
             .iter()
@@ -161,6 +169,20 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         .or(base.line_width)
         .or_else(|| {
             (matches!(
+                unstarred,
+                "documentclass"
+                    | "usepackage"
+                    | "usetikzlibrary"
+                    | "usepgflibrary"
+                    | "usepgfplotslibrary"
+                    | "pgfkeys"
+                    | "tikzset"
+                    | "pgfplotsset"
+                    | "setlist"
+                    | "begin{tblr}"
+                    | "begin{longtblr}"
+                    | "begin{talltblr}"
+            ) || matches!(
                 config.config.wrap.mode.as_str(),
                 "wrap" | "stable" | "rewrap"
             ))
@@ -292,6 +314,14 @@ fn optional_group(
     // Keep these invocations intact rather than applying a package signature.
     if declared.contains(base) {
         return None;
+    }
+    if matches!(base, "documentclass" | "usepackage")
+        && !config.config.syntax.commands.contains_key(base)
+    {
+        let groups = signature_groups(source, cursor, "om", protected)?;
+        let first = groups.first()?;
+        return (index == 0 && source.as_bytes()[first.start] == b'[')
+            .then(|| (first.clone(), groups.last().unwrap().end));
     }
     if let Some(rule) = config.config.syntax.commands.get(base) {
         if !rule.optional_arguments || rule.verbatim || rule.preserve_body {
@@ -1176,11 +1206,49 @@ pub(crate) fn format_arguments_with_context(
                 token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
                 continue;
             }
+            let (name, command_end) = if name == "begin"
+                && let Some((env, true, end)) = syntax::env_after_command(source, name, command_end)
+            {
+                let selector = match env {
+                    "tblr" => "begin{tblr}",
+                    "longtblr" => "begin{longtblr}",
+                    "talltblr" => "begin{talltblr}",
+                    _ => "",
+                };
+                if !selector.is_empty()
+                    && !analysis.declared_environments().contains(env)
+                    && !config.config.syntax.environment_arguments.contains_key(env)
+                {
+                    (selector, end)
+                } else {
+                    (name, command_end)
+                }
+            } else {
+                (name, command_end)
+            };
             if let Some(settings) = selected_name(name)
                 .then(|| settings(name, config))
                 .flatten()
             {
                 let base = name.trim_end_matches('*');
+                if matches!(
+                    base,
+                    "usetikzlibrary"
+                        | "usepgflibrary"
+                        | "usepgfplotslibrary"
+                        | "documentclass"
+                        | "usepackage"
+                        | "setlist"
+                        | "pgfkeys"
+                        | "pgfplotsset"
+                        | "tikzset"
+                ) && declared.contains(base)
+                    && !config.config.arguments.rules.contains_key(name)
+                {
+                    cursor = command_end;
+                    token_index += 1;
+                    continue;
+                }
                 let syntax_rule = config.config.syntax.commands.get(base).or_else(|| {
                     crate::package_commands::builtin_command_rule(base)
                         .filter(|_| !declared.contains(base))
@@ -1195,7 +1263,40 @@ pub(crate) fn format_arguments_with_context(
                     continue;
                 }
                 let optional = syntax_rule.is_none_or(|rule| rule.optional_arguments);
-                let selected = if let Some(index) = settings.optional_argument {
+                let selected = if let Some(env) = base
+                    .strip_prefix("begin{")
+                    .and_then(|s| s.strip_suffix('}'))
+                    && settings.argument == 0
+                    && settings.optional_argument.is_none()
+                {
+                    syntax::column_specification(source, env, command_end)
+                        .filter(|group| protected_at(group.start, &protected) == Some(group))
+                        .map(|group| {
+                            let end = group.end;
+                            (group, end)
+                        })
+                } else if library_loader(base)
+                    && !config.config.arguments.rules.contains_key(name)
+                    && !config.config.syntax.commands.contains_key(name)
+                {
+                    let start = crate::trivia::skip(source, command_end);
+                    matches!(source.as_bytes().get(start), Some(b'{' | b'['))
+                        .then(|| group_end(source, start, &protected))
+                        .flatten()
+                        .filter(|_| protected_at(start, &protected).is_none())
+                        .map(|end| (start..end, end))
+                } else if base == "setlist"
+                    && settings.optional_argument.is_none()
+                    && settings.argument == 0
+                    && !config.config.syntax.commands.contains_key(base)
+                {
+                    signature_groups(source, command_end, "oom", &protected).and_then(|groups| {
+                        let group = groups.last()?;
+                        (source.as_bytes()[group.start] == b'{'
+                            && protected_at(group.start, &protected).is_none())
+                        .then(|| (group.clone(), group.end))
+                    })
+                } else if let Some(index) = settings.optional_argument {
                     optional_group(
                         source,
                         name,
@@ -1274,11 +1375,27 @@ pub(crate) fn format_arguments_with_context(
                 })
             })
             .collect();
+        let inner_protection;
+        let group_protection = if protected_at(candidate.group.start, &protected)
+            == Some(&candidate.group)
+        {
+            let local = &source[candidate.group.clone()];
+            let Ok(ranges) = syntax::protected_ranges(local, &config.config) else {
+                continue;
+            };
+            inner_protection = ranges
+                .into_iter()
+                .map(|range| candidate.group.start + range.start..candidate.group.start + range.end)
+                .collect::<Vec<_>>();
+            &inner_protection
+        } else {
+            &protected
+        };
         let mut result = format_group(
             source,
             candidate,
             config,
-            &protected,
+            group_protection,
             &children,
             newline,
             &mut measured_line,
@@ -1312,7 +1429,17 @@ const LOADERS: &[&str] = &[
     "documentclass",
     "LoadClass",
     "LoadClassWithOptions",
+    "usetikzlibrary",
+    "usepgflibrary",
+    "usepgfplotslibrary",
 ];
+
+fn library_loader(name: &str) -> bool {
+    matches!(
+        name,
+        "usetikzlibrary" | "usepgflibrary" | "usepgfplotslibrary"
+    )
+}
 
 fn load_arguments_present(source: &str, config: &CompiledConfig) -> bool {
     config.config.arguments.mode != "preserve" && LOADERS.iter().any(|name| source.contains(name))
@@ -1349,7 +1476,23 @@ fn normalize_load_arguments(
         {
             continue;
         }
-        let signature = if name.ends_with("WithOptions") {
+        let library = library_loader(name);
+        if library
+            && (!config
+                .config
+                .arguments
+                .commands
+                .iter()
+                .any(|entry| entry == name)
+                || analysis.declared_commands().contains(name))
+        {
+            continue;
+        }
+        let signature = if library
+            && source.as_bytes().get(crate::trivia::skip(source, after)) == Some(&b'[')
+        {
+            "o"
+        } else if library || name.ends_with("WithOptions") {
             "m"
         } else {
             "om"

@@ -13,6 +13,7 @@ pub(crate) struct MathRegion {
     pub display: Option<(usize, String)>,
     pub environment: Option<Range<usize>>,
     pub text_cases: bool,
+    pub align_annotations: bool,
 }
 
 struct MathInvocation {
@@ -241,6 +242,12 @@ impl MathModes {
                     })
                 };
                 regions.push(MathRegion {
+                    align_annotations: environment
+                        && crate::alignment::aligns_annotations(
+                            config,
+                            &block.name,
+                            &source[block.body.start..body.start],
+                        ),
                     body,
                     display,
                     environment: environment.then_some(block.begin.start..block.end.end),
@@ -303,6 +310,7 @@ impl MathModes {
                         display: None,
                         environment: None,
                         text_cases: false,
+                        align_annotations: false,
                     });
                 }
             }

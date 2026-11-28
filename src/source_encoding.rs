@@ -132,6 +132,11 @@ impl SourceFile {
         } else if let Some(label) = input_default {
             let codec = Codec::for_label(label, bootstrap)?;
             (codec, EncodingFallback::Default(codec))
+        } else if let Some(bom) = bootstrap {
+            return Err(format!(
+                "{} BOM detected without an encoding declaration. Add % !TeX encoding = UTF-16 to the file header",
+                bom.name()
+            ));
         } else if bootstrap.is_none()
             && memchr::memchr(0x1b, bytes).is_some()
             && memchr::memmem::find(bytes, b"\x1b$B").is_some()

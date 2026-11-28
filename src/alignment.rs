@@ -18,6 +18,17 @@ use crate::{CompiledConfig, FormatError};
 #[path = "column_spec.rs"]
 mod column_spec;
 mod equation_labels;
+pub(crate) use equation_labels::annotation_name;
+
+pub(crate) fn aligns_annotations(config: &CompiledConfig, name: &str, header: &str) -> bool {
+    config.config.alignment.enabled
+        && config
+            .alignment
+            .rules
+            .get(name)
+            .is_some_and(|rule| rule.settings.align_equation_labels)
+        && equation_labels::supports_header(name, header)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -28,6 +39,7 @@ pub enum ColumnSpecLayout {
     Expand,
 }
 
+pub(crate) use column_spec::column_declaration;
 pub(crate) use column_spec::parts as comma_parts;
 pub(crate) use column_spec::preamble_edits;
 
@@ -292,11 +304,14 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
         }
     }
     // These displays normally have no source-column layout of their own.
-    if config.align_equation_labels
-        && config.environments == AlignmentConfig::default().environments
-    {
+    if config.environments == AlignmentConfig::default().environments {
         for name in equation_labels::ADDITIONAL_ENVIRONMENTS {
             rules.insert((*name).into(), Arc::clone(&default));
+        }
+        for name in ["multline", "multline*"] {
+            rules
+                .entry(name.into())
+                .or_insert_with(|| Arc::clone(&default));
         }
     }
     for (name, rule) in &config.rules {
@@ -535,10 +550,22 @@ pub fn format_alignment(source: &str, config: &CompiledConfig) -> Result<String,
 
 pub(crate) fn format_alignment_after_indent(
     source: &str,
+    kind: crate::FileKind,
     config: &CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
 ) -> Result<String, FormatError> {
-    format_alignment_with_context(source, config, true, parsing)
+    let mut joined = false;
+    let aligned = format_alignment_with_context(source, config, true, parsing, &mut joined)?;
+    if joined {
+        let text = if crate::math_layout::is_active(&aligned, config) {
+            crate::math_layout::format_math_with_context(&aligned, kind, config, parsing)?
+        } else {
+            aligned
+        };
+        format_alignment_with_context(&text, config, false, parsing, &mut false)
+    } else {
+        Ok(aligned)
+    }
 }
 
 fn format_alignment_impl(
@@ -547,7 +574,7 @@ fn format_alignment_impl(
     freshly_indented: bool,
 ) -> Result<String, FormatError> {
     let mut parsing = crate::parse_context::ParseContext::new(config);
-    format_alignment_with_context(source, config, freshly_indented, &mut parsing)
+    format_alignment_with_context(source, config, freshly_indented, &mut parsing, &mut false)
 }
 
 fn format_alignment_with_context(
@@ -555,6 +582,7 @@ fn format_alignment_with_context(
     config: &CompiledConfig,
     freshly_indented: bool,
     parsing: &mut crate::parse_context::ParseContext<'_>,
+    joined_cells: &mut bool,
 ) -> Result<String, FormatError> {
     if !config.config.alignment.enabled {
         return Ok(source.into());
@@ -626,9 +654,9 @@ fn format_alignment_with_context(
         .values()
         .any(|rule| rule.settings.justification == Justification::Columns)
     {
-        column_spec::declared_types(source, cached_tokens)
+        column_spec::declared_types(source, cached_tokens, config)
     } else {
-        column_spec::DeclaredTypes::default()
+        column_spec::TypeHistory::default()
     };
     let environments = parsed.environment_ranges(&config.config)?;
     let known_package_environment = crate::packages::is_alignment_environment;
@@ -869,6 +897,7 @@ fn format_alignment_with_context(
     let fold_newline = std::cell::OnceCell::new();
     for index in (0..blocks.len()).rev() {
         let block = &blocks[index];
+        let declared_column_types = declared_column_types.at(block.begin);
         let rule = &config.alignment.rules[&block.name];
         let children = if rule.settings.format_children {
             block
@@ -944,19 +973,73 @@ fn format_alignment_with_context(
                 .config
                 .syntax
                 .environment_arguments
-                .contains_key(&block.name)
-            && source[content_start..block.body.end].contains(r"\label")
-            && !config.config.syntax.commands.contains_key("label")
-            && !analysis.declared_commands().contains("label"))
-        .then_some(equation_labels::Layout {
-            limit: config.config.wrap.columns,
-            opaque: &opaque,
-        });
-        let labels_only = equation_labels::ADDITIONAL_ENVIRONMENTS.contains(&block.name.as_str())
+                .contains_key(&block.name))
+        .then(|| {
+            equation_labels::Layout::new(
+                &source[content_start..block.body.end],
+                config.config.wrap.columns,
+                &opaque,
+                |name| {
+                    config.config.syntax.commands.contains_key(name)
+                        || analysis.declared_commands().contains(name)
+                },
+            )
+        })
+        .flatten();
+        let labels_only = (equation_labels::ADDITIONAL_ENVIRONMENTS.contains(&block.name.as_str())
+            || matches!(block.name.as_str(), "multline" | "multline*"))
             && !config.config.alignment.environments.contains(&block.name)
             && !config.config.alignment.rules.contains_key(&block.name);
         if labels_only && label_layout.is_none() {
-            rendered[index] = apply_edits(source, block.body.clone(), &children);
+            let mut joins = Vec::new();
+            if !analysis.declared_environments().contains(&block.name)
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key(&block.name)
+                && source[content_start..block.body.end].contains(r"\\")
+            {
+                let rows = split_rows(
+                    source,
+                    content_start..block.body.end,
+                    rule,
+                    &opaque,
+                    &block.name,
+                    false,
+                    true,
+                )?;
+                if rows.iter().any(|row| !row.tail.is_empty()) {
+                    for row in rows.into_iter().filter(|row| !row.standalone) {
+                        for cell in row.cells {
+                            let raw = &source[cell.clone()];
+                            let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
+                            if !trimmed.contains('\n')
+                                || crate::syntax::overlaps(&cell, &opaque)
+                                || contains_comment(source, cell.clone(), &opaque)
+                            {
+                                continue;
+                            }
+                            let start = cell.start + raw.len()
+                                - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
+                            if let Cow::Owned(joined) =
+                                join_cell_lines(Cow::Borrowed(trimmed), true)
+                            {
+                                joins.push((start..start + trimmed.len(), joined));
+                                *joined_cells = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut edits = children;
+            edits.extend(
+                joins
+                    .iter()
+                    .map(|(range, text)| (range.clone(), text.as_str())),
+            );
+            edits.sort_unstable_by_key(|(range, _)| range.start);
+            rendered[index] = apply_edits(source, block.body.clone(), &edits);
             continue;
         }
         let columns = if rule.settings.justification == Justification::Columns
@@ -972,7 +1055,7 @@ fn format_alignment_with_context(
             column_spec::for_environment(
                 &block.name,
                 &source[block.body.start..content_start],
-                &declared_column_types,
+                declared_column_types,
             )
         } else {
             None
@@ -1039,7 +1122,15 @@ fn format_alignment_with_context(
             &opaque,
             &block.name,
             fold.is_some(),
-            label_layout.is_some(),
+            label_layout.is_some()
+                || block.environment
+                    && !declared_default(&block.name)
+                    && matches!(
+                        block.name.trim_end_matches('*'),
+                        "align" | "alignat" | "flalign" | "xalignat"
+                    )
+                    && !analysis.declared_commands().contains("intertext")
+                    && !analysis.declared_commands().contains("shortintertext"),
         )?;
         let mut formatted = format_rows(
             source,
@@ -1048,12 +1139,13 @@ fn format_alignment_with_context(
             &children,
             &opaque,
             RowLayoutContext {
+                joined_cells,
                 freshly_indented,
                 tab_width: config.config.indent.width,
                 column_spec: columns.as_ref(),
                 column_environment: block.environment.then_some(block.name.as_str()),
                 label_layout,
-                declared_column_types: &declared_column_types,
+                declared_column_types,
                 fold: fold.as_ref(),
                 protected,
             },
@@ -1874,6 +1966,7 @@ struct MeasuredRow<'a> {
 }
 
 struct RowLayoutContext<'a> {
+    joined_cells: &'a mut bool,
     label_layout: Option<equation_labels::Layout<'a>>,
     protected: &'a [Range<usize>],
     fold: Option<&'a RowFold>,
@@ -2036,6 +2129,7 @@ fn format_rows(
     context: RowLayoutContext<'_>,
 ) -> Result<String, FormatError> {
     let RowLayoutContext {
+        joined_cells,
         label_layout,
         protected,
         fold,
@@ -2046,6 +2140,8 @@ fn format_rows(
         declared_column_types,
     } = context;
     let settings = &rule.settings;
+    let join_continuations =
+        column_environment.is_some() && rows.iter().any(|row| !row.tail.is_empty());
     let mut measured = rows
         .into_iter()
         .map(|row| {
@@ -2098,6 +2194,23 @@ fn format_rows(
                             }
                             Cow::Owned(value)
                         }
+                    };
+                    let text = if join_continuations
+                        && !row.standalone
+                        && !unsafe_comment
+                        && text.contains('\n')
+                        && !crate::syntax::overlaps(&body_source, opaque)
+                    {
+                        let joined = join_cell_lines(
+                            text,
+                            column_environment.is_some_and(|name| {
+                                equation_labels::environment(name) || name == "empheq"
+                            }),
+                        );
+                        *joined_cells |= !joined.contains('\n');
+                        joined
+                    } else {
+                        text
                     };
                     let override_column = (settings.justification == Justification::Columns)
                         .then(|| {
@@ -2772,6 +2885,24 @@ fn measure_width(cell: &str, width: Width) -> usize {
     }
 }
 
+fn join_cell_lines(text: Cow<'_, str>, keep_annotation_lines: bool) -> Cow<'_, str> {
+    let mut joined = String::with_capacity(text.len());
+    for line in text.lines() {
+        let line = line.trim_matches([' ', '\t']);
+        if line.is_empty() || line.ends_with('\\') || line.contains("^^") {
+            return text;
+        }
+        if !joined.is_empty() {
+            if keep_annotation_lines && annotation_name(line).is_some() {
+                return text;
+            }
+            joined.push(' ');
+        }
+        joined.push_str(line);
+    }
+    Cow::Owned(joined)
+}
+
 fn trailing_indent_width(prefix: &str, tab_width: usize) -> usize {
     prefix[prefix.trim_end_matches([' ', '\t']).len()..]
         .chars()
@@ -2806,7 +2937,7 @@ fn contains_comment(text: &str, range: Range<usize>, opaque: &[Range<usize>]) ->
     })
 }
 
-// Empty comments at the opening boundary are TeX trivia. Keep their complete
+// Comments at the opening boundary are TeX trivia. Keep their complete
 // lines in the row prefix so they neither add width nor lose their newline.
 fn alignment_trivia_end(text: &str, range: Range<usize>, opaque: &[Range<usize>]) -> usize {
     let mut cursor = range.start;
@@ -2825,14 +2956,7 @@ fn alignment_trivia_end(text: &str, range: Range<usize>, opaque: &[Range<usize>]
         let Some(newline) = text[cursor + 1..range.end].find('\n') else {
             return cursor;
         };
-        let end = cursor + 1 + newline;
-        if !text[cursor + 1..end]
-            .bytes()
-            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
-        {
-            return cursor;
-        }
-        cursor = end + 1;
+        cursor += newline + 2;
     }
 }
 

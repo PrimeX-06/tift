@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+mod opening_line;
+
 #[derive(Debug, Clone)]
 pub struct StageTrace {
     pub name: &'static str,
@@ -317,7 +319,7 @@ fn format_tex_rules(
                     parsing,
                 ),
                 Alignment => {
-                    crate::alignment::format_alignment_after_indent(source, config, parsing)
+                    crate::alignment::format_alignment_after_indent(source, kind, config, parsing)
                 }
                 TextAfter => crate::wrap::format_text_with_context(
                     source,
@@ -1683,6 +1685,9 @@ fn source_environment_signature(
     if analysis.declared_environments().contains(name) {
         return None;
     }
+    if name == "frame" && analysis.model().document_class() == Some("beamer") {
+        return Some("doogg");
+    }
     environment_signature(name)
 }
 
@@ -2426,6 +2431,43 @@ fn table_rule_boundaries(
                     continue;
                 };
                 let block = &blocks[i];
+                if matches!(
+                    &source[token.span.clone()],
+                    "\\intertext" | "\\shortintertext"
+                ) && depth == baseline
+                    && matches!(
+                        block.name.trim_end_matches('*'),
+                        "align" | "alignat" | "flalign" | "xalignat"
+                    )
+                    && !index.filecontents_ancestors[i]
+                    && !declared_environments.contains(block.name.as_str())
+                    && !declared_commands.contains(&source[token.span.start + 1..token.span.end])
+                    && !config
+                        .config
+                        .syntax
+                        .commands
+                        .contains_key(&source[token.span.start + 1..token.span.end])
+                    && config
+                        .config
+                        .breaks
+                        .rule("environment", &block.name)
+                        .is_some_and(|rule| rule.row == BreakMode::Line)
+                {
+                    let start = crate::trivia::skip_until(source, token.span.end, block.body.end);
+                    if let Some(end) =
+                        syntax::balanced_end(&source[..block.body.end], start, b'{', b'}')
+                    {
+                        output.push((
+                            token.span.start,
+                            BreakMode::Line,
+                            true,
+                            EditOrigin::TableRow,
+                        ));
+                        output.push((end, BreakMode::Line, false, EditOrigin::TableRow));
+                        skip_until = end;
+                    }
+                    continue;
+                }
                 if depth != baseline
                     || !(crate::package_tables::is_table(&block.name)
                         || crate::package_environments::column_spec_slot(&block.name).is_some())
@@ -2570,6 +2612,7 @@ fn apply_breaks(
         && source.contains("\r\n"))
     .then(|| parsed.document.newlines());
     let mut boundaries: BTreeMap<usize, Boundary> = BTreeMap::new();
+    let mut edits = crate::edit_plan::EditPlan::new();
     let mut preserved_path_begins = std::collections::HashSet::new();
     let mut record = |pos, mode, before, origin: EditOrigin| {
         if mode == BreakMode::Preserve {
@@ -2665,7 +2708,36 @@ fn apply_breaks(
             };
             record(block.begin.start, begin_mode, true);
             let body_start = if block.kind == BlockKind::Environment {
-                boundary_index.header(block_index)
+                let header = boundary_index.header(block_index);
+                let name = block.name.as_str();
+                if !explicit_rule
+                    && rule.body == BreakMode::Line
+                    && (environment_signature(name).is_none()
+                        || name == "frame"
+                        || crate::class_environments::preserves_tight_whitespace(name)
+                            && matches!(
+                                crate::class_environments::header_signature(name),
+                                Some("" | "o")
+                            ))
+                {
+                    let syntax = &config.config.syntax;
+                    let configured = syntax.environment_arguments.contains_key(name)
+                        && !syntax.inferred_environment_arguments.contains_key(name);
+                    let infer = !configured
+                        && analysis
+                            .box_arguments_at(name, block.body.start)
+                            .is_none_or(|rule| rule.slots().all(|slot| slot == b'o'));
+                    opening_line::boundary(
+                        source,
+                        block.body.clone(),
+                        header,
+                        infer,
+                        protected,
+                        &mut edits,
+                    )
+                } else {
+                    header
+                }
             } else {
                 block.begin.end
             };
@@ -2800,7 +2872,6 @@ fn apply_breaks(
         }
         record(pos, mode, before, EditOrigin::TikzPath);
     }
-    let mut edits = crate::edit_plan::EditPlan::new();
     for boundary in boundaries.values() {
         for (before, (mode, origin)) in [(true, boundary.before), (false, boundary.after)] {
             if mode == BreakMode::Preserve {

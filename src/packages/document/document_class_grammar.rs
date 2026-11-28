@@ -1,6 +1,7 @@
 //! Environment signatures shared by theorem, presentation and book sources.
 //! Metadata is selected by the environment invocation, without class loading.
 
+use crate::trivia::header_trivia_end;
 use std::ops::Range;
 
 pub(crate) const LIST_ENVIRONMENTS: &[&str] = &["introduction", "problemset", "change"];
@@ -50,32 +51,6 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         "column*" => "o",
         _ => return None,
     })
-}
-
-// Header lookahead may skip comments and a normal line ending, while an empty
-// physical line ends the header and retains its paragraph token in the body.
-fn header_trivia_end(source: &str, mut cursor: usize, limit: usize) -> Option<usize> {
-    let mut at_line_start = false;
-    while cursor < limit {
-        match source.as_bytes()[cursor] {
-            b' ' | b'\t' | b'\r' => cursor += 1,
-            b'\n' => {
-                if at_line_start {
-                    return None;
-                }
-                at_line_start = true;
-                cursor += 1;
-            }
-            b'%' => {
-                cursor = source[cursor..limit]
-                    .find('\n')
-                    .map_or(limit, |offset| cursor + offset + 1);
-                at_line_start = true;
-            }
-            _ => break,
-        }
-    }
-    Some(cursor)
 }
 
 fn argument_end(source: &str, start: usize, limit: usize, open: u8, close: u8) -> Option<usize> {

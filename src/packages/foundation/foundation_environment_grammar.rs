@@ -193,7 +193,7 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         // tcbraster.code.tex:131, 240, 246, 250.
         "tcolorbox" | "tcbraster" | "tcbitemize" => "o",
         // varwidth.sty reads the maximum width before its text body.
-        "varwidth" => "m",
+        "varwidth" => "ooom",
         // lineno.sty wrappers control numbering around their paragraph/math body.
         "linenumbers" | "linenumbers*" => "o",
         "internallinenumbers" | "internallinenumbers*" | "linenomath" | "linenomath*" => "",

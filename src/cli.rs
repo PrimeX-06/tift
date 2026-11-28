@@ -23,6 +23,9 @@ mod project_context;
 #[path = "persistent_cache.rs"]
 mod persistent_cache;
 
+#[path = "cache_retention.rs"]
+mod cache_retention;
+
 #[path = "project_cache.rs"]
 mod project_cache;
 
@@ -109,6 +112,11 @@ struct Args {
     /// Disable reading and writing persistent formatting cache files.
     #[arg(long, help_heading = "Performance and diagnostics")]
     no_cache: bool,
+    /// Clear inactive formatting results and project snapshots and report bytes freed.
+    #[arg(long, conflicts_with_all = ["paths", "no_cache", "check", "diff", "print", "output", "backup", "fail_on_change", "trace", "trace_detail", "lines", "changed_since", "show_config", "stdin_filename", "indent_width", "tabs", "wrap", "rewrap", "stable_wrap", "no_wrap", "wrap_width", "modify_line_breaks", "replacement_only", "threads"], help_heading = "Performance and diagnostics")]
+    clear_cache: bool,
+    #[arg(long, exclusive = true, hide = true)]
+    maintain_cache: Option<PathBuf>,
     /// Directory for persistent formatting results.
     #[arg(
         long,
@@ -520,6 +528,10 @@ fn single_input_pool(
 }
 
 fn execute(args: &Args) -> Result<i32, String> {
+    if let Some(root) = &args.maintain_cache {
+        cache_retention::scheduled(root).map_err(|error| format!("{}: {error}", root.display()))?;
+        return Ok(0);
+    }
     if args.dump_config {
         let config = tift::Config::default_toml().map_err(|error| error.to_string())?;
         let stdout = io::stdout();
@@ -562,6 +574,27 @@ fn execute(args: &Args) -> Result<i32, String> {
     }
     let mut loader =
         config_io::Loader::new(args.config.as_deref(), args.no_config, args.overrides())?;
+    if args.clear_cache {
+        let effective = loader.for_path(Path::new("stdin.tex"))?;
+        let directory = effective
+            .config
+            .config
+            .cache
+            .directory
+            .clone()
+            .or_else(persistent_cache::default_directory)
+            .ok_or_else(|| "no cache directory; specify --cache-dir".to_owned())?;
+        let report = cache_retention::clear(&directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        writeln!(
+            io::stdout().lock(),
+            "Freed {} bytes; {} active cache file(s) retained.",
+            report.bytes,
+            report.active
+        )
+        .map_err(|error| format!("stdout: {error}"))?;
+        return Ok(0);
+    }
     if args.show_config {
         return show_configuration(args, &mut loader);
     }

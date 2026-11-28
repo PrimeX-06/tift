@@ -100,6 +100,7 @@ pub struct Conditional {
 #[derive(Debug, Clone)]
 pub(crate) enum Replacement {
     Boundary(EnvironmentAlias),
+    Column(String),
     VerbatimEnvironment(crate::config::VerbatimTerminator),
     WrappedEnvironment(String),
     RestartEnvironment(String),
@@ -363,6 +364,7 @@ pub type ProjectExports = (
     BTreeMap<String, bool>,
     BTreeMap<String, crate::config::ImportedCommand>,
     BTreeMap<String, Option<crate::config::VerbatimTerminator>>,
+    BTreeMap<String, Option<String>>,
 );
 
 /// Alias snapshots over successive exact prefixes under a fixed configuration.
@@ -1521,6 +1523,7 @@ impl SemanticIndex {
             self.context.export_packages(),
             self.exported_commands,
             self.exported_verbatim,
+            self.exported_columns,
         )
     }
 
@@ -1543,6 +1546,7 @@ impl SemanticIndex {
             exported_unknown: HashSet::new(),
             exported_environments: BTreeMap::new(),
             exported_verbatim: BTreeMap::new(),
+            exported_columns: BTreeMap::new(),
             exported_commands: BTreeMap::new(),
             registry: HashMap::new(),
             invocations: HashMap::new(),
@@ -1955,6 +1959,35 @@ impl SemanticReader<'_> {
             let current_binding = bindings.get(name);
             let configured_rule = config.syntax.commands.get(name);
             let unshadowed = current_binding.is_none() && configured_rule.is_none();
+            if matches!(name, "newcolumntype" | "renewcolumntype")
+                && let Some((letter, body)) = crate::alignment::column_declaration(self.source, end)
+            {
+                let replacement = if certain && unshadowed {
+                    Replacement::Column(self.source[body.clone()].to_owned())
+                } else {
+                    Replacement::Unknown
+                };
+                assign(
+                    &mut bindings,
+                    &mut scopes,
+                    &format!("column:{letter}"),
+                    Binding {
+                        replacement,
+                        candidate: false,
+                        signature: None,
+                        condition: None,
+                        literal_arguments: false,
+                        literal_slots: 0,
+                        stored_slots: 0,
+                        math_signature: None,
+                        global: false,
+                    },
+                    global_prefix,
+                );
+                global_prefix = false;
+                pos = token_after_read(self.tokens, pos, body.end);
+                continue;
+            }
             if name == "foreach"
                 && unshadowed
                 && let Some(binding) = syntax::arguments::foreach_binding(self.source, end, |at| {
@@ -3045,6 +3078,16 @@ impl SemanticReader<'_> {
             return;
         }
         for name in bindings.keys() {
+            if let Some(letter) = name.strip_prefix("column:") {
+                let declaration = match &bindings[name].replacement {
+                    Replacement::Column(body) => Some(body.clone()),
+                    _ => None,
+                };
+                self.semantic
+                    .exported_columns
+                    .insert(letter.to_owned(), declaration);
+                continue;
+            }
             if let Some(environment) = name.strip_prefix("environment:") {
                 if let Replacement::VerbatimEnvironment(terminator) = bindings[name].replacement {
                     self.semantic

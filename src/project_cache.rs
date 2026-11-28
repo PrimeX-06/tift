@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Serialize, de::DeserializeOwned};
 use tift::Config;
@@ -37,6 +38,7 @@ struct Slots {
 
 pub(super) struct ProjectCache {
     path: PathBuf,
+    lease: OnceLock<super::cache_retention::Lease>,
     base: blake3::Hasher,
     slots: Slots,
     dirty: bool,
@@ -58,9 +60,18 @@ impl ProjectCache {
         serde_json::to_writer(&mut base, config).ok()?;
         let root = blake3::hash(root.as_os_str().as_encoded_bytes());
         let path = directory.join("project-v1").join(root.to_hex().as_str());
-        let slots = Self::read(&path).unwrap_or_default();
+        let lease = OnceLock::new();
+        let slots = if path.is_file() {
+            lease
+                .set(super::cache_retention::Lease::acquire(&path)?)
+                .ok()?;
+            Self::read(&path).unwrap_or_default()
+        } else {
+            Slots::default()
+        };
         Some(Self {
             path,
+            lease,
             base,
             slots,
             dirty: false,
@@ -169,12 +180,22 @@ impl ProjectCache {
             payload.extend_from_slice(value);
         }
         debug_assert_eq!(payload.len(), self.slots.size);
-        fs::create_dir_all(parent)?;
+        if self.lease.get().is_none() {
+            let lease = super::cache_retention::Lease::acquire(&self.path)
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let _ = self.lease.set(lease);
+        }
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(MAGIC)?;
         temp.write_all(blake3::hash(&payload).as_bytes())?;
         temp.write_all(&payload)?;
-        publish_snapshot(temp.into_temp_path(), &self.path)
+        let old = fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        publish_snapshot(temp.into_temp_path(), &self.path)?;
+        self.lease
+            .get()
+            .unwrap()
+            .published(old, (HEADER_BYTES + payload.len()) as u64);
+        Ok(())
     }
 }
 

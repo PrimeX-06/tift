@@ -50,6 +50,7 @@ impl Slot {
 
 struct Group {
     path: PathBuf,
+    lease: OnceLock<Option<super::cache_retention::Lease>>,
     entries: OnceLock<BTreeMap<String, Entry>>,
     pending: Mutex<BTreeMap<String, Entry>>,
 }
@@ -120,6 +121,7 @@ impl PersistentCache {
                     path: directory
                         .join("v2")
                         .join(format!("{}.json", group_name.to_hex())),
+                    lease: OnceLock::new(),
                     entries: OnceLock::new(),
                     pending: Mutex::default(),
                 })
@@ -180,6 +182,7 @@ impl PersistentCache {
             serde_json::to_writer(&mut fingerprint, &options.syntax.package_load_events).ok()?;
             fingerprint.update(b"project-command-import-events");
             serde_json::to_writer(&mut fingerprint, &options.syntax.command_import_events).ok()?;
+            serde_json::to_writer(&mut fingerprint, &options.syntax.column_import_events).ok()?;
             Some(fingerprint.finalize())
         })
     }
@@ -210,6 +213,7 @@ impl PersistentCache {
         for group in self.groups.values() {
             group.flush();
         }
+        super::cache_retention::maintain();
     }
 }
 
@@ -274,9 +278,20 @@ impl Request {
 }
 
 impl Group {
+    fn lease(&self) -> Option<&super::cache_retention::Lease> {
+        self.lease
+            .get_or_init(|| super::cache_retention::Lease::acquire(&self.path))
+            .as_ref()
+    }
+
     fn entries(&self) -> &BTreeMap<String, Entry> {
-        self.entries
-            .get_or_init(|| read_group(&self.path).unwrap_or_default())
+        self.entries.get_or_init(|| {
+            if self.path.is_file() && self.lease().is_some() {
+                read_group(&self.path).unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        })
     }
 
     fn flush(&self) {
@@ -289,9 +304,8 @@ impl Group {
         let Some(parent) = self.path.parent() else {
             return;
         };
-        if fs::create_dir_all(parent).is_err()
-            || fs::symlink_metadata(&self.path).is_ok_and(|metadata| !metadata.is_file())
-        {
+        let Some(lease) = self.lease() else { return };
+        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| !metadata.is_file()) {
             return;
         }
         // An OS lock survives neither process exit nor a crash. Keeping its
@@ -338,7 +352,12 @@ impl Group {
         {
             return;
         }
-        let _ = temporary.persist(&self.path);
+        let old = fs::metadata(&self.path).map_or(0, |metadata| metadata.len());
+        if let Ok(file) = temporary.persist(&self.path)
+            && let Ok(meta) = file.metadata()
+        {
+            lease.published(old, meta.len());
+        }
     }
 }
 

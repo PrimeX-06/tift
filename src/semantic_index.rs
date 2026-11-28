@@ -28,6 +28,7 @@ pub(crate) struct SemanticIndex {
     pub(crate) exported_environments: BTreeMap<String, Option<EnvironmentArguments>>,
     pub(crate) exported_verbatim: BTreeMap<String, Option<crate::config::VerbatimTerminator>>,
     pub(crate) exported_commands: BTreeMap<String, ImportedCommand>,
+    pub(crate) exported_columns: BTreeMap<String, Option<String>>,
     pub(crate) registry: HashMap<String, SyntaxRule>,
     pub(crate) invocations: HashMap<usize, SyntaxRule>,
     pub(crate) invocation_arguments: HashMap<usize, Vec<syntax::xparse::ArgumentSlot>>,
