@@ -76,7 +76,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/tift-target
         run: cargo +1.99.1 build --release --locked --target ${{ matrix.target }}
-      - name: Verify binary and package archive
+      - name: Verify and stage executable
         id: package
         shell: bash
         env:
@@ -86,8 +86,6 @@ jobs:
           import os
           import shutil
           import subprocess
-          import tarfile
-          import zipfile
           from pathlib import Path
 
           tag = os.environ["GITHUB_REF_NAME"]
@@ -100,32 +98,16 @@ jobs:
           if result.stdout.strip() != f"tift {tag[1:]}":
               raise SystemExit("Built binary version does not match the release tag")
           root = temp / "tift-dist"
-          package_name = f"tift-{tag}-{target}"
-          package = root / package_name
-          package.mkdir(parents=True)
-          shutil.copy2(binary, package / binary_name)
-          shutil.copy2("LICENSE", package / "LICENSE")
-          shutil.copy2("README.md", package / "README.md")
-          shutil.copy2("examples/tift.toml", package / "tift.toml")
-          archive_format = "zip" if windows else "gztar"
-          archive = shutil.make_archive(str(root / package_name), archive_format, root_dir=root, base_dir=package_name)
-          expected = {f"{package_name}/{name}" for name in (binary_name, "LICENSE", "README.md", "tift.toml")}
-          if windows:
-              with zipfile.ZipFile(archive) as packed:
-                  actual = {entry.filename for entry in packed.infolist() if not entry.is_dir()}
-          else:
-              with tarfile.open(archive) as packed:
-                  actual = {entry.name for entry in packed.getmembers() if entry.isfile()}
-          if actual != expected:
-              raise SystemExit("Unexpected files in release archive")
+          root.mkdir(parents=True, exist_ok=True)
+          asset = root / f"tift-{tag}-{target}{binary.suffix}"
+          shutil.copy2(binary, asset)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"archive={archive}", file=output)
-          print(f"Verified {result.stdout.strip()}; packaged {Path(archive).name}")
+              print(f"binary={asset}", file=output)
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: ${{ steps.package.outputs.archive }}
+          path: ${{ steps.package.outputs.binary }}
           if-no-files-found: error
           retention-days: 7
 
@@ -154,10 +136,10 @@ jobs:
 
           tag = os.environ["GITHUB_REF_NAME"]
           targets = {
-              "x86_64-unknown-linux-gnu": ".tar.gz",
-              "x86_64-pc-windows-msvc": ".zip",
-              "aarch64-apple-darwin": ".tar.gz",
-              "x86_64-apple-darwin": ".tar.gz",
+              "x86_64-unknown-linux-gnu": "",
+              "x86_64-pc-windows-msvc": ".exe",
+              "aarch64-apple-darwin": "",
+              "x86_64-apple-darwin": "",
           }
           root = Path(os.environ["RUNNER_TEMP"]) / "tift-dist"
           expected = {f"tift-{tag}-{target}{extension}" for target, extension in targets.items()}
@@ -167,11 +149,11 @@ jobs:
           lines = []
           for name in sorted(expected):
               if (root / name).is_symlink() or not (root / name).is_file():
-                  raise SystemExit(f"Expected a regular platform archive: {name}")
+                  raise SystemExit(f"Expected a regular executable file: {name}")
               digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
               lines.append(f"{digest}  {name}\n")
           (root / "SHA256SUMS").write_text("".join(lines), encoding="utf-8", newline="\n")
-          print(f"Checksummed {len(lines)} platform archives")
+          print(f"Checksummed {len(lines)} platform executables")
           PY
       - name: Create or update the official release
         shell: bash
