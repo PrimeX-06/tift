@@ -344,8 +344,7 @@ impl ProtectionRun {
             (0..workers).into_par_iter().for_each(|worker| {
                 let start = boundary(worker);
                 let end = boundary(worker + 1);
-                let _ =
-                    super::super::recover_panic(|| self.fill_chunk(self.cuts[start..end].iter()));
+                let _ = crate::cli::recover_panic(|| self.fill_chunk(self.cuts[start..end].iter()));
             });
             return;
         }
@@ -353,7 +352,7 @@ impl ProtectionRun {
         let workers = rayon::current_num_threads().saturating_sub(1).max(1);
         (0..workers).into_par_iter().for_each(|_| {
             let cuts = std::iter::from_fn(|| self.cuts.get(next.fetch_add(1, Ordering::Relaxed)));
-            let _ = super::super::recover_panic(|| self.fill_chunk(cuts));
+            let _ = crate::cli::recover_panic(|| self.fill_chunk(cuts));
         });
     }
 
@@ -489,6 +488,9 @@ impl Prediction<'_> {
                     continue;
                 }
                 let name = syntax::command_at(&file.text, input.span.start)?.0;
+                if matches!(name, "standaloneconfig" | "includestandalone") {
+                    return None;
+                }
                 if super::ignored_resource_input(input, name, &self.config.syntax) {
                     continue;
                 }

@@ -2,7 +2,7 @@
 
 use crate::parse_context::ParseContext;
 use crate::syntax::{self, BlockKind, SharedBlock};
-use crate::wrap::display_width;
+use crate::wrap::{LabelMode, display_width};
 use crate::{CompiledConfig, FormatError};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -44,20 +44,24 @@ fn item<'a>(source: &'a str, block: &SharedBlock, tab_width: usize) -> Option<It
     })
 }
 
-pub(crate) fn format(
+pub(crate) fn list_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
-    if !source.contains("description") || !source.contains(r"\item") {
-        return Ok(source.into());
-    }
+) -> Result<crate::edit_plan::RuleEdits, FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("description list blocks");
     let tab_width = config.config.indent.width;
     let mut lists = BTreeMap::<usize, Vec<Item<'_>>>::new();
+    let mut plan = crate::edit_plan::RuleEdits::default();
     let mut opaque = parsed.protected.clone();
     for block in blocks {
+        if block.kind == BlockKind::Environment && block.name == "description" {
+            let start = source[..block.begin.start]
+                .rfind('\n')
+                .map_or(0, |at| at + 1);
+            plan.reads.push(start..block.end.end);
+        }
         if matches!(
             block.kind,
             BlockKind::Group
@@ -86,7 +90,8 @@ pub(crate) fn format(
         "\n"
     };
     let unit = config.config.indent.unit("item", "item");
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mode = config.config.wrap.description_layout();
+    let edits = &mut plan.edits;
     for items in lists.values() {
         let fits = |item: &Item<'_>| {
             item.label_width
@@ -96,20 +101,43 @@ pub(crate) fn format(
                     tab_width,
                 )) / 2
         };
-        let common = items
-            .iter()
-            .filter(|item| fits(item))
-            .map(|item| item.label_width + 1)
-            .max();
+        let common = (mode == LabelMode::Auto)
+            .then(|| {
+                items
+                    .iter()
+                    .filter(|item| fits(item))
+                    .map(|item| item.label_width + 1)
+                    .max()
+            })
+            .flatten();
         for item in items {
-            let hanging = match common {
-                Some(width) => format!("{}{}", item.indent, " ".repeat(width)),
-                None => format!("{}{}", item.indent, unit),
-            };
-            let gap = if fits(item) && !source[item.gap.clone()].contains('\n') {
-                " ".repeat(common.unwrap() - item.label_width)
+            let mut hanging = if mode == LabelMode::Auto {
+                match common {
+                    Some(width) => format!("{}{}", item.indent, " ".repeat(width)),
+                    None => format!("{}{}", item.indent, unit),
+                }
             } else {
-                format!("{newline}{hanging}")
+                format!("{}{}", item.indent, unit)
+            };
+            let mut use_common = fits(item);
+            if mode == LabelMode::Auto
+                && let Some(word) = source[item.gap.end..item.body_end]
+                    .split_ascii_whitespace()
+                    .next()
+            {
+                let start = display_width(&hanging, 0, tab_width);
+                if start + display_width(word, start, tab_width) > config.config.wrap.columns {
+                    hanging = format!("{}{}", item.indent, unit);
+                    use_common = false;
+                }
+            }
+            let gap = match mode {
+                LabelMode::Inline => " ".to_owned(),
+                LabelMode::Hanging => format!("{newline}{hanging}"),
+                LabelMode::Auto if use_common && !source[item.gap.clone()].contains('\n') => {
+                    " ".repeat(common.expect("short description label") - item.label_width)
+                }
+                LabelMode::Auto => format!("{newline}{hanging}"),
             };
             if gap != source[item.gap.clone()] {
                 edits.replace(item.gap.clone(), gap);
@@ -139,5 +167,5 @@ pub(crate) fn format(
             }
         }
     }
-    edits.apply_first_wins(source)
+    Ok(plan)
 }

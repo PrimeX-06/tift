@@ -452,7 +452,7 @@ impl ProjectExportIndex {
                         .filter_map(|(index, token)| {
                             token
                                 .control(source)
-                                .filter(|(name, _)| SourceModel::loader_command(name))
+                                .filter(|(name, _)| syntax::project_loader(name))
                                 .map(|_| index)
                         }),
                 );
@@ -744,27 +744,13 @@ impl SourceModel {
         let mut counts = HashMap::new();
         SourceTokens::new(source, &[]).filter_map(move |token| {
             let (name, _) = token.control(source)?;
-            Self::loader_command(name).then(|| {
+            syntax::project_loader(name).then(|| {
                 let occurrence = counts.entry(name).or_insert(0);
                 let loader = (token.span.clone(), name, *occurrence);
                 *occurrence += 1;
                 loader
             })
         })
-    }
-
-    fn loader_command(name: &str) -> bool {
-        matches!(
-            name,
-            "input"
-                | "include"
-                | "documentclass"
-                | "LoadClass"
-                | "LoadClassWithOptions"
-                | "usepackage"
-                | "RequirePackage"
-                | "RequirePackageWithOptions"
-        )
     }
 
     fn loader_positions_from_tokens<'a>(
@@ -777,7 +763,7 @@ impl SourceModel {
             let Some((name, _)) = token.control(source) else {
                 continue;
             };
-            if !Self::loader_command(name) {
+            if !syntax::project_loader(name) {
                 continue;
             }
             let occurrence = counts.entry(name).or_insert(0);

@@ -1,7 +1,7 @@
 //! Prefer boundaries between complete relations to breaks inside either relation.
 
 use super::{Atom, BreakLayout, DelimiterRole, MathClass, flat_piece, greedy_breaks};
-use std::{collections::BTreeSet, ops::Range};
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn is_sign(text: &str) -> bool {
@@ -192,26 +192,17 @@ fn boundary(
 pub(super) fn layout(
     source: &str,
     atoms: &[Atom],
-    candidates: &BTreeSet<usize>,
+    candidates: &[bool],
     layout: &BreakLayout<'_>,
 ) -> Option<String> {
-    if atoms
-        .iter()
-        .filter(|a| a.class == MathClass::Rel && candidates.contains(&a.range.start))
-        .take(2)
-        .count()
-        < 2
-        || atoms.iter().any(|a| a.barrier)
-    {
+    if atoms.iter().any(|a| a.barrier) {
         return None;
     }
     let parts = top_level(source, atoms)?;
     let relations = parts
         .iter()
         .enumerate()
-        .filter(|(_, p)| {
-            p.class == MathClass::Rel && candidates.contains(&atoms[p.atom].range.start)
-        })
+        .filter(|(_, p)| p.class == MathClass::Rel && candidates[p.atom])
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
     let mut cuts = Vec::new();
@@ -267,7 +258,12 @@ pub(super) fn layout(
             let content = &atoms[start..suffix.max(start)];
             if width > layout.line_width
                 && let Some(last) = content.last()
-                && let Some(wrapped) = greedy_breaks(source, content, candidates, layout)
+                && let Some(wrapped) = greedy_breaks(
+                    source,
+                    content,
+                    &candidates[start..suffix.max(start)],
+                    layout,
+                )
             {
                 output.push_str(&wrapped);
                 output.push_str(&source[last.range.end..range.end]);

@@ -148,7 +148,7 @@ impl Changes {
                     &path_arg,
                     blob.as_ref(),
                 ];
-                let base = SourceFile::decode(git(&self.root, &args)?)
+                let base = SourceFile::decode(path, git(&self.root, &args)?)
                     .map_err(|error| format!("{}: Git base: {error}", canonical.display()))?;
                 Ok(Some(LineRanges::changed_since(&base.text, current)))
             }

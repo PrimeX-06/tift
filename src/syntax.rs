@@ -1315,6 +1315,27 @@ fn macro_body(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
 
 fn macro_body_parts(source: &str, name: &str, end: usize) -> Option<(Range<usize>, usize)> {
     let name = name.trim_end_matches('*');
+    let pos = macro_body_start(source, name, end)?;
+    let first_end = balanced_end(source, pos, b'{', b'}')?;
+    let mut finish = first_end;
+    if fixed_command_factory_signature(name).is_some() {
+        let options = skip_trivia(source, finish);
+        if source.as_bytes().get(options) == Some(&b'[') {
+            finish = balanced_end(source, options, b'[', b']')?;
+        }
+    }
+    if name.to_ascii_lowercase().contains("environment") {
+        finish = balanced_end(source, skip_trivia(source, finish), b'{', b'}')?;
+    } else if matches!(name, "NewEnviron" | "RenewEnviron") {
+        let final_code = skip_trivia(source, finish);
+        if source.as_bytes().get(final_code) == Some(&b'[') {
+            finish = balanced_end(source, final_code, b'[', b']')?;
+        }
+    }
+    Some((pos..finish, first_end))
+}
+
+fn macro_body_start(source: &str, name: &str, end: usize) -> Option<usize> {
     let mut pos = skip_trivia(source, end);
     if matches!(name, "@namedef" | "csdef" | "csgdef" | "csedef" | "csxdef") {
         pos = balanced_end(source, pos, b'{', b'}')?;
@@ -1340,23 +1361,7 @@ fn macro_body_parts(source: &str, name: &str, end: usize) -> Option<(Range<usize
             pos = skip_trivia(source, balanced_end(source, pos, b'{', b'}')?);
         }
     }
-    let first_end = balanced_end(source, pos, b'{', b'}')?;
-    let mut finish = first_end;
-    if fixed_command_factory_signature(name).is_some() {
-        let options = skip_trivia(source, finish);
-        if source.as_bytes().get(options) == Some(&b'[') {
-            finish = balanced_end(source, options, b'[', b']')?;
-        }
-    }
-    if name.to_ascii_lowercase().contains("environment") {
-        finish = balanced_end(source, skip_trivia(source, finish), b'{', b'}')?;
-    } else if matches!(name, "NewEnviron" | "RenewEnviron") {
-        let final_code = skip_trivia(source, finish);
-        if source.as_bytes().get(final_code) == Some(&b'[') {
-            finish = balanced_end(source, final_code, b'[', b']')?;
-        }
-    }
-    Some((pos..finish, first_end))
+    Some(pos)
 }
 
 fn raw_command_body(source: &str, end: usize, count: Option<usize>) -> Option<Range<usize>> {
@@ -1786,6 +1791,7 @@ fn latex_macro_definition(name: &str) -> bool {
                 | "csxdef"
                 | "newenvironment"
                 | "renewenvironment"
+                | "provideenvironment"
                 | "newenvironmentx"
                 | "renewenvironmentx"
                 | "lynewenvironment"
@@ -2255,6 +2261,11 @@ pub(crate) fn expl3_definition_body(
     command: &str,
     end: usize,
 ) -> Option<Range<usize>> {
+    let cursor = expl3_body_start(source, command, end)?;
+    Some(cursor..balanced_end(source, cursor, b'{', b'}')?)
+}
+
+fn expl3_body_start(source: &str, command: &str, end: usize) -> Option<usize> {
     let variant = expl3_definition_variant(command)?;
     let mut cursor = skip_trivia(source, end);
     cursor = if variant.starts_with('N') {
@@ -2270,7 +2281,7 @@ pub(crate) fn expl3_definition_body(
         // Both conditional declaration forms take the variant list before the body.
         cursor = skip_trivia(source, balanced_end(source, cursor, b'{', b'}')?);
     }
-    Some(cursor..balanced_end(source, cursor, b'{', b'}')?)
+    Some(cursor)
 }
 
 /// Environment factories share one grammar across source snapshots, project
@@ -2773,8 +2784,26 @@ pub fn input_package(operand: &str) -> Option<&'static str> {
 }
 
 #[doc(hidden)]
+pub fn project_loader(name: &str) -> bool {
+    matches!(
+        name,
+        "input"
+            | "include"
+            | "documentclass"
+            | "LoadClass"
+            | "LoadClassWithOptions"
+            | "usepackage"
+            | "RequirePackage"
+            | "RequirePackageWithOptions"
+            | "LoadLetterOption"
+            | "LoadLetterOptions"
+    )
+}
+
+#[doc(hidden)]
 pub fn project_export_reader(name: &str) -> bool {
     context_declaration_command(name)
+        || project_loader(name)
         || matches!(name, "newcolumntype" | "renewcolumntype")
         || name.starts_with("cs_")
         || matches!(
@@ -2788,14 +2817,6 @@ pub fn project_export_reader(name: &str) -> bool {
                 | "long"
                 | "outer"
                 | "protected"
-                | "input"
-                | "include"
-                | "documentclass"
-                | "LoadClass"
-                | "LoadClassWithOptions"
-                | "usepackage"
-                | "RequirePackage"
-                | "RequirePackageWithOptions"
         )
 }
 
@@ -2824,6 +2845,10 @@ pub fn project_export_boundary(source: &str) -> bool {
         }
         if matches!(name, "newif" | "ltx@newif" | "newife") {
             return command_at(source, skip_trivia(source, end)).is_some();
+        }
+        if matches!(name, "LoadLetterOption" | "LoadLetterOptions") {
+            let mut cursor = end;
+            return context_argument(source, &mut cursor, b'{', b'}').is_some();
         }
         if matches!(
             name,
@@ -3086,7 +3111,7 @@ impl ListEnvironmentDependencies {
 
     pub fn from_source(source: &str, config: &crate::CompiledConfig) -> Self {
         let rules = &config.config.syntax;
-        if !source.contains(r"\end")
+        if (!source.contains(r"\end") || !environment_definition_spellings().is_match(source))
             && !source.contains(r"\newlist")
             && !source.contains(r"\csname")
             && !source.contains("^^")
@@ -4124,6 +4149,11 @@ fn protected_ranges_indexed(
     mut scan: ReaderScan<'_, '_>,
     candidates: Option<&protection_tape::Candidates>,
 ) -> Result<Vec<Range<usize>>, FormatError> {
+    if let Some(open) = unclosed_leading_body(source, config) {
+        return Err(FormatError::Syntax(format!(
+            "unclosed declaration body at byte {open}"
+        )));
+    }
     let owned;
     let compiled = if let Some(compiled) = compiled {
         Some(compiled)
@@ -4200,6 +4230,31 @@ fn environment_definition_spellings() -> &'static regex::Regex {
         .expect("environment definition spellings")
     });
     &DEFINITIONS
+}
+
+fn unclosed_leading_body(source: &str, config: &Config) -> Option<usize> {
+    let start = source.len() - source.trim_start_matches([' ', '\t', '\n', '\r']).len();
+    let (command, end) = command_at(source, start)?;
+    let command = command.trim_end_matches('*');
+    let body = if latex_macro_definition(command) {
+        macro_body_start(source, command, end)?
+    } else {
+        expl3_body_start(source, command, end)?
+    };
+    (source.as_bytes().get(body) == Some(&b'{')
+        && balanced_end(source, body, b'{', b'}').is_none()
+        && !source.contains(['%', '^'])
+        && config.syntax.special.is_empty()
+        && config.syntax.command_pattern.is_none()
+        && !config.syntax.commands.contains_key(command)
+        && !config.syntax.environment_aliases.contains_key(command)
+        && !config
+            .syntax
+            .inferred_environment_aliases
+            .contains_key(command)
+        && config.syntax.command_import_events.is_empty()
+        && !config.protect.commands.iter().any(|name| name == command))
+    .then_some(body)
 }
 
 fn has_environment_definition_candidate(
@@ -10190,6 +10245,8 @@ fn declaration_ordinary_binding_name(name: &str) -> bool {
                 | "LoadClass"
                 | "LoadClassWithOptions"
                 | "RequirePackageWithOptions"
+                | "LoadLetterOption"
+                | "LoadLetterOptions"
                 | "meaning"
                 | "show"
                 | "detokenize"
@@ -10549,17 +10606,8 @@ pub fn declaration_neutral_segment_with_syntax(
                 // remain literal source in that graph; they need not invalidate
                 // an otherwise independent, declaration-free segment. Document
                 // wrappers retain top-level loader behavior.
-                if matches!(
-                    base,
-                    "input"
-                        | "include"
-                        | "documentclass"
-                        | "usepackage"
-                        | "RequirePackage"
-                        | "LoadClass"
-                        | "LoadClassWithOptions"
-                        | "RequirePackageWithOptions"
-                ) && groups == 0
+                if project_loader(base)
+                    && groups == 0
                     && brackets == 0
                     && conditions.is_empty()
                     && environments.iter().all(|name| *name == "document")

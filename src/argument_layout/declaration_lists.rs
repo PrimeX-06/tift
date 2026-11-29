@@ -5,7 +5,7 @@ use std::ops::Range;
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
     arguments.mode != "preserve"
-        && (source.contains(r"\newglossaryentry")
+        && (source.contains("glossaryentry")
             || source.contains(r"\hyphenation")
             || source.contains(r"\DeclareFontShape")
             || arguments.graphics_paths != ForeachListMode::Preserve
@@ -30,9 +30,14 @@ pub(super) fn format(
         if token.kind != syntax::TokenKind::Command || token.span.start < consumed {
             continue;
         }
-        let name = &source[token.span.start + 1..token.span.end];
+        let raw_name = &source[token.span.start + 1..token.span.end];
+        let name = match raw_name {
+            "longnewglossaryentry*" => "longnewglossaryentry",
+            _ => raw_name,
+        };
         let signature: &[u8] = match name {
-            "newglossaryentry" => b"mm",
+            "newglossaryentry" | "provideglossaryentry" => b"mm",
+            "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
             "hyphenation" => b"m",
             "DeclareFontShape" => b"mmmmmm",
             "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
@@ -42,13 +47,15 @@ pub(super) fn format(
         };
         if declared.contains(name)
             || config.config.syntax.commands.contains_key(name)
+            || config.config.syntax.commands.contains_key(raw_name)
             || config
                 .config
                 .protect
                 .commands
                 .iter()
-                .any(|command| command == name)
+                .any(|command| command == name || command == raw_name)
             || options.rules.contains_key(name)
+            || options.rules.contains_key(raw_name)
         {
             continue;
         }
@@ -56,23 +63,51 @@ pub(super) fn format(
         if !base.trim_matches([' ', '\t']).is_empty() {
             continue;
         }
+        let mut argument_start = token.span.end;
+        if name == "longnewglossaryentry" {
+            let next = crate::trivia::skip(source, argument_start);
+            let separated_star = raw_name == name && source.as_bytes().get(next) == Some(&b'*');
+            if raw_name != name || separated_star {
+                let context = analysis.model().invocation_context_at(token.span.start);
+                if context.has_package("glossaries")
+                    && !context.possibly_has_package("glossaries-extra")
+                {
+                    continue;
+                }
+                if separated_star {
+                    argument_start = next + 1;
+                }
+            }
+        }
         let groups = crate::layout::signature_argument_ranges(
             source,
-            token.span.end..source.len(),
+            argument_start..source.len(),
             signature.iter().copied(),
         );
         let Some(group) = groups.last() else {
             continue;
         };
-        let command = token.span.start..group.end;
+        let glossary = name.ends_with("glossaryentry");
+        let header = if glossary {
+            let Some(fields) = groups.get(1) else {
+                continue;
+            };
+            token.span.start..fields.end
+        } else {
+            token.span.start..group.end
+        };
         if !source[group.clone()].starts_with('{') || group.end - group.start < 2 {
             continue;
         }
-        if syntax::overlaps(&command, &parsed.protected) {
+        if syntax::overlaps(&header, &parsed.protected) {
             // Glossaries marks both braced arguments as stored data. Only the
             // outer key separators are editable. Respect wider protected spans.
-            if name != "newglossaryentry"
-                || !super::declaration_records::glossary_data(&groups, &parsed.protected, &command)
+            if !glossary
+                || !super::declaration_records::glossary_data(
+                    &groups[..2],
+                    &parsed.protected,
+                    &header,
+                )
             {
                 continue;
             }
@@ -82,19 +117,17 @@ pub(super) fn format(
             continue;
         }
         consumed = group.end;
-        let unit = config.config.indent.unit("mandatory-argument", "argument");
         let ending = source[token.span.start..]
             .split_once('\n')
             .map_or_else(|| source.contains("\r\n"), |(line, _)| line.ends_with('\r'));
         let newline = if ending { "\r\n" } else { "\n" };
-        if matches!(
-            name,
-            "newglossaryentry" | "hyphenation" | "DeclareFontShape"
-        ) {
+        if glossary || matches!(name, "hyphenation" | "DeclareFontShape") {
             if groups.len() == signature.len()
                 && groups.iter().all(|g| source.as_bytes()[g.start] == b'{')
             {
-                let target = if name == "DeclareFontShape" {
+                let target = if glossary {
+                    &groups[1]
+                } else if name == "DeclareFontShape" {
                     &groups[4]
                 } else {
                     group
@@ -102,21 +135,17 @@ pub(super) fn format(
                 let width = options.line_width.unwrap_or(config.config.wrap.columns);
                 let expand = options.mode == "expand"
                     || source[target.clone()].contains('\n')
-                    || source[token.span.start - base.len()..group.end]
+                    || source[token.span.start - base.len()..target.end]
                         .lines()
                         .any(|line| column(line, config.config.indent.width) > width);
                 let body = target.start + 1..target.end - 1;
                 if let Some(text) = super::declaration_records::format(
                     name,
-                    &source[body.clone()],
+                    &source[target.clone()],
                     base,
-                    &unit,
                     newline,
                     expand,
-                    width.saturating_sub(
-                        column(base, config.config.indent.width)
-                            + column(&unit, config.config.indent.width),
-                    ),
+                    config,
                 ) {
                     edits.replace(body, text);
                 }
@@ -124,6 +153,7 @@ pub(super) fn format(
             continue;
         }
         let body = group.start + 1..group.end - 1;
+        let unit = config.config.indent.unit("mandatory-argument", "argument");
         if name == "graphicspath" {
             if let Some(rendered) = graphics_paths(
                 &source[body.clone()],

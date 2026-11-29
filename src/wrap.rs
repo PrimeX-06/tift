@@ -21,11 +21,26 @@ pub enum Stage {
     After,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LabelMode {
+    #[default]
+    Inline,
+    Hanging,
+    Auto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WrapConfig {
     /// Align the body text and its continuation lines in description lists.
     pub align_description: bool,
+    /// Layout mode for description labels. `auto` keeps short labels inline.
+    #[serde(alias = "description")]
+    pub description_mode: LabelMode,
+    /// Layout mode for paragraph and subparagraph titles.
+    #[serde(alias = "heading-mode")]
+    pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
     pub columns: usize,
@@ -66,6 +81,8 @@ impl Default for WrapConfig {
     fn default() -> Self {
         Self {
             align_description: false,
+            description_mode: LabelMode::Inline,
+            paragraph_mode: LabelMode::Inline,
             mode: "preserve".into(),
             columns: 80,
             prefer_sentence_ends: true,
@@ -82,6 +99,16 @@ impl Default for WrapConfig {
             follow_pattern: None,
             separator: String::new(),
             huge: "overflow".into(),
+        }
+    }
+}
+
+impl WrapConfig {
+    pub(crate) fn description_layout(&self) -> LabelMode {
+        if self.align_description && self.description_mode == LabelMode::Inline {
+            LabelMode::Auto
+        } else {
+            self.description_mode
         }
     }
 }
@@ -351,14 +378,16 @@ struct HardBreak {
 /// Apply active text transformations at the requested pipeline stage.
 pub(crate) fn is_active(config: &crate::CompiledConfig, stage: Stage) -> bool {
     config.config.wrap.mode != "preserve" && config.config.wrap.when == stage
+        || config.config.wrap.paragraph_mode != LabelMode::Inline
+            && config.config.wrap.when == stage
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
-pub(crate) fn collapse_prose_spaces(
+pub(crate) fn prose_space_edits(
     source: &str,
     config: &crate::CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<String, crate::FormatError> {
+) -> Result<crate::edit_plan::RuleEdits, crate::FormatError> {
     let grammar = &config.config.syntax;
     if grammar.command_pattern.is_some()
         || grammar.environment_pattern.is_some()
@@ -368,7 +397,7 @@ pub(crate) fn collapse_prose_spaces(
         || !grammar.special.is_empty()
         || !config.config.protect.dynamic_catcodes
     {
-        return Ok(source.into());
+        return Ok(Default::default());
     }
 
     let needs_environments = source.contains("\\begin") || source.contains("\\end");
@@ -380,7 +409,7 @@ pub(crate) fn collapse_prose_spaces(
     let mut body = 0..source.len();
     if needs_environments {
         let Ok(environments) = parsed.environment_ranges(&config.config) else {
-            return Ok(source.into());
+            return Ok(Default::default());
         };
         for environment in environments {
             if environment.name == "document" {
@@ -400,7 +429,7 @@ pub(crate) fn collapse_prose_spaces(
     merge_ranges(&mut opaque);
     let candidates = prose_space_candidates(source, body, &opaque);
     if candidates.is_empty() {
-        return Ok(source.into());
+        return Ok(Default::default());
     }
     add_inline_atoms_to_merged(source, &mut opaque, &config.config, declared_commands, true);
 
@@ -418,9 +447,12 @@ pub(crate) fn collapse_prose_spaces(
         }
     }
     if !edits.is_empty() && has_deferred_space_setter(source, &parsed.protected) {
-        return Ok(source.into());
+        return Ok(Default::default());
     }
-    edits.apply_ordered(source)
+    Ok(crate::edit_plan::RuleEdits {
+        edits,
+        reads: std::iter::once(0..source.len()).collect(),
+    })
 }
 
 fn has_deferred_space_setter(source: &str, protected: &[Range<usize>]) -> bool {
@@ -508,7 +540,16 @@ fn format_text_with_arguments(
     arguments: bool,
 ) -> Result<String, crate::FormatError> {
     let wrap_here = config.config.wrap.mode != "preserve" && config.config.wrap.when == stage;
+    let headings_here =
+        config.config.wrap.paragraph_mode != LabelMode::Inline && config.config.wrap.when == stage;
     let sentences_here = config.config.sentences.enabled && config.config.sentences.when == stage;
+    if !wrap_here && !sentences_here && !headings_here {
+        return Ok(source.to_owned());
+    }
+    let heading_output = headings_here
+        .then(|| format_heading_arguments(source, config, parsing))
+        .transpose()?;
+    let source = heading_output.as_deref().unwrap_or(source);
     if !wrap_here && !sentences_here {
         return Ok(source.to_owned());
     }
@@ -1105,6 +1146,7 @@ fn paragraph_boundary(text: &str) -> Option<Cow<'static, str>> {
 fn text_argument_signature(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "caption" | "caption*" | "footnote" | "footnotetext" => &["om"],
+        "author" | "thanks" => &["m"],
         "captionof" | "captionof*" => &["mom"],
         "textcolor" => &["omm"],
         "bicaption" | "bisubcaption" | "subbicaption" => &["om", "om"],
@@ -1131,6 +1173,8 @@ fn default_text_commands() -> &'static [String] {
             "subbicaption*",
             "footnote",
             "footnotetext",
+            "author",
+            "thanks",
             "emph",
             "textbf",
             "textit",
@@ -1249,6 +1293,7 @@ fn safe_text_body(
                         | "&"
                         | "#"
                         | " "
+                        | "and"
                 ) && text_argument_signature(name).is_none()
                 {
                     return false;
@@ -1396,6 +1441,7 @@ fn format_text_arguments(
                         body.clone(),
                         &header,
                         &continuation,
+                        name,
                         config,
                         &declared,
                     );
@@ -1432,6 +1478,88 @@ fn format_text_arguments(
         }
     }
     Ok((edits.apply_ordered(source)?, unblocked))
+}
+
+fn format_heading_arguments(
+    source: &str,
+    config: &crate::CompiledConfig,
+    parsing: &mut crate::parse_context::ParseContext<'_>,
+) -> Result<String, crate::FormatError> {
+    let parsed = parsing.snapshot(source, false, true)?;
+    let blocks = parsed.blocks.as_deref().expect("heading structure");
+    let protected = &parsed.protected;
+    let declared = if crate::syntax::has_analysis_declaration_tokens(source) {
+        let definitions = crate::syntax::macro_definitions_with_ranges(source, protected);
+        crate::syntax::declared_command_names_with_ranges(source, protected, &definitions)
+    } else {
+        HashSet::new()
+    };
+    let mut edits = EditPlan::new();
+    for block in blocks.iter().filter(|block| {
+        block.kind == crate::syntax::BlockKind::Heading
+            && matches!(
+                block.name.trim_end_matches('*'),
+                "paragraph" | "subparagraph"
+            )
+    }) {
+        let at = block.begin.start;
+        let Some((name, mut cursor)) = crate::syntax::command_at(source, at) else {
+            continue;
+        };
+        let base = name.trim_end_matches('*');
+        if !matches!(base, "paragraph" | "subparagraph")
+            || declared.contains(base)
+            || config.config.syntax.commands.contains_key(base)
+        {
+            continue;
+        }
+        if source.as_bytes().get(cursor) == Some(&b'*') {
+            cursor += 1;
+        }
+        cursor = crate::trivia::skip(source, cursor);
+        if source.as_bytes().get(cursor) == Some(&b'[') {
+            let Some(end) = balanced_end(source, cursor, b'[', b']', protected) else {
+                continue;
+            };
+            cursor = crate::trivia::skip(source, end);
+        }
+        if source.as_bytes().get(cursor) != Some(&b'{') || containing(cursor, protected).is_some() {
+            continue;
+        }
+        let Some(end) = balanced_end(source, cursor, b'{', b'}', protected) else {
+            continue;
+        };
+        let body = cursor + 1..end - 1;
+        if intersects(body.clone(), protected)
+            || !safe_text_body(source, body.clone(), &declared, config)
+        {
+            continue;
+        }
+        let line_start = source[..at].rfind('\n').map_or(0, |index| index + 1);
+        let header = &source[line_start..body.start];
+        let header_width = display_width(header, 0, config.config.indent.width);
+        let title_width = display_width(&source[body.clone()], 0, config.config.indent.width);
+        if config.config.wrap.paragraph_mode == LabelMode::Auto
+            && !source[body.clone()].contains('\n')
+            && header_width.saturating_add(title_width) <= config.config.wrap.columns
+        {
+            continue;
+        }
+        let continuation = " ".repeat(header_width);
+        let replacement = wrap_text_argument(
+            source,
+            body.clone(),
+            header,
+            &continuation,
+            name,
+            config,
+            &declared,
+        );
+        if replacement != source[body.clone()] {
+            edits.replace(body, replacement);
+        }
+    }
+    edits.apply_ordered(source)
 }
 
 fn argument_continuation(
@@ -1498,6 +1626,7 @@ fn wrap_text_argument(
     body: Range<usize>,
     header: &str,
     continuation: &str,
+    name: &str,
     config: &crate::CompiledConfig,
     declared: &HashSet<String>,
 ) -> String {
@@ -1515,71 +1644,159 @@ fn wrap_text_argument(
     } else {
         "\n"
     };
-    if config.config.wrap.mode == "rewrap" {
-        return rewrap_text_argument(
+    let output = if config.config.wrap.mode == "rewrap" {
+        rewrap_text_argument(
             original,
             &atoms,
             header,
             continuation,
             fallback_newline,
             config,
-        );
-    }
-    let mut output = String::with_capacity(original.len());
-    let mut offset = 0;
-    for (index, line) in original.split_inclusive('\n').enumerate() {
-        let ending = line_ending(line).unwrap_or("");
-        let content = &line[..line.len() - ending.len()];
-        let leading = content.len() - content.trim_start_matches([' ', '\t']).len();
-        let trailing = content.trim_end_matches([' ', '\t']).len();
-        if leading >= trailing {
-            output.push_str(line);
+        )
+    } else {
+        let mut output = String::with_capacity(original.len());
+        let mut offset = 0;
+        for (index, line) in original.split_inclusive('\n').enumerate() {
+            let ending = line_ending(line).unwrap_or("");
+            let content = &line[..line.len() - ending.len()];
+            let leading = content.len() - content.trim_start_matches([' ', '\t']).len();
+            let trailing = content.trim_end_matches([' ', '\t']).len();
+            if leading >= trailing {
+                output.push_str(line);
+                offset += line.len();
+                continue;
+            }
+            let region = Region {
+                range: offset + leading..offset + trailing,
+                space_before: false,
+                newline_before: None,
+            };
+            let mut canonical = canonicalize(original, &[region], &atoms, false);
+            // CJK and configured punctuation can create no-space wrap points in
+            // ordinary prose. Text arguments only replace existing ASCII spaces.
+            let mut word_start = 0;
+            for (position, character) in canonical
+                .text
+                .char_indices()
+                .chain(std::iter::once((canonical.text.len(), ' ')))
+            {
+                if matches!(character, ' ' | '\t') {
+                    if word_start < position && !canonical.text[word_start..position].is_ascii() {
+                        canonical.opaque.push(word_start..position);
+                    }
+                    word_start = position + character.len_utf8();
+                }
+            }
+            merge_ranges(&mut canonical.opaque);
+            let external = if index == 0 { header } else { "" };
+            let indent = if index > 0
+                && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph")
+            {
+                continuation
+            } else {
+                &content[..leading]
+            };
+            let prefix = format!("{external}{indent}");
+            let mut formatted = String::new();
+            // The specialized emitter ignores no-space and huge-word break modes.
+            emit_argument_layout(
+                &canonical,
+                &prefix,
+                continuation,
+                if ending.is_empty() {
+                    fallback_newline
+                } else {
+                    ending
+                },
+                config,
+                &mut formatted,
+            );
+            output.push_str(&formatted[external.len()..]);
+            output.push_str(&content[trailing..]);
+            output.push_str(ending);
             offset += line.len();
+        }
+        output
+    };
+    if matches!(name, "author" | "thanks") && original.contains(r"\and") {
+        let mut protected = Vec::new();
+        add_inline_atoms_to_merged(&output, &mut protected, &config.config, declared, false);
+        hanging_authors(&output, continuation, fallback_newline, &protected)
+    } else if matches!(name, "footnote" | "footnotetext")
+        && output.contains('\n')
+        && output.lines().count() > original.lines().count()
+        && !output.lines().any(|line| line.trim().is_empty())
+    {
+        let unit = config.config.indent.unit("mandatory-argument", "");
+        let closing_indent = if config.config.indent.maximum.is_some() {
+            let line_start = source[..body.start].rfind('\n').map_or(0, |at| at + 1);
+            let line = &source[line_start..body.start];
+            &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+        } else {
+            continuation.strip_suffix(&unit).unwrap_or(continuation)
+        };
+        block_indent_argument(&output, continuation, fallback_newline, closing_indent)
+    } else {
+        output
+    }
+}
+
+fn block_indent_argument(
+    body: &str,
+    continuation: &str,
+    newline: &str,
+    closing_indent: &str,
+) -> String {
+    let body = body.trim_start_matches([' ', '\t', '\r', '\n']);
+    let mut output = String::with_capacity(body.len() + continuation.len() * 2);
+    output.push_str(newline);
+    for line in body.split_inclusive('\n') {
+        let ending = line_ending(line).unwrap_or("");
+        output.push_str(continuation);
+        output.push_str(line[..line.len() - ending.len()].trim_start_matches([' ', '\t']));
+        output.push_str(ending);
+        if ending.is_empty() {
+            output.push_str(newline);
+        }
+    }
+    if !output.ends_with(newline) {
+        output.push_str(newline);
+    }
+    output.push_str(closing_indent);
+    output
+}
+
+fn hanging_authors(
+    body: &str,
+    continuation: &str,
+    newline: &str,
+    protected: &[Range<usize>],
+) -> String {
+    let mut output = String::with_capacity(body.len() + continuation.len() * 2);
+    let mut copied = 0;
+    for (cursor, _) in body.match_indices(r"\and") {
+        if containing(cursor, protected).is_some()
+            || !crate::syntax::command_at(body, cursor).is_some_and(|(name, _)| name == "and")
+        {
             continue;
         }
-        let region = Region {
-            range: offset + leading..offset + trailing,
-            space_before: false,
-            newline_before: None,
-        };
-        let mut canonical = canonicalize(original, &[region], &atoms, false);
-        // CJK and configured punctuation can create no-space wrap points in
-        // ordinary prose. Text arguments only replace existing ASCII spaces.
-        let mut word_start = 0;
-        for (position, character) in canonical
-            .text
-            .char_indices()
-            .chain(std::iter::once((canonical.text.len(), ' ')))
+        let preceding = &body[copied..cursor];
+        let text = preceding.trim_end_matches([' ', '\t', '\r', '\n']);
+        if text.is_empty()
+            || preceding[text.len()..]
+                .bytes()
+                .filter(|&byte| byte == b'\n')
+                .count()
+                > 1
         {
-            if matches!(character, ' ' | '\t') {
-                if word_start < position && !canonical.text[word_start..position].is_ascii() {
-                    canonical.opaque.push(word_start..position);
-                }
-                word_start = position + character.len_utf8();
-            }
+            continue;
         }
-        merge_ranges(&mut canonical.opaque);
-        let external = if index == 0 { header } else { "" };
-        let prefix = format!("{}{}", external, &content[..leading]);
-        let mut formatted = String::new();
-        // The specialized emitter ignores no-space and huge-word break modes.
-        emit_argument_layout(
-            &canonical,
-            &prefix,
-            continuation,
-            if ending.is_empty() {
-                fallback_newline
-            } else {
-                ending
-            },
-            config,
-            &mut formatted,
-        );
-        output.push_str(&formatted[external.len()..]);
-        output.push_str(&content[trailing..]);
-        output.push_str(ending);
-        offset += line.len();
+        output.push_str(text);
+        output.push_str(newline);
+        output.push_str(continuation);
+        copied = cursor;
     }
+    output.push_str(&body[copied..]);
     output
 }
 
@@ -2154,21 +2371,33 @@ fn visit_atoms(
             });
         } else {
             let mut run_start = word_start;
-            for (relative, grapheme) in text.text[word_start..position].grapheme_indices(true) {
+            let mut graphemes = text.text[word_start..position]
+                .grapheme_indices(true)
+                .peekable();
+            while let Some((relative, grapheme)) = graphemes.next() {
                 let offset = word_start + relative;
                 if grapheme.chars().next().is_some_and(is_cjk) {
-                    if run_start < offset {
+                    let start = run_start
+                        + text.text[run_start..offset]
+                            .trim_end_matches(['“', '‘'])
+                            .len();
+                    if run_start < start {
                         visit(Atom {
-                            range: run_start..offset,
+                            range: run_start..start,
                             separator: previous_end..run_start,
                             cjk: false,
                         });
-                        previous_end = offset;
+                        previous_end = start;
                     }
-                    let end = offset + grapheme.len();
+                    let mut end = offset + grapheme.len();
+                    while let Some((_, quote)) =
+                        graphemes.next_if(|(_, quote)| matches!(*quote, "”" | "’"))
+                    {
+                        end += quote.len();
+                    }
                     visit(Atom {
-                        range: offset..end,
-                        separator: previous_end..offset,
+                        range: start..end,
+                        separator: previous_end..start,
                         cjk: true,
                     });
                     previous_end = end;
@@ -2419,10 +2648,14 @@ fn emit_layout(
             && !intersects(atom.range.clone(), &text.quantities)
             && !value.contains(['\\', '~', '\u{a0}', '\u{202f}', '\u{2060}'])
         {
-            let mut emitted = false;
+            let mut previous_grapheme = None;
             for grapheme in value.graphemes(true) {
                 let mut grapheme_width = display_width(grapheme, width, tab_width);
-                if emitted && width + grapheme_width > columns {
+                if previous_grapheme.is_some()
+                    && !matches!(previous_grapheme, Some("“" | "‘"))
+                    && !matches!(grapheme, "”" | "’")
+                    && width + grapheme_width > columns
+                {
                     // A hard break inside a source word suppresses TeX's newline
                     // space. Grapheme boundaries preserve combining sequences.
                     if !comment {
@@ -2437,7 +2670,7 @@ fn emit_layout(
                 }
                 output.push_str(grapheme);
                 width += grapheme_width;
-                emitted = true;
+                previous_grapheme = Some(grapheme);
             }
         } else {
             output.push_str(value);
@@ -2529,13 +2762,15 @@ fn is_closing_punctuation(character: char) -> bool {
             | '』'
             | '〕'
             | '〗'
+            | '”'
+            | '’'
     )
 }
 
 fn is_opening_punctuation(character: char) -> bool {
     matches!(
         character,
-        '（' | '【' | '《' | '〈' | '「' | '『' | '〔' | '〖'
+        '（' | '【' | '《' | '〈' | '「' | '『' | '〔' | '〖' | '“' | '‘'
     )
 }
 

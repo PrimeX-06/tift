@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
+pub(super) use super::cache_retention::default_directory;
+
 const SCHEMA: u32 = 2;
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -92,11 +94,14 @@ impl PersistentCache {
         if !config.config.cache.enabled {
             return None;
         }
-        let directory = config.config.cache.directory.as_deref().or_else(|| {
-            self.default_directory
-                .get_or_init(default_directory)
-                .as_deref()
-        })?;
+        let directory = super::cache_retention::resolve_directory(
+            config.config.cache.directory.as_deref(),
+            || {
+                self.default_directory
+                    .get_or_init(super::cache_retention::default_directory)
+                    .clone()
+            },
+        )?;
         let kind = match kind {
             FileKind::Tex => 0,
             FileKind::Style => 1,
@@ -106,21 +111,25 @@ impl PersistentCache {
             FileKind::Ins => 5,
             FileKind::Tikz => 6,
             FileKind::Bst => 7,
+            FileKind::Ist => 8,
         };
         let mut slot = blake3::Hasher::new();
         field(&mut slot, path.as_os_str().as_encoded_bytes());
         slot.update(&[kind]);
         let parent = path.parent().unwrap_or(path);
-        let group_name = blake3::hash(parent.as_os_str().as_encoded_bytes());
-        let directory_id = blake3::hash(directory.as_os_str().as_encoded_bytes());
+        let group_name = super::cache_retention::identity(parent.as_os_str().as_encoded_bytes());
+        let directory_id =
+            super::cache_retention::identity(directory.as_os_str().as_encoded_bytes());
         let group = self
             .groups
             .entry((directory_id, group_name))
             .or_insert_with(|| {
                 Arc::new(Group {
-                    path: directory
-                        .join("v2")
-                        .join(format!("{}.json", group_name.to_hex())),
+                    path: super::cache_retention::cache_path(
+                        &directory,
+                        super::cache_retention::Namespace::ResultV2,
+                        parent.as_os_str().as_encoded_bytes(),
+                    ),
                     lease: OnceLock::new(),
                     entries: OnceLock::new(),
                     pending: Mutex::default(),
@@ -218,6 +227,20 @@ impl PersistentCache {
 }
 
 impl Request {
+    pub fn selection(&self, ranges: &tift::LineRanges) -> Self {
+        let mut hash = blake3::Hasher::new();
+        field(&mut hash, self.key.as_bytes());
+        field(&mut hash, ranges.to_string().as_bytes());
+        Self {
+            slot: Slot {
+                group: Arc::clone(&self.slot.group),
+                name: format!("{}.selection", self.slot.name),
+                kind: self.slot.kind,
+            },
+            key: hash.finalize().to_hex().to_string(),
+        }
+    }
+
     pub fn load(&self, source: &str) -> Option<FormatOutput> {
         let entry = self.slot.group.entries().get(&self.slot.name)?;
         if entry.schema != SCHEMA || entry.key != self.key || entry.checksum != entry.checksum() {
@@ -310,22 +333,13 @@ impl Group {
         }
         // An OS lock survives neither process exit nor a crash. Keeping its
         // inode in place ensures independent processes lock the same object.
-        let lock_path = self.path.with_extension("lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|metadata| !metadata.is_file()) {
-            return;
-        }
-        let Ok(lock) = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-        else {
+        let lock_path = super::cache_retention::lock_path(&self.path);
+        let Ok(_lock) = super::cache_retention::lock(
+            &lock_path,
+            super::cache_retention::LockMode::TryExclusive,
+        ) else {
             return;
         };
-        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-            return;
-        }
         let mut merged = read_group(&self.path).unwrap_or_default();
         merged.append(&mut pending);
         for (slot, entry) in self.entries() {
@@ -353,8 +367,8 @@ impl Group {
             return;
         }
         let old = fs::metadata(&self.path).map_or(0, |metadata| metadata.len());
-        if let Ok(file) = temporary.persist(&self.path)
-            && let Ok(meta) = file.metadata()
+        if super::cache_retention::publish(temporary.into_temp_path(), &self.path).is_ok()
+            && let Ok(meta) = fs::metadata(&self.path)
         {
             lease.published(old, meta.len());
         }
@@ -406,31 +420,4 @@ pub(super) fn engine_hash() -> Option<blake3::Hash> {
         std::io::copy(&mut reader, &mut hash).ok()?;
         Some(hash.finalize())
     })
-}
-
-pub(super) fn default_directory() -> Option<PathBuf> {
-    let variable = |name| {
-        std::env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(directory) = std::env::var_os("TIFT_CACHE_HOME") {
-        return (!directory.is_empty()).then(|| PathBuf::from(directory));
-    }
-    #[cfg(windows)]
-    {
-        variable("LOCALAPPDATA")
-            .or_else(|| variable("USERPROFILE").map(|profile| profile.join("AppData/Local")))
-            .map(|directory| directory.join("tift/cache"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        variable("HOME").map(|directory| directory.join("Library/Caches/tift"))
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        variable("XDG_CACHE_HOME")
-            .or_else(|| variable("HOME").map(|directory| directory.join(".cache")))
-            .map(|directory| directory.join("tift"))
-    }
 }

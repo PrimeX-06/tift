@@ -962,6 +962,35 @@ fn format_alignment_with_context(
             None
         };
         let rule = diagram_rule.as_ref().unwrap_or(rule);
+        let math_cells = (block.environment
+            && matches!(block.name.as_str(), "align" | "align*")
+            && config.config.math.enabled
+            && config.config.math.wrap == crate::math_layout::MathWrap::Break
+            && !declared_default(&block.name)
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key(&block.name)
+            && rule.settings.delimiter == "&"
+            && rule.settings.row_break == DEFAULT_ROW_BREAK)
+            .then(|| MathCells {
+                config,
+                opaque: &opaque,
+                declared: analysis.declared_commands(),
+                columns: config
+                    .config
+                    .math
+                    .columns
+                    .unwrap_or(config.config.wrap.columns),
+                newline: fold_newline.get_or_init(|| {
+                    if source.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    }
+                }),
+            });
         let label_layout = (rule.settings.align_equation_labels
             && block.environment
             && equation_labels::supports_header(
@@ -977,7 +1006,9 @@ fn format_alignment_with_context(
         .then(|| {
             equation_labels::Layout::new(
                 &source[content_start..block.body.end],
-                config.config.wrap.columns,
+                math_cells
+                    .as_ref()
+                    .map_or(config.config.wrap.columns, |math| math.columns),
                 &opaque,
                 |name| {
                     config.config.syntax.commands.contains_key(name)
@@ -1071,7 +1102,7 @@ fn format_alignment_with_context(
             && !["arrow", "ar"]
                 .iter()
                 .any(|n| config.config.syntax.commands.contains_key(*n));
-        let fold = rule
+        let row_limit = rule
             .settings
             .row_wrap_columns
             .filter(|&n| n > 0)
@@ -1090,8 +1121,11 @@ fn format_alignment_with_context(
                             .get(&block.name)
                             .is_some_and(|rule| rule.row_wrap_columns.is_some()))
             })
-            .or_else(|| diagram_arrows.then_some(usize::MAX))
+            .or_else(|| diagram_arrows.then_some(usize::MAX));
+        let fold = row_limit
+            .or_else(|| math_cells.as_ref().map(|math| math.columns))
             .map(|limit| RowFold {
+                fold_at_width: row_limit.is_some(),
                 diagram_arrows,
                 limit,
                 environment_indent: source[..block.begin]
@@ -1139,6 +1173,7 @@ fn format_alignment_with_context(
             &children,
             &opaque,
             RowLayoutContext {
+                math_cells: math_cells.as_ref(),
                 joined_cells,
                 freshly_indented,
                 tab_width: config.config.indent.width,
@@ -1966,6 +2001,7 @@ struct MeasuredRow<'a> {
 }
 
 struct RowLayoutContext<'a> {
+    math_cells: Option<&'a MathCells<'a>>,
     joined_cells: &'a mut bool,
     label_layout: Option<equation_labels::Layout<'a>>,
     protected: &'a [Range<usize>],
@@ -1978,11 +2014,93 @@ struct RowLayoutContext<'a> {
 }
 
 struct RowFold {
+    fold_at_width: bool,
     diagram_arrows: bool,
     limit: usize,
     environment_indent: String,
     unit: String,
     newline: &'static str,
+}
+
+struct MathCells<'a> {
+    config: &'a CompiledConfig,
+    opaque: &'a [Range<usize>],
+    declared: &'a std::collections::HashSet<String>,
+    columns: usize,
+    newline: &'a str,
+}
+
+impl MathCells<'_> {
+    fn write(
+        &self,
+        cell: &MeasuredCell<'_>,
+        output: &mut String,
+        tail: usize,
+        indent: usize,
+        limit: usize,
+    ) {
+        let line = output.rsplit('\n').next().unwrap_or("");
+        let column = crate::wrap::display_width(line, 0, self.config.config.indent.width);
+        let columns = self.columns.min(limit);
+        if column + cell.width + tail <= columns
+            || cell.text.is_empty()
+            || cell.text.contains(['\n', '%', '#', '$'])
+            || crate::syntax::overlaps(&cell.source, self.opaque)
+            || cell.text.match_indices('\\').any(|(at, _)| {
+                crate::syntax::command_at(&cell.text, at).is_some_and(|(name, _)| {
+                    self.declared.contains(name)
+                        || self.config.config.syntax.commands.contains_key(name)
+                })
+            })
+        {
+            output.push_str(&cell.text);
+            return;
+        }
+        let wrap = |start| {
+            crate::math_layout::break_alignment_cell(
+                &cell.text,
+                self.config,
+                start,
+                columns,
+                tail,
+                self.newline,
+            )
+        };
+        let fits = |text: &str, start| {
+            let mut lines = text.lines().peekable();
+            let mut offset = start;
+            while let Some(line) = lines.next() {
+                if offset
+                    + UnicodeWidthStr::width(line)
+                    + usize::from(lines.peek().is_none()) * tail
+                    > columns
+                {
+                    return false;
+                }
+                offset = 0;
+            }
+            true
+        };
+        if let Some(text) = wrap(column).filter(|text| fits(text, column)) {
+            output.push_str(&text);
+        } else if column > indent && !line.trim().is_empty() {
+            let end = output.trim_end_matches([' ', '\t']).len();
+            output.truncate(end);
+            output.push_str(self.newline);
+            output.extend(std::iter::repeat_n(' ', indent));
+            if indent + cell.width + tail > columns
+                && let Some(text) = wrap(indent)
+            {
+                output.push_str(&text);
+            } else {
+                output.push_str(&cell.text);
+            }
+        } else if let Some(text) = wrap(column) {
+            output.push_str(&text);
+        } else {
+            output.push_str(&cell.text);
+        }
+    }
 }
 
 fn apply_column_spec(
@@ -2129,6 +2247,7 @@ fn format_rows(
     context: RowLayoutContext<'_>,
 ) -> Result<String, FormatError> {
     let RowLayoutContext {
+        math_cells,
         joined_cells,
         label_layout,
         protected,
@@ -2140,8 +2259,8 @@ fn format_rows(
         declared_column_types,
     } = context;
     let settings = &rule.settings;
-    let join_continuations =
-        column_environment.is_some() && rows.iter().any(|row| !row.tail.is_empty());
+    let join_continuations = column_environment.is_some()
+        && (math_cells.is_some() || rows.iter().any(|row| !row.tail.is_empty()));
     let mut measured = rows
         .into_iter()
         .map(|row| {
@@ -2351,6 +2470,7 @@ fn format_rows(
             last_data,
             fold,
             label_layout,
+            math_cells,
             &mut output,
         );
     }
@@ -2377,9 +2497,9 @@ fn section_boundary(source: &str, range: Range<usize>, opaque: &[Range<usize>], 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_section(
-    source: &str,
-    measured: &mut [MeasuredRow<'_>],
+fn write_section<'a>(
+    source: &'a str,
+    measured: &mut [MeasuredRow<'a>],
     settings: &AlignmentConfig,
     children: &[(Range<usize>, &str)],
     freshly_indented: bool,
@@ -2387,6 +2507,7 @@ fn write_section(
     last_data: Option<usize>,
     fold: Option<&RowFold>,
     label_layout: Option<equation_labels::Layout<'_>>,
+    math_cells: Option<&MathCells<'_>>,
     output: &mut String,
 ) {
     let columns = measured
@@ -2562,7 +2683,7 @@ fn write_section(
             .filter(|row| row.eligible && row.starts_physical_line)
         {
             let indent = trailing_indent_width(&row.prefix, tab_width);
-            row.folded |= row.natural_width(settings, indent) > fold.limit;
+            row.folded |= fold.fold_at_width && row.natural_width(settings, indent) > fold.limit;
         }
     }
     let mut labels =
@@ -2635,10 +2756,13 @@ fn write_section(
         for cell in &row.cells {
             let span = cell.span;
             if span > 1 && cell.measure {
-                let available =
-                    widths[column..column + span].iter().sum::<usize>() + gap * (span - 1);
+                let covered = &mut widths[column..column + span];
+                let available = covered.iter().sum::<usize>() + gap * (span - 1);
                 if cell.width > available {
-                    widths[column + span - 1] += cell.width - available;
+                    let extra = cell.width - available;
+                    for (index, width) in covered.iter_mut().enumerate() {
+                        *width += extra / span + usize::from(index < extra % span);
+                    }
                 }
             }
             column += span;
@@ -2669,14 +2793,34 @@ fn write_section(
             continue;
         }
         output.push_str(&row.prefix);
+        let math = math_cells.filter(|_| row.starts_physical_line && !row.delimiters.is_empty());
+        let indent = trailing_indent_width(&row.prefix, tab_width);
+        let tail = row.tail_width(settings);
+        let label_width = row
+            .equation_label
+            .map_or(0, |label| 1 + measure_width(label, settings.width));
         let align_row_break = aligns_break(row);
         let mut formula_end = None;
-        if let Some(fold) = fold.filter(|_| row.folded) {
+        let delimiter_overflows = math.is_some_and(|math| {
+            let mut end = indent;
+            row.cells
+                .iter()
+                .zip(&row.delimiters)
+                .enumerate()
+                .any(|(index, (cell, _))| {
+                    end += cell.width.max(widths.get(index).copied().unwrap_or(0)) + gap;
+                    end > math.columns
+                })
+        });
+        if let Some(fold) =
+            fold.filter(|_| row.folded || delimiter_overflows && row.equation_label.is_none())
+        {
             fold.write(
                 row,
                 settings,
                 tab_width,
                 break_target.filter(|_| align_row_break),
+                math,
                 output,
             );
         } else {
@@ -2711,7 +2855,16 @@ fn write_section(
                 if pad_cell {
                     output.extend(std::iter::repeat_n(' ', before_pad));
                 }
-                output.push_str(&cell.text);
+                if let Some(math) = math {
+                    let reserved = if i + 1 == row.cells.len() {
+                        tail + label_width
+                    } else {
+                        gap
+                    };
+                    math.write(cell, output, reserved, indent, usize::MAX);
+                } else {
+                    output.push_str(&cell.text);
+                }
                 if labels.is_some() && i + 1 == row.cells.len() {
                     formula_end = Some(output.len());
                 }
@@ -2754,6 +2907,22 @@ fn write_section(
                 column += span;
             }
         }
+        if let Some(math) = math
+            && row.has_row_break
+        {
+            let line = output.rsplit('\n').next().unwrap_or("");
+            let max = math
+                .columns
+                .min(fold.map_or(usize::MAX, |layout| layout.limit));
+            if crate::wrap::display_width(line, 0, tab_width)
+                + tail.saturating_sub(settings.spaces_before_row_break)
+                > max
+            {
+                let end = output.trim_end_matches(' ').len();
+                output.truncate(end);
+                output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
+            }
+        }
         if let (Some(labels), Some(end)) = (&mut labels, formula_end) {
             labels.record(output, end, row, align_row_break, settings, tab_width);
         }
@@ -2772,11 +2941,20 @@ fn write_section(
         }
     }
     if let Some(labels) = labels {
-        labels.write(output, settings);
+        labels.write(output, settings, math_cells.map(|math| math.newline));
     }
 }
 
 impl MeasuredRow<'_> {
+    fn tail_width(&self, settings: &AlignmentConfig) -> usize {
+        if self.has_row_break {
+            settings.spaces_before_row_break
+                + measure_width(self.suffix.lines().next().unwrap_or(""), settings.width)
+        } else {
+            0
+        }
+    }
+
     fn natural_width(&self, settings: &AlignmentConfig, indent: usize) -> usize {
         let mut col = indent;
         let mut widest = 0;
@@ -2811,10 +2989,16 @@ impl RowFold {
         settings: &AlignmentConfig,
         tab_width: usize,
         target: Option<usize>,
+        math: Option<&MathCells<'_>>,
         output: &mut String,
     ) {
         let indent = &row.prefix[row.prefix.trim_end_matches([' ', '\t']).len()..];
-        output.push_str(&row.cells[0].text);
+        let base = trailing_indent_width(indent, tab_width);
+        if let Some(math) = math {
+            math.write(&row.cells[0], output, 0, base, self.limit);
+        } else {
+            output.push_str(&row.cells[0].text);
+        }
         for (i, (delimiter, cell)) in row.delimiters.iter().zip(&row.cells[1..]).enumerate() {
             if i != 0 || !row.cells[0].text.is_empty() {
                 output.push_str(self.newline);
@@ -2824,7 +3008,21 @@ impl RowFold {
             output.push_str(delimiter);
             if !cell.text.is_empty() {
                 output.extend(std::iter::repeat_n(' ', settings.spaces_after));
-                output.push_str(&cell.text);
+                if let Some(math) = math {
+                    math.write(
+                        cell,
+                        output,
+                        if i + 2 == row.cells.len() {
+                            row.tail_width(settings)
+                        } else {
+                            0
+                        },
+                        base,
+                        self.limit,
+                    );
+                } else {
+                    output.push_str(&cell.text);
+                }
             }
         }
         if row.has_row_break {

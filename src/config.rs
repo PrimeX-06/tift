@@ -11,6 +11,7 @@ pub enum FileKind {
     Class,
     Bibtex,
     Bst,
+    Ist,
     Dtx,
     Ins,
 }
@@ -30,7 +31,7 @@ impl FileKind {
             .any(|suffix| extension.eq_ignore_ascii_case(suffix))
         {
             Some(Self::Style)
-        } else if ["cls", "clo"]
+        } else if ["cls", "clo", "lco"]
             .iter()
             .any(|suffix| extension.eq_ignore_ascii_case(suffix))
         {
@@ -39,6 +40,8 @@ impl FileKind {
             Some(Self::Bibtex)
         } else if extension.eq_ignore_ascii_case("bst") {
             Some(Self::Bst)
+        } else if extension.eq_ignore_ascii_case("ist") {
+            Some(Self::Ist)
         } else if ["dtx", "fdd"]
             .iter()
             .any(|suffix| extension.eq_ignore_ascii_case(suffix))
@@ -55,6 +58,8 @@ impl FileKind {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    #[serde(skip_serializing_if = "ProjectConfig::is_empty")]
+    pub project: ProjectConfig,
     pub cache: CacheConfig,
     pub indent: IndentConfig,
     pub alignment: crate::alignment::AlignmentConfig,
@@ -79,6 +84,41 @@ pub struct Config {
     pub replacement_only: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mains: Option<Vec<PathBuf>>,
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encodings: BTreeMap<String, String>,
+}
+
+impl ProjectConfig {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn codec<'a>(&'a self, path: &Path, loader: Option<&'a str>) -> Option<&'a str> {
+        if self.encodings.is_empty() {
+            return loader.or(self.encoding.as_deref());
+        }
+        let key = path.to_string_lossy().replace('\\', "/");
+        self.encodings
+            .get(&key)
+            .map(String::as_str)
+            .or(loader)
+            .or_else(|| {
+                self.encodings
+                    .iter()
+                    .filter(|(prefix, _)| prefix.ends_with('/') && key.starts_with(prefix.as_str()))
+                    .max_by_key(|(prefix, _)| prefix.len())
+                    .map(|(_, label)| label.as_str())
+            })
+            .or(self.encoding.as_deref())
+    }
+}
+
 fn deserialize_overrides<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<toml::Table>, D::Error> {
@@ -86,6 +126,11 @@ fn deserialize_overrides<'de, D: serde::Deserializer<'de>>(
     for (index, rule) in rules.iter().enumerate() {
         let mut settings = rule.clone();
         settings.remove("files");
+        if settings.contains_key("project") {
+            return Err(serde::de::Error::custom(format!(
+                "overrides[{index}] cannot define project settings"
+            )));
+        }
         if settings.contains_key("extend") || settings.contains_key("overrides") {
             return Err(serde::de::Error::custom(format!(
                 "overrides[{index}] cannot extend configs or define nested overrides"
@@ -136,6 +181,10 @@ impl CompiledConfig {
     }
 
     pub fn new(config: Config) -> Result<Self, ConfigError> {
+        let mut config = config;
+        if config.wrap.description_mode != crate::wrap::LabelMode::Inline {
+            config.wrap.align_description = true;
+        }
         if config.files.threads == Some(0) {
             return Err(ConfigError("files.threads must be positive".into()));
         }

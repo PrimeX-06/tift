@@ -41,7 +41,9 @@ pub struct Loader {
     no_config: bool,
     cli: toml::Value,
     cwd: PathBuf,
-    documents: HashMap<PathBuf, Arc<Document>>,
+    documents: HashMap<(PathBuf, bool), Arc<Document>>,
+    personal_path: Option<PathBuf>,
+    warned_projects: HashSet<PathBuf>,
     discovered: HashMap<PathBuf, Option<PathBuf>>,
     compiled: HashMap<(Option<PathBuf>, Vec<usize>), CachedConfig>,
     matching_parents: HashMap<PathBuf, Option<PathBuf>>,
@@ -63,6 +65,8 @@ impl Loader {
             explicit,
             no_config,
             cli,
+            personal_path: (!no_config).then(|| personal_config_path(&cwd)).flatten(),
+            warned_projects: HashSet::new(),
             cwd,
             documents: HashMap::new(),
             discovered: HashMap::new(),
@@ -88,7 +92,8 @@ impl Loader {
                 Some(path) => Some(path),
                 None => {
                     if self.global.is_none() {
-                        self.global = Some(discover_global(&self.cwd)?);
+                        self.global =
+                            Some(discover_global(self.personal_path.as_deref(), &self.cwd)?);
                     }
                     self.global.clone().flatten()
                 }
@@ -202,36 +207,48 @@ impl Loader {
     }
 
     fn load(&mut self, path: &Path) -> Result<Arc<Document>, String> {
-        let mut pending = Vec::<(PathBuf, toml::Value)>::new();
+        let mut pending: Vec<((PathBuf, bool), toml::Value)> = Vec::new();
         let mut seen = HashSet::new();
         let mut current = path.to_path_buf();
+        let mut personal = false;
         let mut inherited = loop {
-            if let Some(document) = self.documents.get(&current) {
+            personal |= self
+                .personal_path
+                .as_ref()
+                .is_some_and(|path| crate::cli::same_path(path, &current));
+            let key = (current.clone(), personal);
+            if let Some(document) = self.documents.get(&key) {
                 break Some(Arc::clone(document));
             }
             if !seen.insert(current.clone()) {
                 let chain = pending
                     .iter()
-                    .map(|(path, _)| path.display().to_string())
+                    .map(|((path, _), _)| path.display().to_string())
                     .chain(std::iter::once(current.display().to_string()))
                     .collect::<Vec<_>>()
                     .join(" -> ");
                 return Err(format!("configuration extend cycle: {chain}"));
             }
-            let (local, parent) = self.read_document(&current)?;
-            pending.push((current, local));
+            let (local, parent) = self.read_document(&current, personal)?;
+            pending.push((key, local));
             let Some(parent) = parent else {
                 break None;
             };
             current = parent;
         };
-        for (path, local) in pending.into_iter().rev() {
-            inherited = Some(self.compile_document(&path, local, inherited.as_deref())?);
+        for (key, local) in pending.into_iter().rev() {
+            let document = self.compile_document(&key.0, local, inherited.as_deref())?;
+            self.documents.insert(key, Arc::clone(&document));
+            inherited = Some(document);
         }
         inherited.ok_or_else(|| config_error(Some(path), "empty configuration chain"))
     }
 
-    fn read_document(&self, path: &Path) -> Result<(toml::Value, Option<PathBuf>), String> {
+    fn read_document(
+        &mut self,
+        path: &Path,
+        personal: bool,
+    ) -> Result<(toml::Value, Option<PathBuf>), String> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut local: toml::Value =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -248,7 +265,17 @@ impl Loader {
             })
             .transpose()?;
         let root = path.parent().unwrap_or(&self.cwd).to_path_buf();
+        if personal
+            && table.remove("project").is_some()
+            && self.warned_projects.insert(path.to_owned())
+        {
+            eprintln!(
+                "warning: {}: ignoring experimental [project] settings in global configuration; put them in the project's tift.toml",
+                path.display()
+            );
+        }
         normalize_cache_directory(table, &root, Some(path))?;
+        normalize_project(table, &root).map_err(|error| config_error(Some(path), error))?;
         let parent = extend
             .map(|extend| {
                 fs::canonicalize(root.join(&extend))
@@ -344,6 +371,12 @@ impl Loader {
                         ),
                     ));
                 }
+                if table.contains_key("project") {
+                    return Err(config_error(
+                        Some(path),
+                        format!("overrides[{index}] cannot define project settings"),
+                    ));
+                }
                 normalize_cache_directory(&mut table, &overrides_root, Some(path))?;
                 let overlay = toml::Value::Table(table);
                 // Validate every override, including ones that do not match the
@@ -375,10 +408,54 @@ impl Loader {
             overrides,
             sources,
         });
-        self.documents
-            .insert(path.to_path_buf(), Arc::clone(&document));
         Ok(document)
     }
+}
+
+fn normalize_project(table: &mut toml::Table, root: &Path) -> Result<(), String> {
+    let Some(value) = table.get_mut("project") else {
+        return Ok(());
+    };
+    let mut project: tift::config::ProjectConfig = value
+        .clone()
+        .try_into()
+        .map_err(|error| format!("project: {error}"))?;
+    if let Some(mains) = &mut project.mains {
+        let mut seen = HashSet::new();
+        for main in mains.iter_mut() {
+            let file = fs::canonicalize(root.join(&main))
+                .map_err(|error| format!("project.mains: {}: {error}", main.display()))?;
+            if !file.is_file() || tift::FileKind::from_path(&file) != Some(tift::FileKind::Tex) {
+                return Err(format!(
+                    "project.mains: expected a TeX document: {}",
+                    main.display()
+                ));
+            }
+            *main = absolute(&file, root);
+        }
+        mains.retain(|main| seen.insert(main.clone()));
+    }
+    for label in project.encoding.iter().chain(project.encodings.values()) {
+        super::source_encoding::SourceFile::validate_label(label)
+            .map_err(|error| format!("project encoding {label:?}: {error}"))?;
+    }
+    for (key, label) in std::mem::take(&mut project.encodings) {
+        if key.is_empty() {
+            return Err("project.encodings: empty path".into());
+        }
+        let path = root.join(&key);
+        let mut normalized = absolute(&fs::canonicalize(&path).unwrap_or(path), root)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if key.ends_with('/') && !normalized.ends_with('/') {
+            normalized.push('/');
+        }
+        if project.encodings.insert(normalized, label).is_some() {
+            return Err(format!("project.encodings: duplicate path {key:?}"));
+        }
+    }
+    *value = toml::Value::try_from(project).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn normalize_cache_directory(
@@ -412,21 +489,35 @@ fn normalize_cache_directory(
 
 /// Personal defaults are a fallback when no project configuration is found.
 /// An explicit directory also makes discovery reproducible in editors and CI.
-fn discover_global(cwd: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn personal_config_path(cwd: &Path) -> Option<PathBuf> {
     let directory = if let Some(directory) = std::env::var_os("TIFT_CONFIG_HOME") {
         if directory.is_empty() {
-            return Ok(None);
+            return None;
         }
         Some(PathBuf::from(directory))
     } else {
         platform_config_directory()
     };
-    let Some(directory) = directory else {
+    let candidate = absolute(&directory?.join("tift.toml"), cwd);
+    Some(
+        fs::canonicalize(&candidate)
+            .map(|path| absolute(&path, cwd))
+            .unwrap_or_else(|_| {
+                candidate
+                    .parent()
+                    .and_then(|dir| fs::canonicalize(dir).ok())
+                    .map(|dir| absolute(&dir, cwd).join("tift.toml"))
+                    .unwrap_or(candidate)
+            }),
+    )
+}
+
+fn discover_global(candidate: Option<&Path>, cwd: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(candidate) = candidate else {
         return Ok(None);
     };
-    let candidate = absolute(&directory.join("tift.toml"), cwd);
-    match fs::metadata(&candidate) {
-        Ok(meta) if meta.is_file() => fs::canonicalize(&candidate)
+    match fs::metadata(candidate) {
+        Ok(meta) if meta.is_file() => fs::canonicalize(candidate)
             .map(|path| Some(absolute(&path, cwd)))
             .map_err(|error| format!("{}: {error}", candidate.display())),
         Ok(_) => Err(format!(

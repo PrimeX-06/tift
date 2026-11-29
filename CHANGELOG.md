@@ -1,18 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
-- Align trailing `\tag`, `\tag*`, `\notag` and `\nonumber` with equation labels. Adjacent annotation commands share one alignment position and keep their source order.
-
-- Skip sibling list-declaration discovery for plain environment content. Keep alignment columns after comment lines and recognize inline verbatim as an operand before a math sign.
-
-- Keep frame titles on the opening line and put inter-equation text on its own line in aligned displays.
-- Expand wide PGF settings, tabularray headers, class and package options, enumitem settings and TikZ or PGFPlots library lists at the configured column limit.
-
-- Cached results and project snapshots expire after 30 days without use. At 1 GiB per cache directory, tift removes expired files first, then the least recently used inactive files to reach 80% capacity if needed. Run `tift --clear-cache` to free space immediately; `--cache-dir PATH` selects a specific cache.
-- Join wrapped cell text before aligning explicit row endings in tables, arrays, matrices and aligned equations.
-- Preserve opening lines that contain only arguments and a label in theorem-like and custom environments. Keep intentional line breaks before recognized arguments with a trailing `%`.
-- Preserve `varwidth` placement options, format math groups at the start of subsequent rows, and indent multiline environment definitions consistently. Literal math-mode column aliases such as `>{\centering\arraybackslash$}X<{$}` retain their declared alignment across project inputs.
+- Experimental: `tift init [PATH]` discovers independent TeX roots, writes `project.mains` to the project's `tift.toml`, and warms project analysis and caches. Use `--no-cache` to discover roots without touching persistent caches.
+- Experimental: The `[project]` section now accepts `mains`, `encoding`, and `encodings`. `mains` lists document roots so their chapters are formatted with the root's declarations. `encoding` sets the default input encoding; `encodings` overrides it for exact files or directory prefixes relative to `tift.toml`, such as `encodings = { "chapters/" = "GBK" }`.
+- Old cache entries are cleaned up automatically. Run `tift --clear-cache` to free space immediately; use `--cache-dir PATH` to choose a specific cache.
+- Break long equations using the width available after alignment, including room for `align` row endings. Align trailing `\tag`, `\tag*`, `\notag`, and `\nonumber` with equation labels.
+- Expand wide PGF settings, `tabularray` headers, class and package options, `enumitem` settings, TikZ or PGFPlots library lists, and long `tcolorbox` options at the configured column limit.
+- Wrap long literal BibTeX text fields at word boundaries with `bibtex.concat-columns`, keeping protected groups and identifiers together. With BibTeX URL cleanup enabled, plain DOI resolver links in `doi` fields become identifiers.
+- Select `inline`, `hanging`, or `auto` for description labels and paragraph titles. Wrapped footnotes use block indentation.
+- Break long multi-author declarations at `\and`.
+- Format KOMA-Script `.lco` letter options and MakeIndex `.ist` styles. Index style strings retain their literal spaces, escapes, and line breaks.
+- Keep frame titles on the opening line, put inter-equation text on its own line in aligned displays, and preserve aligned columns after comments. Honor intentional line breaks before recognized arguments with a trailing `%`.
 
 ## 0.2.2
 

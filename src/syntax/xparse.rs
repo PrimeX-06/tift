@@ -1,6 +1,10 @@
 //! Literal xparse argument specifications and invocation boundaries.
 
-use std::{borrow::Cow, ops::Range};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{balanced_end, command_at};
 use crate::trivia;
@@ -26,9 +30,64 @@ struct Slot {
     skip_space: bool,
 }
 
+#[derive(Clone)]
+enum Slots {
+    Static(&'static [Slot]),
+    Shared(Arc<[Slot]>),
+}
+
+impl fmt::Debug for Slots {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(formatter)
+    }
+}
+
+impl Slots {
+    fn as_slice(&self) -> &[Slot] {
+        match self {
+            Self::Static(slots) => slots,
+            Self::Shared(slots) => slots,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Signature {
-    slots: Cow<'static, [Slot]>,
+    slots: Slots,
+}
+
+const SIGNATURE_CACHE_CAPACITY: usize = 256;
+const SIGNATURE_CACHE_MAX_BYTES: usize = 512;
+
+#[derive(Default)]
+struct SignatureCache {
+    entries: HashMap<String, Arc<[Slot]>>,
+    order: VecDeque<String>,
+}
+
+impl SignatureCache {
+    fn get(&self, source: &str) -> Option<&Arc<[Slot]>> {
+        self.entries.get(source)
+    }
+
+    fn insert(&mut self, source: &str, slots: Arc<[Slot]>) {
+        if self.entries.contains_key(source) {
+            return;
+        }
+        let key = source.to_owned();
+        self.entries.insert(key.clone(), slots);
+        self.order.push_back(key);
+        while self.order.len() > SIGNATURE_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn signature_cache() -> &'static Mutex<SignatureCache> {
+    static CACHE: OnceLock<Mutex<SignatureCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SignatureCache::default()))
 }
 
 const MANDATORY: Slot = Slot {
@@ -92,6 +151,7 @@ impl Signature {
     /// Opaque readers and delimited TeX parameter text require their own layout.
     pub(crate) fn alignment_slots(&self) -> Option<Vec<bool>> {
         self.slots
+            .as_slice()
             .iter()
             .map(|slot| match &slot.kind {
                 Kind::Mandatory | Kind::Optional { .. } => Some(slot.skip_space),
@@ -103,6 +163,7 @@ impl Signature {
 
     pub(crate) fn boolean_slots(&self) -> u16 {
         self.slots
+            .as_slice()
             .iter()
             .enumerate()
             .filter(|(index, slot)| *index < 9 && matches!(slot.kind, Kind::Token(_)))
@@ -114,7 +175,7 @@ impl Signature {
         if source.as_bytes().get(end.wrapping_sub(1)) != Some(&b'*') {
             return end;
         }
-        for slot in self.slots.iter() {
+        for slot in self.slots.as_slice().iter() {
             match &slot.kind {
                 Kind::Token(token) if token == "*" => return end - 1,
                 Kind::Optional {
@@ -142,9 +203,18 @@ impl Signature {
             };
             if tail.bytes().all(|byte| byte == b'm') {
                 return Some(Self {
-                    slots: Cow::Borrowed(&slots[..source.len()]),
+                    slots: Slots::Static(&slots[..source.len()]),
                 });
             }
+        }
+        let cacheable = source.len() <= SIGNATURE_CACHE_MAX_BYTES;
+        if cacheable
+            && let Ok(cache) = signature_cache().lock()
+            && let Some(slots) = cache.get(source)
+        {
+            return Some(Self {
+                slots: Slots::Shared(Arc::clone(slots)),
+            });
         }
         let mut cursor = 0;
         let mut slots = Vec::new();
@@ -271,14 +341,19 @@ impl Signature {
             }
             slots.push(Slot { kind, skip_space });
         }
+        let slots = Arc::from(slots.into_boxed_slice());
+        if cacheable && let Ok(mut cache) = signature_cache().lock() {
+            cache.insert(source, Arc::clone(&slots));
+        }
         Some(Self {
-            slots: Cow::Owned(slots),
+            slots: Slots::Shared(slots),
         })
     }
 
     /// Retain compact signatures for existing m/o/O declaration consumers.
     pub(crate) fn compact(&self) -> Option<String> {
         self.slots
+            .as_slice()
             .iter()
             .map(|slot| match &slot.kind {
                 Kind::Mandatory => Some('m'),
@@ -293,7 +368,7 @@ impl Signature {
     }
 
     pub(crate) fn ranges(&self, source: &str, body: Range<usize>) -> Option<Vec<Range<usize>>> {
-        let mut ranges = Vec::with_capacity(self.slots.len());
+        let mut ranges = Vec::with_capacity(self.slots.as_slice().len());
         self.scan(source, body, |argument, _| ranges.push(argument.range))?;
         Some(ranges)
     }
@@ -303,13 +378,13 @@ impl Signature {
         source: &str,
         body: Range<usize>,
     ) -> Option<Vec<ArgumentSlot>> {
-        let mut ranges = Vec::with_capacity(self.slots.len());
+        let mut ranges = Vec::with_capacity(self.slots.as_slice().len());
         self.scan(source, body, |argument, _| ranges.push(argument))?;
         Some(ranges)
     }
 
     pub(crate) fn literal_ranges(&self, source: &str, body: Range<usize>) -> Vec<Range<usize>> {
-        if let [slot] = self.slots.as_ref()
+        if let [slot] = self.slots.as_slice()
             && matches!(slot.kind, Kind::Mandatory)
         {
             let start = if slot.skip_space {
@@ -383,7 +458,7 @@ impl Signature {
     ) -> Option<usize> {
         let mut cursor = body.start;
         let mut argument_slot = 0;
-        for slot in self.slots.iter() {
+        for slot in self.slots.as_slice().iter() {
             let start = if slot.skip_space {
                 trivia::skip_until(source, cursor, body.end)
             } else {

@@ -49,8 +49,10 @@ impl Default for ArgumentLayoutConfig {
                 "begin{tblr}",
                 "begin{longtblr}",
                 "begin{talltblr}",
+                "begin{tcolorbox}",
                 "tcbset",
                 "hypersetup",
+                "lstset",
                 "geometry",
                 "newgeometry",
                 "setlist",
@@ -182,6 +184,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
                     | "begin{tblr}"
                     | "begin{longtblr}"
                     | "begin{talltblr}"
+                    | "begin{tcolorbox}"
             ) || matches!(
                 config.config.wrap.mode.as_str(),
                 "wrap" | "stable" | "rewrap"
@@ -206,7 +209,12 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
             ),
             optional_argument: rule
                 .and_then(|r| r.optional_argument)
-                .or(default_optional.then_some(0)),
+                .or(default_optional.then_some(0))
+                .or_else(|| {
+                    (unstarred == "begin{tcolorbox}")
+                        .then_some(0)
+                        .filter(|_| base.commands.iter().any(|command| command == unstarred))
+                }),
             commas: rule
                 .and_then(|r| r.split_commas)
                 .unwrap_or(base.split_commas),
@@ -310,6 +318,22 @@ fn optional_group(
     protected: &[Range<usize>],
 ) -> Option<(Range<usize>, usize)> {
     let base = name.trim_end_matches('*');
+    if let Some(environment) = base
+        .strip_prefix("begin{")
+        .and_then(|name| name.strip_suffix('}'))
+    {
+        let signature = crate::package_environments::header_signature(environment)?;
+        if !signature.starts_with('o') {
+            return None;
+        }
+        let ranges = signature_groups(source, cursor, signature, protected)?;
+        let selected = ranges
+            .iter()
+            .filter(|range| source.as_bytes()[range.start] == b'[')
+            .nth(index)?
+            .clone();
+        return Some((selected, ranges.last()?.end));
+    }
     // Local declarations can change both the bracket's role and its grammar.
     // Keep these invocations intact rather than applying a package signature.
     if declared.contains(base) {
@@ -760,14 +784,14 @@ fn format_group(
         .flatten();
     if settings.align_equals {
         if expanded.is_none() && children.is_empty() {
-            return align_group_equals(&source[group], config, settings.width, 0);
+            return align_group_equals(&source[group], config, settings.width, Some(0));
         }
         let mut text = expanded.unwrap_or_else(|| {
             let mut text = String::new();
             copy_children(&mut text, source, group, children);
             text
         });
-        text = align_group_equals(&text, config, settings.width, 0).unwrap_or(text);
+        text = align_group_equals(&text, config, settings.width, Some(0)).unwrap_or(text);
         Some(text)
     } else {
         expanded
@@ -780,9 +804,12 @@ fn align_group_equals(
     source: &str,
     config: &CompiledConfig,
     width: Option<usize>,
-    depth: usize,
+    pgf_style_depth: Option<usize>,
 ) -> Option<String> {
-    if depth >= 64 || !source.contains('\n') || !source.contains('=') {
+    if pgf_style_depth.is_some_and(|depth| depth >= 64)
+        || !source.contains('\n')
+        || !source.contains('=')
+    {
         return None;
     }
     let protected =
@@ -814,20 +841,24 @@ fn align_group_equals(
             continue;
         };
         let key = source[key_start..equal].trim_end_matches([' ', '\t']);
-        if key.is_empty() || key.contains(['\\', '{', '}', '[', ']', '$', '%', '\r', '\n']) {
+        if key.is_empty()
+            || key.contains(['\\', '{', '}', '[', ']', '$', '%', '\r', '\n'])
+            || pgf_style_depth.is_none() && !declaration_records::literal_glossary_key(key)
+        {
             continue;
         }
         let key_end = key_start + key.len();
         let value_start = crate::trivia::skip(source, equal + 1);
-        if ["/.style", "/.append style", "/.prefix style"]
-            .iter()
-            .any(|suffix| key.ends_with(suffix))
+        if let Some(depth) = pgf_style_depth
+            && ["/.style", "/.append style", "/.prefix style"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
             && source.as_bytes().get(value_start) == Some(&b'{')
             && let Some(end) = group_end(source, value_start, &protected)
             && end <= entry.end
             && crate::trivia::skip(source, end) >= entry.end
             && let Some(value) =
-                align_group_equals(&source[value_start..end], config, width, depth + 1)
+                align_group_equals(&source[value_start..end], config, width, Some(depth + 1))
             && value != source[value_start..end]
         {
             edits.replace(value_start..end, value);
@@ -1213,6 +1244,7 @@ pub(crate) fn format_arguments_with_context(
                     "tblr" => "begin{tblr}",
                     "longtblr" => "begin{longtblr}",
                     "talltblr" => "begin{talltblr}",
+                    "tcolorbox" => "begin{tcolorbox}",
                     _ => "",
                 };
                 if !selector.is_empty()
@@ -1239,6 +1271,7 @@ pub(crate) fn format_arguments_with_context(
                         | "documentclass"
                         | "usepackage"
                         | "setlist"
+                        | "lstset"
                         | "pgfkeys"
                         | "pgfplotsset"
                         | "tikzset"
@@ -1314,6 +1347,23 @@ pub(crate) fn format_arguments_with_context(
                         })
                 };
                 if let Some((group, resume)) = selected {
+                    if base == "lstset" && !config.config.arguments.rules.contains_key(name) {
+                        let body = &source[group.start + 1..group.end - 1];
+                        if body.contains("literate")
+                            && crate::packages::keys::definition_entries(body)
+                                .iter()
+                                .any(|entry| {
+                                    body[entry.clone()]
+                                        .split_once('=')
+                                        .is_some_and(|(key, _)| key.trim() == "literate")
+                                })
+                        {
+                            cursor = resume;
+                            token_index =
+                                lexical_tokens.partition_point(|token| token.span.end <= cursor);
+                            continue;
+                        }
+                    }
                     if parents
                         .last()
                         .is_some_and(|&parent| resume > candidates[parent].group.end - 1)

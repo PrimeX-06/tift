@@ -50,16 +50,28 @@ impl ProjectCache {
     }
 
     pub(super) fn open(root: &Path, config: &Config) -> Option<Self> {
-        let directory = config
-            .cache
-            .directory
-            .clone()
-            .or_else(super::persistent_cache::default_directory)?;
+        Self::open_for_engine(root, config, super::persistent_cache::engine_hash()?)
+    }
+
+    fn open_for_engine(root: &Path, config: &Config, engine: blake3::Hash) -> Option<Self> {
+        let directory = super::cache_retention::resolve_directory(
+            config.cache.directory.as_deref(),
+            super::cache_retention::default_directory,
+        )?;
         let mut base = blake3::Hasher::new();
-        base.update(super::persistent_cache::engine_hash()?.as_bytes());
-        serde_json::to_writer(&mut base, config).ok()?;
-        let root = blake3::hash(root.as_os_str().as_encoded_bytes());
-        let path = directory.join("project-v1").join(root.to_hex().as_str());
+        base.update(engine.as_bytes());
+        if config.project.mains.is_some() {
+            let mut options = config.clone();
+            options.project.mains = None;
+            serde_json::to_writer(&mut base, &options).ok()?;
+        } else {
+            serde_json::to_writer(&mut base, config).ok()?;
+        }
+        let path = super::cache_retention::cache_path(
+            &directory,
+            super::cache_retention::Namespace::ProjectV1,
+            root.as_os_str().as_encoded_bytes(),
+        );
         let lease = OnceLock::new();
         let slots = if path.is_file() {
             lease
@@ -136,15 +148,23 @@ impl ProjectCache {
     }
 
     pub(super) fn put(&mut self, key: String, value: &impl Serialize) {
+        self.replace(key, value);
+    }
+
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.slots.entries.contains_key(key)
+    }
+
+    pub(super) fn replace(&mut self, key: String, value: &impl Serialize) -> bool {
         let Some(limit) = (MAX_PAYLOAD - SLOT_HEADER_BYTES).checked_sub(key.len()) else {
-            return;
+            return false;
         };
         let mut writer = SlotWriter {
             data: Vec::new(),
             limit,
         };
         if serde_json::to_writer(&mut writer, value).is_err() {
-            return;
+            return false;
         }
         let slots = &mut self.slots;
         let overhead = SLOT_HEADER_BYTES + key.len();
@@ -160,6 +180,7 @@ impl ProjectCache {
         slots.entries.insert(key, Slot::Pending(writer.data));
         slots.size += entry_size;
         self.dirty = true;
+        true
     }
 
     pub(super) fn flush(&self) -> Option<()> {
@@ -185,62 +206,21 @@ impl ProjectCache {
                 .ok_or(io::ErrorKind::PermissionDenied)?;
             let _ = self.lease.set(lease);
         }
+        let _lock = super::cache_retention::lock(
+            &super::cache_retention::lock_path(&self.path),
+            super::cache_retention::LockMode::Exclusive,
+        )?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(MAGIC)?;
         temp.write_all(blake3::hash(&payload).as_bytes())?;
         temp.write_all(&payload)?;
         let old = fs::metadata(&self.path).map_or(0, |meta| meta.len());
-        publish_snapshot(temp.into_temp_path(), &self.path)?;
+        super::cache_retention::publish(temp.into_temp_path(), &self.path)?;
         self.lease
             .get()
             .unwrap()
-            .published(old, (HEADER_BYTES + payload.len()) as u64);
+            .published(old, fs::metadata(&self.path)?.len());
         Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn publish_snapshot(temp: tempfile::TempPath, path: &Path) -> io::Result<()> {
-    temp.persist(path).map_err(|error| error.error)
-}
-
-#[cfg(windows)]
-fn publish_snapshot(mut temp: tempfile::TempPath, path: &Path) -> io::Result<()> {
-    let mut delays = [1, 1, 2, 4, 8, 16].into_iter();
-    loop {
-        match temp.persist(path) {
-            Ok(()) => return Ok(()),
-            Err(failure) => {
-                let Some(delay) = delays
-                    .next()
-                    .filter(|_| replace_contention(&failure.error, path))
-                else {
-                    return Err(failure.error);
-                };
-                temp = failure.path;
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn replace_contention(error: &io::Error, path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const DELETE_ACCESS: u32 = 0x0001_0000;
-    match error.raw_os_error() {
-        Some(32 | 33) => true,
-        Some(5)
-            if fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly()) =>
-        {
-            match fs::OpenOptions::new().access_mode(DELETE_ACCESS).open(path) {
-                Ok(_) => true,
-                Err(probe) => matches!(probe.raw_os_error(), Some(32 | 33)),
-            }
-        }
-        _ => false,
     }
 }
 

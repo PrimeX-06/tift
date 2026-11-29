@@ -1,5 +1,27 @@
 #![forbid(unsafe_code)]
 
+extern crate self as tift;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod cache_retention;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod cli;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod config_io;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod git_changes;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod persistent_cache;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod project_cache;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod project_context;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod source_encoding;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[doc(hidden)]
+pub use cli::run as run_cli;
+
 pub mod alignment;
 pub mod argument_layout;
 pub mod bibtex;
@@ -11,6 +33,7 @@ mod description;
 mod docstrip;
 mod edit_plan;
 mod foreach;
+mod ist;
 pub mod layout;
 mod lexical_index;
 pub mod literal_expansion;

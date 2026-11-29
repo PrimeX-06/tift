@@ -185,6 +185,8 @@ impl TexRule {
         parsing: &mut ParseContext<'_>,
     ) -> Result<crate::edit_plan::RuleEdits, FormatError> {
         match self {
+            Self::ProseSpaces => crate::wrap::prose_space_edits(source, config, parsing),
+            Self::Description => crate::description::list_edits(source, config, parsing),
             Self::ColumnSpecs => crate::alignment::preamble_edits(source, config, parsing),
             Self::Trees => crate::tree_layout::tree_edits(source, config, parsing),
             Self::PlotTables => crate::pgfplots_table::table_edits(source, config, parsing),
@@ -212,7 +214,10 @@ fn format_tex_rules(
     let mut batch = crate::edit_plan::LayoutBatch::default();
     let settings = &config.config;
     for &rule in TexRule::ORDER {
-        let local = matches!(rule, ColumnSpecs | Trees | PlotTables | Foreach);
+        let local = matches!(
+            rule,
+            ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach
+        );
         if !local || batch.requires_snapshot() {
             batch.flush(text)?;
         }
@@ -239,12 +244,16 @@ fn format_tex_rules(
                     && settings.wrap.collapse_spaces
                     && text.contains("  ")
             }
-            Description => settings.wrap.align_description,
+            Description => {
+                settings.wrap.align_description
+                    && text.contains("description")
+                    && text.contains(r"\item")
+            }
             TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
-            Alignment => true,
+            Alignment => settings.alignment.enabled,
             TextAfter => crate::wrap::is_active(config, crate::wrap::Stage::After),
             WhitespaceAfter if changed & CLEANUP_INPUTS == 0 => continue,
-            WhitespaceAfter => true,
+            WhitespaceAfter => whitespace_cleanup_needed(text, config),
             Code => {
                 let activity = crate::code_layout::activity(text, config);
                 code_activity = Some(activity);
@@ -257,7 +266,8 @@ fn format_tex_rules(
             }
             MacrosFinal => changed & (Code.bit() | CLEANUP_INPUTS) != 0,
             WhitespaceFinal => {
-                changed & Macros.bit() != 0 || code_activity.is_some_and(|a| a.active())
+                (changed & Macros.bit() != 0 || code_activity.is_some_and(|a| a.active()))
+                    && whitespace_cleanup_needed(text, config)
             }
             ColumnSpecs => {
                 settings.alignment.column_spec != crate::alignment::ColumnSpecLayout::Preserve
@@ -310,8 +320,6 @@ fn format_tex_rules(
                 Arguments => crate::argument_layout::format_arguments_with_context(
                     source, config, kind, parsing,
                 ),
-                ProseSpaces => crate::wrap::collapse_prose_spaces(source, config, parsing),
-                Description => crate::description::format(source, config, parsing),
                 TextBefore => crate::wrap::format_text_with_context(
                     source,
                     config,
@@ -328,7 +336,7 @@ fn format_tex_rules(
                     parsing,
                 ),
                 WhitespaceAfter | WhitespaceFinal => {
-                    clean_whitespace(source, config, parsing, None)
+                    clean_whitespace_parsed(source, config, parsing, None)
                 }
                 Code => {
                     let output = crate::code_layout::format_code_with_context(
@@ -341,7 +349,7 @@ fn format_tex_rules(
                     math_recheck = output.math_recheck;
                     Ok(output.text)
                 }
-                ColumnSpecs | Trees | PlotTables | Foreach => rule
+                ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach => rule
                     .local_edits(source, config, parsing)?
                     .edits
                     .apply_first_wins(source),
@@ -631,7 +639,7 @@ fn format_document_stages(
     let record_positions = !config.config.replacement_only
         && matches!(
             kind,
-            FileKind::Bibtex | FileKind::Bst | FileKind::Dtx | FileKind::Ins
+            FileKind::Bibtex | FileKind::Bst | FileKind::Ist | FileKind::Dtx | FileKind::Ins
         );
     let detailed = details.is_some();
     let embedded;
@@ -704,18 +712,16 @@ fn format_document_stages(
         diagnostic
     };
     if !config.config.replacement_only {
-        if matches!(kind, FileKind::Bibtex | FileKind::Bst) {
-            let name = if kind == FileKind::Bst {
-                "bst"
-            } else {
-                "bibtex"
-            };
+        type Formatter = fn(&str, &CompiledConfig) -> Result<FormatOutput, FormatError>;
+        let independent_style: Option<(&str, Formatter)> = match kind {
+            FileKind::Bibtex => Some(("bibtex", crate::bibtex::format_bibtex_detailed)),
+            FileKind::Bst => Some(("bst", crate::bst::format_style)),
+            FileKind::Ist => Some(("ist", crate::ist::format_style)),
+            _ => None,
+        };
+        if let Some((name, formatter)) = independent_style {
             text = stage(name, &text, &mut trace, &mut details, config, || {
-                let output = if kind == FileKind::Bst {
-                    crate::bst::format_style(&text, config)?
-                } else {
-                    crate::bibtex::format_bibtex_detailed(&text, config)?
-                };
+                let output = formatter(&text, config)?;
                 diagnostics.extend(output.diagnostics.into_iter().map(original_diagnostic));
                 Ok(output.text)
             })?;
@@ -855,8 +861,13 @@ fn format_document_stages(
     let before_final = details.is_some().then(|| text.clone());
     let input_bytes = text.len();
     let ending = preferred_ending(source, config);
+    let needs_boundary_protection = config.config.output.line_ending != LineEnding::Preserve
+        || final_newline == FinalNewline::Never && text.ends_with('\n')
+        || final_newline == FinalNewline::Always && !text.is_empty() && !text.ends_with('\n');
     let mut boundary_protection = |text: &str| -> Result<Vec<Range<usize>>, FormatError> {
-        if kind == FileKind::Bst {
+        if kind == FileKind::Ist {
+            Ok(crate::ist::protected_ranges(text, false))
+        } else if kind == FileKind::Bst {
             Ok(crate::bst::protected_ranges(text, false))
         } else if kind == FileKind::Bibtex {
             crate::bibtex::protected_ranges(text)
@@ -864,7 +875,11 @@ fn format_document_stages(
             Ok(parsing.snapshot(text, false, false)?.protected.clone())
         }
     };
-    let protected = boundary_protection(&text)?;
+    let protected = if needs_boundary_protection {
+        boundary_protection(&text)?
+    } else {
+        Vec::new()
+    };
     let mut edits = crate::edit_plan::EditPlan::new();
     if bom {
         edits.replace(0..0, "\u{feff}");

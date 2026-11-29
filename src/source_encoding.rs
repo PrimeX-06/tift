@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use encoding_rs::Encoding;
@@ -56,30 +57,46 @@ pub(super) struct SourceFile {
 
 #[derive(Clone, Copy)]
 enum EncodingFallback {
+    UnicodeBuffer,
     Utf8,
     TexDeclaration,
     Default(Codec),
 }
 
 impl SourceFile {
-    pub fn decode(bytes: Vec<u8>) -> Result<Self, String> {
-        Self::decode_with_default(bytes, None)
-    }
-
-    pub fn decode_with_default(
+    pub(super) fn buffer(
+        path: &Path,
         bytes: Vec<u8>,
-        input_default: Option<&str>,
+        project_label: Option<&str>,
     ) -> Result<Self, String> {
-        Self::decode_snapshot(bytes, input_default).map_err(|(error, _)| error)
+        if let Some(label) = project_label {
+            if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+                return Ok(Self {
+                    text: Arc::new(String::from_utf8(bytes).expect("valid UTF-8")),
+                    original: None,
+                    codec: Codec::Utf8,
+                    fallback: EncodingFallback::UnicodeBuffer,
+                });
+            }
+            return Self::decode_snapshot(path, bytes, Some(label)).map_err(|(error, _)| error);
+        }
+        Self::decode(path, bytes)
+    }
+    pub(super) fn validate_label(label: &str) -> Result<(), String> {
+        Codec::for_label(label, Some(Codec::Utf16Le)).map(|_| ())
+    }
+    pub fn decode(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
+        Self::decode_snapshot(path, bytes, None).map_err(|(error, _)| error)
     }
 
     // An importing XeTeX document may supply a codec for a file that cannot
     // be decoded on its own. Preserve those bytes for every reader in the run.
     pub fn decode_snapshot(
+        path: &Path,
         bytes: Vec<u8>,
         input_default: Option<&str>,
     ) -> Result<Self, (String, Vec<u8>)> {
-        let (codec, fallback) = match Self::select_codec(&bytes, input_default) {
+        let (codec, fallback) = match Self::select_codec(path, &bytes, input_default) {
             Ok(codec) => codec,
             Err(error) => return Err((error, bytes)),
         };
@@ -113,6 +130,7 @@ impl SourceFile {
     }
 
     fn select_codec(
+        path: &Path,
         bytes: &[u8],
         input_default: Option<&str>,
     ) -> Result<(Codec, EncodingFallback), String> {
@@ -146,10 +164,17 @@ impl SourceFile {
             let codec = Codec::Legacy(encoding_rs::ISO_2022_JP);
             (codec, EncodingFallback::Default(codec))
         } else if bootstrap.is_none() && std::str::from_utf8(bytes).is_err() {
-            (
-                tex_codec(&String::from_utf8_lossy(bytes)).unwrap_or(Codec::Utf8),
-                EncodingFallback::TexDeclaration,
-            )
+            if tift::FileKind::from_path(path) == Some(tift::FileKind::Ist)
+                && !bytes.starts_with(b"\xef\xbb\xbf")
+                && !bytes.contains(&0)
+            {
+                (Codec::Latin1, EncodingFallback::Default(Codec::Latin1))
+            } else {
+                (
+                    tex_codec(&String::from_utf8_lossy(bytes)).unwrap_or(Codec::Utf8),
+                    EncodingFallback::TexDeclaration,
+                )
+            }
         } else {
             (Codec::Utf8, EncodingFallback::Utf8)
         };
@@ -169,14 +194,21 @@ impl SourceFile {
         self.codec == Codec::Utf8
     }
 
+    pub fn encoding(&self) -> &'static str {
+        self.codec.name()
+    }
+
     pub fn encode<'a>(&'a self, text: &'a str) -> Result<Cow<'a, [u8]>, String> {
         if text == self.text.as_str() {
             return Ok(Cow::Borrowed(self.original_bytes()));
         }
+        if matches!(self.fallback, EncodingFallback::UnicodeBuffer) {
+            return Ok(Cow::Borrowed(text.as_bytes()));
+        }
         let bom = matches!(self.codec, Codec::Utf16Le | Codec::Utf16Be).then_some(self.codec);
         let declared = declared_codec(text.as_bytes(), bom)?;
         let expected = declared.or_else(|| match self.fallback {
-            EncodingFallback::Utf8 => Some(Codec::Utf8),
+            EncodingFallback::Utf8 | EncodingFallback::UnicodeBuffer => Some(Codec::Utf8),
             EncodingFallback::TexDeclaration => tex_codec(text),
             EncodingFallback::Default(codec) => Some(codec),
         });

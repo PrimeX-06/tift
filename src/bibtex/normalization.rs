@@ -313,11 +313,7 @@ pub(super) fn write_value(output: &mut String, value: &str, field: &str, config:
         && value.contains('#')
         && !value.is_empty()
         && value_token_end(value, 0, value.len()).is_ok_and(|end| end < value.len());
-    if (mode == "preserve" && (preserve_spaces || !value.contains("  ")))
-        || matches!(
-            field.to_ascii_lowercase().as_str(),
-            "url" | "doi" | "eprint" | "file" | "pdf" | "verba" | "verbb" | "verbc" | "execute"
-        )
+    if (mode == "preserve" && (preserve_spaces || !value.contains("  "))) || is_atomic_field(field)
     {
         output.push_str(value);
         return;
@@ -460,6 +456,94 @@ fn quote_safe(inner: &str) -> bool {
     !escaped && braces == 0
 }
 
+fn is_atomic_field(field: &str) -> bool {
+    matches!(
+        field.to_ascii_lowercase().as_str(),
+        "url" | "uri" | "doi" | "eprint" | "file" | "pdf" | "verba" | "verbb" | "verbc" | "execute"
+    )
+}
+
+fn wrap_plain_literal(
+    output: &mut String,
+    start: usize,
+    field: &str,
+    indent: &str,
+    newline: &str,
+    columns: usize,
+    comma: bool,
+) {
+    if is_atomic_field(field) {
+        return;
+    }
+    let value = &output[start..];
+    if value.contains(['\\', '%', '#', '$', '\n', '\r'])
+        || value.contains("://")
+        || value.to_ascii_lowercase().contains("www.")
+        || !matches!(value.as_bytes().first(), Some(b'{' | b'"'))
+        || value_token_end(value, 0, value.len()).ok() != Some(value.len())
+    {
+        return;
+    }
+    let prefix = output[..start].rsplit('\n').next().unwrap_or("").to_owned();
+    let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+    if prefix_width + UnicodeWidthStr::width(value) + usize::from(comma) <= columns {
+        return;
+    }
+    let inner = &value[1..value.len() - 1];
+    if inner.is_empty() || inner.trim() != inner || inner.contains(['\t', '\n', '\r']) {
+        return;
+    }
+    let mut words = Vec::new();
+    let mut word_start = 0;
+    let mut depth = 0usize;
+    for (index, byte) in inner.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => {
+                if index == word_start || index + 1 == inner.len() {
+                    return;
+                }
+                words.push(&inner[word_start..index]);
+                word_start = index + 1;
+            }
+            _ => (),
+        }
+    }
+    words.push(&inner[word_start..]);
+    if words.len() < 2 {
+        return;
+    }
+    let padding =
+        UnicodeWidthStr::width(prefix.strip_prefix(indent).unwrap_or(prefix.as_str())) + 1;
+    let continuation = format!("{newline}{indent}{}", " ".repeat(padding));
+    let continuation_width = UnicodeWidthStr::width(indent) + padding;
+    let mut formatted = String::with_capacity(value.len() + continuation.len() * 2);
+    formatted.push(value.as_bytes()[0] as char);
+    let mut line_width = prefix_width + 1;
+    for (index, word) in words.iter().enumerate() {
+        if index != 0 {
+            let width = UnicodeWidthStr::width(*word);
+            let suffix = if index + 1 == words.len() {
+                1 + usize::from(comma)
+            } else {
+                0
+            };
+            if line_width + 1 + width + suffix > columns {
+                formatted.push_str(&continuation);
+                line_width = continuation_width;
+            } else {
+                formatted.push(' ');
+                line_width += 1;
+            }
+        }
+        formatted.push_str(word);
+        line_width += UnicodeWidthStr::width(*word);
+    }
+    formatted.push(value.as_bytes()[value.len() - 1] as char);
+    output.replace_range(start.., &formatted);
+}
+
 fn wrap_related(
     output: &mut String,
     start: usize,
@@ -592,12 +676,21 @@ pub(super) fn wrap_concat(
     columns: usize,
     comma: bool,
 ) {
-    let value = &output[start..];
-    if !value.contains('#') {
+    let field = output[..start]
+        .rsplit('\n')
+        .next()
+        .and_then(|line| line.split_once('='))
+        .map_or_else(String::new, |(name, _)| name.trim().to_owned());
+    if is_atomic_field(&field) {
         return;
     }
-    let prefix = output[..start].rsplit('\n').next().unwrap_or("");
-    let mut margin = UnicodeWidthStr::width(prefix);
+    if !output[start..].contains('#') {
+        wrap_plain_literal(output, start, &field, indent, newline, columns, comma);
+        return;
+    }
+    let value = &output[start..];
+    let prefix = output[..start].rsplit('\n').next().unwrap_or("").to_owned();
+    let mut margin = UnicodeWidthStr::width(prefix.as_str());
     let exceeds = value.split_inclusive('\n').any(|line| {
         let width = margin + UnicodeWidthStr::width(line.trim_end_matches(['\r', '\n']));
         margin = 0;
@@ -626,7 +719,7 @@ pub(super) fn wrap_concat(
     if gaps.is_empty() {
         return;
     }
-    let padding = UnicodeWidthStr::width(prefix.strip_prefix(indent).unwrap_or(prefix));
+    let padding = UnicodeWidthStr::width(prefix.strip_prefix(indent).unwrap_or(prefix.as_str()));
     let continuation = format!("{newline}{indent}{}# ", " ".repeat(padding));
     let value = output.split_off(start);
     let mut copied = 0;

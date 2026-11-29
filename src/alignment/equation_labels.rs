@@ -85,7 +85,7 @@ impl<'s> Layout<'s> {
     pub(super) fn extract<'a>(
         self,
         rows: &mut [MeasuredRow<'a>],
-        source: &str,
+        source: &'a str,
         width: Width,
     ) -> Option<Labels<'a>> {
         let mut found = false;
@@ -99,13 +99,14 @@ impl<'s> Layout<'s> {
             let Some(cell) = row.cells.last_mut() else {
                 continue;
             };
-            let Cow::Borrowed(text) = cell.text else {
-                continue;
-            };
+            let text = cell.text.as_ref();
             if !may_contain_annotation(text) {
                 continue;
             }
             let raw = &source[cell.source.clone()];
+            if matches!(cell.text, Cow::Owned(_)) && syntax::overlaps(&cell.source, self.opaque) {
+                continue;
+            }
             let offset = cell.source.start + raw.len()
                 - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
             if let Some(start) = trailing_annotations(text, offset, self.opaque, &self.enabled) {
@@ -113,9 +114,18 @@ impl<'s> Layout<'s> {
                 if formula.is_empty() && row.delimiters.is_empty() {
                     continue;
                 }
-                row.equation_label = Some(&text[start..]);
-                cell.text = formula.into();
+                let label = raw
+                    .trim_end()
+                    .strip_suffix(&text[start..])
+                    .map(|prefix| &raw[prefix.len()..raw.trim_end().len()]);
+                let Some(label) = label else { continue };
+                row.equation_label = Some(label);
                 cell.width = measure_width(formula, width);
+                let end = formula.len();
+                match &mut cell.text {
+                    Cow::Borrowed(value) => *value = &value[..end],
+                    Cow::Owned(value) => value.truncate(end),
+                }
                 found = true;
             }
         }
@@ -187,6 +197,7 @@ fn trailing_annotations(
 }
 
 struct Line<'a> {
+    indent: usize,
     gap: Range<usize>,
     column: usize,
     label: Option<&'a str>,
@@ -219,6 +230,7 @@ impl<'a> Labels<'a> {
         let column = super::trailing_indent_width(&line[..indent], tab_width)
             + measure_width(&line[indent..], settings.width);
         self.lines.push(Line {
+            indent: super::trailing_indent_width(&row.prefix, tab_width),
             gap: end..output.len(),
             column,
             label: row.equation_label,
@@ -231,7 +243,12 @@ impl<'a> Labels<'a> {
         });
     }
 
-    pub(super) fn write(self, output: &mut String, settings: &AlignmentConfig) {
+    pub(super) fn write(
+        self,
+        output: &mut String,
+        settings: &AlignmentConfig,
+        newline: Option<&str>,
+    ) {
         let tail_width = |line: &Line<'_>| {
             line.label_width
                 + if line.has_break {
@@ -291,7 +308,14 @@ impl<'a> Labels<'a> {
                 } else {
                     natural
                 };
-                tail.extend(std::iter::repeat_n(' ', target - content_end(line)));
+                if let Some(newline) = newline.filter(|_| {
+                    content_end(line) <= self.limit && target + line.break_width > self.limit
+                }) {
+                    tail.push_str(newline);
+                    tail.extend(std::iter::repeat_n(' ', line.indent));
+                } else {
+                    tail.extend(std::iter::repeat_n(' ', target - content_end(line)));
+                }
             }
             pos = line.gap.end;
         }

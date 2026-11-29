@@ -21,6 +21,7 @@ struct MathInvocation {
     arguments: Vec<MathArgument>,
 }
 
+#[derive(Default)]
 pub(crate) struct MathModes {
     pub regions: Vec<MathRegion>,
     pub declared: HashSet<String>,

@@ -245,7 +245,7 @@ pub(super) fn prepare<'a>(
             }
             if config.normalize_urls
                 && matches!(name.as_str(), "url" | "doi")
-                && piece.is_some_and(|(inner, _, _)| clean_url(inner).is_none())
+                && piece.is_some_and(|(inner, _, _)| clean_url(inner, name == "doi").is_none())
             {
                 diagnostics.push(Diagnostic {
                     severity: Severity::Warning,
@@ -470,10 +470,9 @@ fn clean_value<'a>(
     let mut text = Cow::Borrowed(inner);
     if config.normalize_urls
         && matches!(name, "url" | "doi")
-        && let Some(cleaned) = clean_url(&text)
-        && cleaned != text
+        && let Some(cleaned) = clean_url(inner, name == "doi")
     {
-        text = Cow::Owned(cleaned.into_owned());
+        text = cleaned;
     }
     if config.sentence_case_titles
         && matches!(name, "title" | "booktitle" | "journaltitle")
@@ -700,7 +699,21 @@ fn sentence_case(text: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
-fn clean_url(text: &str) -> Option<Cow<'_, str>> {
+fn doi_path(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    let (registrant, suffix) = path.strip_prefix("10.")?.split_once('/')?;
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && (host.eq_ignore_ascii_case("doi.org") || host.eq_ignore_ascii_case("dx.doi.org"))
+        && !registrant.is_empty()
+        && registrant.bytes().all(|byte| byte.is_ascii_digit())
+        && !suffix.is_empty()
+        && !path.contains(['?', '#', '%'])
+        && !path.contains(char::is_whitespace))
+    .then_some(path)
+}
+
+fn clean_url(text: &str, doi: bool) -> Option<Cow<'_, str>> {
     let mut text = text.trim();
     if let Some(inner) = text
         .strip_prefix("\\url{")
@@ -708,6 +721,9 @@ fn clean_url(text: &str) -> Option<Cow<'_, str>> {
         && braced_value_end(text, 4, text.len()).ok() == Some(text.len())
     {
         text = inner.trim();
+    }
+    if doi && let Some(path) = doi_path(text) {
+        text = path;
     }
     if !text.contains('\\') {
         return Some(Cow::Borrowed(text));

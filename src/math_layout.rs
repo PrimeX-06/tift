@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
@@ -1309,6 +1309,7 @@ fn control_word_seam(left: &str, right: &str) -> bool {
 }
 
 struct BreakLayout<'a> {
+    final_width: usize,
     prefix: &'a str,
     unit: &'a str,
     ending: &'a str,
@@ -1316,6 +1317,52 @@ struct BreakLayout<'a> {
     line_width: usize,
     spacing: bool,
     priority: &'a [MathBreakKind],
+}
+
+pub(crate) fn break_alignment_cell(
+    text: &str,
+    config: &CompiledConfig,
+    column: usize,
+    columns: usize,
+    tail: usize,
+    ending: &str,
+) -> Option<String> {
+    let modes = MathModes::default();
+    let range = 0..text.len();
+    if !valid_sized_delimiters(text, &range, &modes) {
+        return None;
+    }
+    let mut editor = Editor {
+        source: text,
+        config,
+        modes: &modes,
+        protected: &[],
+        edits: EditPlan::new(),
+        visited: HashSet::new(),
+        opaque: BTreeMap::new(),
+        depth: 0,
+        limit_hit: false,
+    };
+    let atoms = editor.atoms(range, false, false);
+    if editor.limit_hit || atoms.iter().any(|atom| atom.barrier) {
+        return None;
+    }
+    let priority = &config.config.math.break_priority;
+    let (candidates, _) = break_candidates(text, &atoms, priority);
+    let indent = " ".repeat(column);
+    let layout = BreakLayout {
+        final_width: columns.saturating_sub(tail),
+        prefix: "",
+        unit: &indent,
+        ending,
+        unit_width: column,
+        line_width: columns,
+        spacing: false,
+        priority,
+    };
+    let mut result = greedy_breaks(text, &atoms, &candidates, &layout)?;
+    result.drain(..column);
+    Some(result)
 }
 
 fn break_displays(
@@ -1394,6 +1441,7 @@ fn layout_displays(
         let unit = config.config.indent.unit(category, name);
         let unit_width = indent_width(&unit, config.config.indent.width);
         let layout = BreakLayout {
+            final_width: line_width,
             prefix,
             unit: &unit,
             ending,
@@ -1456,8 +1504,10 @@ fn layout_displays(
         if std::mem::take(&mut editor.limit_hit) {
             continue;
         }
-        let candidates = break_candidates(source, &atoms, layout.priority);
-        let lines = relations::layout(source, &atoms, &candidates, &layout)
+        let (candidates, relations) = break_candidates(source, &atoms, layout.priority);
+        let lines = (relations >= 2)
+            .then(|| relations::layout(source, &atoms, &candidates, &layout))
+            .flatten()
             .or_else(|| greedy_breaks(source, &atoms, &candidates, &layout));
         if let Some(lines) = lines
             && let replacement = format!("{ending}{lines}{ending}{prefix}")
@@ -1491,21 +1541,25 @@ fn flat_display_width(body: &str) -> usize {
         .sum()
 }
 
-fn break_candidates(source: &str, atoms: &[Atom], priority: &[MathBreakKind]) -> BTreeSet<usize> {
-    let mut candidates = BTreeSet::new();
+fn break_candidates(
+    source: &str,
+    atoms: &[Atom],
+    priority: &[MathBreakKind],
+) -> (Vec<bool>, usize) {
+    let mut candidates = Vec::with_capacity(atoms.len());
+    let mut relations = 0;
     let mut depth = 0usize;
     let mut conditional = false;
     for atom in atoms {
         let text = &source[atom.range.clone()];
-        if !atom.barrier
+        let candidate = !atom.barrier
             && depth == 0
             && (atom.class == MathClass::Bin && !atom.unary
                 || atom.class == MathClass::Rel && !conditional)
             && text != "\\mid"
-            && (text != "\\cdot" || priority.contains(&MathBreakKind::Multiplicative))
-        {
-            candidates.insert(atom.range.start);
-        }
+            && (text != "\\cdot" || priority.contains(&MathBreakKind::Multiplicative));
+        candidates.push(candidate);
+        relations += usize::from(candidate && atom.class == MathClass::Rel);
         if text == "\\mid" && depth == 0 {
             conditional = true
         }
@@ -1515,13 +1569,13 @@ fn break_candidates(source: &str, atoms: &[Atom], priority: &[MathBreakKind]) ->
             _ => (),
         }
     }
-    candidates
+    (candidates, relations)
 }
 
 fn greedy_breaks(
     source: &str,
     atoms: &[Atom],
-    candidates: &BTreeSet<usize>,
+    candidates: &[bool],
     layout: &BreakLayout<'_>,
 ) -> Option<String> {
     let first = atoms.first()?;
@@ -1529,8 +1583,12 @@ fn greedy_breaks(
     let mut pieces = Vec::new();
     let mut start = first.range.start;
     let mut preceding_end = start;
-    for atom in atoms {
-        if candidates.contains(&atom.range.start) && atom.range.start > start {
+    let mut first_relation = None;
+    for (atom, &candidate) in atoms.iter().zip(candidates) {
+        if candidate && atom.class == MathClass::Rel && first_relation.is_none() {
+            first_relation = Some(atom);
+        }
+        if candidate && atom.range.start > start {
             pieces.push(start..preceding_end);
             start = atom.range.start
         }
@@ -1540,10 +1598,7 @@ fn greedy_breaks(
     if pieces.len() < 2 {
         return None;
     }
-    let first_relation = atoms
-        .iter()
-        .find(|atom| atom.class == MathClass::Rel && candidates.contains(&atom.range.start));
-    let rhs_indent = first_relation
+    let mut rhs_indent = first_relation
         .and_then(|relation| {
             flat_piece(source, atoms, &(first.range.start..relation.range.end))
                 .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_str()) + 1)
@@ -1569,13 +1624,26 @@ fn greedy_breaks(
         let index = atoms.partition_point(|atom| atom.range.start < pieces[index].start);
         &atoms[index]
     };
-    let indent_at = |index: usize, piece_width: usize| {
+    let update_rhs = |index: usize, column: usize, text: &str, rhs_indent: &mut usize| {
+        if let Some(relation) = first_relation.filter(|rel| rel.range.start == pieces[index].start)
+        {
+            let rest = &text[relation.range.len()..];
+            let rhs = text.len() - rest.trim_start().len();
+            *rhs_indent = column + UnicodeWidthStr::width(&text[..rhs]);
+        }
+    };
+    let indent_at = |index: usize, piece_width: usize, rhs_indent: usize| {
         let preferred = if atom_at(index).class == MathClass::Rel {
             relation_indent
         } else {
             rhs_indent
         };
-        if preferred + piece_width <= layout.line_width {
+        let limit = if index + 1 == pieces.len() {
+            layout.final_width
+        } else {
+            layout.line_width
+        };
+        if preferred + piece_width <= limit {
             preferred
         } else {
             layout.unit_width
@@ -1593,7 +1661,14 @@ fn greedy_breaks(
             let width = UnicodeWidthStr::width(text.as_str());
             rendered.push((text, width, column, gap));
             column += width;
-            ends.push(column);
+            ends.push(
+                column
+                    + if index + 1 == pieces.len() {
+                        layout.line_width - layout.final_width
+                    } else {
+                        0
+                    },
+            );
             if index > 0 {
                 let kind = break_kind(source, atom_at(index));
                 if let Some(rank) = layout.priority.iter().position(|&entry| entry == kind) {
@@ -1607,7 +1682,7 @@ fn greedy_breaks(
             let indent = if start == 0 {
                 layout.unit_width
             } else {
-                indent_at(start, *width)
+                indent_at(start, *width, rhs_indent)
             };
             let limit = column + layout.line_width.saturating_sub(indent);
             let farthest = ends.partition_point(|&end| end <= limit).max(start + 1);
@@ -1633,11 +1708,17 @@ fn greedy_breaks(
                 output.push_str(layout.unit);
                 output.push_str(&" ".repeat(indent.saturating_sub(layout.unit_width)));
             }
-            for (index, (text, _, _, gap)) in rendered[start..stop].iter().enumerate() {
+            for (index, (text, _, offset, gap)) in rendered[start..stop].iter().enumerate() {
                 if index > 0 {
                     output.push_str(gap);
                 }
                 output.push_str(text);
+                update_rhs(
+                    start + index,
+                    indent + offset - column,
+                    text,
+                    &mut rhs_indent,
+                );
             }
             start = stop;
         }
@@ -1650,11 +1731,16 @@ fn greedy_breaks(
         if index > 0 {
             let gap = gap_before(index);
             let gap_width = UnicodeWidthStr::width(gap);
-            if width + gap_width + piece_width <= layout.line_width {
+            let limit = if index + 1 == pieces.len() {
+                layout.final_width
+            } else {
+                layout.line_width
+            };
+            if width + gap_width + piece_width <= limit {
                 output.push_str(gap);
                 width += gap_width
             } else {
-                let indent = indent_at(index, piece_width);
+                let indent = indent_at(index, piece_width, rhs_indent);
                 output.push_str(ending);
                 output.push_str(layout.prefix);
                 output.push_str(layout.unit);
@@ -1662,6 +1748,7 @@ fn greedy_breaks(
                 width = indent;
             }
         }
+        update_rhs(index, width, &text, &mut rhs_indent);
         output.push_str(&text);
         width += piece_width;
     }

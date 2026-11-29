@@ -195,14 +195,25 @@ pub fn format_ranges(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<FormatOutput, FormatError> {
-    if !ranges.selected(source).iter().any(|selected| *selected) {
-        return Ok(FormatOutput {
-            text: source.into(),
-            diagnostics: Vec::new(),
-        });
+    let selected = ranges.selected(source);
+    if let Some(output) = format_selected_lines(source, kind, config, &selected)? {
+        return Ok(output);
     }
     let formatted = crate::format(source, kind, config)?;
-    Ok(restrict_output(source, formatted, ranges))
+    Ok(restrict_output_with_selection(
+        source, formatted, ranges, selected,
+    ))
+}
+
+/// Try a local edit. A full selection or a selection requiring document layout
+/// returns `None`, so callers can reuse a complete-document formatting result.
+pub fn try_format_ranges(
+    source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    ranges: &LineRanges,
+) -> Result<Option<FormatOutput>, FormatError> {
+    format_selected_lines(source, kind, config, &ranges.selected(source))
 }
 
 /// As [`format_ranges`], with full-context stage timing and a final range filter.
@@ -212,20 +223,30 @@ pub fn format_ranges_traced(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    if !ranges.selected(source).iter().any(|selected| *selected) {
+    let selected = ranges.selected(source);
+    let started = Instant::now();
+    if let Some(output) = format_selected_lines(source, kind, config, &selected)? {
+        if !selected.contains(&true) {
+            return Ok((output, Vec::new()));
+        }
+        let changed = output.text != source;
+        let output_bytes = output.text.len();
         return Ok((
-            FormatOutput {
-                text: source.into(),
-                diagnostics: Vec::new(),
-            },
-            Vec::new(),
+            output,
+            vec![StageTrace {
+                name: "line-ranges",
+                changed,
+                input_bytes: source.len(),
+                output_bytes,
+                elapsed: started.elapsed(),
+            }],
         ));
     }
     let (formatted, mut trace) = crate::layout::format_document_traced(source, kind, config)?;
     let started = Instant::now();
     let input_bytes = formatted.text.len();
     let before = formatted.text.clone();
-    let output = restrict_output(source, formatted, ranges);
+    let output = restrict_output_with_selection(source, formatted, ranges, selected);
     trace.push(StageTrace {
         name: "line-ranges",
         changed: output.text != before,
@@ -239,15 +260,21 @@ pub fn format_ranges_traced(
 /// Restrict an already-formatted document to a physical-line selection.
 ///
 /// This permits callers with their own tracing to reuse the complete-document
-/// pass. Existing diagnostic spans are retained. Range-boundary warnings use
+/// pass. Empty selections discard diagnostics. Range-boundary warnings use
 /// byte offsets into `source`, including any UTF-8 BOM and CRLF endings.
-pub fn restrict_output(
+pub fn restrict_output(source: &str, formatted: FormatOutput, ranges: &LineRanges) -> FormatOutput {
+    let selected = ranges.selected(source);
+    restrict_output_with_selection(source, formatted, ranges, selected)
+}
+
+fn restrict_output_with_selection(
     source: &str,
     mut formatted: FormatOutput,
     ranges: &LineRanges,
+    selected: Vec<bool>,
 ) -> FormatOutput {
-    let selected = ranges.selected(source);
-    if selected.is_empty() || selected.iter().all(|selected| !selected) {
+    if !selected.contains(&true) {
+        formatted.diagnostics.clear();
         formatted.text = source.into();
         return formatted;
     }
@@ -273,6 +300,7 @@ pub fn restrict_output(
         new_keys: &new_keys,
         selected: &selected,
         offsets: &offsets,
+        selection: ranges,
         text: String::with_capacity(source.len().max(formatted.text.len())),
         diagnostics: &mut formatted.diagnostics,
     };
@@ -292,6 +320,341 @@ pub fn restrict_output(
     }
     formatted.text = projection.text;
     formatted
+}
+
+fn format_selected_lines(
+    source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    selected: &[bool],
+) -> Result<Option<FormatOutput>, FormatError> {
+    if !selected.contains(&true) {
+        return Ok(Some(FormatOutput {
+            text: source.into(),
+            diagnostics: Vec::new(),
+        }));
+    }
+    if !selected.contains(&false) {
+        return Ok(None);
+    }
+    let settings = &config.config;
+    if kind != FileKind::Tex
+        || settings.wrap.mode != "preserve"
+        || settings.sentences.enabled
+        || !settings.replacements.is_empty()
+        || !settings.breaks.categories.is_empty()
+        || !settings.breaks.rules.is_empty()
+        || settings.wrap.begin_pattern.is_some()
+        || settings.wrap.end_before_pattern.is_some()
+        || settings.wrap.follow_pattern.is_some()
+        || settings.output.line_ending != crate::config::LineEnding::Preserve
+        || settings.output.final_newline == crate::config::FinalNewline::Never
+        || source.starts_with('\u{feff}')
+    {
+        return Ok(None);
+    }
+    if source.starts_with(r"\documentclass") {
+        return Ok(format_article_selection(source, config, selected));
+    }
+    let mut window = None::<Range<usize>>;
+    let mut first_line = 0;
+    let mut offset = 0;
+    let mut blanks = 0;
+    let mut crlf = None;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let body = if let Some(body) = line.strip_suffix('\n') {
+            let has_cr = body.ends_with('\r');
+            if crlf.replace(has_cr).is_some_and(|ending| ending != has_cr) {
+                return Ok(None);
+            }
+            body.strip_suffix('\r').unwrap_or(body)
+        } else {
+            line
+        };
+        if body.trim_matches([' ', '\t']).is_empty() {
+            blanks += 1;
+            if settings
+                .whitespace
+                .blank_lines
+                .limit()
+                .is_some_and(|limit| blanks > limit)
+            {
+                return Ok(None);
+            }
+        } else {
+            blanks = 0;
+        }
+        let plain = plain_range_line(body);
+        if !plain || selected[index] {
+            let window = window.get_or_insert_with(|| {
+                first_line = index;
+                offset..offset
+            });
+            window.end = offset + line.len();
+        }
+        offset += line.len();
+    }
+    let window = window.expect("nonempty selection");
+    if window.len() == source.len() {
+        return Ok(None);
+    }
+    let prefix = &source[..window.start];
+    let suffix = &source[window.end..];
+    let blank = |line: &str| line.trim_matches([' ', '\t', '\r', '\n']).is_empty();
+    if prefix.lines().next_back().is_some_and(|line| !blank(line))
+        || suffix.lines().next().is_some_and(|line| !blank(line))
+    {
+        return Ok(None);
+    }
+    let fragment = &source[window];
+    if crlf == Some(true)
+        && !fragment.contains('\n')
+        && settings.output.final_newline == crate::config::FinalNewline::Always
+    {
+        return Ok(None);
+    }
+    if !local_fragment(fragment, config) {
+        return Ok(None);
+    }
+    let Ok(formatted) = crate::format(fragment, kind, config) else {
+        return Ok(None);
+    };
+    if !formatted.diagnostics.is_empty() {
+        return Ok(None);
+    }
+    let mut output = String::with_capacity(source.len());
+    output.push_str(prefix);
+    if !append_selected_rows(
+        &mut output,
+        fragment,
+        &formatted.text,
+        &selected[first_line..],
+    ) {
+        return Ok(None);
+    }
+    output.push_str(suffix);
+    Ok(Some(FormatOutput {
+        text: output,
+        diagnostics: Vec::new(),
+    }))
+}
+
+fn plain_range_line(line: &str) -> bool {
+    line.chars()
+        .all(|character| character.is_alphanumeric() || " \t.,!?;:'()-".contains(character))
+}
+
+fn append_selected_rows(
+    output: &mut String,
+    source: &str,
+    formatted: &str,
+    selected: &[bool],
+) -> bool {
+    let mut new_lines = formatted.split_inclusive('\n');
+    for (old, &apply) in source.split_inclusive('\n').zip(selected) {
+        let Some(new) = new_lines.next() else {
+            return false;
+        };
+        if line_key(old) != line_key(new) {
+            return false;
+        }
+        output.push_str(if apply { new } else { old });
+    }
+    new_lines.next().is_none()
+}
+
+fn format_article_selection(
+    source: &str,
+    config: &CompiledConfig,
+    selected: &[bool],
+) -> Option<FormatOutput> {
+    let ending = if source.starts_with("\\documentclass{article}\r\n\\begin{document}\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let header = format!("\\documentclass{{article}}{ending}\\begin{{document}}{ending}");
+    let rest = source.strip_prefix(&header)?;
+    let footer = if rest.ends_with(ending) {
+        format!("\\end{{document}}{ending}")
+    } else {
+        String::from(r"\end{document}")
+    };
+    let body = rest.strip_suffix(&footer)?;
+    if !body.ends_with(ending) || !plain_environment_layout(config, "document") {
+        return None;
+    }
+    let mut window = None::<Range<usize>>;
+    let mut first_line = 2;
+    let mut start = 0;
+    let mut start_line = 2;
+    let mut offset = 0;
+    let mut blanks = 0;
+    for (index, line) in body
+        .split_inclusive('\n')
+        .chain(std::iter::once(""))
+        .enumerate()
+    {
+        let row = if line.is_empty() {
+            ""
+        } else {
+            line.strip_suffix(ending)?
+        };
+        if row.contains('\r') {
+            return None;
+        }
+        if row.trim_matches([' ', '\t']).is_empty() {
+            if start < offset
+                && (selected[start_line..index + 2].contains(&true)
+                    || !plain_article_block(&body[start..offset], config))
+            {
+                let window = window.get_or_insert_with(|| {
+                    first_line = start_line;
+                    start..start
+                });
+                window.end = offset;
+            }
+            if !line.is_empty() {
+                blanks += 1;
+                if selected[index + 2]
+                    || config
+                        .config
+                        .whitespace
+                        .blank_lines
+                        .limit()
+                        .is_some_and(|limit| blanks > limit)
+                {
+                    return None;
+                }
+            }
+            start = offset + line.len();
+            start_line = index + 3;
+        } else {
+            blanks = 0;
+        }
+        offset += line.len();
+    }
+    let window = window.unwrap_or(0..0);
+    if window.len() == body.len() || !local_fragment(&body[window.clone()], config) {
+        return None;
+    }
+    let fragment = &body[window.clone()];
+    let reduced = [&header, fragment, &footer].concat();
+    let formatted = crate::format(&reduced, FileKind::Tex, config).ok()?;
+    if !formatted.diagnostics.is_empty() {
+        return None;
+    }
+    let mut rows = formatted.text.split_inclusive('\n');
+    let class_line = rows.next()?;
+    let begin_line = rows.next()?;
+    let end_line = rows.next_back()?;
+    let formatted_body =
+        &formatted.text[class_line.len() + begin_line.len()..formatted.text.len() - end_line.len()];
+    let mut output = String::with_capacity(source.len());
+    if !append_selected_rows(
+        &mut output,
+        &header,
+        &formatted.text[..class_line.len() + begin_line.len()],
+        &selected[..2],
+    ) {
+        return None;
+    }
+    output.push_str(&body[..window.start]);
+    if !append_selected_rows(
+        &mut output,
+        fragment,
+        formatted_body,
+        &selected[first_line..],
+    ) {
+        return None;
+    }
+    output.push_str(&body[window.end..]);
+    if !append_selected_rows(
+        &mut output,
+        &footer,
+        end_line,
+        &selected[selected.len() - 1..],
+    ) {
+        return None;
+    }
+    Some(FormatOutput {
+        text: output,
+        diagnostics: Vec::new(),
+    })
+}
+
+fn plain_article_block(block: &str, config: &CompiledConfig) -> bool {
+    let mut lines = block.lines();
+    let Some(first) = lines.next() else {
+        return true;
+    };
+    if first == r"\begin{quote}" && lines.next_back() == Some(r"\end{quote}") {
+        if !plain_environment_layout(config, "quote") {
+            return false;
+        }
+    } else if !plain_range_line(first) {
+        return false;
+    }
+    lines.all(plain_range_line)
+}
+
+fn plain_environment_layout(config: &CompiledConfig, name: &str) -> bool {
+    let settings = &config.config;
+    !settings
+        .alignment
+        .environments
+        .iter()
+        .any(|value| value == name)
+        && !settings.alignment.rules.contains_key(name)
+        && settings
+            .indent
+            .unit("environment", name)
+            .trim_matches([' ', '\t'])
+            .is_empty()
+        && settings.arguments.rules.is_empty()
+        && !settings.arguments.commands.iter().any(|command| {
+            matches!(command.as_str(), "begin" | "end")
+                || command
+                    .strip_prefix("begin{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    == Some(name)
+        })
+}
+
+fn local_fragment(fragment: &str, config: &CompiledConfig) -> bool {
+    static SYNTAX: std::sync::LazyLock<crate::config::SyntaxConfig> =
+        std::sync::LazyLock::new(Default::default);
+    static PROTECT: std::sync::LazyLock<crate::config::ProtectConfig> =
+        std::sync::LazyLock::new(Default::default);
+    if config.config.syntax != *SYNTAX || config.config.protect != *PROTECT {
+        return false;
+    }
+    let mut text = fragment;
+    while let Some((plain, command)) = text.split_once('\\') {
+        if plain.contains(['%', '^', '\u{feff}', '\0']) {
+            return false;
+        }
+        if let Some(rest) = command.strip_prefix('\\') {
+            text = rest;
+        } else if let Some(rest) = command
+            .strip_prefix("begin{")
+            .or_else(|| command.strip_prefix("end{"))
+        {
+            let Some((name, rest)) = rest.split_once('}') else {
+                return false;
+            };
+            if !matches!(
+                name,
+                "quote" | "quotation" | "center" | "equation" | "align" | "align*" | "tabular"
+            ) {
+                return false;
+            }
+            text = rest;
+        } else {
+            return false;
+        }
+    }
+    !text.contains(['%', '^', '\u{feff}', '\0'])
 }
 
 fn line_key(line: &str) -> String {
@@ -336,6 +699,7 @@ struct Projection<'a, 'd> {
     new_keys: &'a [String],
     selected: &'a [bool],
     offsets: &'a [usize],
+    selection: &'a LineRanges,
     text: String,
     diagnostics: &'d mut Vec<Diagnostic>,
 }
@@ -360,7 +724,10 @@ impl Projection<'_, '_> {
         let old_content: String = self.old_keys[old.clone()].concat();
         let new_content: String = self.new_keys[new.clone()].concat();
         if old_content != new_content {
-            self.preserve_boundary(old);
+            self.preserve_boundary(
+                old,
+                "a transformation whose source and output content cannot be matched line by line",
+            );
             return;
         }
         // Shared token boundaries divide a changed hunk into the smallest
@@ -381,7 +748,10 @@ impl Projection<'_, '_> {
                     new_bytes += self.new_keys[new_end].len();
                     new_end += 1;
                 } else {
-                    self.preserve_boundary(old_start..old.end);
+                    self.preserve_boundary(
+                        old_start..old.end,
+                        "a transformation with no shared output line boundary",
+                    );
                     return;
                 }
             }
@@ -408,7 +778,10 @@ impl Projection<'_, '_> {
         } else if self.selected[old.clone()].iter().all(|selected| !selected) {
             self.append_old(old);
         } else {
-            self.preserve_boundary(old);
+            self.preserve_boundary(
+                old,
+                "a transformation that redistributes content across source lines",
+            );
         }
     }
 
@@ -424,13 +797,48 @@ impl Projection<'_, '_> {
         }
     }
 
-    fn preserve_boundary(&mut self, lines: Range<usize>) {
+    fn preserve_boundary(&mut self, lines: Range<usize>, reason: &str) {
         let span = self.offsets[lines.start]..self.offsets[lines.end];
+        let source_lines = display_line_range(lines.clone());
+        let selected_lines =
+            display_selected_lines(&self.selected[lines.clone()], lines.start, true);
+        let unselected_lines =
+            display_selected_lines(&self.selected[lines.clone()], lines.start, false);
         self.append_old(lines);
         self.diagnostics.push(Diagnostic {
             severity: Severity::Warning,
-            message: "layout crossing the line selection boundary was preserved; select the complete paragraph or block to format it".into(),
+            message: format!(
+                "preserved {reason} at the selection boundary across source lines {source_lines}; selected lines {selected_lines}, unselected lines {unselected_lines}; selection {selection}; select lines {source_lines} to apply it",
+                selection = self.selection,
+            ),
             span,
         });
     }
+}
+
+fn display_line_range(lines: Range<usize>) -> String {
+    let start = lines.start + 1;
+    let end = lines.end;
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
+fn display_selected_lines(selected: &[bool], offset: usize, wanted: bool) -> String {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < selected.len() {
+        if selected[index] != wanted {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < selected.len() && selected[index] == wanted {
+            index += 1;
+        }
+        ranges.push(display_line_range((offset + start)..(offset + index)));
+    }
+    ranges.join(",")
 }

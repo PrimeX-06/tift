@@ -217,6 +217,8 @@ pub(crate) fn apply_recording(
                 crate::bibtex::protected_ranges(&text)?
             } else if kind == FileKind::Bst {
                 crate::bst::protected_ranges(&text, true)
+            } else if kind == FileKind::Ist {
+                crate::ist::protected_ranges(&text, true)
             } else {
                 protected_ranges(&text, &config.config)?
             };

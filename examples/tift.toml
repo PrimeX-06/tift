@@ -61,7 +61,8 @@ spaces-after = 1
 # enabled = false
 
 [wrap]
-align-description = false # Align description bodies and hanging lines. Long labels get their own line.
+# description-mode = "auto" # Default "inline"; "hanging" starts each body on a new line.
+# paragraph-mode = "auto" # Choose "hanging" to indent wrapped paragraph and subparagraph titles.
 mode = "preserve" # "wrap" folds long lines; "rewrap" joins then folds; "unwrap" joins prose.
 # "stable" carries overflow onto the next prose line, preserving later line breaks.
 columns = 88
@@ -208,7 +209,7 @@ align-fields = true # Applied during normalization.
 # name-list-columns = 88 # Put each author or editor on a separate line in long literal lists.
 # related-columns = 64 # Expand an over-width literal list of related citation keys.
 # keyword-columns = 88 # Wrap literal keywords at outer commas when the field exceeds this width.
-# concat-columns = 88 # Wrap long BibTeX expressions before each top-level #.
+# concat-columns = 88 # Wrap long text fields at spaces and concatenated expressions at top-level #.
 value-delimiters = "preserve" # "preserve", "braces", or "quotes".
 field-order = [] # Keep source order; ["canonical"], ["alphabetical"], or field names.
 sort = false # Enable to order movable entry groups by citation key.

@@ -24,15 +24,35 @@ pub(super) fn glossary_data(
 
 pub(super) fn format(
     name: &str,
-    body: &str,
+    group: &str,
     base: &str,
-    unit: &str,
     newline: &str,
     expand: bool,
-    columns: usize,
+    config: &crate::CompiledConfig,
 ) -> Option<String> {
+    let indent = &config.config.indent;
+    let unit = indent.unit("mandatory-argument", "argument");
+    let options = &config.config.arguments;
+    let body = &group[1..group.len() - 1];
     let rows = match name {
-        "newglossaryentry" if expand => glossary(body)?,
+        "newglossaryentry"
+        | "provideglossaryentry"
+        | "longnewglossaryentry"
+        | "longprovideglossaryentry"
+            if expand =>
+        {
+            if body
+                .match_indices('%')
+                .any(|(at, _)| !crate::syntax::is_escaped(body, at))
+            {
+                if !options.align_equals || body.contains("tift:") || body.contains("tex-fmt:") {
+                    return None;
+                }
+                let aligned = super::align_group_equals(group, config, None, None)?;
+                return Some(aligned[1..aligned.len() - 1].to_owned());
+            }
+            glossary(body, options.align_equals)?
+        }
         "hyphenation" => {
             let words: Vec<_> = body.split_ascii_whitespace().collect();
             if (!expand && words.len() < 4)
@@ -44,7 +64,11 @@ pub(super) fn format(
             }
             words.into_iter().map(str::to_owned).collect()
         }
-        "DeclareFontShape" => font_sizes(body, columns)?,
+        "DeclareFontShape" => {
+            let width = options.line_width.unwrap_or(config.config.wrap.columns);
+            let margin = super::column(base, indent.width) + super::column(&unit, indent.width);
+            font_sizes(body, width.saturating_sub(margin))?
+        }
         _ => return None,
     };
     if rows.len() < 2 {
@@ -54,7 +78,7 @@ pub(super) fn format(
     for row in rows {
         out.push_str(newline);
         out.push_str(base);
-        out.push_str(unit);
+        out.push_str(&unit);
         out.push_str(&row);
     }
     out.push_str(newline);
@@ -62,15 +86,16 @@ pub(super) fn format(
     Some(out)
 }
 
-fn glossary(body: &str) -> Option<Vec<String>> {
-    // A comment may suppress a token separator or control a formatter region.
-    if body
-        .match_indices('%')
-        .any(|(at, _)| !crate::syntax::is_escaped(body, at))
-    {
-        return None;
-    }
-    let mut rows = Vec::new();
+pub(super) fn literal_glossary_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn glossary(body: &str, align_equals: bool) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut widest = 0;
     for span in crate::packages::keys::definition_entries(body) {
         let raw = &body[span];
         let end = raw
@@ -83,19 +108,32 @@ fn glossary(body: &str) -> Option<Vec<String>> {
         if entry.is_empty() {
             continue;
         }
-        let (key, value) = entry.trim_end_matches(',').split_once('=')?;
-        if key.trim().is_empty()
-            || !key
-                .trim()
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.trim().is_empty()
+        let (key, value) = entry.split_once('=')?;
+        let key = key.trim_end_matches([' ', '\t']);
+        if !literal_glossary_key(key) || value.strip_suffix(',').unwrap_or(value).trim().is_empty()
         {
             return None;
         }
-        rows.push(entry.to_owned());
+        widest = widest.max(key.len());
+        fields.push((entry, key, value));
     }
-    Some(rows)
+    Some(
+        fields
+            .into_iter()
+            .map(|(entry, key, value)| {
+                if !align_equals || widest > 4096 {
+                    return entry.to_owned();
+                }
+                let value = value.trim_start_matches([' ', '\t']);
+                let space = if value.starts_with(['\r', '\n']) {
+                    ""
+                } else {
+                    " "
+                };
+                format!("{key:<widest$} ={space}{value}")
+            })
+            .collect(),
+    )
 }
 
 fn valid_size(selector: &str) -> bool {

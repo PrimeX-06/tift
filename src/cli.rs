@@ -11,35 +11,24 @@ use similar::TextDiff;
 use tift::layout::StageTrace;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
-#[path = "config_io.rs"]
-mod config_io;
+use crate::{
+    cache_retention, config_io, git_changes, persistent_cache, project_context, source_encoding,
+};
 
-#[path = "git_changes.rs"]
-mod git_changes;
-
-#[path = "project_context.rs"]
-mod project_context;
-
-#[path = "persistent_cache.rs"]
-mod persistent_cache;
-
-#[path = "cache_retention.rs"]
-mod cache_retention;
-
-#[path = "project_cache.rs"]
-mod project_cache;
-
-#[path = "source_encoding.rs"]
-mod source_encoding;
+#[path = "project_init.rs"]
+mod project_init;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "tift",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Format LaTeX source files",
     after_help = "Examples:\n  tift main.tex chapters/\n  tift --check .\n  tift --diff main.tex\n  tift - --stdin-filename main.tex < main.tex"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<ProjectCommand>,
     /// Files or directories; use '-' for stdin. Defaults to the current directory.
     paths: Vec<PathBuf>,
     /// Check formatting without writing files; exit 1 when changes are needed.
@@ -157,6 +146,18 @@ struct Args {
     /// Suppress summaries and warnings; errors remain visible.
     #[arg(long, short = 'q', help_heading = "Performance and diagnostics")]
     quiet: bool,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum ProjectCommand {
+    /// Experimental: discover document roots, update tift.toml and warm project analysis.
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Discover roots without reading or writing persistent caches.
+        #[arg(long)]
+        no_cache: bool,
+    },
 }
 
 fn parse_positive(value: &str) -> Result<usize, String> {
@@ -307,13 +308,9 @@ impl ProjectFile {
             .or_else(|| fs::canonicalize(&selected.path).ok());
         let identity =
             config_io::absolute(identity.as_deref().unwrap_or(&selected.path), Path::new(""));
-        let input = project.read(&identity)?;
-        let dependency = recover_panic(|| {
-            let inputs =
-                project_context::ProjectInputs::scan(&identity, &input.text, &effective.config)?;
-            project.dependency(&identity, &input.text, &effective.config, inputs)
-        })
-        .map_err(|error| format!("{}: {error}", selected.path.display()))??;
+        let (dependency, input) =
+            recover_panic(|| project.select_file(&identity, &effective.config))
+                .map_err(|error| format!("{}: {error}", selected.path.display()))??;
         Ok((
             dependency,
             Self {
@@ -473,7 +470,7 @@ thread_local! {
     static RECOVERING_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
+pub(crate) fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
@@ -528,6 +525,9 @@ fn single_input_pool(
 }
 
 fn execute(args: &Args) -> Result<i32, String> {
+    if let Some(ProjectCommand::Init { path, no_cache }) = &args.command {
+        return project_init::run(path, *no_cache).map(|()| 0);
+    }
     if let Some(root) = &args.maintain_cache {
         cache_retention::scheduled(root).map_err(|error| format!("{}: {error}", root.display()))?;
         return Ok(0);
@@ -689,8 +689,7 @@ fn execute(args: &Args) -> Result<i32, String> {
         );
     }
     let mut cache = persistent_cache::PersistentCache::default();
-    let cache_enabled =
-        !args.trace && !args.trace_detail && args.lines.is_none() && changes.is_none();
+    let cache_enabled = !args.trace && !args.trace_detail;
     let project =
         project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail);
     let read = |(selected, effective): (InputPath, config_io::EffectiveConfig)| {
@@ -795,6 +794,7 @@ fn execute(args: &Args) -> Result<i32, String> {
                     .into_par_iter()
                     .flat_map(|((dependency, _), files)| {
                         if changes.is_none()
+                            && args.lines.is_none()
                             && files.len() > 1
                             && matches!(dependency, project_context::ProjectDependency::Root(_))
                             && files.iter().any(ProjectFile::can_stream)
@@ -945,8 +945,17 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     io::stdin()
         .read_to_end(&mut bytes)
         .map_err(|e| format!("stdin: {e}"))?;
+    let identity = config_io::absolute(
+        &fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
+        &std::env::current_dir().map_err(|error| error.to_string())?,
+    );
+    let label = args
+        .stdin_filename
+        .as_ref()
+        .and_then(|_| effective.config.config.project.codec(&identity, None));
     let input = Arc::new(
-        source_encoding::SourceFile::decode(bytes).map_err(|error| format!("stdin: {error}"))?,
+        source_encoding::SourceFile::buffer(path, bytes, label)
+            .map_err(|error| format!("stdin: {error}"))?,
     );
     let source = input.text.as_str();
     let (mut formatted, trace, mut details) = if effective.excluded {
@@ -959,8 +968,20 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
             Vec::new(),
         )
     } else {
-        let inputs = project_context::ProjectInputs::scan(path, source, &effective.config)?;
-        let cache_enabled = !args.trace && !args.trace_detail && args.lines.is_none();
+        let inputs = if args.stdin_filename.is_none()
+            && effective
+                .config
+                .config
+                .project
+                .mains
+                .as_ref()
+                .is_some_and(|mains| !mains.is_empty())
+        {
+            None
+        } else {
+            project_context::ProjectInputs::scan(path, source, &effective.config)?
+        };
+        let cache_enabled = !args.trace && !args.trace_detail;
         let prepared =
             project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail)
                 .prepare_buffer(path, &input, effective.config, inputs)?;
@@ -1143,7 +1164,15 @@ fn format_cached_source(
     ranges: Option<&tift::LineRanges>,
     cache: Option<&persistent_cache::Request>,
 ) -> Result<CachedFormat, tift::FormatError> {
-    if let Some(output) = cache.and_then(|cache| cache.load(source)) {
+    let Some(cache) = cache else {
+        let (output, trace, details) = format_source(source, kind, config, args, ranges)?;
+        return Ok((output, trace, details, persistent_cache::Status::Bypassed));
+    };
+    let selected_request = ranges.map(|ranges| cache.selection(ranges));
+    if let Some(output) = selected_request
+        .as_ref()
+        .and_then(|request| request.load(source))
+    {
         return Ok((
             output,
             Vec::new(),
@@ -1151,16 +1180,70 @@ fn format_cached_source(
             persistent_cache::Status::Hit,
         ));
     }
-    let (output, trace, details) = format_source(source, kind, config, args, ranges)?;
-    if let Some(cache) = cache {
-        cache.store(&output);
+    if let Some(output) = cache.load(source) {
+        let output = if let Some(ranges) = ranges {
+            project_range_output(source, output, ranges)
+        } else {
+            output
+        };
+        return Ok((
+            output,
+            Vec::new(),
+            Vec::new(),
+            persistent_cache::Status::Hit,
+        ));
     }
-    let status = if cache.is_some() {
-        persistent_cache::Status::Miss
+    if let Some((request, ranges)) = selected_request.as_ref().zip(ranges) {
+        let bare = source.strip_prefix('\u{feff}').unwrap_or(source);
+        if let Some(mut output) = tift::ranges::try_format_ranges(bare, kind, config, ranges)? {
+            if bare.len() != source.len() {
+                restore_bom(&mut output);
+            }
+            request.store(&output);
+            return Ok((
+                output,
+                Vec::new(),
+                Vec::new(),
+                persistent_cache::Status::Miss,
+            ));
+        }
+    }
+    let (full, trace, details) = format_source(source, kind, config, args, None)?;
+    cache.store(&full);
+    let formatted = if let Some(ranges) = ranges {
+        project_range_output(source, full, ranges)
     } else {
-        persistent_cache::Status::Bypassed
+        full
     };
-    Ok((output, trace, details, status))
+    Ok((formatted, trace, details, persistent_cache::Status::Miss))
+}
+
+fn project_range_output(
+    source: &str,
+    mut full: FormatOutput,
+    ranges: &tift::LineRanges,
+) -> FormatOutput {
+    if let Some(bare) = source.strip_prefix('\u{feff}')
+        && full.text.starts_with('\u{feff}')
+    {
+        full.text.drain(..'\u{feff}'.len_utf8());
+        for diagnostic in &mut full.diagnostics {
+            diagnostic.span.start = diagnostic.span.start.saturating_sub(3);
+            diagnostic.span.end = diagnostic.span.end.saturating_sub(3);
+        }
+        let mut output = tift::ranges::restrict_output(bare, full, ranges);
+        restore_bom(&mut output);
+        return output;
+    }
+    tift::ranges::restrict_output(source, full, ranges)
+}
+
+fn restore_bom(output: &mut FormatOutput) {
+    output.text.insert(0, '\u{feff}');
+    for diagnostic in &mut output.diagnostics {
+        diagnostic.span.start += 3;
+        diagnostic.span.end += 3;
+    }
 }
 
 fn format_source(
@@ -1194,11 +1277,7 @@ fn format_source(
     };
     if let Some(source) = source.strip_prefix('\u{feff}') {
         let (mut formatted, mut trace, mut details) = format(source)?;
-        formatted.text.insert(0, '\u{feff}');
-        for diagnostic in &mut formatted.diagnostics {
-            diagnostic.span.start += 3;
-            diagnostic.span.end += 3;
-        }
+        restore_bom(&mut formatted);
         for stage in &mut trace {
             stage.input_bytes += 3;
             stage.output_bytes += 3;
@@ -1362,6 +1441,11 @@ fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
 }
 
 fn encoding_trace(path: &Path, input: &source_encoding::SourceFile) {
+    eprintln!(
+        "{}: trace: input encoding: {}",
+        path.display(),
+        input.encoding()
+    );
     if !input.is_utf8() {
         eprintln!(
             "{}: trace: stage byte counts and ranges address decoded UTF-8 text; original-bytes and diagnostics address original file bytes",
@@ -1445,7 +1529,7 @@ impl TargetSnapshot {
     }
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         left.as_os_str().to_string_lossy().to_lowercase()

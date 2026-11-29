@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use tift::config::{ProtectConfig, SyntaxConfig};
+use tift::config::{ProjectConfig, ProtectConfig, SyntaxConfig};
 use tift::syntax::{self, TokenKind};
 use tift::{CompiledConfig, Config, FileKind};
 
@@ -25,8 +25,17 @@ use protection_run::ProtectionRun;
 #[path = "project_context/dynamic_inputs.rs"]
 mod dynamic_inputs;
 
+#[path = "project_context/declared.rs"]
+mod declared;
+
+#[path = "project_context/standalone.rs"]
+mod standalone;
+
 const LARGE_PROJECT_PREFIX: usize = 32 * 1024;
 const MAX_INPUT_DEPTH: usize = 128;
+const MAX_SIBLING_LIST_FILES: usize = 256;
+const MAX_SIBLING_LIST_FILE_BYTES: u64 = 512 * 1024;
+const MAX_SIBLING_LIST_BYTES: u64 = 4 * 1024 * 1024;
 
 enum StoredSource {
     Decoded(Arc<SourceFile>),
@@ -34,9 +43,15 @@ enum StoredSource {
 }
 
 impl StoredSource {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Decoded(file) => file.original_bytes(),
+            Self::Undecodable { bytes, .. } => bytes,
+        }
+    }
     fn load(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(match SourceFile::decode_snapshot(bytes, None) {
+        Ok(match SourceFile::decode_snapshot(path, bytes, None) {
             Ok(source) => Self::Decoded(Arc::new(source)),
             Err((error, bytes)) => Self::Undecodable {
                 error: format!("{}: {error}", path.display()),
@@ -48,11 +63,13 @@ impl StoredSource {
 
 type SourceSlot = OnceLock<Result<StoredSource, String>>;
 type ImportKey = (PathBuf, Option<String>);
+type RootSlot = Arc<OnceLock<Result<Arc<PreparedGraph>, String>>>;
 
 /// A selected file and all of its importers see the same input, even when
 /// different workers reach it at the same time.
 #[derive(Default)]
 struct Sources {
+    buffer: OnceLock<PathBuf>,
     files: Mutex<HashMap<PathBuf, Arc<SourceSlot>>>,
     imports: Mutex<HashMap<ImportKey, Arc<ImportSlot>>>,
 }
@@ -76,6 +93,13 @@ impl ImportSource {
 }
 
 impl Sources {
+    fn with_bytes<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
+        let slot = self.slot(path);
+        slot.get_or_init(|| StoredSource::load(path))
+            .as_ref()
+            .map(|stored| read(stored.bytes()))
+            .map_err(Clone::clone)
+    }
     fn slot(&self, path: &Path) -> Arc<SourceSlot> {
         let mut slots = self.files.lock().unwrap();
         if let Some(slot) = slots.get(path) {
@@ -93,14 +117,22 @@ impl Sources {
     }
 
     fn read_with_codec(&self, path: &Path, label: &str) -> Result<Arc<String>, String> {
+        self.decoded(path, label)
+            .map(|source| Arc::clone(&source.text))
+    }
+
+    fn decoded(&self, path: &Path, label: &str) -> Result<Arc<SourceFile>, String> {
+        if self.buffer.get().is_some_and(|buffer| buffer == path) {
+            return self.read(path);
+        }
         let slot = self.slot(path);
         let bytes = match slot.get_or_init(|| StoredSource::load(path)).as_ref()? {
             StoredSource::Decoded(source) => source.original_bytes(),
             StoredSource::Undecodable { bytes, .. } => bytes.as_slice(),
         };
-        SourceFile::decode_with_default(bytes.to_vec(), Some(label))
-            .map(|input| input.text)
-            .map_err(|error| format!("{}: {error}", path.display()))
+        SourceFile::decode_snapshot(path, bytes.to_vec(), Some(label))
+            .map(Arc::new)
+            .map_err(|(error, _)| format!("{}: {error}", path.display()))
     }
 
     fn import(&self, path: &Path, codec: Option<&str>) -> Result<Arc<ImportSource>, String> {
@@ -141,6 +173,7 @@ pub(super) enum ProjectDependency {
 
 #[derive(Default)]
 pub(super) struct ProjectSnapshot {
+    declared: Mutex<HashMap<(usize, PathBuf), RootSlot>>,
     sources: Arc<Sources>,
     cache_enabled: bool,
     reports: Option<Box<ProjectReports>>,
@@ -163,6 +196,17 @@ impl ProjectSnapshot {
         self.sources.read(path)
     }
 
+    pub(super) fn read_configured(
+        &self,
+        path: &Path,
+        config: &Config,
+    ) -> Result<Arc<SourceFile>, String> {
+        match config.project.codec(path, None) {
+            Some(label) => self.sources.decoded(path, label),
+            None => self.read(path),
+        }
+    }
+
     fn context(&self) -> ProjectContext {
         ProjectContext {
             sources: Arc::clone(&self.sources),
@@ -170,22 +214,117 @@ impl ProjectSnapshot {
         }
     }
 
+    pub(super) fn select_file(
+        &self,
+        path: &Path,
+        config: &Arc<CompiledConfig>,
+    ) -> Result<(ProjectDependency, Arc<SourceFile>), String> {
+        let input = self.read_configured(path, &config.config);
+        let declared = config
+            .config
+            .project
+            .mains
+            .as_ref()
+            .is_some_and(|mains| !mains.is_empty());
+        let inputs = match &input {
+            Ok(input) => ProjectInputs::scan(path, &input.text, config)?,
+            Err(_) if declared => self.sources.with_bytes(path, |bytes| {
+                ProjectInputs::scan(path, &String::from_utf8_lossy(bytes), config)
+            })??,
+            Err(error) => return Err(error.clone()),
+        };
+        let dependency = self.dependency(
+            path,
+            input.as_ref().map_or("", |input| input.text.as_str()),
+            config,
+            inputs,
+        )?;
+        if declared
+            && let ProjectDependency::Root(root) = &dependency
+            && root != path
+            && let Some(Some(label)) = self.declared_graph(root, config)?.input_labels.get(path)
+            && (input.is_err() || config.config.project.codec(path, None) != Some(label))
+        {
+            return Ok((dependency, self.sources.decoded(path, label)?));
+        }
+        Ok((dependency, input?))
+    }
+
     pub(super) fn dependency(
         &self,
         path: &Path,
         source: &str,
-        config: &CompiledConfig,
+        config: &Arc<CompiledConfig>,
         inputs: Option<ProjectInputs>,
     ) -> Result<ProjectDependency, String> {
         let Some(inputs) = inputs else {
             return Ok(ProjectDependency::Standalone);
         };
         let mut resolver = self.context();
+        resolver.project = config.config.project.clone();
         let root = resolver.resolve_root(path, inputs.root.as_deref(), config)?;
+        if inputs.root.is_some() && self.reports.is_some() {
+            eprintln!(
+                "trace: {}: project root {} (TeX root comment)",
+                path.display(),
+                root.display()
+            );
+        }
+        if inputs.root.is_none()
+            && let Some(mains) = config
+                .config
+                .project
+                .mains
+                .as_ref()
+                .filter(|mains| !mains.is_empty())
+        {
+            if mains.iter().any(|main| main == path) {
+                return Ok(ProjectDependency::Root(path.to_owned()));
+            }
+            for main in mains {
+                let graph = self.declared_graph(main, config)?;
+                if graph.files.contains_key(path) {
+                    if self.reports.is_some() {
+                        eprintln!(
+                            "trace: {}: project root {} (first reachable declared main)",
+                            path.display(),
+                            main.display()
+                        );
+                    }
+                    return Ok(ProjectDependency::Root(main.clone()));
+                }
+                if graph.figures.contains(path) {
+                    if self.reports.is_some() {
+                        eprintln!(
+                            "trace: {}: standalone figure referenced by {}; using figure preamble",
+                            path.display(),
+                            main.display()
+                        );
+                    }
+                    return Ok(ProjectDependency::Root(path.to_owned()));
+                }
+            }
+            if source.contains("standalone")
+                && source.contains("\\documentclass")
+                && self.document_class(path, config)? == Some(DocumentClass::Standalone)
+            {
+                return Ok(ProjectDependency::Root(path.to_owned()));
+            }
+            return Ok(ProjectDependency::Standalone);
+        }
         if inputs.root.is_some() || resolver.has_inputs(path, &root, source, config, &inputs) {
             // Selected chapters can prepare their lexical inputs concurrently,
             // before their common root interprets the ordered declarations.
-            self.sources.import(path, None)?;
+            if config
+                .config
+                .project
+                .mains
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+            {
+                self.sources
+                    .import(path, config.config.project.codec(path, None))?;
+            }
             return Ok(ProjectDependency::Root(root));
         }
         if syntax::ListEnvironmentDependencies::needed_for_source(source, &config.config.syntax) {
@@ -215,6 +354,51 @@ impl ProjectSnapshot {
         self.build_inner(dependency, base, selected, Some(ready))
     }
 
+    fn declared_graph(
+        &self,
+        root: &Path,
+        base: &Arc<CompiledConfig>,
+    ) -> Result<Arc<PreparedGraph>, String> {
+        let key = (Arc::as_ptr(base) as usize, root.to_owned());
+        let slot = Arc::clone(self.declared.lock().unwrap().entry(key).or_default());
+        slot.get_or_init(|| self.root_graph(root, base, HashSet::new(), true, &mut |_, _| {}))
+            .clone()
+    }
+
+    pub(super) fn inspect_main(
+        &self,
+        path: &Path,
+        config: &Arc<CompiledConfig>,
+    ) -> Result<(HashSet<PathBuf>, &'static str), String> {
+        let graph = self.declared_graph(path, config)?;
+        Ok((
+            graph.files.keys().chain(&graph.figures).cloned().collect(),
+            graph.cache_status,
+        ))
+    }
+
+    pub(super) fn document_class(
+        &self,
+        path: &Path,
+        config: &CompiledConfig,
+    ) -> Result<Option<DocumentClass>, String> {
+        let file = match self.read_configured(path, &config.config) {
+            Ok(file) => file,
+            Err(error) => {
+                let possible = self.sources.with_bytes(path, |bytes| {
+                    bytes.contains(&0) || memchr::memmem::find(bytes, b"\\documentclass").is_some()
+                })?;
+                return if possible { Err(error) } else { Ok(None) };
+            }
+        };
+        if !file.text.contains("\\documentclass") {
+            return Ok(None);
+        }
+        let parsed =
+            literal_inputs_with_syntax(&file.text, &config.config, config.compiled_syntax())?;
+        Ok(parsed.document_class)
+    }
+
     fn build_inner(
         &self,
         dependency: &ProjectDependency,
@@ -222,122 +406,38 @@ impl ProjectSnapshot {
         selected: HashSet<PathBuf>,
         mut ready: Option<&mut FileReady<'_>>,
     ) -> Result<PreparedProject, String> {
-        let mut context = self.context();
         let compiled_states = CompiledStates::default();
         let graph = match dependency {
+            ProjectDependency::Root(root)
+                if base
+                    .config
+                    .project
+                    .mains
+                    .as_ref()
+                    .is_some_and(|mains| !mains.is_empty()) =>
+            {
+                Some(self.declared_graph(root, &base)?)
+            }
             ProjectDependency::Root(root) => {
-                let mut graph = InputGraph {
-                    selected,
-                    metrics: self.reports.as_ref().map(|_| ProjectMetrics::default()),
-                    trace: self.reports.as_ref().map(|_| ProjectTrace::new()),
-                    ..Default::default()
-                };
-                if self.cache_enabled && base.config.cache.enabled {
-                    graph.cache_root = Some(root.clone());
-                }
-                let source = self.sources.import(root, None)?;
-                let forecast = Arc::new(OnceLock::new());
-                let parallel =
-                    rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3;
-                let predict =
-                    parallel && graph.cache_root.is_none() && source.candidates.len() >= 8;
-                let predict_config = &base.config;
-                let traced = self.reports.is_some();
-                let predict = predict.then(|| {
-                    let selected = graph.selected.clone();
-                    let mut planner = context.clone();
-                    let predictor_source = Arc::clone(&source);
-                    move || {
-                        let started = traced.then(Instant::now);
-                        let run = super::recover_panic(|| {
-                            ProtectionRun::predict(
-                                root,
-                                &predictor_source,
-                                &selected,
-                                predict_config,
-                                &mut planner,
+                Some(
+                    self.root_graph(root, &base, selected, false, &mut |path, state| {
+                        if let Some(ready) = ready.as_mut()
+                            && let Some(options) = &state.options
+                            && let Ok(config) = compiled_states.resolve(
+                                &base,
+                                options.syntax.clone(),
+                                options.protect.clone(),
+                                Some(state),
                             )
-                        })
-                        .ok()
-                        .flatten();
-                        if let Some(start) = started {
-                            eprintln!(
-                                "trace: project-prediction: elapsed={:.3} ms",
-                                start.elapsed().as_secs_f64() * 1000.0
-                            );
+                        {
+                            ready(path, config);
                         }
-                        run
-                    }
-                });
-                let expand = |schedule: Option<&dyn Fn(Arc<ProtectionRun>)>, forecast| {
-                    graph.forecast = forecast;
-                    let result = context.expand_inputs(
-                        root,
-                        source,
-                        &base.config,
-                        &mut graph,
-                        schedule,
-                        &mut |path, state| {
-                            if let Some(ready) = ready.as_mut()
-                                && let Some(options) = &state.options
-                                && let Ok(config) = compiled_states.resolve(
-                                    &base,
-                                    options.syntax.clone(),
-                                    options.protect.clone(),
-                                    Some(state),
-                                )
-                            {
-                                ready(path, config);
-                            }
-                        },
-                    );
-                    if let Some(forecast) = &graph.forecast {
-                        let _ = forecast.set(None);
-                    }
-                    graph.take_forecast();
-                    if let Some(run) = &graph.protection_run {
-                        run.cancel();
-                    }
-                    result
-                };
-                if parallel {
-                    rayon::in_place_scope_fifo(|scope| {
-                        let has_prediction = predict.is_some();
-                        if let Some(mut predict) = predict {
-                            let publication = Arc::clone(&forecast);
-                            scope.spawn_fifo(move |_| {
-                                let plan = predict();
-                                if publication.set(plan.clone()).is_ok()
-                                    && let Some(run) = plan
-                                {
-                                    run.fill();
-                                }
-                            });
-                        }
-                        expand(
-                            Some(&|run| scope.spawn_fifo(move |_| run.fill())),
-                            has_prediction.then_some(forecast),
-                        )
-                    })?;
-                } else {
-                    expand(None, None)?;
-                }
-                let fingerprint = (self.cache_enabled && base.config.cache.enabled)
-                    .then(|| graph.full_hash.of(&graph.source));
-                if let Some(cache) = graph.cache.take() {
-                    cache.flush();
-                }
-                if let Some(reports) = &self.reports {
-                    reports.finish(root, &mut graph);
-                }
-                Some(PreparedGraph {
-                    source: graph.source,
-                    files: graph.files,
-                    preamble_end: graph.preamble_end,
-                    fingerprint,
-                })
+                    })?,
+                )
             }
             ProjectDependency::Siblings(directory) => {
+                let mut context = self.context();
+                context.project = base.config.project.clone();
                 base = context.sibling_lists(directory, base)?;
                 None
             }
@@ -351,6 +451,140 @@ impl ProjectSnapshot {
         })
     }
 
+    fn root_graph(
+        &self,
+        root: &Path,
+        base: &CompiledConfig,
+        selected: HashSet<PathBuf>,
+        all_members: bool,
+        ready: &mut dyn FnMut(&Path, &FileState),
+    ) -> Result<Arc<PreparedGraph>, String> {
+        let mut context = self.context();
+        context.project = base.config.project.clone();
+        let mut graph = InputGraph {
+            all_members,
+            selected,
+            metrics: self.reports.as_ref().map(|_| ProjectMetrics::default()),
+            trace: self.reports.as_ref().map(|_| ProjectTrace::new()),
+            ..Default::default()
+        };
+        if all_members && self.cache_enabled && base.config.cache.enabled {
+            graph.cache = ProjectCache::open(root, &base.config);
+            if let Some(saved) = graph
+                .cache
+                .as_ref()
+                .and_then(|cache| declared::restore(cache, &context.sources))
+            {
+                return Ok(Arc::new(saved));
+            }
+        }
+        if !all_members && self.cache_enabled && base.config.cache.enabled {
+            graph.cache_root = Some(root.to_owned());
+        }
+        let source = self
+            .sources
+            .import(root, base.config.project.codec(root, None))?;
+        let forecast = Arc::new(OnceLock::new());
+        let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3;
+        let predict = parallel
+            && !all_members
+            && base.config.project.encoding.is_none()
+            && base.config.project.encodings.is_empty()
+            && graph.cache_root.is_none()
+            && source.candidates.len() >= 8;
+        let predict_config = &base.config;
+        let traced = self.reports.is_some();
+        let predict = predict.then(|| {
+            let selected = graph.selected.clone();
+            let mut planner = context.clone();
+            let predictor_source = Arc::clone(&source);
+            move || {
+                let started = traced.then(Instant::now);
+                let run = crate::cli::recover_panic(|| {
+                    ProtectionRun::predict(
+                        root,
+                        &predictor_source,
+                        &selected,
+                        predict_config,
+                        &mut planner,
+                    )
+                })
+                .ok()
+                .flatten();
+                if let Some(start) = started {
+                    eprintln!(
+                        "trace: project-prediction: elapsed={:.3} ms",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                run
+            }
+        });
+        let expand = |schedule: Option<&dyn Fn(Arc<ProtectionRun>)>, forecast| {
+            graph.forecast = forecast;
+            let result =
+                context.expand_inputs(root, source, &base.config, &mut graph, schedule, ready);
+            if let Some(forecast) = &graph.forecast {
+                let _ = forecast.set(None);
+            }
+            graph.take_forecast();
+            if let Some(run) = &graph.protection_run {
+                run.cancel();
+            }
+            result
+        };
+        if parallel {
+            rayon::in_place_scope_fifo(|scope| {
+                let has_prediction = predict.is_some();
+                if let Some(mut predict) = predict {
+                    let publication = Arc::clone(&forecast);
+                    scope.spawn_fifo(move |_| {
+                        let plan = predict();
+                        if publication.set(plan.clone()).is_ok()
+                            && let Some(run) = plan
+                        {
+                            run.fill();
+                        }
+                    });
+                }
+                expand(
+                    Some(&|run| scope.spawn_fifo(move |_| run.fill())),
+                    has_prediction.then_some(forecast),
+                )
+            })?;
+        } else {
+            expand(None, None)?;
+        }
+        let fingerprint = (self.cache_enabled && base.config.cache.enabled)
+            .then(|| graph.full_hash.of(&graph.source));
+        let mut cache = graph.cache.take();
+        if let Some(reports) = &self.reports {
+            reports.finish(root, &mut graph);
+        }
+        let mut prepared = PreparedGraph {
+            figures: graph.figures,
+            input_labels: graph.input_labels,
+            source: graph.source,
+            files: graph.files,
+            preamble_end: graph.preamble_end,
+            fingerprint,
+            cache_status: "disabled",
+        };
+        if let Some(cache) = &mut cache {
+            if all_members && self.sources.buffer.get().is_none() {
+                prepared.cache_status =
+                    if declared::store(cache, &context, &prepared, graph.decoded_hashes) {
+                        "stored"
+                    } else {
+                        "not stored"
+                    };
+            } else if !all_members {
+                cache.flush();
+            }
+        }
+        Ok(Arc::new(prepared))
+    }
+
     pub(super) fn prepare_buffer(
         &self,
         path: &Path,
@@ -361,6 +595,7 @@ impl ProjectSnapshot {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let path = absolute(&canonical, &cwd);
+        let _ = self.sources.buffer.set(path.clone());
         let _ = self
             .sources
             .slot(&path)
@@ -405,20 +640,27 @@ impl CompiledStates {
 
 pub(super) struct PreparedProject {
     base: Arc<CompiledConfig>,
-    graph: Option<PreparedGraph>,
+    graph: Option<Arc<PreparedGraph>>,
     compiled_states: CompiledStates,
     trace: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PreparedGraph {
+    figures: HashSet<PathBuf>,
+    input_labels: HashMap<PathBuf, Option<String>>,
     source: SourceTape,
     files: HashMap<PathBuf, FileState>,
     preamble_end: Option<usize>,
+    #[serde(skip)]
     fingerprint: Option<blake3::Hash>,
+    #[serde(skip)]
+    cache_status: &'static str,
 }
 
 #[derive(Clone, Default)]
 struct ProjectContext {
+    project: ProjectConfig,
     sources: Arc<Sources>,
     /// Canonical identities are stable for this invocation's source snapshot.
     /// Relative requests retain their working directory in the cache key.
@@ -450,7 +692,7 @@ fn preceding_xetex_encoding(prefix: &str) -> Option<&str> {
     .then_some(label)
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SourceTape {
     full: String,
     compact: Option<String>,
@@ -499,6 +741,11 @@ impl SourceTape {
 
 #[derive(Default)]
 struct InputGraph {
+    figures: HashSet<PathBuf>,
+    image_mode: bool,
+    input_labels: HashMap<PathBuf, Option<String>>,
+    decoded_hashes: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    all_members: bool,
     selected: HashSet<PathBuf>,
     trace: Option<Box<ProjectTrace>>,
     cache_root: Option<PathBuf>,
@@ -534,13 +781,16 @@ struct InputGraph {
     metrics: Option<ProjectMetrics>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FileState {
     end: usize,
+    #[serde(with = "declared::options")]
     options: Option<Arc<Config>>,
     entry: Arc<DeclarationSnapshot>,
     imports: Vec<LoaderChange>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct LoaderChange {
     at: usize,
     loader: Option<(String, usize)>,
@@ -743,7 +993,14 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DocumentClass {
+    Standalone,
+    Other,
+}
+
 struct ParsedInputs {
+    document_class: Option<DocumentClass>,
     inputs: Vec<Input>,
     document_start: Option<usize>,
     protected_end: usize,
@@ -935,14 +1192,28 @@ impl ProjectInputs {
         if config.config.replacement_only
             || matches!(
                 FileKind::from_path(path),
-                Some(FileKind::Bibtex | FileKind::Bst | FileKind::Dtx | FileKind::Ins)
+                Some(
+                    FileKind::Bibtex
+                        | FileKind::Bst
+                        | FileKind::Ist
+                        | FileKind::Dtx
+                        | FileKind::Ins
+                )
             )
         {
             return Ok(None);
         }
         let root =
             root_marker(source, config).map_err(|error| format!("{}: {error}", path.display()))?;
-        let candidates = if root.is_some() || input_candidates(source).next().is_none() {
+        let candidates = if root.is_some()
+            || config
+                .config
+                .project
+                .mains
+                .as_ref()
+                .is_some_and(|mains| !mains.is_empty())
+            || input_candidates(source).next().is_none()
+        {
             Vec::new()
         } else {
             literal_inputs_with_syntax(source, &config.config, config.compiled_syntax())
@@ -1911,6 +2182,9 @@ impl ProjectContext {
     }
 
     fn read_normalized_source(&mut self, path: &Path) -> Result<Arc<String>, String> {
+        if let Some(label) = self.project.codec(path, None) {
+            return self.sources.read_with_codec(path, label);
+        }
         self.sources
             .read(path)
             .map(|source| Arc::clone(&source.text))
@@ -2027,7 +2301,20 @@ impl InputFrame {
         graph: &mut InputGraph,
     ) -> Self {
         graph.trace_enter();
-        let capture = graph.selected.contains(&path) && !graph.files.contains_key(&path);
+        if graph.all_members && graph.cache.is_some() {
+            let hash = Some(*blake3::hash(file.text.as_bytes()).as_bytes());
+            graph
+                .decoded_hashes
+                .entry(path.clone())
+                .and_modify(|seen| {
+                    if *seen != hash {
+                        *seen = None;
+                    }
+                })
+                .or_insert(hash);
+        }
+        let capture = (graph.all_members || graph.selected.contains(&path))
+            && !graph.files.contains_key(&path);
         let entry = if capture || graph.source.len() < LARGE_PROJECT_PREFIX {
             graph.declaration_snapshot(config)
         } else {
@@ -2079,11 +2366,17 @@ impl ProjectContext {
             // graph twice. Dynamic filenames still need prefix inference.
 
             let dynamic = input.name.contains('\\');
+            let mode = standalone::setting(source, input, command);
+            if command == "includestandalone"
+                && standalone::call_mode(source, input).unwrap_or(graph.image_mode)
+            {
+                continue;
+            }
             let literal_paths = if dynamic {
                 Vec::new()
             } else {
                 let paths = self.loader_paths(&input.name, command, path, root, &config.syntax)?;
-                if paths.is_empty() {
+                if paths.is_empty() && mode.is_none() {
                     continue;
                 }
                 paths
@@ -2118,7 +2411,19 @@ impl ProjectContext {
             if prefix.options.syntax.commands.contains_key(command) {
                 continue;
             }
+            if let Some(image) = mode {
+                graph.image_mode = image;
+            }
+            if literal_paths.is_empty() && !dynamic {
+                continue;
+            }
+            if command == "includestandalone" {
+                graph.figures.extend(literal_paths);
+                continue;
+            }
             if let Some(schedule) = schedule
+                && config.project.encoding.is_none()
+                && config.project.encodings.is_empty()
                 && path == root
                 && frame.capture
                 && frame.loaders.verified
@@ -2191,24 +2496,41 @@ impl ProjectContext {
                 // A multi-file loader exposes all child inputs at once. Only
                 // the immutable reads and lexical scans can run independently.
                 let read = |child: PathBuf| {
-                    let input = self.sources.import(&child, codec).or_else(|error| {
+                    let fallback =
+                        || super::source_encoding::inputenc_at_loader(&source[..input.span.start]);
+                    let codec = codec
+                        .or_else(|| config.project.codec(&child, None).and_then(|_| fallback()));
+                    let mut label = config.project.codec(&child, codec);
+                    let input = self.sources.import(&child, label).or_else(|error| {
                         if codec.is_none()
-                            && let Some(label) = super::source_encoding::inputenc_at_loader(
-                                &source[..input.span.start],
-                            )
+                            && let Some(inherited) = fallback()
                         {
-                            self.sources.import(&child, Some(label))
+                            label = config.project.codec(&child, Some(inherited));
+                            self.sources.import(&child, label)
                         } else {
                             Err(error)
                         }
                     });
-                    (child, input)
+                    (child, input, label)
                 };
-                if children.len() > 1 && rayon::current_thread_index().is_some() {
-                    children.into_par_iter().map(read).collect()
-                } else {
-                    children.into_iter().map(read).collect()
-                }
+                let loaded: Vec<_> =
+                    if children.len() > 1 && rayon::current_thread_index().is_some() {
+                        children.into_par_iter().map(read).collect()
+                    } else {
+                        children.into_iter().map(read).collect()
+                    };
+                loaded
+                    .into_iter()
+                    .map(|(child, input, label)| {
+                        if graph.all_members {
+                            graph
+                                .input_labels
+                                .entry(child.clone())
+                                .or_insert_with(|| label.map(str::to_owned));
+                        }
+                        (child, input)
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -2363,7 +2685,19 @@ impl ProjectContext {
         root: &Path,
         config: &SyntaxConfig,
     ) -> Result<Vec<PathBuf>, String> {
+        if command == "standaloneconfig" {
+            return Ok(Vec::new());
+        }
+        if command == "includestandalone" {
+            return Ok(self
+                .input_path(&format!("{names}.tex"), input, root)?
+                .into_iter()
+                .collect());
+        }
         let file = matches!(command, "input" | "include");
+        if command == "LoadLetterOption" {
+            return Ok(self.input_path(names, input, root)?.into_iter().collect());
+        }
         // TeX reads a comma in an existing filename literally. When no such
         // file exists, retain per-member lookup for configured input lists.
         if file
@@ -2413,6 +2747,10 @@ impl ProjectContext {
                 // An explicitly supplied in-memory source is already part of
                 // this invocation's snapshot, even if a prior probe missed it.
                 let result = if self.sources.contains(&candidate) {
+                    self.input_paths
+                        .lock()
+                        .unwrap()
+                        .insert(candidate.clone(), Some(candidate.clone()));
                     Some(candidate)
                 } else if let Some(cached) =
                     { self.input_paths.lock().unwrap().get(&candidate).cloned() }
@@ -2447,6 +2785,7 @@ impl ProjectContext {
         directory: &Path,
         config: Arc<CompiledConfig>,
     ) -> Result<Arc<CompiledConfig>, String> {
+        let mut selected_bytes = 0u64;
         let paths: Vec<_> = WalkBuilder::new(directory)
             .hidden(false)
             .follow_links(false)
@@ -2454,33 +2793,35 @@ impl ProjectContext {
             .sort_by_file_path(|a, b| a.cmp(b))
             .build()
             .filter_map(Result::ok)
-            .filter(|entry| {
-                entry.file_type().is_some_and(|kind| kind.is_file())
-                    && matches!(
+            .filter_map(|entry| {
+                if !entry.file_type().is_some_and(|kind| kind.is_file())
+                    || !matches!(
                         FileKind::from_path(entry.path()),
                         Some(FileKind::Tex | FileKind::Tikz | FileKind::Style | FileKind::Class)
                     )
+                {
+                    return None;
+                }
+                let bytes = entry.metadata().ok()?.len();
+                if bytes > MAX_SIBLING_LIST_FILE_BYTES
+                    || selected_bytes.saturating_add(bytes) > MAX_SIBLING_LIST_BYTES
+                {
+                    return None;
+                }
+                selected_bytes += bytes;
+                Some(entry.into_path())
             })
-            .map(|entry| entry.into_path())
+            .take(MAX_SIBLING_LIST_FILES)
             .collect();
         let declarations = |path: PathBuf| {
-            let input = self.sources.read(&path).ok()?;
-            let text = &input.text;
-            ((text.contains("environment")
-                || text.contains("DocumentEnvironment")
-                || text.contains("\\newlist"))
-                && [
-                    "\\newenvironment",
-                    "\\renewenvironment",
-                    "\\NewDocumentEnvironment",
-                    "\\RenewDocumentEnvironment",
-                    "\\ProvideDocumentEnvironment",
-                    "\\DeclareDocumentEnvironment",
-                    "\\newlist",
-                ]
-                .iter()
-                .any(|word| text.contains(word)))
-            .then(|| syntax::ListEnvironmentDependencies::from_source(text, &config))
+            let text = if let Some(label) = config.config.project.codec(&path, None) {
+                self.sources.read_with_codec(&path, label).ok()?
+            } else {
+                self.sources.read(&path).ok()?.text.clone()
+            };
+            Some(syntax::ListEnvironmentDependencies::from_source(
+                &text, &config,
+            ))
         };
         let dependencies: Vec<_> = if rayon::current_thread_index().is_some() && paths.len() > 1 {
             paths.into_par_iter().filter_map(declarations).collect()
@@ -2666,6 +3007,7 @@ fn literal_inputs_with_syntax(
     let mut depth = 0usize;
     let mut skip_until = 0usize;
     let mut document_start = None;
+    let mut document_class = None;
     let mut environments = 0usize;
     let mut conditions = 0usize;
     for token in tokens {
@@ -2708,22 +3050,23 @@ fn literal_inputs_with_syntax(
                     continue;
                 }
                 if conditions != 0
-                    || !matches!(
-                        command,
-                        "input"
-                            | "include"
-                            | "documentclass"
-                            | "LoadClass"
-                            | "LoadClassWithOptions"
-                            | "usepackage"
-                            | "RequirePackage"
-                            | "RequirePackageWithOptions"
-                    )
+                    || !project_command(command)
                     || options.syntax.commands.contains_key(command)
                 {
                     continue;
                 }
                 if let Some(input) = input_at(source, token.span.start) {
+                    if command == "documentclass"
+                        && depth == 0
+                        && environments == 0
+                        && document_start.is_none()
+                    {
+                        document_class.get_or_insert(if input.name == "standalone.cls" {
+                            DocumentClass::Standalone
+                        } else {
+                            DocumentClass::Other
+                        });
+                    }
                     skip_until = input.span.end;
                     inputs.push(input);
                 }
@@ -2732,6 +3075,7 @@ fn literal_inputs_with_syntax(
         }
     }
     Ok(ParsedInputs {
+        document_class,
         inputs,
         document_start,
         protected_end: protected.last().map_or(0, |range| range.end),
@@ -2745,8 +3089,9 @@ fn input_candidates(source: &str) -> impl Iterator<Item = Input> + '_ {
             match rest.as_bytes().first() {
                 Some(b'i') => rest.starts_with("input") || rest.starts_with("include"),
                 Some(b'd') => rest.starts_with("documentclass"),
-                Some(b'L') => rest.starts_with("LoadClass"),
+                Some(b'L') => rest.starts_with("LoadClass") || rest.starts_with("LoadLetterOption"),
                 Some(b'u') => rest.starts_with("usepackage"),
+                Some(b's') => rest.starts_with("standaloneconfig"),
                 Some(b'R') => rest.starts_with("RequirePackage"),
                 _ => false,
             }
@@ -2787,26 +3132,20 @@ fn ignored_input_extension(name: &str, config: &SyntaxConfig) -> bool {
         })
 }
 
+fn project_command(name: &str) -> bool {
+    syntax::project_loader(name) || matches!(name, "includestandalone" | "standaloneconfig")
+}
+
 fn input_at(source: &str, start: usize) -> Option<Input> {
     let (command, end) = syntax::command_at(source, start)?;
-    if !matches!(
-        command,
-        "input"
-            | "include"
-            | "documentclass"
-            | "LoadClass"
-            | "LoadClassWithOptions"
-            | "usepackage"
-            | "RequirePackage"
-            | "RequirePackageWithOptions"
-    ) {
+    if !project_command(command) {
         return None;
     }
     let mut argument = trivia_end(source, end);
     if source.as_bytes().get(argument) == Some(&b'[')
-        && !matches!(
+        && matches!(
             command,
-            "input" | "include" | "LoadClassWithOptions" | "RequirePackageWithOptions"
+            "documentclass" | "LoadClass" | "usepackage" | "RequirePackage" | "includestandalone"
         )
     {
         argument = trivia_end(source, syntax::balanced_end(source, argument, b'[', b']')?);
@@ -2828,28 +3167,37 @@ fn input_at(source: &str, start: usize) -> Option<Input> {
     let extension = match command {
         "documentclass" | "LoadClass" | "LoadClassWithOptions" => Some("cls"),
         "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => Some("sty"),
+        "LoadLetterOptions" => Some("lco"),
         _ => None,
     };
+    if command == "standaloneconfig" {
+        return Some(Input {
+            name: String::new(),
+            span: start..finish,
+        });
+    }
     (!name.is_empty()
         && !name.contains(['{', '}', '%', '#'])
         && (matches!(command, "input" | "include") || !name.contains('\\')))
     .then(|| Input {
-        name: extension.map_or_else(
-            || name.to_owned(),
-            |extension| {
-                name.split(',')
-                    .map(str::trim)
-                    .map(|name| {
-                        if Path::new(name).extension().is_some() {
-                            name.to_owned()
-                        } else {
-                            format!("{name}.{extension}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            },
-        ),
+        name: if command == "LoadLetterOption" {
+            format!("{name}.lco")
+        } else if let Some(extension) = extension {
+            name.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    if extension == "lco" || Path::new(part).extension().is_none() {
+                        format!("{part}.{extension}")
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            name.to_owned()
+        },
         span: start..finish,
     })
 }

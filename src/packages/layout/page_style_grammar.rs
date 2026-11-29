@@ -67,6 +67,12 @@ commands! {
     // KOMA-Script font-element and option controls.
     "setkomafont" | "addtokomafont" | "KOMAoption" => "mm",
     "usekomafont" | "KOMAoptions" => "m",
+    "setkomavar" => "mom",
+    "newkomavar" | "usekomavar" => "om",
+    "setplength" | "addtoplength" | "setplengthtowidth" | "setplengthtoheight"
+        | "setplengthtodepth" | "setplengthtototalheight" => "omm",
+    "newplength" | "useplength" | "LoadLetterOption" | "LoadLetterOptions" => "m",
+    "LetterOptionNeedsPapersize" => "mm",
     "setparsizes" => "mmm",
     "areaset" => "omm",
     "typearea" => "om",
@@ -170,6 +176,8 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
         "fancypagestyle" if separated_star => Some("mmom"),
         "fancyheadwidth" | "fancyfootwidth" | "fancyhfwidth" if separated_star => Some("moom"),
         "textls" if separated_star => Some("mom"),
+        "setkomavar" if separated_star => Some("mmom"),
+        "newkomavar" | "usekomavar" if separated_star => Some("mom"),
         "DeclareMicrotypeSet" if separated_star => Some("momm"),
         "DeclareMicrotypeVariants" if separated_star => Some("mm"),
         "defaultfontfeatures" if next_token(source, cursor) == Some(b'+') => Some("mom"),

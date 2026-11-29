@@ -82,7 +82,7 @@ fn action(stage: &str) -> TraceAction {
         "math" | "math-final" => TraceAction::Math,
         "macro-bodies" => TraceAction::MacroBody,
         "replacements-before" | "replacements-after" => TraceAction::Replacement,
-        "whitespace-before" | "whitespace-after" => TraceAction::Whitespace,
+        "whitespace-before" | "whitespace-after" | "ist" => TraceAction::Whitespace,
         "file-boundaries" => TraceAction::FileBoundary,
         "bibtex" | "bst" => TraceAction::Bibtex,
         "selection" => TraceAction::Selection,
@@ -198,6 +198,7 @@ fn rule(stage: &str, block: Option<&Block>, config: &CompiledConfig) -> Option<S
         "file-boundaries" => Some("whitespace.line-ending/final-newline".into()),
         "bibtex" => Some("indent/whitespace".into()),
         "bst" => Some("indent/whitespace/comments".into()),
+        "ist" => Some("alignment.enabled".into()),
         _ => None,
     }
 }
