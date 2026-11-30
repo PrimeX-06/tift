@@ -118,7 +118,12 @@ impl ProtectionRun {
         let mut tape = String::new();
         let mut cuts = Vec::new();
         let mut scan = 0;
-        for input in inputs.iter().take(16) {
+        let parent_endinput = syntax::file_endinput(&parent.text, config).ok().flatten();
+        for input in inputs
+            .iter()
+            .take(16)
+            .take_while(|input| parent_endinput.is_none_or(|endinput| input.span.start < endinput))
+        {
             if !input
                 .name
                 .bytes()
@@ -141,22 +146,28 @@ impl ProtectionRun {
             } else {
                 tape.len()
             };
+            let leaf_endinput = syntax::file_endinput(&leaf.text, config).ok().flatten();
             let end = start
                 .checked_add(segment.len())?
                 .checked_add(leaf.text.len())?
                 .checked_add(3)?;
             if end > MAX_TAPE
                 || scan + end > MAX_SCAN
-                || super::input_candidates(&leaf.text).next().is_some()
+                || super::input_candidates(&leaf.text)
+                    .any(|input| leaf_endinput.is_none_or(|endinput| input.span.start < endinput))
             {
                 break;
             }
             if cuts.is_empty() {
                 tape.push_str(prefix);
             }
-            tape.push_str(segment);
+            tape.push_str(&super::project_file_segment(
+                segment,
+                cursor,
+                parent_endinput,
+            ));
             tape.push('\n');
-            tape.push_str(&leaf.text);
+            tape.push_str(&super::project_file_segment(&leaf.text, 0, leaf_endinput));
             tape.push_str("\n\n");
             cuts.push(Cut {
                 end,
@@ -448,6 +459,9 @@ impl Prediction<'_> {
             return None;
         }
         self.active.insert(path.to_owned());
+        let file_endinput = syntax::file_endinput(&file.text, self.config)
+            .ok()
+            .flatten();
         if self.selected.contains(path) {
             self.cut(false, false);
         }
@@ -469,7 +483,9 @@ impl Prediction<'_> {
             } else {
                 None
             };
-            for input in &file.candidates {
+            for input in file.candidates.iter().take_while(|input| {
+                file_endinput.is_none_or(|endinput| input.span.start < endinput)
+            }) {
                 let prefix = &file.text[..input.span.start];
                 let line = prefix.rsplit('\n').next().unwrap_or(prefix);
                 if line.contains('%')
@@ -515,7 +531,11 @@ impl Prediction<'_> {
                         },
                     );
                 }
-                self.tape.push_str(&file.text[cursor..input.span.start]);
+                self.tape.push_str(&super::project_file_segment(
+                    &file.text[cursor..input.span.start],
+                    cursor,
+                    file_endinput,
+                ));
                 let preview = !file.text[cursor..input.span.start].trim().is_empty();
                 self.cut(preview, preview && dynamic);
                 self.tape.push_str(&file.text[input.span.clone()]);
@@ -545,7 +565,11 @@ impl Prediction<'_> {
                 cursor = input.span.end;
             }
         }
-        self.tape.push_str(&file.text[cursor..]);
+        self.tape.push_str(&super::project_file_segment(
+            &file.text[cursor..],
+            cursor,
+            file_endinput,
+        ));
         self.tape.push('\n');
         self.cut(self.selected.contains(path), self.selected.contains(path));
         self.active.remove(path);

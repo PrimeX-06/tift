@@ -1011,6 +1011,7 @@ type ChildInput = (PathBuf, Result<Arc<ImportSource>, String>);
 struct PendingLoader {
     children: std::vec::IntoIter<ChildInput>,
     before: Option<Arc<DeclarationSnapshot>>,
+    options: Arc<Config>,
 }
 
 struct InputFrame {
@@ -1024,6 +1025,7 @@ struct InputFrame {
     entry: Arc<DeclarationSnapshot>,
     imports: Vec<LoaderChange>,
     before_separator: bool,
+    file_endinput: Option<usize>,
 }
 
 #[derive(Default)]
@@ -2274,11 +2276,13 @@ impl ProjectContext {
             input_source,
             false,
             config,
+            config,
             graph,
         )];
         while let Some(frame) = stack.last_mut() {
             graph.take_forecast();
             if let Some(pending) = &mut frame.pending {
+                let options = Arc::clone(&pending.options);
                 if let Some((child, input)) = pending.children.next() {
                     let before_separator = frame.capture && pending.children.len() == 0;
                     active.insert(child.clone());
@@ -2287,6 +2291,7 @@ impl ProjectContext {
                         input?,
                         before_separator,
                         config,
+                        &options,
                         graph,
                     ));
                 } else {
@@ -2313,6 +2318,7 @@ impl InputFrame {
         file: Arc<ImportSource>,
         before_separator: bool,
         config: &Config,
+        endinput_config: &Config,
         graph: &mut InputGraph,
     ) -> Self {
         graph.trace_enter();
@@ -2335,6 +2341,14 @@ impl InputFrame {
         } else {
             Arc::default()
         };
+        let endinput_config = graph
+            .last_options
+            .as_ref()
+            .filter(|memo| memo.revision == graph.revision)
+            .map_or(endinput_config, |memo| memo.options.as_ref());
+        let file_endinput = syntax::file_endinput(&file.text, endinput_config)
+            .ok()
+            .flatten();
         Self {
             path,
             file,
@@ -2346,8 +2360,29 @@ impl InputFrame {
             entry,
             imports: Vec::new(),
             before_separator,
+            file_endinput,
         }
     }
+}
+
+fn project_file_segment(source: &str, start: usize, endinput: Option<usize>) -> Cow<'_, str> {
+    let Some(endinput) = endinput else {
+        return Cow::Borrowed(source);
+    };
+    let visible = endinput.saturating_sub(start).min(source.len());
+    if visible == source.len() {
+        return Cow::Borrowed(source);
+    }
+    let mut projected = String::with_capacity(source.len());
+    projected.push_str(&source[..visible]);
+    projected.extend(source.as_bytes()[visible..].iter().map(|byte| {
+        if matches!(byte, b'\n' | b'\r') {
+            *byte as char
+        } else {
+            ' '
+        }
+    }));
+    Cow::Owned(projected)
 }
 
 impl ProjectContext {
@@ -2365,6 +2400,12 @@ impl ProjectContext {
         let source = input_source.text.as_str();
         let cursor = frame.cursor;
         while let Some(input) = input_source.candidates.get(frame.next) {
+            if frame
+                .file_endinput
+                .is_some_and(|endinput| input.span.start >= endinput)
+            {
+                break;
+            }
             let index = frame.next;
             frame.next += 1;
             let command = syntax::command_at(source, input.span.start)
@@ -2486,7 +2527,12 @@ impl ProjectContext {
                 graph.preamble_end =
                     document_start.map(|start| graph.source.len() + start.saturating_sub(cursor));
             }
-            graph.append_segment(&source[cursor..input.span.start], prefix.reusable);
+            let segment = project_file_segment(
+                &source[cursor..input.span.start],
+                cursor,
+                frame.file_endinput,
+            );
+            graph.append_segment(&segment, prefix.reusable);
             let before = if frame.capture || graph.source.len() < LARGE_PROJECT_PREFIX {
                 Some(graph.declaration_snapshot_with_preview(config, prefix.preview.as_ref()))
             } else {
@@ -2552,6 +2598,7 @@ impl ProjectContext {
             return Ok(Some(PendingLoader {
                 children: ready.into_iter(),
                 before,
+                options,
             }));
         }
         Ok(None)
@@ -2653,7 +2700,8 @@ impl InputFrame {
                 .and_then(|parsed| parsed.document_start)
                 .map(|start| graph.source.len() + start.saturating_sub(cursor));
         }
-        graph.append_line(&source[cursor..]);
+        let tail = project_file_segment(&source[cursor..], cursor, self.file_endinput);
+        graph.append_line(&tail);
         if !graph.files.contains_key(path) {
             // Retain the exact first-inclusion state. Incomplete file tails
             // keep lazy restoration; a later source may complete their reader.

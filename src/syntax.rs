@@ -25,6 +25,7 @@ use crate::lexical_index::{RawTokenStream, SourceTokenKind, SourceTokens};
 use crate::source_document::SourceDocument;
 use crate::{Config, FormatError};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
@@ -4051,6 +4052,7 @@ pub(crate) struct RawReaderFacts<'a, 's> {
 struct ReaderScan<'a, 's> {
     raw: Option<RawReaderFacts<'a, 's>>,
     tape: Option<&'a protection_tape::TapeFacts>,
+    file_endinput: Option<&'a Cell<Option<usize>>>,
     expl3: bool,
     windows: Option<&'a mut Vec<ReaderWindow>>,
 }
@@ -4067,6 +4069,24 @@ pub fn protected_ranges_with_syntax(
     compiled: &CompiledSyntax,
 ) -> Result<Vec<Range<usize>>, FormatError> {
     protected_ranges_impl(source, config, Some(compiled), None, ReaderScan::default())
+}
+
+pub(crate) fn file_endinput(source: &str, config: &Config) -> Result<Option<usize>, FormatError> {
+    if !source.contains(r"\endinput") && !source.contains("^^") {
+        return Ok(None);
+    }
+    let endinput = Cell::new(None);
+    protected_ranges_impl(
+        source,
+        config,
+        None,
+        None,
+        ReaderScan {
+            file_endinput: Some(&endinput),
+            ..Default::default()
+        },
+    )?;
+    Ok(endinput.get())
 }
 
 pub(crate) fn protected_ranges_with_diagnostics(
@@ -4173,6 +4193,7 @@ pub(crate) fn protection_snapshot(
             raw,
             expl3: false,
             tape: None,
+            file_endinput: None,
             windows,
         },
     )?;
@@ -4195,6 +4216,7 @@ pub(crate) fn protected_ranges_for_expl3_outer(
             raw: None,
             expl3: true,
             tape: None,
+            file_endinput: None,
             windows: None,
         },
     )
@@ -4245,6 +4267,7 @@ fn protected_ranges_indexed(
             raw: scan.raw,
             expl3: scan.expl3,
             tape: scan.tape,
+            file_endinput: scan.file_endinput,
             windows: scan.windows.as_deref_mut(),
         },
     )?;
@@ -5519,6 +5542,7 @@ fn protected_ranges_with_inferred_environments(
                 raw: scan.raw,
                 expl3: scan.expl3,
                 tape: scan.tape,
+                file_endinput: scan.file_endinput,
                 windows: None,
             },
         )
@@ -5564,6 +5588,10 @@ fn protected_ranges_with_inferred_environments(
     let mut analysis_headers = HashMap::new();
     let mut analysis_diagnostics = Vec::new();
     let mut analysis_windows = Vec::new();
+    let source_endinput = scan.file_endinput.map(Cell::get);
+    if let Some(file_endinput) = scan.file_endinput {
+        file_endinput.set(None);
+    }
     let ranges = protected_ranges_with_inferred_environments_inner(
         analysis,
         config,
@@ -5575,10 +5603,17 @@ fn protected_ranges_with_inferred_environments(
             raw: None,
             expl3: scan.expl3,
             tape: None,
+            file_endinput: scan.file_endinput,
             windows: scan.windows.is_some().then_some(&mut analysis_windows),
         },
     )
     .map_err(|error| translated_syntax_error(&document, error))?;
+    if let Some(file_endinput) = scan.file_endinput {
+        let translated_endinput = file_endinput
+            .get()
+            .and_then(|offset| document.to_source_offset(offset));
+        file_endinput.set(translated_endinput.or_else(|| source_endinput.flatten()));
+    }
 
     let Some(mut source_ranges) = ranges
         .iter()
@@ -7444,6 +7479,11 @@ fn protected_ranges_with_inferred_environments_inner(
                     && !xparse_bindings.contains(false, base)
                     && !config.syntax.commands.contains_key(base)
                 {
+                    if base == "endinput"
+                        && let Some(file_endinput) = scan.file_endinput
+                    {
+                        file_endinput.set(Some(pos));
+                    }
                     let suffix = if base == "endinput" {
                         line_end(source, end)
                     } else {
