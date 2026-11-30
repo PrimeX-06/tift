@@ -1,4 +1,5 @@
-//! Literal headers and body roles from graphics, animation and science packages.
+//! Literal headers and body roles from graphics, animation and science
+//! packages.
 //!
 //! Header settings are data, including delayed begin/end hooks. Raw readers
 //! retain their package-specific end markers. Declarations and explicit syntax
@@ -120,7 +121,8 @@ pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
 pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["reactions", "reactions*", "psmatrix"];
 
 /// Names with a protected data prefix; use the unstarred command as its binding
-/// key. Environment keys remain exact, including their separately defined stars.
+/// key. Environment keys remain exact, including their separately defined
+/// stars.
 pub(crate) fn is_metadata_command(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),

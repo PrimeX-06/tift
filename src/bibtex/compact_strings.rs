@@ -1,5 +1,6 @@
 use super::{skip_whitespace, value_token_end};
-use crate::{CompiledConfig, FormatError, wrap::display_width};
+use crate::wrap::display_width;
+use crate::{CompiledConfig, FormatError};
 use std::ops::Range;
 
 pub(super) struct Candidate {

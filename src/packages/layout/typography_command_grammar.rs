@@ -1,6 +1,7 @@
 //! Public argument grammar for typography, positioned text and box packages.
 
-use crate::{config::CommandRule, syntax::arguments::signature_end};
+use crate::config::CommandRule;
+use crate::syntax::arguments::signature_end;
 use std::collections::BTreeMap;
 
 pub(crate) const LIST_ENVIRONMENTS: &[&str] = &[

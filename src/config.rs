@@ -147,7 +147,8 @@ fn deserialize_overrides<'de, D: serde::Deserializer<'de>>(
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CacheConfig {
     pub enabled: bool,
-    /// Override the persistent cache directory; the CLI supplies a platform default.
+    /// Override the persistent cache directory; the CLI supplies a platform
+    /// default.
     pub directory: Option<PathBuf>,
 }
 
@@ -213,19 +214,9 @@ impl CompiledConfig {
             }
         }
         validate_environment_arguments(&config)?;
-        if config
-            .breaks
-            .tikz_path_columns
-            .is_some_and(|width| !(1..=1_000_000).contains(&width))
-        {
-            return Err(ConfigError(
-                "breaks.tikz-path-columns must be between 1 and 1000000".into(),
-            ));
-        }
         crate::bibtex::validate(&config.bibtex).map_err(ConfigError)?;
         crate::argument_layout::validate(&config.arguments).map_err(ConfigError)?;
         crate::math_layout::validate(&config.math).map_err(ConfigError)?;
-        crate::tree_layout::validate(&config.trees).map_err(ConfigError)?;
         Ok(Self {
             replacements: Arc::new(
                 crate::replacements::compile(&config.replacements).map_err(ConfigError)?,
@@ -304,7 +295,8 @@ fn validate_environment_arguments(config: &Config) -> Result<(), ConfigError> {
         if let Some(signature) = &rule.signature {
             if rule.arguments.is_some() || rule.optional_arguments {
                 return Err(ConfigError(format!(
-                    "command signature for {name:?} cannot be combined with arguments or optional-arguments"
+                    "command signature for {name:?} cannot be combined with arguments or \
+                        optional-arguments"
                 )));
             }
             if crate::syntax::xparse::Signature::parse(signature).is_none() {
@@ -323,7 +315,8 @@ fn validate_environment_arguments(config: &Config) -> Result<(), ConfigError> {
         if let Some(signature) = &rule.signature {
             if rule.arguments != 0 || rule.optional_arguments {
                 return Err(ConfigError(format!(
-                    "environment signature for {name:?} cannot be combined with arguments or optional-arguments"
+                    "environment signature for {name:?} cannot be combined with arguments or \
+                        optional-arguments"
                 )));
             }
             let valid = if crate::syntax::xparse::extended(signature) {
@@ -333,7 +326,8 @@ fn validate_environment_arguments(config: &Config) -> Result<(), ConfigError> {
             };
             if !valid {
                 return Err(ConfigError(format!(
-                    "environment signature for {name:?} must use a valid xparse specification or at most 256 slots from m, o, O, p, g, l and d"
+                    "environment signature for {name:?} must use a valid xparse specification or \
+                        at most 256 slots from m, o, O, p, g, l and d"
                 )));
             }
         }
@@ -372,7 +366,9 @@ impl Config {
             .as_table_mut()
             .expect("serialized configuration table");
         let mut output = String::from(
-            "# tift configuration. Unspecified settings use built-in defaults.\n# Built-in command, environment and abbreviation lists stay dynamic.\n# Explicit arrays replace their inherited lists.\n\n",
+            "# tift configuration. Unspecified settings use built-in defaults.\n# Built-in \
+                command, environment and abbreviation lists stay dynamic.\n# Explicit arrays \
+                replace their inherited lists.\n\n",
         );
         for key in ["extend", "replacement-only"] {
             if let Some(value) = root.remove(key) {
@@ -509,7 +505,7 @@ impl Default for IndentConfig {
         );
         Self {
             style: IndentStyle::Spaces,
-            width: 4,
+            width: 2,
             preamble: false,
             beamer_columns: true,
             pgfplots_panels: true,
@@ -678,8 +674,8 @@ pub struct BoundaryRules {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BreakConfig {
     pub enabled: bool,
-    /// Expand literal drawing operations when a TikZ path exceeds this width.
-    pub tikz_path_columns: Option<usize>,
+    /// Break long TikZ drawing operations at `wrap.columns`.
+    pub tikz_paths: bool,
     /// Put each PGFPlots coordinate record on a separate source line.
     pub pgfplots_coordinates: bool,
     /// Lay out literal inline plot tables in rows and columns.
@@ -693,7 +689,7 @@ impl Default for BreakConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            tikz_path_columns: None,
+            tikz_paths: false,
             pgfplots_coordinates: false,
             pgfplots_tables: true,
             pgfplots_named_tables: true,
@@ -790,7 +786,8 @@ pub struct SyntaxConfig {
     pub environment_arguments: BTreeMap<String, EnvironmentArguments>,
     /// Literal control sequences that open or close an environment.
     pub environment_aliases: BTreeMap<String, EnvironmentAlias>,
-    /// Project declarations retain source precedence; never serialized as user settings.
+    /// Project declarations retain source precedence; never serialized as user
+    /// settings.
     #[serde(skip)]
     pub inferred_environment_aliases: BTreeMap<String, EnvironmentAlias>,
     /// Source-order project imports, anchored to loader occurrences across edits.

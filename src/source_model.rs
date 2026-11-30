@@ -417,7 +417,8 @@ impl ProjectAliasIndex {
     }
 }
 
-/// Project exports over successive prefixes of one source with a fixed configuration.
+/// Project exports over successive prefixes of one source with a fixed
+/// configuration.
 #[derive(Default)]
 pub struct ProjectExportIndex {
     lexical: AppendLexicalIndex,
@@ -432,7 +433,8 @@ pub struct ProjectExportIndex {
 
 impl ProjectExportIndex {
     /// Raw source bytes submitted to the append lexer by the last snapshot,
-    /// including its restarted tail token. Excludes protection and semantic projection.
+    /// including its restarted tail token. Excludes protection and semantic
+    /// projection.
     pub fn last_lexed_bytes(&self) -> usize {
         self.last_lexed_bytes
     }
@@ -448,7 +450,8 @@ impl ProjectExportIndex {
     }
 
     /// The previous source must remain an exact prefix. Supplied ranges must be
-    /// the successful declaration protection for this exact source and configuration.
+    /// the successful declaration protection for this exact source and
+    /// configuration.
     pub fn snapshot(
         &mut self,
         source: &str,
@@ -702,7 +705,9 @@ impl SourceModel {
                                 if block.kind == syntax::BlockKind::Group && block.end.is_empty() {
                                     model.diagnostics.push(Diagnostic {
                                         severity: Severity::Error,
-                                        message: "Unclosed group before an opaque region; source retained".into(),
+                                        message: "Unclosed group before an opaque region; \
+                                            source retained"
+                                            .into(),
                                         span: block.begin.clone(),
                                     });
                                 }
@@ -1276,10 +1281,17 @@ impl SourceModel {
                 || !local.diagnostics().is_empty()
                 || !local.semantic.invocation_arguments.is_empty()
                 || !local.stored_argument_ranges().is_empty()
-                || local.invocation_context_at(local.source.len()).environment().is_some()
-                || local.rules().iter().any(|r| r.span.is_some() && !matches!(&r.meaning,
-                    RuleMeaning::Environment(alias) if paragraph_environment(&alias.environment) && r.origin == RuleOrigin::Builtin))
-            {
+                || local
+                    .invocation_context_at(local.source.len())
+                    .environment()
+                    .is_some() || local.rules().iter().any(|rule| {
+                rule.span.is_some()
+                    && !matches!(
+                        &rule.meaning,
+                        RuleMeaning::Environment(alias) if paragraph_environment(&alias.environment)
+                            && rule.origin == RuleOrigin::Builtin
+                    )
+            }) {
                 return None;
             }
             for token in local.tokens.iter() {
@@ -2186,7 +2198,10 @@ impl SemanticReader<'_> {
                 self.semantic.opaque.push(start..finish);
                 self.diagnostics.push(Diagnostic {
                     severity: Severity::Warning,
-                    message: format!("Cannot choose the grammar of \\{control}: {reason}; this invocation is preserved"),
+                    message: format!(
+                        "Cannot choose the grammar of \\{control}: {reason}; this \
+                        invocation is preserved"
+                    ),
                     span: start..end,
                 });
                 pos = token_after_read(self.tokens, pos, finish);
@@ -2344,8 +2359,12 @@ impl SemanticReader<'_> {
                         && skip(self.source, finish) == self.source.len()
                         && let Some(index) = unresolved_alias_suffix.take()
                         && self.semantic.rules.iter().any(|rule| {
-                            rule.span.as_ref().is_some_and(|span| span.end <= self.semantic.opaque[index].start)
-                                && matches!(&rule.meaning, RuleMeaning::Environment(alias) if alias.begin && alias.environment == "document")
+                            let opaque_start = self.semantic.opaque[index].start;
+                            rule.span
+                                .as_ref()
+                                .is_some_and(|span| span.end <= opaque_start)
+                                && matches!(&rule.meaning, RuleMeaning::Environment(alias)
+                                    if alias.begin && alias.environment == "document")
                         })
                     {
                         self.semantic.opaque[index].end = start;
@@ -2354,7 +2373,8 @@ impl SemanticReader<'_> {
                         && let Some(outer) = self.semantic.context.at(start).environment()
                         && outer != alias.environment
                         && let Some(binding) = bindings.get(&format!("environment:{outer}"))
-                        && matches!(&binding.replacement, Replacement::WrappedEnvironment(inner) if *inner == alias.environment)
+                        && let Replacement::WrappedEnvironment(inner) = &binding.replacement
+                        && *inner == alias.environment
                         && let Some(("endgroup", after)) =
                             syntax::command_at(self.source, skip(self.source, finish))
                         && !bindings.contains_key("endgroup")
@@ -2421,7 +2441,12 @@ impl SemanticReader<'_> {
                             self.semantic.opaque.push(start..invocation_end);
                             self.diagnostics.push(Diagnostic {
                                 severity: Severity::Warning,
-                                message: format!("Cannot safely infer the header of environment {:?}; this invocation is preserved", alias.environment),
+                                message: format!(
+                                    "Cannot safely infer the \
+                                    header of environment {:?}; this \
+                                    invocation is preserved",
+                                    alias.environment
+                                ),
                                 span: start..finish,
                             });
                             pos = token_after_read(self.tokens, pos, invocation_end);
@@ -2508,7 +2533,9 @@ impl SemanticReader<'_> {
                 self.semantic.opaque.push(start..finish);
                 self.diagnostics.push(Diagnostic {
                     severity: Severity::Warning,
-                    message: "Cannot infer a literal environment name from this declaration; the declaration is preserved".into(),
+                    message: "Cannot infer a literal environment name from this \
+                        declaration; the declaration is preserved"
+                        .into(),
                     span: start..finish,
                 });
                 pos = token_after_read(self.tokens, pos, finish);
@@ -2784,7 +2811,18 @@ impl SemanticReader<'_> {
                         span: Some(declaration.span.clone()),
                     });
                 } else {
-                    self.diagnostics.push(Diagnostic { severity: Severity::Warning, message: format!("Cannot infer the argument signature of \\{}; its definition is preserved", declaration.name), span: declaration.span.clone() });
+                    self.diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        message: format!(
+                            "Cannot \
+                        infer the argument \
+                        signature of \\{}; \
+                        its definition is \
+                        preserved",
+                            declaration.name
+                        ),
+                        span: declaration.span.clone(),
+                    });
                 }
                 self.semantic.declarations.push(declaration);
                 global_prefix = false;
@@ -3057,27 +3095,31 @@ impl SemanticReader<'_> {
             } else if matches!(replacement, Some(Replacement::InlineMathShift)) {
                 self.semantic.inline_math_shifts.insert(start);
             } else if let Some(restart) = replacement.filter(|r| r.is_restart())
-                && certain && control == name && configured_rule.is_none()
+                && certain
+                && control == name
+                && configured_rule.is_none()
                 && !config.protect.commands.iter().any(|entry| entry == name)
                 && let Some(scope) = scopes.last()
                 && let Some(top) = scope.environment.as_deref()
                 && self.semantic.context.at(start).environment() == Some(top)
-                && let Some(finish) = restart.restart_end(
-                    self.source, end, top, config, |key, outer| {
+                && let Some(finish) =
+                    restart.restart_end(self.source, end, top, config, |key, outer| {
                         if outer && let Some(saved) = scope.previous.get(key) {
                             return saved.as_ref().map(|b| &b.replacement);
                         }
                         bindings.get(key).map(|b| &b.replacement)
-                    },
-                )
+                    })
             {
                 let fresh = BindingScope::environment(top);
                 restore_scope(&mut bindings, &mut scopes);
                 scopes.push(fresh);
                 pos = token_after_read(self.tokens, pos, finish);
                 continue;
-            } else if current_binding.is_some() && let Some(alias) = resolve(name, &bindings) {
-                self.semantic.context
+            } else if current_binding.is_some()
+                && let Some(alias) = resolve(name, &bindings)
+            {
+                self.semantic
+                    .context
                     .observe_environment(&alias.environment, alias.begin, end);
                 if alias.begin {
                     scopes.push(BindingScope::environment(&alias.environment));
@@ -3091,39 +3133,76 @@ impl SemanticReader<'_> {
                     origin: RuleOrigin::Source,
                     span: Some(start..end),
                 });
-            } else if record_invocations && (replacement.is_some_and(Replacement::is_restart) || current_binding.is_some_and(|binding| {
-                binding.candidate
-                    && !(matches!(binding.replacement, Replacement::NeutralWrapper | Replacement::FlatWrapper)
-                        && binding.signature.as_ref().is_some_and(|signature| {
-                            let argument_start = if pos.checked_sub(1).is_some_and(|i| {
-                                self.tokens[i].control(self.source).is_some_and(|(n, at)| n == "expandafter" && at == start)
-                            }) && !bindings.contains_key("expandafter") {
-                                expanded_text_group(self.source, end, &bindings).unwrap_or(end)
-                            } else {
-                                end
-                            };
-                            neutral_wrapper_arguments(
+            } else if record_invocations
+                && (replacement.is_some_and(Replacement::is_restart)
+                    || current_binding.is_some_and(|binding| {
+                        if !binding.candidate {
+                            return false;
+                        }
+                        let resolved = match &binding.replacement {
+                            Replacement::NeutralWrapper | Replacement::FlatWrapper => {
+                                binding.signature.as_ref().is_some_and(|signature| {
+                                    let expanded = pos.checked_sub(1).is_some_and(|index| {
+                                        self.tokens[index].control(self.source)
+                                            == Some(("expandafter", start))
+                                    }) && !bindings.contains_key("expandafter");
+                                    let argument_start = if expanded {
+                                        expanded_text_group(self.source, end, &bindings)
+                                            .unwrap_or(end)
+                                    } else {
+                                        end
+                                    };
+                                    neutral_wrapper_arguments(
+                                        self.source,
+                                        argument_start,
+                                        signature,
+                                        config,
+                                        &bindings,
+                                        binding,
+                                    )
+                                })
+                            }
+                            Replacement::NamedWrapper(proof) => {
+                                control == name
+                                    && constructed.is_none()
+                                    && proof.accepts(
+                                        self.source,
+                                        end,
+                                        config,
+                                        &bindings,
+                                        &self.semantic.context.at(start),
+                                    )
+                            }
+                            Replacement::ConstructedWrapper(body) => neutral_constructed_wrapper(
+                                body,
                                 self.source,
-                                argument_start,
-                                signature,
+                                end,
+                                binding.signature.as_ref(),
                                 config,
                                 &bindings,
-                                binding,
-                            )
-                        }) || matches!(&binding.replacement, Replacement::NamedWrapper(proof)
-                            if control == name && constructed.is_none()
-                                && proof.accepts(self.source, end, config, &bindings, &self.semantic.context.at(start)))
-                            || matches!(&binding.replacement, Replacement::ConstructedWrapper(body)
-                            if neutral_constructed_wrapper(body, self.source, end, binding.signature.as_ref(), config, &bindings)))
-            })) {
-                self.diagnostics.push(Diagnostic { severity: Severity::Warning, message: format!("Cannot safely resolve environment alias \\{name}; the following source is preserved"), span: start..end });
+                            ),
+                            _ => false,
+                        };
+                        !resolved
+                    }))
+            {
+                self.diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Cannot safely resolve environment alias \\{name}; \
+                        the following source is preserved"
+                    ),
+                    span: start..end,
+                });
                 if self.semantic.opaque.is_empty()
-                    || replacement.is_some_and(Replacement::is_restart) && unresolved_alias_suffix.is_none()
+                    || replacement.is_some_and(Replacement::is_restart)
+                        && unresolved_alias_suffix.is_none()
                 {
                     unresolved_alias_suffix = Some(self.semantic.opaque.len());
                     self.semantic.opaque.push(start..self.source.len());
                 }
-            } else if record_invocations && seen_builtins.insert(name)
+            } else if record_invocations
+                && seen_builtins.insert(name)
                 && let Some(rule) = crate::package_commands::builtin_command_rule(name)
             {
                 self.semantic.builtin_first.insert(name.to_owned(), start);
@@ -3293,7 +3372,8 @@ fn invocation_arguments(
 
 /// A source wrapper can forward opaque data without making it executable.
 /// Prove every parameter occurrence belongs to an established data argument;
-/// one use outside such a prefix leaves the invocation available to TeX parsing.
+/// one use outside such a prefix leaves the invocation available to TeX
+/// parsing.
 pub(crate) fn parameters_are_stored(body: &str) -> bool {
     parameters_only_in_data(body, &HashMap::new(), None)
 }
@@ -3948,7 +4028,8 @@ fn layout_environment_wrapper(body: &str) -> Option<Replacement> {
 
 /// A complete static wrapper leaves the caller's environment stack untouched.
 /// Conditional branches must each restore their entry stack. Parameters can
-/// stand for neutral arguments only after each invocation proves those operands;
+/// stand for neutral arguments only after each invocation proves those
+/// operands;
 /// dynamic names prevent that proof and delayed declarations remain data.
 fn body_has_environment_effect(
     body: &str,
@@ -4491,9 +4572,11 @@ fn adjacent_arguments_end(source: &str, mut cursor: usize) -> usize {
     cursor
 }
 
-/// First token starting at or beyond `end`, which is past the current token's start.
+/// First token starting at or beyond `end`, which is past the current token's
+/// start.
 /// Each later token owns at least one byte, so at most `end - current.end`
-/// later tokens can start before the target (zero for a read inside the current token).
+/// later tokens can start before the target (zero for a read inside the current
+/// token).
 fn token_after_read(tokens: &[SourceToken], current: usize, end: usize) -> usize {
     let token = &tokens[current];
     debug_assert!(token.span.start < end);

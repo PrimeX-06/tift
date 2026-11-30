@@ -1,8 +1,10 @@
 //! l3keys, kvoptions and expression-condition command boundaries.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
-use crate::{config::CommandRule, syntax, trivia};
+use crate::config::CommandRule;
+use crate::{syntax, trivia};
 
 pub(crate) fn command_signature(name: &str) -> Option<&'static str> {
     if matches!(name, "ProcessKeyvalOptions*" | "ProcessLocalKeyvalOptions*") {
@@ -99,7 +101,8 @@ fn arguments(source: &str, end: usize, shape: &str) -> Option<Vec<Range<usize>>>
     .then_some(ranges)
 }
 
-/// Settings, defaults and expression tests are data; executable branches stay visible.
+/// Settings, defaults and expression tests are data; executable branches stay
+/// visible.
 pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
     let base = name.trim_end_matches('*');
     let ranges = arguments(source, end, command_signature(name)?)?;

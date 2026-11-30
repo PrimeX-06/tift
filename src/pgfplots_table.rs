@@ -1,6 +1,7 @@
 //! Source columns for the whitespace-separated records of a literal plot table.
 
-use crate::{CompiledConfig, FormatError, parse_context::ParseContext, syntax};
+use crate::parse_context::ParseContext;
+use crate::{CompiledConfig, FormatError, syntax};
 use unicode_width::UnicodeWidthStr;
 
 fn slash_rows(options: &str) -> Option<bool> {

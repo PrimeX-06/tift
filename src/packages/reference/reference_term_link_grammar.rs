@@ -3,8 +3,10 @@
 //! The signature describes the complete call; the bit mask describes only its
 //! literal operands. Printed text remains available to ordinary TeX layout.
 
-use crate::{config::CommandRule, trivia};
-use std::{collections::BTreeMap, ops::Range};
+use crate::config::CommandRule;
+use crate::trivia;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Modifier {
@@ -93,7 +95,10 @@ commands! {
     "loadglsentries" | "glsadd" => ("om", 0b11, None),
     "printglossary" | "printnoidxglossary" | "printacronyms"
         | "glsaddall" | "glsaddallunused" | "glsresetall" | "glsunsetall" => ("o", 0b1, None),
-    "printglossaries" | "printnoidxglossaries" | "makeglossaries" | "makenoidxglossaries" => ("", 0, None),
+    "printglossaries"
+    | "printnoidxglossaries"
+    | "makeglossaries"
+    | "makenoidxglossaries" => ("", 0, None),
     "glsreset" | "glsunset" | "glsentryname" | "Glsentryname"
         | "glsentrydesc" | "Glsentrydesc" | "glsentrydescplural"
         | "glsentrytext" | "Glsentrytext" | "glsentryplural" | "Glsentryplural"
@@ -130,17 +135,31 @@ commands! {
     // acronym's short/long-only forms have no optional penalty. Their shared
     // minimum remains one ID; a certain acro load adds its options below.
     "acs" | "acsp" | "acl" | "Acl" | "aclp" | "Aclp" => ("m", 0b1, Star),
-    "DeclareAcronym" | "NewAcroPreset" | "RenewAcroPreset" | "DeclareAcroPreset" => ("mm", 0b11, None),
+    "DeclareAcronym"
+    | "NewAcroPreset"
+    | "RenewAcroPreset"
+    | "DeclareAcroPreset" => ("mm", 0b11, None),
     "acsetup" | "acroloadstyle" | "acuse" | "acreset" | "acrotranslate" => ("m", 0b1, None),
     "acuseall" | "acresetall" | "acbarrier" | "acswitchoff" | "acswitchon" => ("", 0, None),
     "acroifusedTF" => ("mmm", 0b1, None),
     "acroifusedT" | "acroifusedF" => ("mm", 0b1, None),
-    "NewAcroCommand" | "RenewAcroCommand" | "DeclareAcroCommand" | "ProvideAcroCommand" => ("mmm", 0b111, None),
-    "NewAcroTemplate" | "RenewAcroTemplate" | "SetupAcroTemplate" | "SetupNextAcroTemplate" => ("omm", 0b111, None),
+    "NewAcroCommand"
+    | "RenewAcroCommand"
+    | "DeclareAcroCommand"
+    | "ProvideAcroCommand" => ("mmm", 0b111, None),
+    "NewAcroTemplate"
+    | "RenewAcroTemplate"
+    | "SetupAcroTemplate"
+    | "SetupNextAcroTemplate" => ("omm", 0b111, None),
     "UseAcroTemplate" => ("omo", 0b111, None),
     // acronym.sty:224--235,252--295,348--404,763--777. ID, optional
     // short form, long form: the two display operands remain readable.
-    "newacro" | "acrodef" | "acro" | "newacroplural" | "acrodefplural" | "acroplural" => ("mom", 0b1, None),
+    "newacro"
+    | "acrodef"
+    | "acro"
+    | "newacroplural"
+    | "acrodefplural"
+    | "acroplural" => ("mom", 0b1, None),
     "newacroindefinite" | "acrodefindefinite" | "acroindefinite" => ("mmm", 0b1, None),
     "acused" | "acronymused" => ("m", 0b1, None),
     "acsu" | "aclu" | "Aclu" => ("m", 0b1, Star),
@@ -197,11 +216,17 @@ commands! {
     // locator and citation key. The second \citeaffixed argument is prose.
     "citeasnoun" | "possessivecite" => ("om", 0b10, None),
     "citeaffixed" => ("omm", 0b010, None),
-    "citationmode" | "citationstyle" | "harvardparenthesis" | "harvardyearparenthesis" => ("m", 0b1, None),
+    "citationmode"
+    | "citationstyle"
+    | "harvardparenthesis"
+    | "harvardyearparenthesis" => ("m", 0b1, None),
     // apacite's classic interface supports an angle pre-note and square
     // post-note before its literal citation-key list.
     "citeA" | "citeNP" | "shortciteA" | "shortciteNP" => ("d<> o m", 0b100, SimpleStar),
-    "citeauthorNP" | "citeyearNP" | "shortciteauthor" | "shortciteauthorNP" => ("m", 0b1, SimpleStar),
+    "citeauthorNP"
+    | "citeyearNP"
+    | "shortciteauthor"
+    | "shortciteauthorNP" => ("m", 0b1, SimpleStar),
     // achemso, footbib and mciteplus bibliography controls.
     "bibnote" | "bibnotemark" | "bibnotetext" => ("o", 0b1, None),
     "printbibnotes" | "noibid" => ("", 0, None),
@@ -220,7 +245,10 @@ commands! {
     "bibliographycomment" => ("m", 0, None),
     "pages" => ("m", 0b1, None),
     // refcount: counter/reference pairs and expandable reference lookups.
-    "setcounterref" | "addtocounterref" | "setcounterpageref" | "addtocounterpageref" => ("mm", 0b11, None),
+    "setcounterref"
+    | "addtocounterref"
+    | "setcounterpageref"
+    | "addtocounterpageref" => ("mm", 0b11, None),
     "getrefnumber" | "getpagerefnumber" | "setrefcountdefault" => ("m", 0b1, None),
     "getrefbykeydefault" => ("mmm", 0b111, None),
     "IfRefUndefinedExpandable" | "IfRefUndefinedBabel" => ("mmm", 0b001, None),
@@ -429,7 +457,8 @@ pub(crate) fn context_ambiguous(
         && !context.has_package("multibbl")
     {
         return Some(
-            "multibbl changes citation and bibliography argument signatures, or its loading is conditional",
+            "multibbl changes citation and bibliography argument signatures, or its loading is \
+                conditional",
         );
     }
     if matches!(
@@ -440,7 +469,8 @@ pub(crate) fn context_ambiguous(
             || context.has_package("acronym") && !context.possibly_has_package("acro"))
     {
         Some(
-            "acro and acronym read different optional arguments for this command, or their package loading is conditional",
+            "acro and acronym read different optional arguments for this command, or their \
+                package loading is conditional",
         )
     } else {
         None
@@ -496,7 +526,8 @@ fn domain_ranges(
 }
 
 /// Protect label/configuration slots individually, including labels following
-/// printed optional text. Missing or malformed operands receive no guessed span.
+/// printed optional text. Missing or malformed operands receive no guessed
+/// span.
 pub(crate) fn command_data_ranges(
     source: &str,
     name: &str,

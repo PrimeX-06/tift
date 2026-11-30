@@ -28,17 +28,19 @@ pub struct BibtexConfig {
     pub align_fields: bool,
     pub separate_entries: bool,
     pub compact_strings: bool,
-    /// Wrap literal author and editor lists at top-level name separators.
-    pub name_list_columns: Option<usize>,
-    /// Wrap long literal keyword lists after their outer commas.
-    pub keyword_columns: Option<usize>,
-    /// Width at which a literal list of related citation keys expands.
-    pub related_columns: Option<usize>,
-    /// Wrap long value expressions before each top-level concatenation operator.
-    pub concat_columns: Option<usize>,
-    /// `preserve`, `braces`, or `quotes`; applies only to safe literal value pieces.
+    /// Wrap literal author and editor lists at `wrap.columns`.
+    pub wrap_name_lists: bool,
+    /// Wrap literal keyword lists at `wrap.columns`.
+    pub wrap_keyword_lists: bool,
+    /// Wrap literal related-key lists at `wrap.columns`.
+    pub wrap_related_lists: bool,
+    /// Wrap long literal values at `wrap.columns`.
+    pub wrap_values: bool,
+    /// `preserve`, `braces`, or `quotes`; applies only to safe literal value
+    /// pieces.
     pub value_delimiters: String,
-    /// Empty preserves order; `canonical`, `alphabetical`, or a list of field names.
+    /// Empty preserves order; `canonical`, `alphabetical`, or a list of field
+    /// names.
     pub field_order: Vec<String>,
     /// Sort consecutive regular entries without crossing definitions or comments.
     pub sort: bool,
@@ -58,11 +60,11 @@ impl Default for BibtexConfig {
             name_case: "preserve".into(),
             align_fields: true,
             separate_entries: true,
-            compact_strings: false,
-            name_list_columns: None,
-            keyword_columns: None,
-            related_columns: None,
-            concat_columns: None,
+            compact_strings: true,
+            wrap_name_lists: false,
+            wrap_keyword_lists: false,
+            wrap_related_lists: false,
+            wrap_values: false,
             value_delimiters: "preserve".into(),
             field_order: Vec::new(),
             sort: false,
@@ -404,6 +406,7 @@ fn format_bibtex_prepared(
                 &indent,
                 newline,
                 &config.config.bibtex,
+                config.config.wrap.columns,
                 config.config.bibtex.sort.then_some(&mut origins),
             ));
         } else if kind.eq_ignore_ascii_case("preamble") {
@@ -416,7 +419,8 @@ fn format_bibtex_prepared(
                 &base,
                 &indent,
                 newline,
-                config.config.bibtex.concat_columns,
+                config.config.bibtex.wrap_values,
+                config.config.wrap.columns,
             )?);
         } else {
             output.push_str(&format_fields(
@@ -430,6 +434,7 @@ fn format_bibtex_prepared(
                 newline,
                 kind.eq_ignore_ascii_case("string"),
                 &config.config.bibtex,
+                config.config.wrap.columns,
                 config.config.bibtex.sort.then_some(&mut origins),
             )?);
         }
@@ -906,19 +911,20 @@ fn format_fields(
     newline: &str,
     string_definition: bool,
     config: &BibtexConfig,
+    columns: usize,
     mut origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
 ) -> Result<String, FormatError> {
     if !string_definition
         && (config.normalize
-            || config.name_list_columns.is_some()
-            || config.keyword_columns.is_some()
-            || config.related_columns.is_some()
+            || config.wrap_name_lists
+            || config.wrap_keyword_lists
+            || config.wrap_related_lists
             || config.name_case != "preserve"
             || !config.field_order.is_empty()
             || config.value_delimiters != "preserve")
     {
         return normalization::format_fields(
-            source, start, end, opening, closing, base, indent, newline, config, origins,
+            source, start, end, opening, closing, base, indent, newline, config, columns, origins,
         );
     }
     let mut output = opening.to_string();
@@ -998,7 +1004,7 @@ fn format_fields(
             normalization::write_value(&mut output, &source[value.clone()], name, config);
         }
         let comma = !string_definition || source.as_bytes().get(next) == Some(&b',');
-        if let Some(columns) = config.concat_columns {
+        if config.wrap_values {
             normalization::wrap_concat(&mut output, printed_start, indent, newline, columns, comma);
         }
         if let Some(origins) = &mut origins {
@@ -1042,7 +1048,8 @@ fn format_preamble(
     base: &str,
     indent: &str,
     newline: &str,
-    concat_columns: Option<usize>,
+    wrap_values: bool,
+    columns: usize,
 ) -> Result<String, FormatError> {
     let (cursor, comments) = skip_trivia(source, start, end);
     let (value, next) = read_expression(source, cursor, end)?;
@@ -1064,7 +1071,7 @@ fn format_preamble(
     output.push_str(indent);
     let printed_start = output.len();
     output.push_str(&source[value]);
-    if let Some(columns) = concat_columns {
+    if wrap_values {
         normalization::wrap_concat(&mut output, printed_start, indent, newline, columns, comma);
     }
     if comma {

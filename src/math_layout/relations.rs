@@ -1,4 +1,5 @@
-//! Prefer boundaries between complete relations to breaks inside either relation.
+//! Prefer boundaries between complete relations to breaks inside either
+//! relation.
 
 use super::{Atom, BreakLayout, DelimiterRole, MathClass, flat_piece, greedy_breaks};
 use std::ops::Range;

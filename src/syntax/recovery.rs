@@ -2,10 +2,8 @@
 
 use std::ops::Range;
 
-use crate::{
-    CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity,
-    source_model::{RuleOrigin, SourceModel},
-};
+use crate::source_model::{RuleOrigin, SourceModel};
+use crate::{CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity};
 
 use super::{command_at, env_at, line_end, line_start};
 

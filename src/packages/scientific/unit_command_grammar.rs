@@ -32,7 +32,10 @@ pub(super) fn context_ambiguous(
     (name.trim_end_matches('*') == "qty"
         && context.possibly_has_package("siunitx")
         && (!context.has_package("siunitx") || context.possibly_has_package("physics")))
-        .then_some("qty has incompatible siunitx and physics argument grammars, or its package loading is conditional")
+    .then_some(
+        "qty has incompatible siunitx and physics argument grammars, or its package \
+            loading is conditional",
+    )
 }
 
 pub(super) fn context_specification(

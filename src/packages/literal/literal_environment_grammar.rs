@@ -1,4 +1,5 @@
-//! Literal raw-body grammar from PythonTeX, scontents, filecontentsdef and spverbatim.
+//! Literal raw-body grammar from PythonTeX, scontents, filecontentsdef and
+//! spverbatim.
 
 use crate::config::CommandRule;
 use std::collections::BTreeMap;

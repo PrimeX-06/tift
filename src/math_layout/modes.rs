@@ -4,8 +4,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use crate::packages::math;
 use crate::syntax::{self, BlockKind, TokenKind};
-use crate::{CompiledConfig, FormatError, packages::math};
+use crate::{CompiledConfig, FormatError};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MathRegion {

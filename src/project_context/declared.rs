@@ -1,5 +1,8 @@
-use super::*;
+use super::{PreparedGraph, ProjectCache, ProjectContext, Sources, absolute};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -86,7 +89,9 @@ pub(super) fn store(
 }
 
 pub(super) mod options {
-    use super::*;
+    use super::super::{Config, InferredSyntax};
+    use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
 
     pub(crate) fn serialize<S: serde::Serializer>(
         options: &Option<Arc<Config>>,

@@ -1,7 +1,9 @@
 //! Raw pseudocode bodies from the `algorithms` and `algorithmicx` packages.
 
-use crate::{CompiledConfig, source_analysis::SourceAnalysis, syntax};
-use std::{collections::BTreeMap, ops::Range};
+use crate::source_analysis::SourceAnalysis;
+use crate::{CompiledConfig, syntax};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
     // algorithms/algorithmic.sty:123 and algorithmicx/algorithmicx.sty:74

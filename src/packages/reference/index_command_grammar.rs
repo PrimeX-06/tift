@@ -113,7 +113,8 @@ fn mandatory_end(source: &str, start: usize) -> Option<usize> {
 }
 
 /// @sanitize changes backslash and percent to ordinary characters while braces
-/// retain their group catcodes. Escaped braces and percent comments consequently
+/// retain their group catcodes. Escaped braces and percent comments
+/// consequently
 /// follow the raw byte grammar of the index entry, not the document grammar.
 fn sanitized_brace_end(source: &str, start: usize) -> Option<usize> {
     if source.as_bytes().get(start) != Some(&b'{') {

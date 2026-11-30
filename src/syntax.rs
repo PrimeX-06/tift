@@ -536,7 +536,8 @@ fn tex_token_end(source: &str, start: usize) -> Option<usize> {
     }
 }
 
-/// Backtick control-symbol operands are character data, including math delimiters.
+/// Backtick control-symbol operands are character data, including math
+/// delimiters.
 fn character_code_end(source: &str, start: usize) -> Option<usize> {
     if source.as_bytes().get(start) != Some(&b'`')
         || source.as_bytes().get(start + 1) != Some(&b'\\')
@@ -665,7 +666,8 @@ pub(crate) fn test_operand_end(source: &str, name: &str, end: usize) -> Option<u
 }
 
 /// Delayed replacement text and literal arguments do not execute while their
-/// enclosing declaration is read. Reuse the grammar used by protection analysis.
+/// enclosing declaration is read. Reuse the grammar used by protection
+/// analysis.
 pub(crate) fn delayed_data_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if matches!(
         name.trim_end_matches('*'),
@@ -3028,7 +3030,8 @@ pub(crate) fn declared_command_names_with_ranges(
     names
 }
 
-/// Infer literal list wrappers, including transitive wrappers and enumitem lists.
+/// Infer literal list wrappers, including transitive wrappers and enumitem
+/// lists.
 /// The returned names exclude those already present in `known`.
 pub fn infer_list_environments(source: &str, known: &[String]) -> Vec<String> {
     infer_list_environments_with_config(source, known, &Config::default())
@@ -3310,7 +3313,8 @@ impl ListEnvironmentDependencies {
 }
 
 /// Adjust leading indentation in structurally safe LaTeX definitions. Their
-/// bodies remain protected from the ordinary alignment, wrapping and replacement
+/// bodies remain protected from the ordinary alignment, wrapping and
+/// replacement
 /// pipeline; ambiguous definitions retain their original source.
 pub(crate) fn macro_layout_active(source: &str, config: &crate::CompiledConfig) -> bool {
     config.config.protect.macro_bodies
@@ -5133,7 +5137,8 @@ fn catcode_assignment(
 
 // Keep only the interval with altered tokenization. Explicit assignments are
 // tracked individually; a local group restores its incoming catcodes. If the
-// escape/group delimiters change or an assignment is dynamic, retain the suffix.
+// escape/group delimiters change or an assignment is dynamic, retain the
+// suffix.
 #[derive(Default)]
 struct CatcodeScan<'a> {
     closed_scope: bool,
@@ -6729,7 +6734,10 @@ fn protected_ranges_with_inferred_environments_inner(
                     if let Some(diagnostics) = diagnostics.as_deref_mut() {
                         diagnostics.push(crate::Diagnostic {
                             severity: crate::Severity::Warning,
-                            message: format!("Environment {name:?} has syntax-changing setup; its invocation is preserved"),
+                            message: format!(
+                                "Environment {name:?} has syntax-changing setup; \
+                                its invocation is preserved"
+                            ),
                             span: pos..finish,
                         });
                     }
@@ -6824,7 +6832,13 @@ fn protected_ranges_with_inferred_environments_inner(
                         .unwrap_or(finish);
                     let terminator = format!("\\end{{{name}}}");
                     let terminator_kind = package_verbatim.get(name).copied();
-                    let line_delimited = name == "comment"
+                    let comment_reader = name == "comment" && terminator_kind.is_none();
+                    let strict_comment = comment_reader && {
+                        let context = package_context.at(pos);
+                        let strict = context.package_position("comment");
+                        strict.is_some() && strict >= context.package_position("verbatim")
+                    };
+                    let line_delimited = strict_comment
                         || terminator_kind == Some(VerbatimTerminator::UnindentedLine);
                     let indented_line_delimited = listing_header.is_some()
                         && crate::packages::listing_wrappers::is_terminal_listing(name)
@@ -6841,7 +6855,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         tokenized_environment_end(source, finish, name, false)
                     } else if crate::packages::visual_languages::has_exact_line_end(name) {
                         crate::packages::visual_languages::exact_line_end(source, finish, name)
-                    } else if indented_line_delimited {
+                    } else if indented_line_delimited || comment_reader && !strict_comment {
                         line_delimited_environment_end(source, finish, &terminator)
                     } else {
                         source[finish..]
@@ -6858,6 +6872,19 @@ fn protected_ranges_with_inferred_environments_inner(
                             .map(|(i, _)| finish + i + terminator.len())
                     }
                     .ok_or_else(|| {
+                        if name == "comment"
+                            && line_delimited
+                            && let Some(end) =
+                                line_delimited_environment_end(source, finish, &terminator)
+                        {
+                            let start = end - terminator.len();
+                            if line_start(source, start) != start {
+                                return FormatError::Syntax(format!(
+                                    "comment.sty requires \\end{{comment}} at column 1; indented \
+                                        terminator at byte {start}"
+                                ));
+                            }
+                        }
                         FormatError::Syntax(format!(
                             "unclosed verbatim environment {name:?} at byte {pos}"
                         ))
@@ -7819,7 +7846,10 @@ fn protected_ranges_with_inferred_environments_inner(
                     if let Some(diagnostics) = diagnostics.as_deref_mut() {
                         diagnostics.push(crate::Diagnostic {
                             severity: crate::Severity::Warning,
-                            message: "A conditional branch constructs a control-flow token; the conditional is preserved because its expansion depends on the selected branch".into(),
+                            message: "A conditional branch constructs a control-flow \
+                                token; the conditional is preserved because its expansion \
+                                depends on the selected branch"
+                                .into(),
                             span: range.clone(),
                         });
                     }
@@ -9884,15 +9914,14 @@ fn parse_blocks_from_tokens<S: NameStore>(
                     pending = None;
                     continue;
                 }
-                let matched =
-                    |regex: &Option<Arc<CompiledRegex>>| -> Result<bool, FormatError> {
-                        regex.as_ref().map_or(Ok(false), |re| match re.as_ref() {
-                            CompiledRegex::Fast(re) => Ok(re.is_match(name)),
-                            CompiledRegex::Backtrack(re) => re
-                                .is_match(name)
-                                .map_err(|e| FormatError::Syntax(e.to_string())),
-                        })
-                    };
+                let matched = |regex: &Option<Arc<CompiledRegex>>| -> Result<bool, FormatError> {
+                    regex.as_ref().map_or(Ok(false), |re| match re.as_ref() {
+                        CompiledRegex::Fast(re) => Ok(re.is_match(name)),
+                        CompiledRegex::Backtrack(re) => re
+                            .is_match(name)
+                            .map_err(|e| FormatError::Syntax(e.to_string())),
+                    })
+                };
                 let primitive = !conditional_bindings.assigned(base)
                     && inferred_condition(base, source, token.span.end)
                     && !(base == "ifend" && {
@@ -10154,9 +10183,9 @@ fn parse_blocks_from_tokens<S: NameStore>(
                             break;
                         }
                         let matched: Option<(usize, usize)> = match re.as_ref() {
-                            CompiledRegex::Fast(re) => re
-                                .find_at(text, pos)
-                                .map(|m| (m.start(), m.end())),
+                            CompiledRegex::Fast(re) => {
+                                re.find_at(text, pos).map(|m| (m.start(), m.end()))
+                            }
                             CompiledRegex::Backtrack(re) => re
                                 .find_from_pos(text, pos)
                                 .map_err(|e| FormatError::Syntax(e.to_string()))?

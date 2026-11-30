@@ -1,4 +1,5 @@
-//! Literal TikZ statement boundaries. TeX node text and option values stay opaque.
+//! Literal TikZ statement boundaries. TeX node text and option values stay
+//! opaque.
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -418,7 +419,8 @@ impl<N: BlockName> Scanner<'_, N> {
                 branches: Vec::new(),
             });
             if let Some(text) = text {
-                // Commands in node text are TeX commands. Explicit nested pictures opt in again.
+                // Commands in node text are TeX commands. Explicit nested pictures opt in
+                // again.
                 let matrix = statement.matrix && index == 0;
                 if matrix {
                     self.output.push(Block {
@@ -656,7 +658,7 @@ pub(crate) fn boundaries<N: BlockName>(
         {
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }
-        if let Some(columns) = config.config.breaks.tikz_path_columns
+        if config.config.breaks.tikz_paths
             && matches!(
                 name,
                 "draw"
@@ -670,7 +672,10 @@ pub(crate) fn boundaries<N: BlockName>(
             )
             && source[block.begin.start..block.end.end]
                 .lines()
-                .any(|line| unicode_width::UnicodeWidthStr::width(line.trim_start()) > columns)
+                .any(|line| {
+                    unicode_width::UnicodeWidthStr::width(line.trim_start())
+                        > config.config.wrap.columns
+                })
         {
             statement(
                 source,

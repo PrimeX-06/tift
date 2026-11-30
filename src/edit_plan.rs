@@ -1,4 +1,5 @@
-//! Source-coordinate edits and conflict resolution against one immutable snapshot.
+//! Source-coordinate edits and conflict resolution against one immutable
+//! snapshot.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -290,7 +291,8 @@ impl<'a> EditPlan<'a> {
             })
     }
 
-    /// Keep the last edit at each start, then skip edits overlapping earlier ranges.
+    /// Keep the last edit at each start, then skip edits overlapping earlier
+    /// ranges.
     /// The accepted edits retain source order for one-pass application.
     pub(crate) fn apply_with_last_start_wins(self, source: &str) -> Result<String, FormatError> {
         self.resolve_last_start_wins().apply_ordered(source)

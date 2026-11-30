@@ -417,7 +417,8 @@ impl SignatureBindings {
 }
 
 /// An outer parameter supplies the final delimiter of a nested TeX reader.
-/// Forwarders are resolved at invocation so that later definitions and scopes apply.
+/// Forwarders are resolved at invocation so that later definitions and scopes
+/// apply.
 enum DelimitedReader {
     CopiedVerb,
     PercentGroupForward(String),

@@ -1,4 +1,5 @@
-use super::{CompiledSyntax, command_at, conditions::canonical_condition_control};
+use super::conditions::canonical_condition_control;
+use super::{CompiledSyntax, command_at};
 use std::sync::LazyLock;
 
 const MAX_CLOSES: usize = 2048;

@@ -88,6 +88,7 @@ impl Entry<'_> {
         indent: &str,
         newline: &str,
         config: &super::BibtexConfig,
+        columns: usize,
         origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
     ) -> String {
         let original_body = (!self.changed).then_some(self.body);
@@ -106,6 +107,7 @@ impl Entry<'_> {
             indent,
             newline,
             config,
+            columns,
             origins,
         )
     }
@@ -239,7 +241,11 @@ pub(super) fn prepare<'a>(
             if piece.is_none() && needs_literal(&name, config) && month.is_none() {
                 diagnostics.push(Diagnostic {
                     severity: Severity::Warning,
-                    message: format!("BibTeX cleanup preserved {} expression: a single literal value is required", field.name),
+                    message: format!(
+                        "BibTeX cleanup preserved {} expression: a \
+                        single literal value is required",
+                        field.name
+                    ),
                     span: field.span.clone(),
                 });
             }
@@ -423,7 +429,8 @@ fn merge_entries(entries: &mut [Entry<'_>], diagnostics: &mut Vec<Diagnostic>) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         message: format!(
-                            "duplicate BibTeX key {} preserved: records have different types or fields",
+                            "duplicate BibTeX key {} preserved: records have different types or \
+                                fields",
                             entry.key
                         ),
                         span: entry.span.clone(),

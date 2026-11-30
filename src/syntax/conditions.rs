@@ -1,4 +1,5 @@
-//! Scoped conditional meanings, numeric operands and inactive-branch boundaries.
+//! Scoped conditional meanings, numeric operands and inactive-branch
+//! boundaries.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,7 +11,8 @@ use super::{
 use crate::Config;
 
 /// Engine and output switches supplied by iftex and its compatibility packages.
-/// Their truth values depend on the TeX run and remain unknown to source layout.
+/// Their truth values depend on the TeX run and remain unknown to source
+/// layout.
 pub(super) fn package_condition(name: &str) -> bool {
     matches!(
         name,

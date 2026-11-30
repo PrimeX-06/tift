@@ -102,11 +102,23 @@ impl SourceFile {
         };
         if codec == Codec::Utf8 {
             return String::from_utf8(bytes)
-                .map(|text| Self { text: Arc::new(text), original: None, codec, fallback })
-                .map_err(|error| (
-                    format!("invalid UTF-8 at byte {}; declare a different encoding with a header magic comment", error.utf8_error().valid_up_to()),
-                    error.into_bytes(),
-                ));
+                .map(|text| Self {
+                    text: Arc::new(text),
+                    original: None,
+                    codec,
+                    fallback,
+                })
+                .map_err(|error| {
+                    (
+                        format!(
+                            "invalid UTF-8 at byte {}; \
+                        declare a different encoding with a \
+                        header magic comment",
+                            error.utf8_error().valid_up_to()
+                        ),
+                        error.into_bytes(),
+                    )
+                });
         }
         let text = match codec.decode(&bytes).and_then(|text| {
             if codec.encode(&text)? == bytes {
@@ -152,7 +164,8 @@ impl SourceFile {
             (codec, EncodingFallback::Default(codec))
         } else if let Some(bom) = bootstrap {
             return Err(format!(
-                "{} BOM detected without an encoding declaration. Add % !TeX encoding = UTF-16 to the file header",
+                "{} BOM detected without an encoding declaration. Add % !TeX encoding = UTF-16 \
+                    to the file header",
                 bom.name()
             ));
         } else if bootstrap.is_none()

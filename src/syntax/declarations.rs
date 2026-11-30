@@ -1,4 +1,5 @@
-//! Persistent declaration state and checkpoint inference for project preparation.
+//! Persistent declaration state and checkpoint inference for project
+//! preparation.
 
 use super::{
     CompiledSyntax, ContextDeclaration, DeclarationReuseBoundary, balanced_end, command_at,
@@ -17,11 +18,9 @@ use super::{
 
 use crate::config::{CommandRule, EnvironmentArguments, ProtectConfig, SyntaxConfig};
 use crate::{Config, FormatError};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Augment explicit settings with supported literal declarations from project
 /// sources. The source is used only as declaration context; formatting and
@@ -295,7 +294,8 @@ struct DeclarationScanState {
 }
 
 impl DeclarationIndex {
-    /// Project loader membership at an exactly validated cut. `None` requires the full preview.
+    /// Project loader membership at an exactly validated cut. `None` requires the
+    /// full preview.
     #[doc(hidden)]
     pub fn literal_loader_shadowed(
         &self,
@@ -376,8 +376,10 @@ impl DeclarationIndex {
             && !has_reader_events(&config.syntax)
     }
 
-    /// Offer the successful declaration protection for these exact source bytes and settings.
-    /// Each clone can consume the offer on its next inference, independently of its reader state.
+    /// Offer the successful declaration protection for these exact source bytes and
+    /// settings.
+    /// Each clone can consume the offer on its next inference, independently of its
+    /// reader state.
     #[doc(hidden)]
     pub fn supply_protection(
         &mut self,
@@ -468,7 +470,8 @@ impl DeclarationIndex {
         self.last_protection_scan_bytes
     }
 
-    /// Borrow original-byte protection for the same append-only source and base settings.
+    /// Borrow original-byte protection for the same append-only source and base
+    /// settings.
     #[doc(hidden)]
     pub fn protected_prefix(&self, source: &str) -> Option<&[Range<usize>]> {
         let snapshot = self.protection.as_ref()?;
@@ -486,7 +489,8 @@ impl DeclarationIndex {
     }
 }
 
-/// The source must retain its existing prefix; changed base settings invalidate cached state.
+/// The source must retain its existing prefix; changed base settings invalidate
+/// cached state.
 #[doc(hidden)]
 pub fn infer_declaration_config_indexed(
     source: &str,

@@ -3,8 +3,10 @@
 //! Identifiers and delayed replacement text remain data. Directly printed
 //! foreign-language text stays available to ordinary source formatting.
 
-use crate::{config::CommandRule, syntax::arguments::signature_end};
-use std::{collections::BTreeMap, ops::Range};
+use crate::config::CommandRule;
+use crate::syntax::arguments::signature_end;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {

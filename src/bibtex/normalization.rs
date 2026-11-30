@@ -1,4 +1,5 @@
-//! Normalization and ordering reuse the value lexer to preserve expression syntax.
+//! Normalization and ordering reuse the value lexer to preserve expression
+//! syntax.
 
 use super::{
     BibtexConfig, braced_value_end, entry_indent, entry_type, find_comment_end, find_entry_end,
@@ -97,30 +98,6 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub(super) fn validate(config: &BibtexConfig) -> Result<(), String> {
-    if config
-        .related_columns
-        .is_some_and(|width| !(1..=1_000_000).contains(&width))
-    {
-        return Err("bibtex.related-columns must be between 1 and 1000000".into());
-    }
-    if config
-        .keyword_columns
-        .is_some_and(|width| !(1..=1_000_000).contains(&width))
-    {
-        return Err("bibtex.keyword-columns must be between 1 and 1000000".into());
-    }
-    if config
-        .name_list_columns
-        .is_some_and(|width| !(1..=1_000_000).contains(&width))
-    {
-        return Err("bibtex.name-list-columns must be between 1 and 1000000".into());
-    }
-    if config
-        .concat_columns
-        .is_some_and(|width| !(1..=1_000_000).contains(&width))
-    {
-        return Err("bibtex.concat-columns must be between 1 and 1000000".into());
-    }
     if !matches!(config.name_case.as_str(), "preserve" | "lower" | "upper") {
         return Err("bibtex.name-case must be preserve, lower, or upper".into());
     }
@@ -309,7 +286,7 @@ fn field_order(fields: &mut [Field<'_>], order: &[String]) {
 
 pub(super) fn write_value(output: &mut String, value: &str, field: &str, config: &BibtexConfig) {
     let mode = config.value_delimiters.as_str();
-    let preserve_spaces = config.concat_columns.is_some()
+    let preserve_spaces = config.wrap_values
         && value.contains('#')
         && !value.is_empty()
         && value_token_end(value, 0, value.len()).is_ok_and(|end| end < value.len());
@@ -742,6 +719,7 @@ pub(super) fn format_fields(
     indent: &str,
     newline: &str,
     config: &BibtexConfig,
+    columns: usize,
     origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
 ) -> Result<String, FormatError> {
     let mut entry = parse_fields(source, start, end)?;
@@ -755,6 +733,7 @@ pub(super) fn format_fields(
         indent,
         newline,
         config,
+        columns,
         origins,
     ))
 }
@@ -770,6 +749,7 @@ pub(super) fn format_parsed_fields(
     indent: &str,
     newline: &str,
     config: &BibtexConfig,
+    columns: usize,
     mut origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
 ) -> String {
     field_order(&mut entry.fields, &config.field_order);
@@ -814,23 +794,19 @@ pub(super) fn format_parsed_fields(
         output.push_str(" = ");
         let printed_start = output.len();
         write_value(&mut output, &field.value, field.name, config);
-        if let Some(columns) = config.name_list_columns
+        if config.wrap_name_lists
             && (field.name.eq_ignore_ascii_case("author")
                 || field.name.eq_ignore_ascii_case("editor"))
         {
             wrap_literal_list(&mut output, printed_start, indent, newline, columns, false);
         }
-        if field.name.eq_ignore_ascii_case("keywords")
-            && let Some(columns) = config.keyword_columns
-        {
+        if field.name.eq_ignore_ascii_case("keywords") && config.wrap_keyword_lists {
             wrap_literal_list(&mut output, printed_start, indent, newline, columns, true);
         }
-        if field.name.eq_ignore_ascii_case("related")
-            && let Some(columns) = config.related_columns
-        {
+        if field.name.eq_ignore_ascii_case("related") && config.wrap_related_lists {
             wrap_related(&mut output, printed_start, base, indent, newline, columns);
         }
-        if let Some(columns) = config.concat_columns {
+        if config.wrap_values {
             wrap_concat(&mut output, printed_start, indent, newline, columns, true);
         }
         if let Some(origins) = &mut origins {
@@ -1112,7 +1088,10 @@ pub(super) fn sort_entries(
 fn expansion_warning(diagnostics: &mut Vec<Diagnostic>, span: Range<usize>, name: &str) {
     diagnostics.push(Diagnostic {
         severity: Severity::Warning,
-        message: format!("BibTeX sort preserved {name} expression: string expansion exceeds the input-sized allocation budget or depends on an unresolved string"),
+        message: format!(
+            "BibTeX sort preserved {name} expression: string expansion exceeds the \
+            input-sized allocation budget or depends on an unresolved string"
+        ),
         span,
     });
 }

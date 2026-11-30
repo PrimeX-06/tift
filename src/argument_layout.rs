@@ -17,8 +17,6 @@ use crate::{CompiledConfig, FormatError, syntax};
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutConfig {
     pub mode: String,
-    #[serde(rename = "columns")]
-    pub line_width: Option<usize>,
     pub commands: Vec<String>,
     pub split_commas: bool,
     pub split_equals: bool,
@@ -36,7 +34,6 @@ impl Default for ArgumentLayoutConfig {
     fn default() -> Self {
         Self {
             mode: "auto".into(),
-            line_width: None,
             commands: [
                 "pgfkeys",
                 "tikzset",
@@ -91,8 +88,6 @@ pub enum ForeachListMode {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutRule {
     pub mode: Option<String>,
-    #[serde(rename = "columns")]
-    pub line_width: Option<usize>,
     /// Zero-based mandatory brace argument selected for this command.
     pub argument: usize,
     /// Select a zero-based optional bracket argument instead of `argument`.
@@ -109,15 +104,7 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
             .then_some(())
             .ok_or_else(|| format!("arguments.mode must be auto, preserve or expand: {value:?}"))
     };
-    let width = |value: Option<usize>| -> Result<(), String> {
-        if value == Some(0) {
-            Err("arguments.columns must be positive".into())
-        } else {
-            Ok(())
-        }
-    };
     mode(&config.mode)?;
-    width(config.line_width)?;
     for (name, rule) in &config.rules {
         if name.is_empty() || rule.argument > 255 || rule.optional_argument.is_some_and(|i| i > 255)
         {
@@ -128,7 +115,6 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
         if let Some(value) = &rule.mode {
             mode(value)?;
         }
-        width(rule.line_width)?;
     }
     if config.commands.iter().any(String::is_empty) {
         return Err("arguments.commands must contain nonempty command names".into());
@@ -166,31 +152,26 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         return None;
     }
     let mode = rule.and_then(|r| r.mode.as_deref()).unwrap_or(&base.mode);
-    let width = rule
-        .and_then(|r| r.line_width)
-        .or(base.line_width)
-        .or_else(|| {
-            (matches!(
-                unstarred,
-                "documentclass"
-                    | "usepackage"
-                    | "usetikzlibrary"
-                    | "usepgflibrary"
-                    | "usepgfplotslibrary"
-                    | "pgfkeys"
-                    | "tikzset"
-                    | "pgfplotsset"
-                    | "setlist"
-                    | "begin{tblr}"
-                    | "begin{longtblr}"
-                    | "begin{talltblr}"
-                    | "begin{tcolorbox}"
-            ) || matches!(
-                config.config.wrap.mode.as_str(),
-                "wrap" | "stable" | "rewrap"
-            ))
-            .then_some(config.config.wrap.columns)
-        });
+    let width = (matches!(
+        unstarred,
+        "documentclass"
+            | "usepackage"
+            | "usetikzlibrary"
+            | "usepgflibrary"
+            | "usepgfplotslibrary"
+            | "pgfkeys"
+            | "tikzset"
+            | "pgfplotsset"
+            | "setlist"
+            | "begin{tblr}"
+            | "begin{longtblr}"
+            | "begin{talltblr}"
+            | "begin{tcolorbox}"
+    ) || matches!(
+        config.config.wrap.mode.as_str(),
+        "wrap" | "stable" | "rewrap"
+    ))
+    .then_some(config.config.wrap.columns);
     let align_equals = rule
         .and_then(|r| r.align_equals)
         .unwrap_or(base.align_equals);
@@ -799,7 +780,8 @@ fn format_group(
 }
 
 /// Align only literal keys at their list's own level. Nested PGF styles are
-/// key-value lists; ordinary braced values (titles, code, formulas) stay opaque.
+/// key-value lists; ordinary braced values (titles, code, formulas) stay
+/// opaque.
 fn align_group_equals(
     source: &str,
     config: &CompiledConfig,

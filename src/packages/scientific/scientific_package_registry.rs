@@ -1,11 +1,11 @@
 //! Scientific argument grammars, dispatched by subject.
 
-use crate::{
-    config::CommandRule,
-    packages::{InvocationContext, math},
-    syntax::{arguments::signature_end, xparse::ArgumentSlot},
-};
-use std::{collections::BTreeMap, ops::Range};
+use crate::config::CommandRule;
+use crate::packages::{InvocationContext, math};
+use crate::syntax::arguments::signature_end;
+use crate::syntax::xparse::ArgumentSlot;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// U = literal data, M = mathematics, T = text, I = inherited mode.
 #[derive(Clone, Copy)]
@@ -52,7 +52,9 @@ macro_rules! specifications {
             })
         }
 
-        pub(super) fn add_command_rules(commands: &mut std::collections::BTreeMap<String, crate::config::CommandRule>) {
+        pub(super) fn add_command_rules(
+            commands: &mut std::collections::BTreeMap<String, crate::config::CommandRule>,
+        ) {
             $( for name in [$($name),+] {
                 commands.insert(name.into(), crate::config::CommandRule {
                     signature: Some($shape.into()),

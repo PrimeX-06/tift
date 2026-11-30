@@ -1,4 +1,5 @@
-//! Internal shared structural names; public Block remains an owned String record.
+//! Internal shared structural names; public Block remains an owned String
+//! record.
 use crate::syntax::{Block, BlockKind};
 use std::borrow::Borrow;
 use std::collections::HashSet;

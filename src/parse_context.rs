@@ -126,7 +126,8 @@ impl<'a> ParseContext<'a> {
         }
     }
 
-    /// Project structural spans through line-margin edits from this snapshot's edit plan.
+    /// Project structural spans through line-margin edits from this snapshot's edit
+    /// plan.
     /// Edits that touch TeX tokens, custom grammar, or newlines need a fresh parse.
     pub(crate) fn reuse_whitespace_snapshot(
         &mut self,

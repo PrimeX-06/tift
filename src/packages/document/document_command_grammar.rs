@@ -74,7 +74,8 @@ pub(crate) fn documentation_short_verbatim(class: Option<&str>) -> Option<&'stat
     (class == Some("ltxdoc")).then_some("|")
 }
 
-/// Overlay <...> is `d`; square-bracket options are `o`; required groups are `m`.
+/// Overlay <...> is `d`; square-bracket options are `o`; required groups are
+/// `m`.
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // l3doc: a variant/options list followed by control-sequence names.
@@ -235,7 +236,10 @@ macro_rules! command_signatures {
 command_signatures! {
     // exam-zh public configuration, printable answers and text utilities.
     "examsetup" | "questionsetup" | "fillinsetup" | "setchoices" => "m",
-    "AddChoicesCounter" | "AddCalculationsCounter" | "AddQuestionCounter" | "AddFillinCounter" => "mm",
+    "AddChoicesCounter"
+    | "AddCalculationsCounter"
+    | "AddQuestionCounter"
+    | "AddFillinCounter" => "mm",
     "ExamPrintAnswerSet" | "information" | "warning" | "subject" | "score" | "examsquare"
         | "linelistset" | "lineconnect" | "zhu" => "om",
     "textfigure" => "omm",

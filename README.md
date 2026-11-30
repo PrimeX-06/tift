@@ -76,11 +76,11 @@ python performance/authored_works.py --mode formal --tift path/to/tift
 
 ## Configuration
 
-tift preserves prose line breaks by default. To wrap at 88 columns and indent by four spaces, save this as `tift.toml` beside your project's `main.tex`. Wrapping also supports Chinese, Japanese, and Korean text.
+tift preserves prose line breaks by default. To wrap at 88 columns and indent by two spaces, save this as `tift.toml` beside your project's `main.tex`. Wrapping also supports Chinese, Japanese, and Korean text.
 
 ```toml
 [indent]
-width = 4
+width = 2
 
 [wrap]
 mode = "wrap"

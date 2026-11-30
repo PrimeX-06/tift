@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::{config::CommandRule, syntax::arguments::signature_end};
+use crate::config::CommandRule;
+use crate::syntax::arguments::signature_end;
 
 macro_rules! commands {
     ($($entries:tt)*) => {

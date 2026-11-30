@@ -1,7 +1,7 @@
 # Enable only the layout changes appropriate for your project.
 [indent]
 style = "spaces"
-width = 4
+width = 2
 preamble = false
 beamer-columns = true # Indent the body of a standalone column command in Beamer columns.
 pgfplots-panels = true # Indent each panel after a standalone \nextgroupplot.
@@ -14,13 +14,13 @@ maximum = 40
 additional = false
 
 [indent.rules.item]
-width = 4
+width = 2
 
 [indent.rules.quote]
 additional = true
 
 [indent.categories.loop]
-width = 4 # Each recognized \foreach loop contributes one level.
+width = 2 # Each recognized \foreach loop contributes one level.
 
 # Default alignment includes package table/math environments and TikZ \matrix.
 # Complete headers and column templates stay separate from measured cells.
@@ -34,7 +34,7 @@ tikzcd-arrows = false # Give multiple outgoing arrows of a diagram node separate
 align-decimals = true # Align the mantissas in S and D columns, including 1.2(3) and -4.56e-7.
 align-equation-labels = true # Align trailing \label commands in multi-equation displays within wrap.columns.
 align-by-section = false # Measure columns independently across midrule and longtable section markers.
-# row-wrap-columns = 88 # Fold wide table rows at outer cell boundaries. Zero disables it per environment.
+wrap-rows = false # Fold wide table rows at outer cell boundaries using wrap.columns.
 # The default row regex also recognizes \tabularnewline and its modifiers.
 align-last-row-break = true
 align-content-after-row-break = false
@@ -82,7 +82,7 @@ wrap = false # Reflow comments during prose wrapping. Lists use hanging indents 
 align-trailing = false # Align spaced end-of-line comments at the same indentation.
 
 # Arguments expand only with an active width, or explicit mode = "expand".
-# "wrap" and "rewrap" supply wrap.columns when columns is omitted.
+# "wrap" and "rewrap" use wrap.columns.
 [arguments]
 mode = "auto"
 split-commas = true
@@ -90,17 +90,14 @@ split-equals = false
 align-consecutive = false # Align argument columns in adjacent standalone calls of the same command.
 align-equals = true # Align assignments in multiline option lists.
 listings-literate = true # Put each literal substitution rule on its own line.
-# Standalone glossary declarations expand at columns (or wrap.columns).
+# Standalone glossary declarations expand at wrap.columns.
 # Hyphenation lists also expand at four words, font shapes at two font mappings.
 graphics-paths = "auto" # Expand four or more directories, multiline lists or over-width lines. Also accepts "expand" or "preserve".
-foreach-lists = "preserve" # "expand" uses one record per line; "auto" checks columns or wrap.columns.
-# columns = 88
+foreach-lists = "preserve" # "expand" uses one record per line; "auto" checks wrap.columns.
 # [arguments.rules.customkeys]
 # argument = 1 # Select the second mandatory brace group.
-# columns = 60
 # [arguments.rules.includegraphics]
 # optional-argument = 0 # Keep selecting options when overriding the automatic rule.
-# columns = 60
 
 [sentences]
 enabled = false
@@ -119,7 +116,7 @@ final-newline = "always"
 
 [breaks]
 enabled = true # Environment/loop boundaries, table rules and eligible captions receive lines.
-# tikz-path-columns = 88 # Split long drawing paths before line segments, curves and nodes.
+tikz-paths = false # Split long drawing paths before line segments, curves and nodes at wrap.columns.
 split-cmidrules = false # Keep same-row cmidrules together; enable to put each rule on its own line.
 pgfplots-coordinates = false # Put each literal coordinate on its own line in addplot and addplot3.
 pgfplots-tables = true # Align whitespace-separated inline addplot table records.
@@ -201,15 +198,15 @@ indent = false
 
 [bibtex]
 separate-entries = true # Leave one blank line between regular bibliography entries.
-compact-strings = false # Group short literal @string assignments within wrap.columns.
+compact-strings = true # Group short literal @string assignments within wrap.columns.
+wrap-name-lists = false # Wrap literal author and editor lists at wrap.columns.
+wrap-keyword-lists = false # Wrap literal keyword lists at wrap.columns.
+wrap-related-lists = false # Wrap literal related-key lists at wrap.columns.
+wrap-values = false # Wrap long literal values at wrap.columns.
 format-filecontents = true # Format supported payload file types in filecontents.
 normalize = true # Normalize field assignments.
 name-case = "preserve" # "lower" or "upper" selects uniform type and field spelling.
 align-fields = true # Applied during normalization.
-# name-list-columns = 88 # Put each author or editor on a separate line in long literal lists.
-# related-columns = 64 # Expand an over-width literal list of related citation keys.
-# keyword-columns = 88 # Wrap literal keywords at outer commas when the field exceeds this width.
-# concat-columns = 88 # Wrap long text fields at spaces and concatenated expressions at top-level #.
 value-delimiters = "preserve" # "preserve", "braces", or "quotes".
 field-order = [] # Keep source order; ["canonical"], ["alphabetical"], or field names.
 sort = false # Enable to order movable entry groups by citation key.
@@ -236,7 +233,6 @@ expl3 = true # Format explicit or package-declared expl3 regions.
 enabled = true # Set false to retain formula-internal spacing and line breaks.
 spacing = true # Normalize formula whitespace independently of display wrapping.
 wrap = "break" # break, preserve, or single-line; applies to single-formula displays.
-# columns = 80 # Omit to inherit wrap.columns.
 # break-priority = ["relation", "additive", "multiplicative", "binary"] # First choice first.
 
 [trees]
@@ -244,7 +240,6 @@ mode = "preserve" # "expand" indents subtrees; "auto" expands trees exceeding th
 forest = true
 dirtree = true # Indent existing directory records by their explicit numeric level.
 qtree = true
-# columns = 80 # Omit to inherit wrap.columns.
 
 [protect]
 # Package raw environments and literal code factories receive protection.

@@ -4,7 +4,8 @@ use crate::parse_context::ParseContext;
 use crate::syntax::{self, BlockKind, SharedBlock};
 use crate::wrap::{LabelMode, display_width};
 use crate::{CompiledConfig, FormatError};
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 struct Item<'a> {
     indent: &'a str,

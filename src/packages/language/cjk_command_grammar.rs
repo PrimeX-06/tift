@@ -1,7 +1,8 @@
 //! Public author interfaces from ctex, xeCJK, xpinyin, zhnumber, zhlipsum,
 //! CJK, CJKfntef, CJKnumb, xeCJKfntef and luatexja-fontspec.
 
-use crate::{config::CommandRule, syntax::arguments::signature_end};
+use crate::config::CommandRule;
+use crate::syntax::arguments::signature_end;
 use std::collections::BTreeMap;
 
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
@@ -95,7 +96,10 @@ commands! {
         | "xeCJKResetPunctClass" | "xeCJKResetCharClass" => ("", ""),
     "setmainjfont" | "setsansjfont" | "setmonojfont" | "jfontspec" => ("omo", "omo"),
     "newjfontfamily" | "renewjfontfamily" | "setjfontfamily" | "providejfontfamily"
-        | "newjfontface" | "renewjfontface" | "setjfontface" | "providejfontface" => ("momo", "momo"),
+        | "newjfontface"
+        | "renewjfontface"
+        | "setjfontface"
+        | "providejfontface" => ("momo", "momo"),
     "defaultjfontfeatures" => ("t+ o m", "t+ o m"),
     "addjfontfeatures" | "addjfontfeature" => ("m", "m"),
 }

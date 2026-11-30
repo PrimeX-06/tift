@@ -8,12 +8,10 @@ use super::{
 };
 use crate::config::ProtectConfig;
 use crate::lexical_index::{RawTokenStream, SourceToken, SourceTokenKind, SourceTokens};
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::{Mutex, OnceLock},
-};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Default)]
 pub(super) struct RedefinedCommands {

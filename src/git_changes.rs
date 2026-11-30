@@ -1,11 +1,13 @@
-//! Select worktree lines against the requested Git tree and the exact formatting input.
+//! Select worktree lines against the requested Git tree and the exact
+//! formatting input.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{config_io, source_encoding::SourceFile};
+use super::config_io;
+use super::source_encoding::SourceFile;
 use tift::LineRanges;
 
 pub(super) struct Changes {

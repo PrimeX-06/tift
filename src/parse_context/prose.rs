@@ -1,6 +1,11 @@
 //! Reader checkpoints and local reconstruction for ordinary TeX prose.
-use super::*;
+use super::{
+    AnalysisMemo, Block, CompiledConfig, ParseContext, ParsedText, SourceAnalysis, SourceChange,
+    SourceDocument, Token, syntax,
+};
 use crate::source_model::{paragraph_environment, printed_command};
+use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TextReaderState {

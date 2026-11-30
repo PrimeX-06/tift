@@ -24,7 +24,8 @@ mod project_init;
     version,
     args_conflicts_with_subcommands = true,
     about = "Format LaTeX source files",
-    after_help = "Examples:\n  tift main.tex chapters/\n  tift --check .\n  tift --diff main.tex\n  tift - --stdin-filename main.tex < main.tex"
+    after_help = "Examples:\n  tift main.tex chapters/\n  tift --check .\n  tift --diff \
+        main.tex\n  tift - --stdin-filename main.tex < main.tex"
 )]
 struct Args {
     #[command(subcommand)]
@@ -38,13 +39,33 @@ struct Args {
     #[arg(long, conflicts_with = "print", help_heading = "Input and output")]
     diff: bool,
     /// Print a single formatted file to stdout without writing it.
-    #[arg(long, short = 'p', conflicts_with_all = ["check", "diff"], help_heading = "Input and output")]
+    #[arg(
+        long,
+        short = 'p',
+        conflicts_with_all = ["check", "diff"],
+        help_heading = "Input and output",
+    )]
     print: bool,
     /// Write a single formatted input to this path, preserving the input file.
-    #[arg(long, short = 'o', value_name = "PATH", conflicts_with_all = ["check", "diff", "print", "backup"], help_heading = "Input and output")]
+    #[arg(
+        long,
+        short = 'o',
+        value_name = "PATH",
+        conflicts_with_all = ["check", "diff", "print", "backup"],
+        help_heading = "Input and output",
+    )]
     output: Option<PathBuf>,
     /// Keep N rotating backups when rewriting a file (default N: 1).
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "1", value_parser = parse_backup_count, value_name = "N", conflicts_with_all = ["check", "diff", "print", "output"], help_heading = "Input and output")]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "1",
+        value_parser = parse_backup_count,
+        value_name = "N",
+        conflicts_with_all = ["check", "diff", "print", "output"],
+        help_heading = "Input and output",
+    )]
     backup: Option<usize>,
     /// Exit 1 when the formatted text differs, including after successful writes.
     #[arg(long, help_heading = "Input and output")]
@@ -55,7 +76,8 @@ struct Args {
     /// Print changed text, source/output lines, structure and rules for each stage.
     #[arg(long, help_heading = "Performance and diagnostics")]
     trace_detail: bool,
-    /// Format selected source lines: e.g. 3,7-12,!9. Other lines retain their bytes.
+    /// Format selected source lines: e.g. 3,7-12,!9. Other lines retain their
+    /// bytes.
     #[arg(
         long,
         short = 'n',
@@ -63,14 +85,35 @@ struct Args {
         help_heading = "Input and output"
     )]
     lines: Option<tift::LineRanges>,
-    /// Format added or modified worktree lines since a Git revision, including new non-ignored files.
-    #[arg(long, value_name = "REV", conflicts_with_all = ["lines", "show_config"], help_heading = "Input and output")]
+    /// Format added or modified worktree lines since a Git revision, including new
+    /// non-ignored files.
+    #[arg(
+        long,
+        value_name = "REV",
+        conflicts_with_all = ["lines", "show_config"],
+        help_heading = "Input and output",
+    )]
     changed_since: Option<String>,
     /// Print the built-in configuration as editable TOML.
     #[arg(long, exclusive = true, help_heading = "Configuration")]
     dump_config: bool,
-    /// Print effective configuration for one input without reading or formatting it.
-    #[arg(long, conflicts_with_all = ["check", "diff", "print", "output", "backup", "fail_on_change", "trace", "trace_detail", "lines"], help_heading = "Configuration")]
+    /// Print effective configuration for one input without reading or formatting
+    /// it.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "check",
+            "diff",
+            "print",
+            "output",
+            "backup",
+            "fail_on_change",
+            "trace",
+            "trace_detail",
+            "lines",
+        ],
+        help_heading = "Configuration",
+    )]
     show_config: bool,
     /// Generate shell completions to stdout.
     #[arg(
@@ -101,8 +144,38 @@ struct Args {
     /// Disable reading and writing persistent formatting cache files.
     #[arg(long, help_heading = "Performance and diagnostics")]
     no_cache: bool,
-    /// Clear inactive formatting results and project snapshots and report bytes freed.
-    #[arg(long, conflicts_with_all = ["paths", "no_cache", "check", "diff", "print", "output", "backup", "fail_on_change", "trace", "trace_detail", "lines", "changed_since", "show_config", "stdin_filename", "indent_width", "tabs", "wrap", "rewrap", "stable_wrap", "no_wrap", "wrap_width", "modify_line_breaks", "replacement_only", "threads"], help_heading = "Performance and diagnostics")]
+    /// Clear inactive formatting results and project snapshots and report bytes
+    /// freed.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "paths",
+            "no_cache",
+            "check",
+            "diff",
+            "print",
+            "output",
+            "backup",
+            "fail_on_change",
+            "trace",
+            "trace_detail",
+            "lines",
+            "changed_since",
+            "show_config",
+            "stdin_filename",
+            "indent_width",
+            "tabs",
+            "wrap",
+            "rewrap",
+            "stable_wrap",
+            "no_wrap",
+            "wrap_width",
+            "modify_line_breaks",
+            "replacement_only",
+            "threads",
+        ],
+        help_heading = "Performance and diagnostics",
+    )]
     clear_cache: bool,
     #[arg(long, exclusive = true, hide = true)]
     maintain_cache: Option<PathBuf>,
@@ -114,7 +187,12 @@ struct Args {
     )]
     cache_dir: Option<PathBuf>,
     /// Number of spaces per indentation level.
-    #[arg(long, value_parser = parse_indent_width, value_name = "N", help_heading = "Layout overrides")]
+    #[arg(
+        long,
+        value_parser = parse_indent_width,
+        value_name = "N",
+        help_heading = "Layout overrides",
+    )]
     indent_width: Option<usize>,
     /// Use tabs for indentation.
     #[arg(long, help_heading = "Layout overrides")]
@@ -125,8 +203,13 @@ struct Args {
     /// Join existing prose lines and wrap paragraphs to the configured width.
     #[arg(long, conflicts_with_all = ["wrap", "no_wrap"], help_heading = "Layout overrides")]
     rewrap: bool,
-    /// Carry overflowing prose onto the next line while retaining later line breaks.
-    #[arg(long, conflicts_with_all = ["wrap", "rewrap", "no_wrap"], help_heading = "Layout overrides")]
+    /// Carry overflowing prose onto the next line while retaining later line
+    /// breaks.
+    #[arg(
+        long,
+        conflicts_with_all = ["wrap", "rewrap", "no_wrap"],
+        help_heading = "Layout overrides",
+    )]
     stable_wrap: bool,
     /// Preserve prose line breaks.
     #[arg(long, conflicts_with = "rewrap", help_heading = "Layout overrides")]
@@ -141,7 +224,13 @@ struct Args {
     #[arg(long, help_heading = "Layout overrides")]
     replacement_only: bool,
     /// Maximum parallel worker count.
-    #[arg(long, short = 'j', value_parser = parse_positive, value_name = "N", help_heading = "Performance and diagnostics")]
+    #[arg(
+        long,
+        short = 'j',
+        value_parser = parse_positive,
+        value_name = "N",
+        help_heading = "Performance and diagnostics",
+    )]
     threads: Option<usize>,
     /// Suppress summaries and warnings; errors remain visible.
     #[arg(long, short = 'q', help_heading = "Performance and diagnostics")]
@@ -150,7 +239,8 @@ struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 enum ProjectCommand {
-    /// Experimental: discover document roots, update tift.toml and warm project analysis.
+    /// Experimental: discover document roots, update tift.toml and warm project
+    /// analysis.
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -653,16 +743,14 @@ fn execute(args: &Args) -> Result<i32, String> {
     let mut preparation_errors = Vec::new();
     for mut input in files {
         if let Some(changes) = &changes {
-            if input.identity.is_none() {
-                input.identity = Some(
+            let identity = match &mut input.identity {
+                Some(identity) => identity,
+                slot @ None => slot.insert(
                     fs::canonicalize(&input.path)
                         .map_err(|error| format!("{}: {error}", input.path.display()))?,
-                );
-            }
-            if !changes.contains(input.identity.as_deref().unwrap())
-                && !args.print
-                && args.output.is_none()
-            {
+                ),
+            };
+            if !changes.contains(identity) && !args.print && args.output.is_none() {
                 continue;
             }
         }
@@ -1395,7 +1483,9 @@ fn print_trace(path: &Path, trace: &[StageTrace]) {
 fn print_detail_trace(path: &Path, details: &[tift::trace::DetailTrace]) {
     for event in details {
         eprintln!(
-            "{}: detail: stage={}, action={}, input-lines={}..{}, output-lines={}..{}, input-bytes={}..{}, output-bytes={}..{}, original-bytes={}..{}, context={}, rule={}",
+            "{}: detail: stage={}, action={}, input-lines={}..{}, output-lines={}..{}, \
+                input-bytes={}..{}, output-bytes={}..{}, original-bytes={}..{}, context={}, \
+                rule={}",
             path.display(),
             event.stage,
             event.action,
@@ -1448,7 +1538,8 @@ fn encoding_trace(path: &Path, input: &source_encoding::SourceFile) {
     );
     if !input.is_utf8() {
         eprintln!(
-            "{}: trace: stage byte counts and ranges address decoded UTF-8 text; original-bytes and diagnostics address original file bytes",
+            "{}: trace: stage byte counts and ranges address decoded UTF-8 text; original-bytes \
+                and diagnostics address original file bytes",
             path.display()
         );
     }

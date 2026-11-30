@@ -28,8 +28,8 @@ fn lexemes(line: &str) -> impl Iterator<Item = (usize, &str)> {
                 .find([' ', '\t', '{', '}', '"', '%'])
                 .unwrap_or(rest.len()),
         };
-        let token;
-        (token, rest) = rest.split_at(end);
+        let (token, remaining) = rest.split_at(end);
+        rest = remaining;
         Some((offset, token))
     })
 }
@@ -127,7 +127,8 @@ struct Token<'a> {
     depth: usize,
     before: Gap,
     after: Gap,
-    // On a closing brace, the start of the anonymous function pushed onto the stack.
+    // On a closing brace, the start of the anonymous function pushed onto the
+    // stack.
     anonymous_open: Option<usize>,
 }
 

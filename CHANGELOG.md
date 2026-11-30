@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Set the default prose width to 88 columns and indentation to two spaces. BibTeX string compaction is enabled by default.
+- Use `wrap.columns` as the shared width for layout features. Replace numeric per-feature width settings with `alignment.wrap-rows`, `breaks.tikz-paths`, and BibTeX wrapping switches; remove the separate argument, math, tree, and bibliography column limits.
+- Fold supported math inside nested table cells at the shared width and reduce excess padding in long aligned equations with empty columns.
+- Respect `comment.sty`'s column-one `\\end{comment}` terminator and report indented terminators clearly.
+
 ## 0.2.3
 
 - Experimental: `tift init [PATH]` discovers independent TeX roots, writes `project.mains` to the project's `tift.toml`, and warms project analysis and caches. Use `--no-cache` to discover roots without touching persistent caches.

@@ -44,7 +44,8 @@ pub struct WrapConfig {
     /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
     pub columns: usize,
-    /// Prefer nearby sentence endings, then Chinese clause punctuation, on overflow.
+    /// Prefer nearby sentence endings, then Chinese clause punctuation, on
+    /// overflow.
     pub prefer_sentence_ends: bool,
     /// Keep figure and table names with a following literal reference.
     pub keep_reference_names: bool,
@@ -84,7 +85,7 @@ impl Default for WrapConfig {
             description_mode: LabelMode::Inline,
             paragraph_mode: LabelMode::Inline,
             mode: "preserve".into(),
-            columns: 80,
+            columns: 88,
             prefer_sentence_ends: true,
             keep_reference_names: true,
             keep_number_units: true,
@@ -572,7 +573,7 @@ fn format_text_with_arguments(
     let needs_environments = config.config.syntax.environment_pattern.is_some()
         || source.contains("\\begin")
         || source.contains("\\end");
-    let inline_paths = (config.config.breaks.tikz_path_columns.is_some()
+    let inline_paths = (config.config.breaks.tikz_paths
         || config.config.breaks.pgfplots_coordinates)
         && source.contains("\\tikz");
     let parsed = parsing.snapshot(source, needs_environments || inline_paths, inline_paths)?;
@@ -2061,8 +2062,9 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &crate::Co
             regex::Regex::new(concat!(
                 r"\b(?:",
                 r"(?i:figures?|figs?\.|tables?|tabs?\.|sections?|secs?\.|chapters?|chaps?\.|ch\.|",
-                r"appendix|appendices|apps?\.|theorems?|thms?\.|lemmas?|lem\.|propositions?|props?\.|",
-                r"corollary|corollaries|cor\.|algorithms?|algs?\.|listings?|definitions?|defs?\.|examples?)[ \t]+\\ref|",
+                r"appendix|appendices|apps?\.|theorems?|thms?\.|lemmas?|lem\.|",
+                r"propositions?|props?\.|corollary|corollaries|cor\.|algorithms?|algs?\.|",
+                r"listings?|definitions?|defs?\.|examples?)[ \t]+\\ref|",
                 r"(?i:equations?|eqs?\.)[ \t]+\\(?:eqref|ref)|(?i:pages?|pp?\.)[ \t]+\\pageref",
                 r")\*?\{[^{}\\%\s]+\}",
             ))
@@ -2719,8 +2721,10 @@ pub(crate) fn display_width(text: &str, start: usize, tab_width: usize) -> usize
 }
 
 fn is_cjk(character: char) -> bool {
-    matches!(character as u32, 0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x3134f)
-        || is_cjk_punctuation(character)
+    matches!(
+        character as u32,
+        0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x3134f
+    ) || is_cjk_punctuation(character)
 }
 
 fn is_cjk_punctuation(character: char) -> bool {

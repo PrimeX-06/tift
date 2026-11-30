@@ -57,7 +57,16 @@ impl ProjectMetrics {
     fn report(&self, root: &Path) {
         let elapsed_ms = self.elapsed.as_secs_f64() * 1000.0;
         eprintln!(
-            "trace: project-index: root={}, graphs={}, file-visits={}, files={}, wall={elapsed_ms:.3} ms, source-bytes={}, append-calls={}, appended-bytes={}, declaration-calls={}, declaration-input-bytes={}, declaration-scan-bytes={}, protection-scan-bytes={}, declaration-incremental={}, declaration-full-scans={}, declaration-cache-hits={}, declaration-ms={:.3}, alias-index-lexed-bytes={}, export-calls={}, export-input-bytes={}, export-lexed-bytes={}, export-protection-input-bytes={}, export-ahead-cuts={}, export-ahead-protection-bytes={}, export-ahead-hits={}, loader-ahead-hits={}, export-cache-hits={}, export-ms={:.3}, prefix-calls={}, prefix-previews={}, prefix-suffix-bytes={}, prefix-ms={:.3}, index-ms={elapsed_ms:.3}",
+            "trace: project-index: root={}, graphs={}, file-visits={}, files={}, \
+                wall={elapsed_ms:.3} ms, source-bytes={}, append-calls={}, appended-bytes={}, \
+                declaration-calls={}, declaration-input-bytes={}, declaration-scan-bytes={}, \
+                protection-scan-bytes={}, declaration-incremental={}, declaration-full-scans={}, \
+                declaration-cache-hits={}, declaration-ms={:.3}, alias-index-lexed-bytes={}, \
+                export-calls={}, export-input-bytes={}, export-lexed-bytes={}, \
+                export-protection-input-bytes={}, export-ahead-cuts={}, \
+                export-ahead-protection-bytes={}, export-ahead-hits={}, loader-ahead-hits={}, \
+                export-cache-hits={}, export-ms={:.3}, prefix-calls={}, prefix-previews={}, \
+                prefix-suffix-bytes={}, prefix-ms={:.3}, index-ms={elapsed_ms:.3}",
             root.display(),
             self.graphs,
             self.visits,
@@ -169,7 +178,8 @@ impl InputGraph {
             }
             trace.visits += 1;
             eprintln!(
-                "trace: project-file: path={}, depth={depth}, file-bytes={file_bytes}, source={:?}, inference={:?}, own-ms={:.3}, inclusive-ms={:.3}",
+                "trace: project-file: path={}, depth={depth}, file-bytes={file_bytes}, \
+                    source={:?}, inference={:?}, own-ms={:.3}, inclusive-ms={:.3}",
                 path.display(),
                 visit.source..self.source.len(),
                 visit.inference..self.source.inference().len(),

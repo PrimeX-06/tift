@@ -270,7 +270,8 @@ impl Loader {
             && self.warned_projects.insert(path.to_owned())
         {
             eprintln!(
-                "warning: {}: ignoring experimental [project] settings in global configuration; put them in the project's tift.toml",
+                "warning: {}: ignoring experimental [project] settings in global configuration; \
+                    put them in the project's tift.toml",
                 path.display()
             );
         }

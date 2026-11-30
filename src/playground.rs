@@ -1,6 +1,5 @@
-use crate::{
-    CompiledConfig, Config, FileKind, Severity, compile_config, config::IndentStyle, format,
-};
+use crate::config::IndentStyle;
+use crate::{CompiledConfig, Config, FileKind, Severity, compile_config, format};
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
@@ -27,7 +26,7 @@ pub fn format_snippet(
     } else {
         FileKind::Tex
     };
-    let width = indent_width.unwrap_or(4);
+    let width = indent_width.unwrap_or(2);
     let style = if use_tabs {
         IndentStyle::Tabs
     } else {

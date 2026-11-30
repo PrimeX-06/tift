@@ -1,5 +1,5 @@
 use crate::config::{BreakMode, FinalNewline, LineEnding};
-use crate::edit_plan::EditOrigin;
+use crate::edit_plan::{EditHistory, EditOrigin};
 use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
@@ -39,7 +39,7 @@ fn stage_recording(
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
-    operation: impl FnOnce() -> Result<(String, Option<crate::edit_plan::EditHistory>), FormatError>,
+    operation: impl FnOnce() -> Result<(String, Option<EditHistory>), FormatError>,
 ) -> Result<String, FormatError> {
     let started = trace.is_some().then(Instant::now);
     let (text, exact) = operation()?;
@@ -65,7 +65,7 @@ fn planned_stage(
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
-    operation: impl FnOnce(Option<&mut crate::edit_plan::EditHistory>) -> Result<String, FormatError>,
+    operation: impl FnOnce(Option<&mut EditHistory>) -> Result<String, FormatError>,
 ) -> Result<String, FormatError> {
     let detailed = details.is_some();
     stage_recording(name, source, trace, details, config, || {
@@ -552,7 +552,8 @@ fn format_document_inner(
                 diagnostics: vec![Diagnostic {
                     severity: Severity::Error,
                     message: format!(
-                        "Source retained because a formatting stage could not safely analyze an intermediate snapshot: {message}"
+                        "Source retained because a formatting stage could not safely analyze an \
+                            intermediate snapshot: {message}"
                     ),
                     span: 0..end,
                 }],

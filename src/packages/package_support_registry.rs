@@ -168,7 +168,8 @@ pub(crate) fn scoped_environment_for_command(name: &str) -> Option<&str> {
     }
 }
 
-/// Package-specific literal prefixes share one precedence order with the scanner.
+/// Package-specific literal prefixes share one precedence order with the
+/// scanner.
 pub(crate) fn column_spec_slot(name: &str) -> Option<usize> {
     tables::column_spec_slot(name)
         .or_else(|| environments::column_spec_slot(name))

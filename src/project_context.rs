@@ -19,16 +19,12 @@ use super::source_encoding::SourceFile;
 mod telemetry;
 use telemetry::{ProjectMetrics, ProjectReports, ProjectTrace};
 
-#[path = "project_context/protection_run.rs"]
 mod protection_run;
 use protection_run::ProtectionRun;
-#[path = "project_context/dynamic_inputs.rs"]
 mod dynamic_inputs;
 
-#[path = "project_context/declared.rs"]
 mod declared;
 
-#[path = "project_context/standalone.rs"]
 mod standalone;
 
 const LARGE_PROJECT_PREFIX: usize = 32 * 1024;
@@ -163,7 +159,8 @@ impl Sources {
     }
 }
 
-/// One dependency is built before its consumer documents enter the worker queue.
+/// One dependency is built before its consumer documents enter the worker
+/// queue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum ProjectDependency {
     Standalone,
@@ -1351,7 +1348,8 @@ impl InputGraph {
                         }
                         metrics.export_elapsed += started.elapsed();
                         eprintln!(
-                            "trace: project-export: end={}, raw-read={}, protection={}, elapsed={:.3} ms",
+                            "trace: project-export: end={}, raw-read={}, protection={}, \
+                                elapsed={:.3} ms",
                             self.source.len(),
                             self.export_index.last_lexed_bytes(),
                             if protection.is_some() {
@@ -1480,7 +1478,8 @@ impl InputGraph {
         metrics.declaration_full_scans += usize::from(!incremental && scan_bytes > 0);
         metrics.declaration_elapsed += elapsed;
         eprintln!(
-            "trace: project-declarations: end={input_bytes}, reader-start={}, protection-bytes={protection_scan_bytes}, elapsed={:.3} ms",
+            "trace: project-declarations: end={input_bytes}, reader-start={}, \
+                protection-bytes={protection_scan_bytes}, elapsed={:.3} ms",
             input_bytes - scan_bytes.min(input_bytes),
             elapsed.as_secs_f64() * 1000.0
         );

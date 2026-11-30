@@ -1,5 +1,8 @@
-use super::*;
+use super::{FileKind, atomic_write, collect_files, config_io, project_context};
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use toml_edit::{Array, Document};
 
@@ -105,7 +108,8 @@ pub(super) fn run(directory: &Path, no_cache: bool) -> Result<(), String> {
     }
     if !figures.is_empty() {
         eprintln!(
-            "{} standalone document(s) omitted from automatic mains; list any independent figure roots explicitly in project.mains.",
+            "{} standalone document(s) omitted from automatic mains; list any independent figure \
+                roots explicitly in project.mains.",
             figures.len()
         );
     }

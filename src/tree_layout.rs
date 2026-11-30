@@ -18,7 +18,6 @@ pub enum TreeMode {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TreeConfig {
     pub mode: TreeMode,
-    pub columns: Option<usize>,
     pub forest: bool,
     pub qtree: bool,
     pub dirtree: bool,
@@ -28,22 +27,11 @@ impl Default for TreeConfig {
     fn default() -> Self {
         Self {
             mode: TreeMode::Preserve,
-            columns: None,
             forest: true,
             qtree: true,
             dirtree: true,
         }
     }
-}
-
-pub(crate) fn validate(config: &TreeConfig) -> Result<(), String> {
-    if config
-        .columns
-        .is_some_and(|width| !(1..=1_000_000).contains(&width))
-    {
-        return Err("trees.columns must be between 1 and 1000000".into());
-    }
-    Ok(())
 }
 
 pub(crate) fn tree_edits(
@@ -174,7 +162,7 @@ pub(crate) fn tree_edits(
             .chars()
             .take_while(|c| matches!(c, ' ' | '\t'))
             .collect();
-        let width = settings.columns.unwrap_or(config.config.wrap.columns);
+        let width = config.config.wrap.columns;
         if settings.mode == TreeMode::Auto
             && !source[line..root.end]
                 .lines()

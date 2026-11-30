@@ -18,6 +18,7 @@ use crate::{CompiledConfig, FormatError};
 #[path = "column_spec.rs"]
 mod column_spec;
 mod equation_labels;
+mod table_cells;
 pub(crate) use equation_labels::annotation_name;
 
 pub(crate) fn aligns_annotations(config: &CompiledConfig, name: &str, header: &str) -> bool {
@@ -39,9 +40,7 @@ pub enum ColumnSpecLayout {
     Expand,
 }
 
-pub(crate) use column_spec::column_declaration;
-pub(crate) use column_spec::parts as comma_parts;
-pub(crate) use column_spec::preamble_edits;
+pub(crate) use column_spec::{column_declaration, parts as comma_parts, preamble_edits};
 
 const DEFAULT_ENVIRONMENTS: &[&str] = &[
     "tabu",
@@ -173,8 +172,8 @@ pub struct AlignmentConfig {
     pub align_by_section: bool,
     /// Expand multiple arrows attached to one tikz-cd node.
     pub tikzcd_arrows: bool,
-    /// Fold table rows wider than this many source columns. Zero disables folding.
-    pub row_wrap_columns: Option<usize>,
+    /// Fold wide table rows using `wrap.columns`.
+    pub wrap_rows: bool,
     pub column_spec: ColumnSpecLayout,
     pub short_rows: ShortRows,
     pub justification: Justification,
@@ -219,7 +218,7 @@ impl Default for AlignmentConfig {
             align_equation_labels: true,
             align_by_section: false,
             tikzcd_arrows: false,
-            row_wrap_columns: None,
+            wrap_rows: false,
             column_spec: ColumnSpecLayout::Preserve,
             short_rows: ShortRows::Align,
             justification: Justification::Columns,
@@ -260,7 +259,7 @@ pub struct AlignmentRule {
     pub align_equation_labels: Option<bool>,
     pub align_by_section: Option<bool>,
     pub tikzcd_arrows: Option<bool>,
-    pub row_wrap_columns: Option<usize>,
+    pub wrap_rows: Option<bool>,
     pub column_spec: Option<ColumnSpecLayout>,
     pub short_rows: Option<ShortRows>,
     pub justification: Option<Justification>,
@@ -319,8 +318,14 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
             .get(name)
             .map_or_else(|| base.clone(), |rule| rule.settings.clone());
         macro_rules! override_value {
-                ($($field:ident),+ $(,)?) => { $(if let Some(value) = &rule.$field { settings.$field = value.clone(); })+ };
-            }
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    if let Some(value) = &rule.$field {
+                        settings.$field = value.clone();
+                    }
+                )+
+            };
+        }
         override_value!(
             enabled,
             width,
@@ -341,6 +346,7 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
             align_equation_labels,
             align_by_section,
             tikzcd_arrows,
+            wrap_rows,
             column_spec,
             short_rows,
             justification,
@@ -353,9 +359,6 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
         if let Some(group) = rule.delimiter_group {
             settings.delimiter_group = Some(group);
         }
-        if rule.row_wrap_columns.is_some() {
-            settings.row_wrap_columns = rule.row_wrap_columns;
-        }
         if let Some(group) = rule.row_break_group {
             settings.row_break_group = Some(group);
         }
@@ -365,11 +368,6 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
 }
 
 fn compile_rule(settings: AlignmentConfig, name: &str) -> Result<CompiledRule, String> {
-    if settings.row_wrap_columns.is_some_and(|n| n > 1_000_000) {
-        return Err(format!(
-            "alignment {name:?}: row-wrap-columns exceeds 1000000"
-        ));
-    }
     if settings.delimiter_justification == Justification::Columns {
         return Err(format!(
             "alignment {name:?}: delimiter-justification must be left, right, or center"
@@ -978,11 +976,7 @@ fn format_alignment_with_context(
                 config,
                 opaque: &opaque,
                 declared: analysis.declared_commands(),
-                columns: config
-                    .config
-                    .math
-                    .columns
-                    .unwrap_or(config.config.wrap.columns),
+                columns: config.config.wrap.columns,
                 newline: fold_newline.get_or_init(|| {
                     if source.contains("\r\n") {
                         "\r\n"
@@ -1102,10 +1096,23 @@ fn format_alignment_with_context(
             && !["arrow", "ar"]
                 .iter()
                 .any(|n| config.config.syntax.commands.contains_key(*n));
-        let row_limit = rule
-            .settings
-            .row_wrap_columns
-            .filter(|&n| n > 0)
+        let nested_table = block.environment
+            && rule.settings.format_children
+            && crate::package_tables::is_table(&block.name)
+            && block
+                .children
+                .iter()
+                .any(|&child| blocks[child].environment);
+        let row_wrap_override = config
+            .config
+            .alignment
+            .rules
+            .get(&block.name)
+            .and_then(|rule| rule.wrap_rows);
+        let wrap_rows =
+            row_wrap_override.unwrap_or(config.config.alignment.wrap_rows || nested_table);
+        let row_limit = wrap_rows
+            .then_some(config.config.wrap.columns)
             .filter(|_| {
                 block.environment
                     && !declared_default(&block.name)
@@ -1114,17 +1121,34 @@ fn format_alignment_with_context(
                             && crate::package_environments::column_spec_slot(&block.name)
                                 .is_some())
                         || block.name == "spreadtab"
-                        || config
-                            .config
-                            .alignment
-                            .rules
-                            .get(&block.name)
-                            .is_some_and(|rule| rule.row_wrap_columns.is_some()))
+                        || config.config.alignment.wrap_rows
+                        || row_wrap_override == Some(true))
             })
             .or_else(|| diagram_arrows.then_some(usize::MAX));
         let fold = row_limit
             .or_else(|| math_cells.as_ref().map(|math| math.columns))
             .map(|limit| RowFold {
+                natural_terminator: nested_table
+                    && row_wrap_override.is_none()
+                    && !config.config.alignment.wrap_rows,
+                table_math: nested_table
+                    && config.config.math.enabled
+                    && config.config.math.wrap == crate::math_layout::MathWrap::Break,
+                compact_matrix: !declared_default("matrix")
+                    && !analysis.declared_commands().contains("parbox")
+                    && !config.config.syntax.commands.contains_key("parbox")
+                    && !config
+                        .config
+                        .syntax
+                        .environment_arguments
+                        .contains_key("matrix")
+                    && !config.config.alignment.rules.contains_key("matrix")
+                    && config
+                        .config
+                        .alignment
+                        .environments
+                        .iter()
+                        .any(|env| env == "matrix"),
                 fold_at_width: row_limit.is_some(),
                 diagram_arrows,
                 limit,
@@ -1913,7 +1937,8 @@ fn trailing_diagram_arrows(
 }
 
 /// Standalone table rules sit between logical rows. Their source stays outside
-/// the following first cell, including rule parameters and any trailing comment.
+/// the following first cell, including rule parameters and any trailing
+/// comment.
 fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str) -> Option<usize> {
     if matches!(
         environment,
@@ -1974,6 +1999,7 @@ fn row_suffix_end(source: &str, cursor: usize, end: usize) -> (usize, usize) {
 }
 
 struct MeasuredCell<'a> {
+    table_math: bool,
     source: Range<usize>,
     text: Cow<'a, str>,
     span: usize,
@@ -2014,6 +2040,9 @@ struct RowLayoutContext<'a> {
 }
 
 struct RowFold {
+    compact_matrix: bool,
+    natural_terminator: bool,
+    table_math: bool,
     fold_at_width: bool,
     diagram_arrows: bool,
     limit: usize,
@@ -2357,6 +2386,8 @@ fn format_rows(
                             .any(|literal| literal == text.as_ref())
                         && !any_match(&rule.dont_measure, &text)?;
                     Ok::<_, FormatError>(MeasuredCell {
+                        table_math: fold.is_some_and(|layout| layout.table_math)
+                            && !crate::syntax::overlaps(&body_source, protected),
                         decimal_at: None,
                         source: body_source,
                         text,
@@ -2768,6 +2799,39 @@ fn write_section<'a>(
             column += span;
         }
     }
+    let compact_empty = math_cells.is_some_and(|math| {
+        widths.iter().skip(1).any(|&width| width == 0)
+            && measured.iter().filter(ordinary).any(|row| {
+                trailing_indent_width(&row.prefix, tab_width)
+                    + widths.iter().take(row.columns).sum::<usize>()
+                    + gap * row.delimiters.len()
+                    + row.tail_width(settings)
+                    > math.columns
+            })
+    });
+    let delimiter_spaces = |column: usize, row: &MeasuredRow<'_>| {
+        let empty = |index: usize| {
+            compact_empty
+                && index > 0
+                && widths.get(index) == Some(&0)
+                && row
+                    .cells
+                    .get(index)
+                    .is_some_and(|cell| cell.text.is_empty())
+        };
+        (
+            if empty(column) {
+                0
+            } else {
+                settings.spaces_before
+            },
+            if empty(column + 1) {
+                0
+            } else {
+                settings.spaces_after
+            },
+        )
+    };
     let aligns_break = |row: &MeasuredRow<'_>| {
         row.has_row_break
             && (settings.align_content_after_row_break
@@ -2808,7 +2872,11 @@ fn write_section<'a>(
                 .zip(&row.delimiters)
                 .enumerate()
                 .any(|(index, (cell, _))| {
-                    end += cell.width.max(widths.get(index).copied().unwrap_or(0)) + gap;
+                    let (before, after) = delimiter_spaces(index, row);
+                    end += cell.width.max(widths.get(index).copied().unwrap_or(0))
+                        + before
+                        + delimiter_width
+                        + after;
                     end > math.columns
                 })
         });
@@ -2875,12 +2943,11 @@ fn write_section<'a>(
                     output.extend(std::iter::repeat_n(' ', after_pad));
                 }
                 if let Some(delimiter) = row.delimiters.get(i) {
+                    let (before, after) = delimiter_spaces(i, row);
                     let before = if preserve_empty_prefix {
-                        settings
-                            .spaces_before
-                            .saturating_sub(trailing_indent_width(&row.prefix, tab_width))
+                        before.saturating_sub(trailing_indent_width(&row.prefix, tab_width))
                     } else {
-                        settings.spaces_before
+                        before
                     };
                     output.extend(std::iter::repeat_n(' ', before));
                     let delimiter_pad =
@@ -2895,7 +2962,7 @@ fn write_section<'a>(
                     output.extend(std::iter::repeat_n(' ', before_pad));
                     output.push_str(delimiter);
                     output.extend(std::iter::repeat_n(' ', after_pad));
-                    output.extend(std::iter::repeat_n(' ', settings.spaces_after));
+                    output.extend(std::iter::repeat_n(' ', after));
                 } else if row.has_row_break {
                     if align_row_break && row.columns < columns {
                         let missing_width = widths[row.columns..].iter().sum::<usize>()
@@ -3020,6 +3087,16 @@ impl RowFold {
                         base,
                         self.limit,
                     );
+                } else if cell.table_math
+                    && let Some(text) = table_cells::layout(
+                        &cell.text,
+                        indent,
+                        self,
+                        settings.spaces_after,
+                        tab_width,
+                    )
+                {
+                    output.push_str(&text);
                 } else {
                     output.push_str(&cell.text);
                 }
@@ -3031,6 +3108,7 @@ impl RowFold {
                 + line.bytes().filter(|&b| b == b'\t').count() * tab_width.saturating_sub(1);
             let suffix = row.suffix.lines().next().unwrap_or("");
             let pad = target
+                .filter(|_| !self.natural_terminator)
                 .filter(|t| t + measure_width(suffix, settings.width) <= self.limit)
                 .map_or(0, |t| t.saturating_sub(current))
                 .max(settings.spaces_before_row_break);

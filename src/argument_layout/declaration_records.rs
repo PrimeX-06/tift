@@ -65,7 +65,7 @@ pub(super) fn format(
             words.into_iter().map(str::to_owned).collect()
         }
         "DeclareFontShape" => {
-            let width = options.line_width.unwrap_or(config.config.wrap.columns);
+            let width = config.config.wrap.columns;
             let margin = super::column(base, indent.width) + super::column(&unit, indent.width);
             font_sizes(body, width.saturating_sub(margin))?
         }

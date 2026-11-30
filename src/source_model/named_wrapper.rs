@@ -1,5 +1,6 @@
 use super::{Binding, Config, EnvironmentArguments, HashMap, syntax};
-use crate::packages::{self, context::InvocationContext};
+use crate::packages::context::InvocationContext;
+use crate::packages::{self};
 
 const ENVIRONMENTS: &[&str] = &[
     "itemize",

@@ -1,4 +1,5 @@
-//! Literal public grammar from paracol, hyperref, cleveref, xcolor and geometry.
+//! Literal public grammar from paracol, hyperref, cleveref, xcolor and
+//! geometry.
 //!
 //! Interleaved options and conditional arity are resolved at each invocation.
 //! The caller applies explicit configuration and source declarations first.

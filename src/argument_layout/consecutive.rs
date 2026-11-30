@@ -1,11 +1,8 @@
 //! Align only the separators between complete, adjacent command calls.
-use crate::{
-    CompiledConfig, FormatError,
-    parse_context::ParseContext,
-    source_model::{RuleMeaning, SourceModel},
-    syntax,
-    wrap::display_width,
-};
+use crate::parse_context::ParseContext;
+use crate::source_model::{RuleMeaning, SourceModel};
+use crate::wrap::display_width;
+use crate::{CompiledConfig, FormatError, syntax};
 use std::ops::Range;
 
 struct Row<'a> {
@@ -43,11 +40,7 @@ pub(crate) fn collect_edits(
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
-    let limit = config
-        .config
-        .arguments
-        .line_width
-        .unwrap_or(config.config.wrap.columns);
+    let limit = config.config.wrap.columns;
     let tab = config.config.indent.width.max(1);
     let mut group: Vec<Row<'_>> = Vec::new();
     let mut edits = crate::edit_plan::EditPlan::new();

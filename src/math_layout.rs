@@ -25,8 +25,6 @@ pub struct MathConfig {
     pub spacing: bool,
     /// Layout policy for single-formula displays; inline and grid math stay atomic.
     pub wrap: MathWrap,
-    /// Display column budget. None inherits `wrap.columns`.
-    pub columns: Option<usize>,
     /// Preferred operator classes, highest first. Empty keeps greedy wrapping.
     pub break_priority: Vec<MathBreakKind>,
 }
@@ -55,7 +53,6 @@ impl Default for MathConfig {
             enabled: true,
             spacing: true,
             wrap: MathWrap::Break,
-            columns: None,
             break_priority: Vec::new(),
         }
     }
@@ -66,12 +63,6 @@ pub fn validate(config: &MathConfig) -> Result<(), String> {
         if config.break_priority[..index].contains(kind) {
             return Err("math.break-priority must not contain duplicate operator classes".into());
         }
-    }
-    if config
-        .columns
-        .is_some_and(|columns| !(1..=1_000_000).contains(&columns))
-    {
-        return Err("math.columns must be between 1 and 1000000".into());
     }
     Ok(())
 }
@@ -1427,11 +1418,7 @@ fn layout_displays(
             continue;
         }
         let prefix_width = indent_width(prefix, config.config.indent.width);
-        let columns = config
-            .config
-            .math
-            .columns
-            .unwrap_or(config.config.wrap.columns);
+        let columns = config.config.wrap.columns;
         let line_width = columns.saturating_sub(prefix_width).max(1);
         let category = if matches!(name.as_str(), "$$" | "displayMath") {
             "special"

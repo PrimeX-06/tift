@@ -1,4 +1,5 @@
-use crate::{edit_plan::EditPlan, syntax};
+use crate::edit_plan::EditPlan;
+use crate::syntax;
 use std::ops::Range;
 
 fn horizontal(source: &str, pos: usize) -> usize {

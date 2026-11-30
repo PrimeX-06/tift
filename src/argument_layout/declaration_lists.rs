@@ -1,5 +1,6 @@
 use super::{ForeachListMode, column};
-use crate::{CompiledConfig, FormatError, parse_context::ParseContext, syntax};
+use crate::parse_context::ParseContext;
+use crate::{CompiledConfig, FormatError, syntax};
 use std::ops::Range;
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
@@ -132,7 +133,7 @@ pub(super) fn format(
                 } else {
                     group
                 };
-                let width = options.line_width.unwrap_or(config.config.wrap.columns);
+                let width = config.config.wrap.columns;
                 let expand = options.mode == "expand"
                     || source[target.clone()].contains('\n')
                     || source[token.span.start - base.len()..target.end]
@@ -165,7 +166,7 @@ pub(super) fn format(
                     &source[token.span.start - base.len()..group.end],
                     config.config.indent.width,
                 ),
-                options.line_width.unwrap_or(config.config.wrap.columns),
+                config.config.wrap.columns,
             ) {
                 edits.replace(body, rendered);
             }

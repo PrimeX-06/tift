@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::time::Instant;
 
-use similar::{Algorithm, DiffTag, capture_diff_slices};
+use similar::{Algorithm, DiffTag};
 
 use crate::layout::StageTrace;
 use crate::{CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity};
@@ -40,6 +40,7 @@ impl LineRanges {
 
     /// Select new or replaced physical lines, ignoring checkout LF/CRLF conversion.
     /// Deletion-only edits select no line in the current document.
+    #[must_use]
     pub fn changed_since(original: &str, current: &str) -> Self {
         fn lines(text: &str) -> Vec<(&str, bool)> {
             text.split_inclusive('\n')
@@ -51,7 +52,7 @@ impl LineRanges {
         }
         let old = lines(original);
         let new = lines(current);
-        let included = capture_diff_slices(Algorithm::Myers, &old, &new)
+        let included = similar::capture_diff_slices(Algorithm::Myers, &old, &new)
             .into_iter()
             .filter_map(|op| {
                 let (tag, _, range) = op.as_tag_tuple();
@@ -68,6 +69,7 @@ impl LineRanges {
     }
 
     /// Returns whether this one-based line is selected.
+    #[must_use]
     pub fn contains(&self, line: usize) -> bool {
         line != 0
             && (self.included.is_empty() && !self.excluded.is_empty()
@@ -216,7 +218,8 @@ pub fn try_format_ranges(
     format_selected_lines(source, kind, config, &ranges.selected(source))
 }
 
-/// As [`format_ranges`], with full-context stage timing and a final range filter.
+/// As [`format_ranges`], with full-context stage timing and a final range
+/// filter.
 pub fn format_ranges_traced(
     source: &str,
     kind: FileKind,
@@ -304,7 +307,7 @@ fn restrict_output_with_selection(
         text: String::with_capacity(source.len().max(formatted.text.len())),
         diagnostics: &mut formatted.diagnostics,
     };
-    for operation in capture_diff_slices(Algorithm::Myers, &old_keys, &new_keys) {
+    for operation in similar::capture_diff_slices(Algorithm::Myers, &old_keys, &new_keys) {
         let (tag, old_range, new_range) = operation.as_tag_tuple();
         if tag == DiffTag::Equal {
             for (old_index, new_index) in old_range.zip(new_range) {
@@ -808,7 +811,10 @@ impl Projection<'_, '_> {
         self.diagnostics.push(Diagnostic {
             severity: Severity::Warning,
             message: format!(
-                "preserved {reason} at the selection boundary across source lines {source_lines}; selected lines {selected_lines}, unselected lines {unselected_lines}; selection {selection}; select lines {source_lines} to apply it",
+                "preserved {reason} at the selection boundary across source lines \
+                    {source_lines}; selected lines {selected_lines}, unselected lines \
+                    {unselected_lines}; selection {selection}; select lines {source_lines} to \
+                    apply it",
                 selection = self.selection,
             ),
             span,

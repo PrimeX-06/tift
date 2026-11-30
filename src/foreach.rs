@@ -98,7 +98,7 @@ pub(crate) fn list_edits(
         return Ok(Default::default());
     }
     let settings = &config.config.arguments;
-    let width = settings.line_width.unwrap_or(config.config.wrap.columns);
+    let width = config.config.wrap.columns;
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
