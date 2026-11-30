@@ -366,6 +366,7 @@ fn format_tex_rules(
             changed |= rule.bit();
         }
     }
+    batch.flush(text)?;
     Ok(())
 }
 
@@ -1211,9 +1212,12 @@ fn indentation_unit<'a>(
     }
     if block.kind == BlockKind::Environment
         && let Some(pattern) = &config.syntax.environment
-        && !pattern
-            .is_match(&block.name)
-            .map_err(|e| FormatError::Syntax(e.to_string()))?
+        && !match pattern.as_ref() {
+            crate::syntax::CompiledRegex::Fast(re) => Ok(re.is_match(&block.name)),
+            crate::syntax::CompiledRegex::Backtrack(re) => re
+                .is_match(&block.name)
+                .map_err(|e| FormatError::Syntax(e.to_string())),
+        }?
     {
         return Ok("");
     }

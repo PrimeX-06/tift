@@ -31,30 +31,43 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug)]
+pub(crate) enum CompiledRegex {
+    Fast(Arc<regex::Regex>),
+    Backtrack(Arc<fancy_regex::Regex>),
+}
+
+#[derive(Debug)]
 pub struct CompiledSyntax {
-    pub command: Option<Arc<fancy_regex::Regex>>,
-    pub environment: Option<Arc<fancy_regex::Regex>>,
-    pub condition: Option<Arc<fancy_regex::Regex>>,
-    pub item: Option<Arc<fancy_regex::Regex>>,
-    pub between: Option<Arc<fancy_regex::Regex>>,
+    pub(crate) command: Option<Arc<CompiledRegex>>,
+    pub(crate) environment: Option<Arc<CompiledRegex>>,
+    pub(crate) condition: Option<Arc<CompiledRegex>>,
+    pub(crate) item: Option<Arc<CompiledRegex>>,
+    pub(crate) between: Option<Arc<CompiledRegex>>,
     specials: Vec<(Matcher, Matcher, Vec<Matcher>)>,
 }
 
 #[derive(Debug)]
 enum Matcher {
     Literal(String),
-    Regex(Arc<fancy_regex::Regex>),
+    Regex(Arc<CompiledRegex>),
 }
 
-static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Arc<fancy_regex::Regex>>>> = OnceLock::new();
+static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Arc<CompiledRegex>>>> = OnceLock::new();
 
-fn cached_regex(pattern: &str, enabled: bool) -> Result<Arc<fancy_regex::Regex>, String> {
-    if !enabled {
-        return fancy_regex::RegexBuilder::new(pattern)
+fn compile_regex(pattern: &str) -> Result<Arc<CompiledRegex>, String> {
+    match regex::Regex::new(pattern) {
+        Ok(re) => Ok(Arc::new(CompiledRegex::Fast(Arc::new(re)))),
+        Err(_) => fancy_regex::RegexBuilder::new(pattern)
             .backtrack_limit(1_000_000)
             .build()
-            .map(Arc::new)
-            .map_err(|e| e.to_string());
+            .map(|re| Arc::new(CompiledRegex::Backtrack(Arc::new(re))))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn cached_regex(pattern: &str, enabled: bool) -> Result<Arc<CompiledRegex>, String> {
+    if !enabled {
+        return compile_regex(pattern);
     }
     let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache
@@ -63,12 +76,7 @@ fn cached_regex(pattern: &str, enabled: bool) -> Result<Arc<fancy_regex::Regex>,
     if let Some(regex) = cache.get(pattern) {
         return Ok(Arc::clone(regex));
     }
-    let regex = Arc::new(
-        fancy_regex::RegexBuilder::new(pattern)
-            .backtrack_limit(1_000_000)
-            .build()
-            .map_err(|e| e.to_string())?,
-    );
+    let regex = compile_regex(pattern)?;
     if cache.len() >= 256 {
         cache.clear();
     }
@@ -94,7 +102,13 @@ pub fn compile_with_cache(config: &SyntaxConfig, enabled: bool) -> Result<Compil
         let make = |pattern: &str| -> Result<Matcher, String> {
             if rule.regex {
                 let regex = cached_regex(pattern, enabled)?;
-                if regex.find("").map_err(|e| e.to_string())?.is_some() {
+                let zero_width = match regex.as_ref() {
+                    CompiledRegex::Fast(re) => re.find("").is_some(),
+                    CompiledRegex::Backtrack(re) => {
+                        re.find("").map_err(|e| e.to_string())?.is_some()
+                    }
+                };
+                if zero_width {
                     return Err("special delimiters must consume characters".into());
                 }
                 Ok(Matcher::Regex(regex))
@@ -134,16 +148,27 @@ impl Matcher {
                 .match_indices(s)
                 .map(|(start, text)| start..start + text.len())
                 .collect()),
-            Self::Regex(re) => re
-                .find_iter(source)
-                .map(|matched| {
-                    let matched = matched.map_err(|e| FormatError::Syntax(e.to_string()))?;
-                    if matched.start() == matched.end() {
-                        return Err(FormatError::Syntax("zero-width special delimiter".into()));
-                    }
-                    Ok(matched.start()..matched.end())
-                })
-                .collect(),
+            Self::Regex(re) => match re.as_ref() {
+                CompiledRegex::Fast(regex) => regex
+                    .find_iter(source)
+                    .map(|matched| {
+                        if matched.is_empty() {
+                            return Err(FormatError::Syntax("zero-width special delimiter".into()));
+                        }
+                        Ok(matched.range())
+                    })
+                    .collect(),
+                CompiledRegex::Backtrack(regex) => regex
+                    .find_iter(source)
+                    .map(|matched| {
+                        let matched = matched.map_err(|e| FormatError::Syntax(e.to_string()))?;
+                        if matched.start() == matched.end() {
+                            return Err(FormatError::Syntax("zero-width special delimiter".into()));
+                        }
+                        Ok(matched.start()..matched.end())
+                    })
+                    .collect(),
+            },
         }
     }
 }
@@ -4186,7 +4211,7 @@ fn protected_ranges_indexed(
         |index| index.has_definition(source, config, &ranges),
     ) {
         let names = inferred_environment_protection(source, config, &ranges);
-        if !names.is_empty() {
+        if inferred_environment_opened(source, &names) {
             ranges = protected_ranges_with_inferred_environments(
                 source,
                 config,
@@ -4219,6 +4244,25 @@ fn protected_ranges_indexed(
         }
     }
     Ok(ranges)
+}
+
+/// The reader consults inferred environments only at `\begin{name}` inside
+/// the rule's active range. A document that never opens one there reads the
+/// same way again, so the first pass stands. Translated input is analysed
+/// through a mapped copy and is always read again.
+fn inferred_environment_opened(source: &str, names: &[InferredEnvironmentProtection]) -> bool {
+    !names.is_empty()
+        && (source.contains("^^")
+            || source.match_indices(r"\begin").any(|(at, opener)| {
+                names.iter().any(|rule| rule.active.contains(&at))
+                    && env_after_command(source, "begin", at + opener.len()).is_none_or(
+                        |(name, _, _)| {
+                            names
+                                .iter()
+                                .any(|rule| rule.name == name && rule.active.contains(&at))
+                        },
+                    )
+            }))
 }
 
 fn environment_definition_spellings() -> &'static regex::Regex {
@@ -4819,7 +4863,10 @@ fn add_conditional_environment_protection_until(
                     || compiled
                         .condition
                         .as_ref()
-                        .is_some_and(|regex| regex.is_match(base).unwrap_or(false))
+                        .is_some_and(|regex| match regex.as_ref() {
+                            CompiledRegex::Fast(re) => re.is_match(base),
+                            CompiledRegex::Backtrack(re) => re.is_match(base).unwrap_or(false),
+                        })
                 {
                     branches.push(Branch {
                         start: token.span.start,
@@ -9754,10 +9801,12 @@ fn parse_blocks_from_tokens<S: NameStore>(
                     continue;
                 }
                 let matched =
-                    |regex: &Option<Arc<fancy_regex::Regex>>| -> Result<bool, FormatError> {
-                        regex.as_ref().map_or(Ok(false), |re| {
-                            re.is_match(name)
-                                .map_err(|e| FormatError::Syntax(e.to_string()))
+                    |regex: &Option<Arc<CompiledRegex>>| -> Result<bool, FormatError> {
+                        regex.as_ref().map_or(Ok(false), |re| match re.as_ref() {
+                            CompiledRegex::Fast(re) => Ok(re.is_match(name)),
+                            CompiledRegex::Backtrack(re) => re
+                                .is_match(name)
+                                .map_err(|e| FormatError::Syntax(e.to_string())),
                         })
                     };
                 let primitive = !conditional_bindings.assigned(base)
@@ -9917,8 +9966,12 @@ fn parse_blocks_from_tokens<S: NameStore>(
                         command_headers.insert(i, ranges);
                     }
                     pending = if config.syntax.command.as_ref().map_or(Ok(true), |re| {
-                        re.is_match(name)
-                            .map_err(|e| FormatError::Syntax(e.to_string()))
+                        match re.as_ref() {
+                            CompiledRegex::Fast(re) => Ok(re.is_match(name)),
+                            CompiledRegex::Backtrack(re) => re
+                                .is_match(name)
+                                .map_err(|e| FormatError::Syntax(e.to_string())),
+                        }
                     })? {
                         Some(i)
                     } else {
@@ -10016,11 +10069,19 @@ fn parse_blocks_from_tokens<S: NameStore>(
                             keep = true;
                             break;
                         }
-                        let matched = re
-                            .find_from_pos(text, pos)
-                            .map_err(|e| FormatError::Syntax(e.to_string()))?;
-                        if let Some(m) = matched.filter(|m| m.start() == pos && m.end() > pos) {
-                            pos = m.end();
+                        let matched: Option<(usize, usize)> = match re.as_ref() {
+                            CompiledRegex::Fast(re) => re
+                                .find_at(text, pos)
+                                .map(|m| (m.start(), m.end())),
+                            CompiledRegex::Backtrack(re) => re
+                                .find_from_pos(text, pos)
+                                .map_err(|e| FormatError::Syntax(e.to_string()))?
+                                .map(|m| (m.start(), m.end())),
+                        };
+                        if let Some((_, end)) =
+                            matched.filter(|(start, end)| *start == pos && *end > pos)
+                        {
+                            pos = end;
                         } else {
                             break;
                         }
