@@ -1771,6 +1771,21 @@ impl InputGraph {
                         config,
                         Arc::clone(ranges),
                     );
+                } else if predicted.is_none()
+                    && self.source.compact.is_none()
+                    && let Some(ranges) = self.export_index.settled_protection(&self.source, config)
+                {
+                    // The export snapshot already scanned these exact bytes
+                    // under the same protection settings.
+                    #[cfg(debug_assertions)]
+                    assert_eq!(
+                        syntax::declaration_export_protection(&self.source, config, None).ok(),
+                        Some(ranges.as_ref().clone()),
+                        "export protection differs from a declaration scan at byte {}",
+                        self.source.len()
+                    );
+                    self.declaration_index
+                        .supply_protection(&self.source, config, ranges);
                 }
                 let result = if let Some(state) = predicted {
                     self.declaration_index = state.reader.clone();

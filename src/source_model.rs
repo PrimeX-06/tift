@@ -437,6 +437,16 @@ impl ProjectExportIndex {
         self.last_lexed_bytes
     }
 
+    /// Protection from this index's last scan, when it covers exactly these
+    /// bytes under these protection settings.
+    pub(crate) fn settled_protection(
+        &self,
+        source: &str,
+        config: &Config,
+    ) -> Option<std::sync::Arc<Vec<Range<usize>>>> {
+        self.protection.settled(source, config)
+    }
+
     /// The previous source must remain an exact prefix. Supplied ranges must be
     /// the successful declaration protection for this exact source and configuration.
     pub fn snapshot(
@@ -495,7 +505,7 @@ impl ProjectExportIndex {
                 ) {
                     Ok(ranges) => {
                         scanned = ranges;
-                        &scanned
+                        &scanned[..]
                     }
                     Err(error) => {
                         self.pending_restart = Some(restart);

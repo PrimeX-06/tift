@@ -241,7 +241,7 @@ fn plain_protection_boundary(mut source: &str, config: &Config) -> bool {
     plain_protection_text(source)
 }
 
-struct ProtectionConfig {
+pub(super) struct ProtectionConfig {
     syntax: SyntaxConfig,
     protect: ProtectConfig,
     code_algorithm2e: bool,
@@ -253,7 +253,7 @@ struct ProtectionConfig {
 }
 
 impl ProtectionConfig {
-    fn matches(&self, config: &Config) -> bool {
+    pub(super) fn matches(&self, config: &Config) -> bool {
         self.syntax == config.syntax
             && self.protect == config.protect
             && self.code_algorithm2e == config.code.algorithm2e

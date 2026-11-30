@@ -4087,7 +4087,21 @@ pub fn declaration_export_protection(
 }
 
 #[derive(Default)]
-pub(crate) struct ExportProtectionCursor(protection_tape::MarkerCursor);
+pub(crate) struct ExportProtectionCursor {
+    markers: protection_tape::MarkerCursor,
+    settled: Option<SettledProtection>,
+    /// Settings of the last scan, kept while they keep matching so that a
+    /// rescan under the same settings does not copy them again.
+    config: Option<Arc<declarations::ProtectionConfig>>,
+}
+
+/// A successful protection scan of one exact prefix under one configuration.
+struct SettledProtection {
+    end: usize,
+    digest: blake3::Hash,
+    config: Arc<declarations::ProtectionConfig>,
+    ranges: Arc<Vec<Range<usize>>>,
+}
 
 impl ExportProtectionCursor {
     pub(crate) fn ranges(
@@ -4096,9 +4110,9 @@ impl ExportProtectionCursor {
         previous_len: usize,
         config: &Config,
         raw: Option<RawReaderFacts<'_, '_>>,
-    ) -> Result<Vec<Range<usize>>, FormatError> {
-        let candidates = self.0.update(source, Some(previous_len));
-        protected_ranges_indexed(
+    ) -> Result<Arc<Vec<Range<usize>>>, FormatError> {
+        let candidates = self.markers.update(source, Some(previous_len));
+        let scanned = protected_ranges_indexed(
             source,
             config,
             None,
@@ -4108,7 +4122,37 @@ impl ExportProtectionCursor {
                 ..Default::default()
             },
             candidates,
-        )
+        );
+        match scanned {
+            Ok(ranges) => {
+                let ranges = Arc::new(ranges);
+                let settings = match &self.config {
+                    Some(settings) if settings.matches(config) => Arc::clone(settings),
+                    _ => Arc::new(config.into()),
+                };
+                self.config = Some(Arc::clone(&settings));
+                self.settled = Some(SettledProtection {
+                    end: source.len(),
+                    digest: blake3::hash(source.as_bytes()),
+                    config: settings,
+                    ranges: Arc::clone(&ranges),
+                });
+                Ok(ranges)
+            }
+            Err(error) => {
+                self.settled = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// The last successful scan, when it covers exactly these bytes and settings.
+    pub(crate) fn settled(&self, source: &str, config: &Config) -> Option<Arc<Vec<Range<usize>>>> {
+        let settled = self.settled.as_ref()?;
+        (settled.end == source.len()
+            && settled.config.matches(config)
+            && blake3::hash(source.as_bytes()) == settled.digest)
+            .then(|| Arc::clone(&settled.ranges))
     }
 }
 
