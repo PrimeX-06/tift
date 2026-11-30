@@ -41,6 +41,57 @@ pub(crate) struct SemanticIndex {
 }
 
 impl SemanticIndex {
+    /// Order-independent description of every positioned semantic fact.
+    #[cfg(debug_assertions)]
+    pub(crate) fn fingerprint(&self) -> Vec<String> {
+        fn map<K: std::fmt::Debug, V: std::fmt::Debug>(
+            name: &str,
+            entries: impl Iterator<Item = (K, V)>,
+        ) -> String {
+            let mut entries: Vec<_> = entries.map(|(k, v)| format!("{k:?}={v:?}")).collect();
+            entries.sort_unstable();
+            format!("{name}: {entries:?}")
+        }
+        fn set<K: std::fmt::Debug>(name: &str, entries: impl Iterator<Item = K>) -> String {
+            map(name, entries.map(|k| (k, ())))
+        }
+        vec![
+            format!("declarations: {:?}", self.declarations),
+            format!(
+                "environment declarations: {:?}",
+                self.environment_declarations
+            ),
+            set(
+                "environment names",
+                self.environment_declaration_names.iter(),
+            ),
+            map("environment arguments", self.environment_arguments.iter()),
+            map("environment headers", self.environment_header_starts.iter()),
+            map("wrapper ends", self.explicit_wrapper_ends.iter()),
+            format!("conditionals: {:?}", self.conditionals),
+            format!("rules: {:?}", self.rules),
+            map("builtin first", self.builtin_first.iter()),
+            map("boundaries", self.boundaries.iter()),
+            set("group openers", self.group_openers.iter()),
+            set("inline math shifts", self.inline_math_shifts.iter()),
+            format!("exported: {:?}", self.exported),
+            set("exported unknown", self.exported_unknown.iter()),
+            format!("exported environments: {:?}", self.exported_environments),
+            format!("exported verbatim: {:?}", self.exported_verbatim),
+            format!("exported commands: {:?}", self.exported_commands),
+            format!("exported columns: {:?}", self.exported_columns),
+            map("registry", self.registry.iter()),
+            map("invocations", self.invocations.iter()),
+            map("invocation arguments", self.invocation_arguments.iter()),
+            format!("stored arguments: {:?}", self.stored_arguments),
+            map("math signatures", self.inferred_math_signatures.iter()),
+            map("constructed", self.constructed.iter()),
+            format!("opaque: {:?}", self.opaque),
+            format!("protected: {:?}", self.protected),
+            format!("document class: {:?}", self.document_class),
+        ]
+    }
+
     /// Updates a settled index after a text reader emitted no semantic events.
     pub(crate) fn project_text(&mut self, change: &crate::source_document::SourceChange) {
         fn keys<T>(map: &mut HashMap<usize, T>, change: &crate::source_document::SourceChange) {

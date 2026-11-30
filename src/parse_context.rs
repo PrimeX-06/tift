@@ -1,6 +1,7 @@
 //! Reuse structural parsing while a pipeline stage keeps the same text.
 mod comment;
 mod prose;
+mod whitespace;
 
 use prose::TextCheckpoint;
 use std::cell::OnceCell;
@@ -226,9 +227,6 @@ impl<'a> ParseContext<'a> {
         // discovered by semantic analysis, such as ignored command arguments.
         let mut lexical_protection = model.lexical_protection().to_vec();
         let mut windows = model.reader_windows().to_vec();
-        // Take ownership first. Any ambiguous boundary discards the partially projected
-        // snapshot, so neither the old nor the new source can observe shifted spans.
-        let mut parsed = self.parsed.take().expect("validated whitespace snapshot");
         let position = |at| {
             let i = mappings.partition_point(|(range, _)| range.end <= at);
             if mappings.get(i).is_some_and(|(range, _)| range.start < at) {
@@ -239,6 +237,24 @@ impl<'a> ParseContext<'a> {
                 None => Some(at),
             }
         };
+        // Check every boundary before taking ownership. A refused reuse keeps
+        // the old snapshot, which a later whitespace projection can carry.
+        let block_spans = parsed.blocks.iter().flatten().flat_map(|block| {
+            [&block.begin, &block.body, &block.end]
+                .into_iter()
+                .chain(block.branches.iter().map(|(_, span)| span))
+        });
+        if !parsed
+            .protected
+            .iter()
+            .chain(&lexical_protection)
+            .chain(windows.iter().map(|w| &w.span))
+            .chain(block_spans)
+            .all(|span| position(span.start).is_some() && position(span.end).is_some())
+        {
+            return false;
+        }
+        let mut parsed = self.parsed.take().expect("validated whitespace snapshot");
         let spans = parsed
             .protected
             .iter_mut()
@@ -250,10 +266,8 @@ impl<'a> ParseContext<'a> {
                     .chain(block.branches.iter_mut().map(|(_, span)| span))
             }));
         for span in spans {
-            let (Some(start), Some(end)) = (position(span.start), position(span.end)) else {
-                return false;
-            };
-            *span = start..end;
+            *span = position(span.start).expect("validated boundary")
+                ..position(span.end).expect("validated boundary");
         }
         parsed.document = SourceDocument::new(after);
         parsed.tokens = None;
@@ -288,7 +302,7 @@ impl<'a> ParseContext<'a> {
                 self.parsed = Some(ParsedText::from_analysis(Rc::clone(metadata)));
             } else {
                 let document = SourceDocument::new(source);
-                if !self.project_plain_text(&document) {
+                if !self.project_whitespace(&document) && !self.project_plain_text(&document) {
                     let model = crate::source_model::SourceModel::rescan_document(
                         document.clone(),
                         self.config,

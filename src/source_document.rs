@@ -66,6 +66,132 @@ impl SourceChange {
     }
 }
 
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn space_end(text: &[u8], mut at: usize) -> usize {
+    while text.get(at).copied().is_some_and(is_space) {
+        at += 1;
+    }
+    at
+}
+
+fn line_end(byte: Option<&u8>) -> bool {
+    matches!(byte, Some(b'\n' | b'\r'))
+}
+
+/// Whitespace runs that differ between two texts whose remaining bytes agree
+/// in order. A run is maximal on both sides and may be empty on one, so a
+/// boundary at either end of a run has one image unless a line end borders
+/// the run on one side only (the end of a run may also be the start of a
+/// line, and its start the end of a line) or the old run is empty (new space
+/// separates the end and the start that met there). Such a boundary, or one
+/// strictly inside a changed run, marks the projection ambiguous.
+#[derive(Debug)]
+pub(crate) struct WhitespaceEdits {
+    pub(crate) runs: Vec<(Range<usize>, Range<usize>)>,
+    /// Whether the line role of each run's start and end differs.
+    edges: Vec<(bool, bool)>,
+    ambiguous: std::cell::Cell<bool>,
+}
+
+impl WhitespaceEdits {
+    pub(crate) fn between(old: &str, new: &str) -> Option<Self> {
+        let (old, new) = (old.as_bytes(), new.as_bytes());
+        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        while start > 0 && is_space(old[start - 1]) {
+            start -= 1;
+        }
+        let common = old.len().min(new.len()) - start;
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(common)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_end = space_end(old, old.len() - suffix);
+        let new_end = new.len() - (old.len() - old_end);
+        let (mut i, mut j) = (start, start);
+        let mut runs = Vec::new();
+        let mut edges = Vec::new();
+        loop {
+            let (a, b) = (space_end(old, i), space_end(new, j));
+            if old[i..a] != new[j..b] {
+                runs.push((i..a, j..b));
+                edges.push((
+                    line_end(old.get(i).filter(|_| i < a))
+                        != line_end(new.get(j).filter(|_| j < b)),
+                    line_end(old[i..a].last()) != line_end(new[j..b].last()),
+                ));
+            }
+            (i, j) = (a, b);
+            if i >= old_end && j >= new_end {
+                break;
+            }
+            // Shared text up to the next run on either side. A run present on
+            // one side only is an insertion or deletion of whitespace.
+            let same = old[i..]
+                .iter()
+                .zip(&new[j..])
+                .take_while(|&(&a, &b)| a == b && !is_space(a))
+                .count();
+            if same == 0 {
+                return None;
+            }
+            (i, j) = (i + same, j + same);
+        }
+        // Both cursors are inside the common suffix at the same distance from
+        // its end, so the remaining bytes agree.
+        (old.len() - i == new.len() - j).then_some(Self {
+            runs,
+            edges,
+            ambiguous: std::cell::Cell::new(false),
+        })
+    }
+
+    pub(crate) fn ambiguous(&self) -> bool {
+        self.ambiguous.get()
+    }
+
+    pub(crate) fn position(&self, at: usize) -> usize {
+        self.locate(at, true)
+    }
+
+    pub(crate) fn project(&self, range: &mut Range<usize>) {
+        *range = self.position(range.start)..self.position(range.end);
+    }
+
+    /// Map a span whose ends a token start or end fixes, so neither end can
+    /// stand for the start or end of a line.
+    pub(crate) fn project_tokens(&self, range: &mut Range<usize>) {
+        *range = self.locate(range.start, false)..self.locate(range.end, false);
+    }
+
+    fn locate(&self, at: usize, lines: bool) -> usize {
+        let i = self.runs.partition_point(|(old, _)| old.end <= at);
+        if let Some((old, new)) = self.runs.get(i)
+            && (old.start < at || old.start == at && lines && self.edges[i].0)
+        {
+            self.ambiguous.set(true);
+            return new.start;
+        }
+        // New space between two characters separates an end from a start
+        // that shared this position.
+        if i > 0
+            && self.runs[i - 1].0.end == at
+            && (lines && self.edges[i - 1].1 || self.runs[i - 1].0.is_empty())
+        {
+            self.ambiguous.set(true);
+        }
+        match i.checked_sub(1).map(|i| &self.runs[i]) {
+            Some((old, new)) => new.end + (at - old.end),
+            None => at,
+        }
+    }
+}
+
 impl SourceDocument {
     pub(crate) fn new(source: &str) -> Self {
         Self {

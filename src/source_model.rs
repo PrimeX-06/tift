@@ -211,10 +211,19 @@ pub struct SourceModel {
     tokens: LexicalIndex,
     reader_windows: Vec<syntax::ReaderWindow>,
     diagnostics: Vec<Diagnostic>,
+    /// Trailing diagnostics reported by the protection scan.
+    protection_diagnostics: usize,
     pub(crate) mismatch: Option<Range<usize>>,
     semantic: SemanticIndex,
     pub(crate) structure: Option<(Vec<syntax::Token>, Vec<syntax::SharedBlock>)>,
 }
+
+/// Protected ranges, warnings and reader windows from the protection scan.
+type Protection = (
+    Vec<Range<usize>>,
+    Vec<Diagnostic>,
+    Vec<syntax::ReaderWindow>,
+);
 
 #[derive(Clone, Copy)]
 enum IndexPurpose<'a> {
@@ -591,16 +600,34 @@ impl SourceModel {
         collect_readers: bool,
         purpose: IndexPurpose<'_>,
     ) -> Result<Self, crate::FormatError> {
-        let source = document.as_str();
-        if !Self::has_anchored_loader_events(config) {
+        Self::scan_with_protection(document, config, previous, purpose, |source, raw| {
             let mut windows = Vec::new();
             let (ranges, diagnostics) = syntax::protection_snapshot(
                 source,
                 config,
                 compiled,
                 collect_readers.then_some(&mut windows),
-                None,
+                raw,
             )?;
+            Ok((ranges, diagnostics, windows))
+        })
+    }
+
+    /// Build the lexical and semantic layers on a protection scan supplied
+    /// by the caller, which may read raw tokens and loader positions.
+    fn scan_with_protection(
+        document: SourceDocument,
+        config: &Config,
+        previous: Option<&Self>,
+        purpose: IndexPurpose<'_>,
+        protect: impl FnOnce(
+            &str,
+            Option<syntax::RawReaderFacts<'_, '_>>,
+        ) -> Result<Protection, crate::FormatError>,
+    ) -> Result<Self, crate::FormatError> {
+        let source = document.as_str();
+        if !Self::has_anchored_loader_events(config) {
+            let (ranges, diagnostics, windows) = protect(source, None)?;
             let tokens = match previous {
                 Some(model) => model.tokens.relex(model.source(), source, &ranges),
                 None => LexicalIndex::new(source, &ranges),
@@ -608,6 +635,7 @@ impl SourceModel {
             let mut model =
                 Self::with_lexical_index(document, config, &ranges, tokens, None, purpose);
             model.reader_windows = windows;
+            model.protection_diagnostics = diagnostics.len();
             model.diagnostics.extend(diagnostics);
             return Ok(model);
         }
@@ -617,12 +645,8 @@ impl SourceModel {
             source,
             raw.get_mut().complete(),
         ));
-        let mut windows = Vec::new();
-        let (ranges, diagnostics) = syntax::protection_snapshot(
+        let (ranges, diagnostics, windows) = protect(
             source,
-            config,
-            compiled,
-            collect_readers.then_some(&mut windows),
             Some(syntax::RawReaderFacts {
                 tokens: &raw,
                 loaders: loaders.as_ref(),
@@ -632,6 +656,7 @@ impl SourceModel {
         let mut model =
             Self::with_lexical_index(document, config, &ranges, tokens, loaders, purpose);
         model.reader_windows = windows;
+        model.protection_diagnostics = diagnostics.len();
         model.diagnostics.extend(diagnostics);
         Ok(model)
     }
@@ -1020,6 +1045,7 @@ impl SourceModel {
             tokens,
             reader_windows: Vec::new(),
             diagnostics: Vec::new(),
+            protection_diagnostics: 0,
             mismatch: None,
             semantic,
             structure: None,
@@ -1087,12 +1113,78 @@ impl SourceModel {
         SourceTokens::mapped(&self.source, &[])
     }
 
+    /// Rescan through whitespace edits that leave the protection scan in
+    /// place. Its ranges, warnings and reader windows move with the edits;
+    /// the lexical and semantic layers are rebuilt from them as in a rescan.
+    /// Returns `None` when a moved boundary has no single image.
+    pub(crate) fn project_whitespace(
+        &self,
+        document: SourceDocument,
+        config: &CompiledConfig,
+        edits: &crate::source_document::WhitespaceEdits,
+    ) -> Option<Self> {
+        let moved = |mut range: Range<usize>| {
+            edits.project(&mut range);
+            range
+        };
+        let ranges = self
+            .lexical_protection()
+            .iter()
+            .cloned()
+            .map(moved)
+            .collect();
+        let first = self.diagnostics.len() - self.protection_diagnostics;
+        let diagnostics = self.diagnostics[first..]
+            .iter()
+            .cloned()
+            .map(|mut diagnostic| {
+                diagnostic.span = moved(diagnostic.span);
+                diagnostic
+            })
+            .collect();
+        let windows = self
+            .reader_windows
+            .iter()
+            .cloned()
+            .map(|mut window| {
+                window.span = moved(window.span);
+                window
+            })
+            .collect();
+        if edits.ambiguous() {
+            return None;
+        }
+        Self::scan_with_protection(
+            document,
+            &config.config,
+            Some(self),
+            IndexPurpose::Document,
+            |_, _| Ok((ranges, diagnostics, windows)),
+        )
+        .ok()
+    }
+
     pub(crate) fn project_text(
         &self,
         document: SourceDocument,
         change: &crate::source_document::SourceChange,
     ) -> Self {
         self.project_semantics(document, change, |_| {})
+    }
+
+    /// Everything a whitespace projection carries, in comparable form.
+    #[cfg(debug_assertions)]
+    pub(crate) fn projection_fingerprint(&self) -> Vec<String> {
+        let windows: Vec<_> = self.reader_windows.iter().map(|w| &w.span).collect();
+        let mut facts = vec![
+            format!("lexical protection: {:?}", self.lexical_protection()),
+            format!("tokens: {:?}", self.tokens.as_slice()),
+            format!("diagnostics: {:?}", self.diagnostics),
+            format!("mismatch: {:?}", self.mismatch),
+            format!("reader windows: {windows:?}"),
+        ];
+        facts.extend(self.semantic.fingerprint());
+        facts
     }
 
     fn project_semantics(
@@ -1128,6 +1220,7 @@ impl SourceModel {
                 .collect(),
             semantic,
             diagnostics,
+            protection_diagnostics: self.protection_diagnostics,
             mismatch: self.mismatch.clone().map(|mut range| {
                 change.project(&mut range);
                 range
