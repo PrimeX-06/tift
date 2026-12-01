@@ -1,5 +1,6 @@
 #[path = "passive_runs.rs"]
 mod passive_runs;
+pub(super) use passive_runs::PassiveRuns;
 
 use super::{
     CompiledSyntax, Config, FormatError, ReaderScan, conditional_candidate_at,
@@ -183,6 +184,7 @@ const MAX_MARKER: usize = r"\ProvideDocumentEnvironment".len();
 #[derive(Clone, Default)]
 pub(super) struct Candidates {
     pub(super) closing: super::protection_branch::ClosingIndex,
+    pub(super) passive: Option<(usize, std::sync::Arc<PassiveRuns>)>,
     definitions: Vec<Range<usize>>,
     branches: Vec<Range<usize>>,
     expl3_end: Option<usize>,
@@ -335,6 +337,21 @@ impl MarkerCursor {
             self.positions = None;
         }
         self.end = source.len();
+        if (32 * 1024..=1024 * 1024).contains(&source.len())
+            && let Some(positions) = &mut self.positions
+            && positions
+                .passive
+                .as_ref()
+                .is_none_or(|(old, _)| source.len() >= old + old / 2)
+            && let Some(end) = memchr::memrchr(b'\n', source.as_bytes()).map(|at| at + 1)
+            && end >= 32 * 1024
+            && positions
+                .passive
+                .as_ref()
+                .is_none_or(|(old, _)| end >= old + old / 2)
+        {
+            positions.passive = Some((end, std::sync::Arc::new(PassiveRuns::new(&source[..end]))));
+        }
         self.positions.as_ref()
     }
 }

@@ -487,8 +487,8 @@ impl ProjectSnapshot {
             && !all_members
             && base.config.project.encoding.is_none()
             && base.config.project.encodings.is_empty()
-            && graph.cache_root.is_none()
-            && source.candidates.len() >= 8;
+            && source.candidates.len() >= 8
+            && (graph.cache_root.is_none() || ProjectCache::absent(root, &base.config));
         let predict_config = &base.config;
         let traced = self.reports.is_some();
         let predict = predict.then(|| {
@@ -1211,13 +1211,10 @@ impl ProjectInputs {
                 .mains
                 .as_ref()
                 .is_some_and(|mains| !mains.is_empty())
-            || input_candidates(source).next().is_none()
         {
             Vec::new()
         } else {
-            literal_inputs_with_syntax(source, &config.config, config.compiled_syntax())
-                .map(|parsed| parsed.inputs)
-                .unwrap_or_else(|_| input_candidates(source).collect())
+            input_candidates(source).collect()
         };
         Ok(Some(Self { root, candidates }))
     }
@@ -2214,7 +2211,7 @@ impl ProjectContext {
         config: &CompiledConfig,
         inputs: &ProjectInputs,
     ) -> bool {
-        inputs.candidates.iter().any(|input| {
+        let mut viable = |input: &Input| {
             let loader = syntax::command_at(source, input.span.start)
                 .expect("input candidate")
                 .0;
@@ -2225,7 +2222,10 @@ impl ProjectContext {
                         .name
                         .split(',')
                         .any(|name| self.input_path(name, path, root).ok().flatten().is_some()))
-        })
+        };
+        inputs.candidates.iter().any(&mut viable)
+            && literal_inputs_with_syntax(source, &config.config, config.compiled_syntax())
+                .map_or(true, |parsed| parsed.inputs.iter().any(viable))
     }
 
     fn resolve_root(

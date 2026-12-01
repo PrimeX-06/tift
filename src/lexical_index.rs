@@ -284,6 +284,62 @@ impl LexicalIndex {
         &self.tokens
     }
 
+    pub(crate) fn relex_whitespace(
+        &self,
+        old: &str,
+        new: &str,
+        protected: &[Range<usize>],
+        edits: &crate::source_document::WhitespaceEdits,
+    ) -> Self {
+        let mut reader = SourceTokens::new(new, protected);
+        let mut tokens = Vec::with_capacity(self.tokens.len());
+        let (mut old_base, mut new_base) = (0, 0);
+        let tail = (old.len()..old.len(), new.len()..new.len());
+        for (before, after) in edits.runs.iter().chain(std::iter::once(&tail)) {
+            while reader.position < after.start {
+                if reader.position >= new_base {
+                    let aligned = old_base + (reader.position - new_base);
+                    let first = self
+                        .tokens
+                        .partition_point(|token| token.span.start < aligned);
+                    if self
+                        .tokens
+                        .get(first)
+                        .is_some_and(|token| token.span.start == aligned)
+                    {
+                        let count = self.tokens[first..]
+                            .partition_point(|token| token.span.end < before.start);
+                        if count > 0 {
+                            let retained = &self.tokens[first..first + count];
+                            if old_base == new_base {
+                                tokens.extend_from_slice(retained);
+                            } else {
+                                tokens.extend(retained.iter().map(|token| SourceToken {
+                                    kind: token.kind,
+                                    span: new_base + (token.span.start - old_base)
+                                        ..new_base + (token.span.end - old_base),
+                                }));
+                            }
+                            reader.position = tokens.last().unwrap().span.end;
+                            continue;
+                        }
+                    }
+                }
+                tokens.push(reader.next().expect("remaining whitespace edit window"));
+            }
+            old_base = before.end;
+            new_base = after.end;
+        }
+        debug_assert_eq!(
+            tokens,
+            SourceTokens::new(new, protected).collect::<Vec<_>>()
+        );
+        Self {
+            tokens,
+            protected: protected.into(),
+        }
+    }
+
     pub(crate) fn protected_ranges(&self) -> &[Range<usize>] {
         &self.protected
     }

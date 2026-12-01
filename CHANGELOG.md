@@ -5,8 +5,6 @@
 - Set the default prose width to 88 columns and indentation to two spaces. BibTeX string compaction is enabled by default.
 - Use `wrap.columns` as the shared width for layout features. Replace numeric per-feature width settings with `alignment.wrap-rows`, `breaks.tikz-paths`, and BibTeX wrapping switches; remove the separate argument, math, tree, and bibliography column limits.
 - Fold supported math inside nested table cells at the shared width and reduce excess padding in long aligned equations with empty columns.
-- Expand package-specific command signature and literal-argument recognition across document, multilingual, citation, glossary, and scientific interfaces; preserve ambiguous invocations conservatively.
-- Respect `comment.sty`'s column-one `\end{comment}` terminator and report indented terminators clearly.
 - Honor `\endinput` when resolving declarations across project files. Reuse source analysis across eligible formatting stages to reduce repeated scans.
 
 ## 0.2.3

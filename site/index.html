@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="tift formats LaTeX and BibTeX with configurable indentation, math and table alignment, prose wrapping, bibliography cleanup, and project-wide formatting checks.">
-  <meta name="theme-color" content="#111425">
+  <meta name="theme-color" content="#17191f" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f2f5fc" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
   <title>tift | LaTeX and BibTeX formatter</title>
   <link rel="canonical" href="https://primex-06.github.io/tift/">
   <link rel="icon" href="branding/tift-logo.svg" type="image/svg+xml">
@@ -13,16 +15,23 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
+  <div class="scroll-progress" aria-hidden="true"><span></span></div>
+
   <header class="site-header">
     <div class="wrap header-inner">
-      <a class="brand" href="./">
-        <img src="branding/tift-logo.svg" width="28" height="28" alt="">
+      <a class="brand" href="./" aria-label="tift home">
+        <span class="brand-mark"><img src="branding/tift-logo.svg" width="28" height="28" alt=""></span>
         <span>tift</span>
       </a>
-      <nav aria-label="Main navigation">
-        <a href="#playground">Playground</a>
-        <a href="#install">Install</a>
-        <a href="https://github.com/PrimeX-06/tift/wiki">Docs</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+        <span class="menu-label">Menu</span>
+        <span class="menu-icon" aria-hidden="true"><span></span><span></span></span>
+      </button>
+      <nav class="site-nav" id="site-nav" aria-label="Main navigation">
+        <a href="#playground" data-nav="playground">Playground</a>
+        <a href="#features" data-nav="features">Features</a>
+        <a href="#install" data-nav="install">Install</a>
+        <a href="https://github.com/PrimeX-06/tift/wiki">Docs <span aria-hidden="true">&#8599;</span></a>
         <a class="nav-github" href="https://github.com/PrimeX-06/tift">GitHub <span aria-hidden="true">&#8599;</span></a>
       </nav>
     </div>
@@ -30,148 +39,265 @@
 
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="wrap intro">
-        <div class="intro-copy">
-          <a class="release-link" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Release 0.2.4 <span aria-hidden="true">&#8599;</span></a>
-          <h1 id="hero-title">LaTeX &amp; BibTeX<br><span>formatter</span></h1>
-          <p>Align equations, format tables, and tidy bibliographies in your editor, terminal, or browser.</p>
-          <div class="actions">
-            <a class="button button-primary" href="#playground">Try the Playground <span aria-hidden="true">&#8595;</span></a>
-            <a class="button button-outline" href="https://github.com/PrimeX-06/tift-vscode/releases/latest">Get the VS Code extension <span aria-hidden="true">&#8599;</span></a>
+      <div class="hero-ambient" aria-hidden="true">
+        <span class="ambient-orb orb-one"></span>
+        <span class="ambient-orb orb-two"></span>
+        <span class="ambient-orb orb-three"></span>
+        <span class="hero-grid"></span>
+      </div>
+
+      <div class="wrap hero-masthead reveal">
+        <span class="masthead-rule" aria-hidden="true"></span>
+        <span class="masthead-mark" aria-hidden="true"><img src="branding/tift-logo.svg" width="52" height="52" alt=""></span>
+        <h1 id="hero-title">tift</h1>
+        <span class="masthead-rule" aria-hidden="true"></span>
+      </div>
+
+      <div class="wrap hero-layout">
+        <div class="hero-copy reveal">
+          <h2 class="hero-headline">Make LaTeX <span class="hero-accent">fall into line.</span></h2>
+          <p class="hero-lede">tift aligns equations, table columns, and bibliography fields across your project, with one configuration for your editor, terminal, and CI.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#playground">Open the Playground <span aria-hidden="true">&#8595;</span></a>
+            <a class="button button-secondary" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Download 0.2.4 <span aria-hidden="true">&#8600;</span></a>
           </div>
         </div>
-        <figure class="hero-preview" aria-label="LaTeX equation source before and after formatting">
-          <figcaption><span class="preview-file">equations.tex</span><span>tift --diff</span></figcaption>
-          <pre><code><span class="preview-context">  \begin{align}</span><span class="preview-before">- a&amp;=b+c,\\</span><span class="preview-before">- xyz&amp;=d-e.</span><span class="preview-after">+     a &amp; = b + c, \\</span><span class="preview-after">+   xyz &amp; = d - e.</span><span class="preview-context">  \end{align}</span></code></pre>
-        </figure>
+
+        <div class="hero-stage reveal" data-tilt>
+          <div class="stage-aura" aria-hidden="true"></div>
+          <div class="code-window" aria-hidden="true">
+            <div class="window-bar">
+              <span class="window-dots"><i></i><i></i><i></i></span>
+            </div>
+            <div class="window-body">
+              <div class="code-compare">
+                <div class="code-layer code-raw">
+                  <div class="code-line"><span class="line-code"><span class="syntax-keyword">\begin</span><span class="syntax-bracket">{</span><span class="syntax-environment">tabular</span><span class="syntax-bracket">}</span><span class="syntax-bracket">{</span><span class="syntax-argument">lcr</span><span class="syntax-bracket">}</span></span></div>
+                  <div class="code-line"><span class="line-code"><span class="syntax-command">\toprule</span></span></div>
+                  <div class="code-line"><span class="line-code">Name <span class="syntax-operator">&amp;</span> Type <span class="syntax-operator">&amp;</span> Score<span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code"><span class="syntax-command">\midrule</span></span></div>
+                  <div class="code-line"><span class="line-code">Alpha <span class="syntax-operator">&amp;</span> math <span class="syntax-operator">&amp;</span> <span class="syntax-number">12.4</span><span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code">Beta <span class="syntax-operator">&amp;</span> text <span class="syntax-operator">&amp;</span> <span class="syntax-number">7</span><span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code"><span class="syntax-command">\bottomrule</span></span></div>
+                  <div class="code-line"><span class="line-code"><span class="syntax-keyword">\end</span><span class="syntax-bracket">{</span><span class="syntax-environment">tabular</span><span class="syntax-bracket">}</span></span></div>
+                </div>
+                <div class="code-layer code-formatted">
+                  <div class="code-line"><span class="line-code"><span class="syntax-keyword">\begin</span><span class="syntax-bracket">{</span><span class="syntax-environment">tabular</span><span class="syntax-bracket">}</span><span class="syntax-bracket">{</span><span class="syntax-argument">lcr</span><span class="syntax-bracket">}</span></span></div>
+                  <div class="code-line"><span class="line-code">  <span class="syntax-command">\toprule</span></span></div>
+                  <div class="code-line"><span class="line-code">  Name  <span class="syntax-operator">&amp;</span> Type <span class="syntax-operator">&amp;</span> Score <span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code">  <span class="syntax-command">\midrule</span></span></div>
+                  <div class="code-line"><span class="line-code">  Alpha <span class="syntax-operator">&amp;</span> math <span class="syntax-operator">&amp;</span>  <span class="syntax-number">12.4</span> <span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code">  Beta  <span class="syntax-operator">&amp;</span> text <span class="syntax-operator">&amp;</span>     <span class="syntax-number">7</span> <span class="syntax-operator">\\</span></span></div>
+                  <div class="code-line"><span class="line-code">  <span class="syntax-command">\bottomrule</span></span></div>
+                  <div class="code-line"><span class="line-code"><span class="syntax-keyword">\end</span><span class="syntax-bracket">{</span><span class="syntax-environment">tabular</span><span class="syntax-bracket">}</span></span></div>
+                </div>
+                <span class="format-scan" aria-hidden="true"></span>
+              </div>
+              <span class="code-cursor"></span>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section class="playground-band" id="playground" aria-labelledby="playground-title">
-      <div class="wrap playground-layout" id="examples">
-        <div class="playground-header">
+    <section class="playground-section" id="playground" aria-labelledby="playground-title">
+      <div class="wrap">
+        <div class="section-heading reveal">
           <div>
-            <div class="playground-title-row">
-              <h2 id="playground-title">Playground</h2>
+            <h2 id="playground-title">Try it on your source.</h2>
+          </div>
+          <p class="section-intro">Paste a snippet and watch tift align it as you type. Formatting runs locally in the browser, so the source stays on your machine.</p>
+        </div>
+
+        <div class="playground-shell reveal" id="examples" data-glow>
+          <div class="playground-header">
+            <div class="playground-heading">
+              <p id="playground-help">Paste or edit a snippet to format it live in your browser.</p>
               <span id="playground-runtime"></span>
             </div>
-            <p id="playground-help">Paste or edit a snippet to format it live in your browser.</p>
+            <fieldset class="language-switch">
+              <legend class="visually-hidden">Source language</legend>
+              <label>
+                <input class="visually-hidden" type="radio" name="playground-language" value="latex" checked>
+                <span>LaTeX</span>
+              </label>
+              <label>
+                <input class="visually-hidden" type="radio" name="playground-language" value="bibtex">
+                <span>BibTeX</span>
+              </label>
+            </fieldset>
           </div>
-          <fieldset class="language-switch">
-            <legend class="visually-hidden">Source language</legend>
-            <label>
-              <input class="visually-hidden" type="radio" name="playground-language" value="latex" checked>
-              <span>LaTeX</span>
-            </label>
-            <label>
-              <input class="visually-hidden" type="radio" name="playground-language" value="bibtex">
-              <span>BibTeX</span>
-            </label>
-          </fieldset>
-        </div>
-        <div class="playground-panels">
-          <div class="code-panel">
-            <div class="panel-bar">
-              <label for="playground-source">Source</label>
-              <select id="playground-indent" aria-label="Output indentation" title="Output indentation">
-                <option value="2" selected>2 spaces</option>
-                <option value="4">4 spaces</option>
-                <option value="8">8 spaces</option>
-                <option value="tabs">Tabs</option>
-              </select>
+          <div class="playground-panels">
+            <div class="code-panel">
+              <div class="panel-bar">
+                <span class="panel-label"><span class="panel-dot"></span><label for="playground-source">Source</label></span>
+                <select id="playground-indent" aria-label="Output indentation" title="Output indentation">
+                  <option value="2" selected>2 spaces</option>
+                  <option value="4">4 spaces</option>
+                  <option value="8">8 spaces</option>
+                  <option value="tabs">Tabs</option>
+                </select>
+              </div>
+              <div class="source-editor">
+                <pre aria-hidden="true"><code id="source-highlight"></code></pre>
+                <textarea id="playground-source" aria-describedby="playground-help" wrap="off" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="Paste your code here" dir="ltr"></textarea>
+              </div>
             </div>
-            <div class="source-editor">
-              <pre aria-hidden="true"><code id="source-highlight"></code></pre>
-              <textarea id="playground-source" aria-describedby="playground-help" wrap="off" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="Paste your code here" dir="ltr"></textarea>
+            <div class="code-panel output-panel">
+              <div class="panel-bar">
+                <span class="panel-label"><span class="panel-dot"></span><span id="playground-output-label">Formatted output</span></span>
+                <button type="button" class="copy" id="copy-output" aria-label="Copy formatted output" disabled>Copy</button>
+              </div>
+              <!-- The final line break remains selectable for manual copying. -->
+              <pre class="formatted-code" tabindex="0" role="region" aria-labelledby="playground-output-label" dir="ltr"><code id="playground-output"></code><br aria-hidden="true"></pre>
             </div>
           </div>
-          <div class="code-panel output-panel">
-            <div class="panel-bar">
-              <span id="playground-output-label">Formatted output</span>
-              <button type="button" class="copy" id="copy-output" aria-label="Copy formatted output" disabled>Copy</button>
+          <div class="playground-footer">
+            <p class="playground-status" id="playground-status" role="status"></p>
+            <span class="visually-hidden" id="playground-copy-status" role="status"></span>
+            <noscript><p>Enable JavaScript to use the Playground.</p></noscript>
+            <div class="playground-footer-right">
+              <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Formatting-Examples">More formatting examples <span aria-hidden="true">&#8599;</span></a>
             </div>
-            <!-- The final line break remains selectable for manual copying. -->
-            <pre class="formatted-code" tabindex="0" role="region" aria-labelledby="playground-output-label" dir="ltr"><code id="playground-output"></code><br aria-hidden="true"></pre>
           </div>
-        </div>
-        <div class="playground-footer">
-          <p class="playground-status" id="playground-status" role="status"></p>
-          <span class="visually-hidden" id="playground-copy-status" role="status"></span>
-          <noscript><p>Enable JavaScript to use the Playground.</p></noscript>
-          <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Formatting-Examples">More formatting examples <span aria-hidden="true">&#8599;</span></a>
         </div>
       </div>
     </section>
 
-    <section class="wrap section" aria-labelledby="features-title">
-      <h2 id="features-title">Format the whole project</h2>
-      <div class="features">
-        <article>
-          <span class="feature-symbol" aria-hidden="true">&amp;=</span>
-          <h3>LaTeX source</h3>
+    <section class="wrap section features-section" id="features" aria-labelledby="features-title">
+      <div class="section-heading reveal">
+        <div>
+          <h2 id="features-title">Every layer of the source.</h2>
+        </div>
+        <p class="section-intro">tift reads the structure of a document and keeps related pieces visually aligned, from a single equation to a shared project configuration.</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature-card reveal" data-glow>
+          <div class="feature-head">
+            <span class="feature-icon" aria-hidden="true">&amp;=</span>
+          </div>
+          <h3>Equations in formation</h3>
           <p>Line up paired equations and their labels, align PGFPlots data, and measure table columns by their Unicode display width.</p>
           <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Supported-Syntax">Supported syntax <span aria-hidden="true">&#8599;</span></a>
         </article>
-        <article>
-          <span class="feature-symbol" aria-hidden="true">@</span>
-          <h3>Bibliographies and styles</h3>
+
+        <article class="feature-card reveal" data-glow>
+          <div class="feature-head">
+            <span class="feature-icon" aria-hidden="true">@</span>
+          </div>
+          <h3>Bibliographies that breathe</h3>
           <p>Align fields in <code>.bib</code> entries and indent functions in <code>.bst</code> styles. Both formats also work inside <code>filecontents</code>.</p>
           <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/BibTeX">BibTeX guide <span aria-hidden="true">&#8599;</span></a>
         </article>
-        <article>
-          <span class="feature-symbol" aria-hidden="true">&gt;_</span>
+
+        <article class="feature-card reveal" data-glow>
+          <div class="feature-head">
+            <span class="feature-icon" aria-hidden="true">&gt;_</span>
+          </div>
           <h3>Editors and CI</h3>
-          <p>Format LaTeX and BibTeX in VS Code, share settings in <code>tift.toml</code>, and check formatting in CI.</p>
+          <p>Share settings in <code>tift.toml</code> and check formatting in CI. Use <code>--changed-since</code> to limit formatting to lines edited since a commit or tag.</p>
           <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Editor-Integration">Editor and CI guide <span aria-hidden="true">&#8599;</span></a>
+        </article>
+
+        <article class="feature-card reveal" data-glow>
+          <div class="feature-head">
+            <span class="feature-icon" aria-hidden="true">{ }</span>
+          </div>
+          <h3>Project-wide awareness</h3>
+          <p>Format a paper, a bibliography, or the whole project. A shared <code>tift.toml</code> keeps every collaborator on the same layout.</p>
+          <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/CLI">Command-line guide <span aria-hidden="true">&#8599;</span></a>
         </article>
       </div>
     </section>
 
-    <section class="install-band" id="install" aria-labelledby="install-title">
-      <div class="wrap section install-layout">
-        <div>
-          <h2 id="install-title">Install tift</h2>
-          <p>Download the executable for your platform and rename it to <code>tift.exe</code> on Windows or <code>tift</code> on macOS and Linux. On macOS and Linux, run <code>chmod +x tift</code>. Add its directory to your <code>PATH</code>.</p>
-          <a class="button button-primary" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Download 0.2.4 <span aria-hidden="true">&#8595;</span></a>
-          <a class="button button-outline" href="https://github.com/PrimeX-06/tift-vscode/releases/latest">Get the VS Code extension <span aria-hidden="true">&#8599;</span></a>
-          <p class="install-note">The VS Code extension bundles tift and supports format on save. See the <a href="https://github.com/PrimeX-06/tift/wiki/VS-Code">VS Code guide</a> or the <a href="https://github.com/PrimeX-06/tift/wiki/Getting-Started">CLI installation guide</a>.</p>
+    <section class="wrap section workflow-section" id="workflow" aria-labelledby="workflow-title">
+      <div class="workflow-panel reveal" data-glow>
+        <div class="workflow-copy">
+          <h2 id="workflow-title">See the diff. Keep the meaning.</h2>
+          <p>Formatting should make a paper easier to review. Preview the changed lines, apply the result when it looks right, and let CI keep the next commit consistent.</p>
+          <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/CLI">Explore the CLI <span aria-hidden="true">&#8599;</span></a>
         </div>
-        <div class="install-commands">
-          <h3>Install with Cargo</h3>
-          <p>Requires Rust 1.99.1 or later.</p>
-          <div class="command">
-            <pre><code>cargo install tift --locked --registry crates-io</code></pre>
-            <button type="button" class="copy" aria-label="Copy Cargo install command" hidden>Copy</button>
+        <div class="install-terminal workflow-terminal">
+          <div class="terminal-body">
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">01</span> Preview changes</p>
+              <div class="command">
+                <pre><code>tift --diff main.tex</code></pre>
+                <button type="button" class="copy" aria-label="Copy preview command" hidden>Copy</button>
+              </div>
+            </div>
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">02</span> Apply the result</p>
+              <div class="command">
+                <pre><code>tift main.tex</code></pre>
+                <button type="button" class="copy" aria-label="Copy apply command" hidden>Copy</button>
+              </div>
+            </div>
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">03</span> Guard in CI</p>
+              <div class="command">
+                <pre><code>tift --check .</code></pre>
+                <button type="button" class="copy" aria-label="Copy check command" hidden>Copy</button>
+              </div>
+            </div>
           </div>
-          <h3>Preview formatting on changed lines</h3>
-          <div class="command">
-            <pre><code>tift --diff --changed-since HEAD</code></pre>
-            <button type="button" class="copy" aria-label="Copy preview command" hidden>Copy</button>
-          </div>
-          <p>Run <code>tift .</code> to format a project or <code>tift --check .</code> to check it in CI.</p>
-          <span class="visually-hidden" role="status" id="copy-status"></span>
         </div>
       </div>
     </section>
 
-    <section class="wrap section community" aria-labelledby="community-title">
-      <div>
-        <h2 id="community-title">Talk with the community</h2>
-        <p>Get help with your setup, suggest a feature, or share what you are building with tift.</p>
+    <section class="install-section" id="install" aria-labelledby="install-title">
+      <div class="wrap install-panel reveal" data-glow>
+        <div class="install-copy">
+          <h2 id="install-title">Install once. Use everywhere.</h2>
+          <p>Download the standalone executable for your platform, or install the crate with Cargo. One formatter covers your editor, terminal, and CI checks.</p>
+          <div class="install-actions">
+            <a class="button button-primary" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Download 0.2.4 <span aria-hidden="true">&#8595;</span></a>
+            <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Getting-Started">Setup guide <span aria-hidden="true">&#8599;</span></a>
+          </div>
+        </div>
+
+        <div class="install-terminal">
+          <div class="terminal-body">
+            <p class="terminal-label">Install with Cargo</p>
+            <div class="command">
+              <pre><code>cargo install tift --locked --registry crates-io</code></pre>
+              <button type="button" class="copy" aria-label="Copy Cargo install command" hidden>Copy</button>
+            </div>
+            <p class="terminal-label">Preview formatting on changed lines</p>
+            <div class="command">
+              <pre><code>tift --diff --changed-since HEAD</code></pre>
+              <button type="button" class="copy" aria-label="Copy preview command" hidden>Copy</button>
+            </div>
+            <p class="terminal-footnote"><code>tift .</code> formats the project. <code>tift --check .</code> checks it in CI.</p>
+            <span class="visually-hidden" role="status" id="copy-status"></span>
+          </div>
+        </div>
       </div>
-      <div class="actions">
-        <a class="button button-outline" href="https://github.com/PrimeX-06/tift/discussions">GitHub Discussions <span aria-hidden="true">&#8599;</span></a>
-        <a class="text-link" href="https://github.com/PrimeX-06/tift/issues">Report an issue <span aria-hidden="true">&#8599;</span></a>
+    </section>
+
+    <section class="wrap section" id="community" aria-labelledby="community-title">
+      <div class="community-panel reveal" data-glow>
+        <div class="community-copy">
+          <h2 id="community-title">Build a cleaner manuscript.</h2>
+          <p>Get help with your setup, suggest a feature, or share what you are building with tift.</p>
+        </div>
+        <div class="actions">
+          <a class="button button-secondary" href="https://github.com/PrimeX-06/tift/discussions">GitHub Discussions <span aria-hidden="true">&#8599;</span></a>
+          <a class="text-link" href="https://github.com/PrimeX-06/tift/issues">Report an issue <span aria-hidden="true">&#8599;</span></a>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="wrap footer-inner">
-      <a class="brand" href="./">
-        <img src="branding/tift-logo.svg" width="24" height="24" alt="">
-        <span>tift</span>
-      </a>
+      <div class="footer-brand">
+        <a class="brand" href="./" aria-label="tift home">
+          <span class="brand-mark"><img src="branding/tift-logo.svg" width="24" height="24" alt=""></span>
+          <span>tift</span>
+        </a>
+      </div>
       <nav aria-label="Footer navigation">
         <a href="https://github.com/PrimeX-06/tift">Source</a>
         <a href="https://crates.io/crates/tift">crates.io</a>

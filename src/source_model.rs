@@ -1072,6 +1072,9 @@ impl SourceModel {
             diagnostics: &mut model.diagnostics,
         }
         .index(config, loader_positions.as_ref(), purpose);
+        if matches!(purpose, IndexPurpose::Definitions) {
+            return model;
+        }
         model
             .semantic
             .protected
@@ -1142,14 +1145,14 @@ impl SourceModel {
             edits.project(&mut range);
             range
         };
-        let ranges = self
+        let ranges: Vec<_> = self
             .lexical_protection()
             .iter()
             .cloned()
             .map(moved)
             .collect();
         let first = self.diagnostics.len() - self.protection_diagnostics;
-        let diagnostics = self.diagnostics[first..]
+        let diagnostics: Vec<_> = self.diagnostics[first..]
             .iter()
             .cloned()
             .map(|mut diagnostic| {
@@ -1168,6 +1171,23 @@ impl SourceModel {
             .collect();
         if edits.ambiguous() {
             return None;
+        }
+        if edits.runs.len() > 1 && !Self::has_anchored_loader_events(&config.config) {
+            let tokens =
+                self.tokens
+                    .relex_whitespace(self.source(), document.as_str(), &ranges, edits);
+            let mut model = Self::with_lexical_index(
+                document,
+                &config.config,
+                &ranges,
+                tokens,
+                None,
+                IndexPurpose::Document,
+            );
+            model.reader_windows = windows;
+            model.protection_diagnostics = diagnostics.len();
+            model.diagnostics.extend(diagnostics);
+            return Some(model);
         }
         Self::scan_with_protection(
             document,
@@ -1676,7 +1696,7 @@ impl SemanticReader<'_> {
         loader_positions: Option<&LoaderPositions>,
         purpose: IndexPurpose<'_>,
     ) {
-        let record_invocations = !matches!(purpose, IndexPurpose::IndexedExports { .. });
+        let record_invocations = matches!(purpose, IndexPurpose::Document | IndexPurpose::Exports);
         let export_reader = |token: &SourceToken| {
             opaque_verbatim_declarations(self.source, token).is_some()
                 || token.control(self.source).is_some_and(|(name, end)| {
