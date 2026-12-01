@@ -305,7 +305,7 @@ doi={10.1109/CVPR.2016.90}
         revision: current,
         source: text,
         bibtex: language === "bibtex",
-        indentWidth: ["default", "tabs"].includes(indentation.value)
+        indentWidth: indentation.value === "tabs"
           ? undefined
           : Number(indentation.value),
         useTabs: indentation.value === "tabs",
