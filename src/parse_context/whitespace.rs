@@ -1,8 +1,9 @@
 //! Carry a settled snapshot through edits that only resize whitespace runs.
 use super::{
-    AnalysisMemo, Block, CompiledConfig, ParseContext, ParsedText, SourceAnalysis, SourceDocument,
-    position_independent_grammar, syntax,
+    AnalysisMemo, ParseContext, ParsedText, SourceDocument, position_independent_grammar, syntax,
 };
+#[cfg(debug_assertions)]
+use super::{Block, CompiledConfig, SourceAnalysis};
 use crate::lexical_index::SourceTokenKind;
 use crate::source_document::WhitespaceEdits;
 use std::ops::Range;

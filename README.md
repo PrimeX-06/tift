@@ -15,7 +15,7 @@ tift keeps the source of a shared paper easy to review. Equations and table colu
 
 ## Install
 
-[Download the tift 0.2.3 executable for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.2.3). Rename it to `tift.exe` on Windows or `tift` on Linux and macOS. On Linux and macOS, run `chmod +x tift`. Add its directory to `PATH`.
+[Download the tift 0.2.4 executable for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.2.4). Rename it to `tift.exe` on Windows or `tift` on Linux and macOS. On Linux and macOS, run `chmod +x tift`. Add its directory to `PATH`.
 
 With Rust 1.99.1 or later, you can also install tift using Cargo.
 
@@ -76,35 +76,18 @@ python performance/authored_works.py --mode formal --tift path/to/tift
 
 ## Configuration
 
-tift preserves prose line breaks by default. To wrap at 88 columns and indent by two spaces, save this as `tift.toml` beside your project's `main.tex`. Wrapping also supports Chinese, Japanese, and Korean text.
+tift uses two-space indentation and preserves prose line breaks by default. To enable wrapping at 88 columns, save this as `tift.toml` beside your project's `main.tex`. Wrapping also supports Chinese, Japanese, and Korean text.
 
 ```toml
-[indent]
-width = 2
-
 [wrap]
 mode = "wrap"
-columns = 88
 ```
 
-tift loads the file automatically when you format the project. [Annotated configuration for 0.2.3](https://github.com/PrimeX-06/tift/blob/v0.2.3/examples/tift.toml)
+tift loads the file automatically when you format the project. [Annotated configuration for 0.2.4](https://github.com/PrimeX-06/tift/blob/v0.2.4/examples/tift.toml)
 
 ## Editor
 
-To use tift as the LaTeX formatter in VS Code, install [LaTeX Workshop](https://marketplace.visualstudio.com/items?itemName=James-Yu.latex-workshop) and make sure `tift` is on your `PATH`. Add these settings to `.vscode/settings.json` so the extension runs tift through its `latexindent` backend.
-
-```json
-{
-    "latex-workshop.formatting.latex": "latexindent",
-    "latex-workshop.formatting.latexindent.path": "tift",
-    "latex-workshop.formatting.latexindent.args": ["--print", "%TMPFILE%"],
-    "[latex]": {
-        "editor.defaultFormatter": "James-Yu.latex-workshop"
-    }
-}
-```
-
-Open a `.tex` file and run **Format Document** from the Command Palette. To also format on save, add `"editor.formatOnSave": true` inside the `[latex]` block. [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
+The [tift extension for VS Code](https://github.com/PrimeX-06/tift-vscode) formats LaTeX and BibTeX and includes the tift executable. Download the `.vsix` for your platform from the [extension release](https://github.com/PrimeX-06/tift-vscode/releases/latest) and run **Extensions: Install from VSIX…**. Open a `.tex` or `.bib` file and select **tift** under **Format Document With…**. [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
 
 ## Documentation
 
