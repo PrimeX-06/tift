@@ -4,7 +4,13 @@ use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
 thread_local! {
+    static DEFAULTS: Config = Config::default();
     static CONFIG: RefCell<Option<CompiledConfig>> = const { RefCell::new(None) };
+}
+
+#[wasm_bindgen]
+pub fn playground_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
 }
 
 #[wasm_bindgen(getter_with_clone)]
@@ -26,12 +32,17 @@ pub fn format_snippet(
     } else {
         FileKind::Tex
     };
-    let width = indent_width.unwrap_or(2);
-    let style = if use_tabs {
-        IndentStyle::Tabs
-    } else {
-        IndentStyle::Spaces
-    };
+    let (width, style) = DEFAULTS.with(|defaults| {
+        let width = indent_width.unwrap_or(defaults.indent.width);
+        let style = if use_tabs {
+            IndentStyle::Tabs
+        } else if indent_width.is_some() {
+            IndentStyle::Spaces
+        } else {
+            defaults.indent.style
+        };
+        (width, style)
+    });
     let output = CONFIG.with_borrow_mut(|cached| {
         let config = match cached {
             Some(config)
@@ -40,7 +51,7 @@ pub fn format_snippet(
                 config
             }
             _ => {
-                let mut settings = Config::default();
+                let mut settings = DEFAULTS.with(Clone::clone);
                 settings.indent.width = width;
                 settings.indent.style = style;
                 cached.insert(

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="tift formats LaTeX and BibTeX with configurable indentation, math and table alignment, prose wrapping, bibliography cleanup, and project-wide formatting checks.">
-  <meta name="theme-color" content="#f8f9fc">
+  <meta name="theme-color" content="#111425">
   <title>tift | LaTeX and BibTeX formatter</title>
   <link rel="canonical" href="https://primex-06.github.io/tift/">
   <link rel="icon" href="branding/tift-logo.svg" type="image/svg+xml">
@@ -29,23 +29,32 @@
   </header>
 
   <main id="main">
-    <section class="intro wrap" aria-labelledby="hero-title">
-      <h1 id="hero-title">
-        <img src="branding/tift-logo.svg" width="82" height="82" alt="">
-        tift
-      </h1>
-      <div class="intro-copy">
-        <p class="intro-lead"><strong>LaTeX</strong> and <strong>BibTeX</strong> formatter</p>
-        <p>Align equations, format tables, and tidy bibliographies in your editor, terminal, or browser.</p>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap intro">
+        <div class="intro-copy">
+          <a class="release-link" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Release 0.2.4 <span aria-hidden="true">&#8599;</span></a>
+          <h1 id="hero-title">LaTeX &amp; BibTeX<br><span>formatter</span></h1>
+          <p>Align equations, format tables, and tidy bibliographies in your editor, terminal, or browser.</p>
+          <div class="actions">
+            <a class="button button-primary" href="#playground">Try the Playground <span aria-hidden="true">&#8595;</span></a>
+            <a class="button button-outline" href="#install">Install tift</a>
+          </div>
+        </div>
+        <figure class="hero-preview" aria-label="LaTeX equation source before and after formatting">
+          <figcaption><span class="preview-file">equations.tex</span><span>tift --diff</span></figcaption>
+          <pre><code><span class="preview-context">  \begin{align}</span><span class="preview-before">- a&amp;=b+c,\\</span><span class="preview-before">- xyz&amp;=d-e.</span><span class="preview-after">+     a &amp; = b + c, \\</span><span class="preview-after">+   xyz &amp; = d - e.</span><span class="preview-context">  \end{align}</span></code></pre>
+        </figure>
       </div>
-      <a class="release-link" href="https://github.com/PrimeX-06/tift/releases/tag/v0.2.4">Release 0.2.4 <span aria-hidden="true">&#8599;</span></a>
     </section>
 
     <section class="playground-band" id="playground" aria-labelledby="playground-title">
       <div class="wrap playground-layout" id="examples">
         <div class="playground-header">
           <div>
-            <h2 id="playground-title">Playground</h2>
+            <div class="playground-title-row">
+              <h2 id="playground-title">Playground</h2>
+              <span id="playground-runtime"></span>
+            </div>
             <p id="playground-help">Paste or edit a snippet to format it live in your browser.</p>
           </div>
           <fieldset class="language-switch">
@@ -65,7 +74,8 @@
             <div class="panel-bar">
               <label for="playground-source">Source</label>
               <select id="playground-indent" aria-label="Output indentation" title="Output indentation">
-                <option value="2" selected>2 spaces</option>
+                <option value="default" selected>Default indentation</option>
+                <option value="2">2 spaces</option>
                 <option value="4">4 spaces</option>
                 <option value="8">8 spaces</option>
                 <option value="tabs">Tabs</option>

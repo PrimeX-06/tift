@@ -57,6 +57,7 @@ function setupPlayground() {
   const highlighted = document.querySelector("#source-highlight");
   const output = document.querySelector("#playground-output");
   const status = document.querySelector("#playground-status");
+  const runtime = document.querySelector("#playground-runtime");
   const copy = document.querySelector("#copy-output");
   const languages = document.querySelector(".language-switch");
   const indentation = document.querySelector("#playground-indent");
@@ -304,7 +305,9 @@ doi={10.1109/CVPR.2016.90}
         revision: current,
         source: text,
         bibtex: language === "bibtex",
-        indentWidth: indentation.value === "tabs" ? 4 : Number(indentation.value),
+        indentWidth: ["default", "tabs"].includes(indentation.value)
+          ? undefined
+          : Number(indentation.value),
         useTabs: indentation.value === "tabs",
       }), 150);
     }
@@ -353,6 +356,7 @@ doi={10.1109/CVPR.2016.90}
       formatterUnavailable();
     } else if (data.type === "ready") {
       ready = true;
+      runtime.textContent = `tift ${data.version} · WASM`;
       update();
     } else if (data.revision === revision) {
       if (data.hasError) {
@@ -369,10 +373,12 @@ doi={10.1109/CVPR.2016.90}
 
 async function startFormatter() {
   let formatSnippet;
+  let version;
   try {
     const formatter = await import("./tift_playground.js");
     await formatter.default();
     formatSnippet = formatter.format_snippet;
+    version = formatter.playground_version();
   } catch {
     self.postMessage({ type: "unavailable" });
     return;
@@ -398,7 +404,7 @@ async function startFormatter() {
       result?.free();
     }
   });
-  self.postMessage({ type: "ready" });
+  self.postMessage({ type: "ready", version });
 }
 
 if (typeof document === "undefined") {
