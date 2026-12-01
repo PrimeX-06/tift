@@ -87,7 +87,24 @@ tift loads the file automatically when you format the project. [Annotated config
 
 ## Editor
 
-The [tift extension for VS Code](https://github.com/PrimeX-06/tift-vscode) formats LaTeX and BibTeX and includes the tift executable. Download the `.vsix` for your platform from the [extension release](https://github.com/PrimeX-06/tift-vscode/releases/latest) and run **Extensions: Install from VSIX…**. Open a `.tex` or `.bib` file and select **tift** under **Format Document With…**. [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
+Use the tift extension as your default formatter for LaTeX and BibTeX in VS Code. It bundles the executable and supports selection formatting and format on save. Download the `.vsix` for your platform, run **Extensions: Install from VSIX…**, and choose **tift** under **Format Document With… → Configure Default Formatter**. LaTeX Workshop can continue to compile and preview your documents. [Download the extension](https://github.com/PrimeX-06/tift-vscode/releases/latest) · [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
+
+### Use tift through LaTeX Workshop
+
+If you already use LaTeX Workshop as your LaTeX formatter, install `tift` on your `PATH` and add these settings to `.vscode/settings.json`:
+
+```json
+{
+    "latex-workshop.formatting.latex": "latexindent",
+    "latex-workshop.formatting.latexindent.path": "tift",
+    "latex-workshop.formatting.latexindent.args": ["--print", "%TMPFILE%"],
+    "[latex]": {
+        "editor.defaultFormatter": "James-Yu.latex-workshop"
+    }
+}
+```
+
+Run **Format Document** in a `.tex` file. For format on save, add `"editor.formatOnSave": true` inside `[latex]`. [LaTeX Workshop setup and limitations](https://github.com/PrimeX-06/tift/wiki/VS-Code#latex-workshop-fallback)
 
 ## Documentation
 
