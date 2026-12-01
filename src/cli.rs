@@ -1698,6 +1698,26 @@ fn commit_input(
     backups: Option<usize>,
 ) -> Result<bool, String> {
     let _lock = lock_output(path)?;
+    if backups.is_none() {
+        let metadata = fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file());
+        if let Some(metadata) = metadata
+            && let Ok(current) = fs::read(path)
+        {
+            if current == formatted {
+                return Ok(false);
+            }
+            if current == original {
+                atomic_write_checked(path, original, formatted, Some(metadata))?;
+                return Ok(true);
+            }
+        }
+        return Err(format!(
+            "{}: input changed during formatting; current content was preserved",
+            path.display()
+        ));
+    }
     // Another tift process may already have committed the same result.
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         && fs::read(path).is_ok_and(|current| current == formatted)
@@ -1809,6 +1829,15 @@ fn create_backup(path: &Path, original: &[u8], count: usize) -> Result<(), Strin
 }
 
 fn atomic_write(path: &Path, original: &[u8], formatted: &[u8]) -> Result<(), String> {
+    atomic_write_checked(path, original, formatted, None)
+}
+
+fn atomic_write_checked(
+    path: &Path,
+    original: &[u8],
+    formatted: &[u8],
+    checked: Option<fs::Metadata>,
+) -> Result<(), String> {
     // tempfile passes these paths directly to MoveFileExW. Use the extended
     // absolute parent for both names, without following a final-component link.
     #[cfg(windows)]
@@ -1826,20 +1855,26 @@ fn atomic_write(path: &Path, original: &[u8], formatted: &[u8]) -> Result<(), St
     };
     #[cfg(windows)]
     let path = absolute.as_path();
-    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "{}: input is no longer a regular file",
-            path.display()
-        ));
-    }
-    let current = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if current != original {
-        return Err(format!(
-            "{}: file changed during formatting; original content was preserved",
-            path.display()
-        ));
-    }
+    let metadata = if let Some(metadata) = checked {
+        metadata
+    } else {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "{}: input is no longer a regular file",
+                path.display()
+            ));
+        }
+        let current = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if current != original {
+            return Err(format!(
+                "{}: file changed during formatting; original content was preserved",
+                path.display()
+            ));
+        }
+        metadata
+    };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("{}: cannot create temporary file: {e}", path.display()))?;

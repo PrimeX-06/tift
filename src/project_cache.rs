@@ -55,10 +55,7 @@ impl ProjectCache {
     }
 
     fn open_for_engine(root: &Path, config: &Config, engine: blake3::Hash) -> Option<Self> {
-        let directory = super::cache_retention::resolve_directory(
-            config.cache.directory.as_deref(),
-            super::cache_retention::default_directory,
-        )?;
+        let path = Self::path(root, config)?;
         let mut base = blake3::Hasher::new();
         base.update(engine.as_bytes());
         if config.project.mains.is_some() {
@@ -68,11 +65,6 @@ impl ProjectCache {
         } else {
             serde_json::to_writer(&mut base, config).ok()?;
         }
-        let path = super::cache_retention::cache_path(
-            &directory,
-            super::cache_retention::Namespace::ProjectV1,
-            root.as_os_str().as_encoded_bytes(),
-        );
         let lease = OnceLock::new();
         let slots = if path.is_file() {
             lease
@@ -89,6 +81,24 @@ impl ProjectCache {
             slots,
             dirty: false,
         })
+    }
+
+    pub(super) fn absent(root: &Path, config: &Config) -> bool {
+        Self::path(root, config).is_some_and(|path| {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    }
+
+    fn path(root: &Path, config: &Config) -> Option<PathBuf> {
+        let directory = super::cache_retention::resolve_directory(
+            config.cache.directory.as_deref(),
+            super::cache_retention::default_directory,
+        )?;
+        Some(super::cache_retention::cache_path(
+            &directory,
+            super::cache_retention::Namespace::ProjectV1,
+            root.as_os_str().as_encoded_bytes(),
+        ))
     }
 
     fn read(path: &Path) -> Option<Slots> {

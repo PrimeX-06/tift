@@ -168,7 +168,7 @@ impl InferredSettings {
     }
 }
 
-fn plain_protection_text(text: &str) -> bool {
+pub(super) fn plain_protection_text(text: &str) -> bool {
     !text.contains(['\\', '%', '^', '`', '!', '{', '}', '[', ']'])
 }
 
@@ -218,7 +218,7 @@ fn after_plain_definition<'a>(source: &'a str, config: &Config) -> Option<&'a st
     plain_protection_text(body).then_some(rest)
 }
 
-fn plain_protection_boundary(mut source: &str, config: &Config) -> bool {
+pub(super) fn plain_protection_boundary(mut source: &str, config: &Config) -> bool {
     let syntax = &config.syntax;
     if !declaration_reuse_config_supported(config)
         || has_reader_events(syntax)

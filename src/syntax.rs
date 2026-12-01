@@ -3700,7 +3700,7 @@ fn inferred_environment_protection(
     config: &Config,
     protected: &[Range<usize>],
 ) -> Vec<InferredEnvironmentProtection> {
-    if !may_reference_raw_reader(source, config) {
+    if !may_reference_raw_reader(source, config) || !possible_environment_effects(source) {
         return Vec::new();
     }
     // Expl3 changes the treatment of spaces and control names while retaining
@@ -3745,7 +3745,16 @@ fn inferred_environment_protection(
     for name in &config.protect.commands {
         dangerous.insert(format!("command:{}", name.trim_end_matches('*')));
     }
+    let mut pending_definitions = Vec::new();
+    let mut commands = HashMap::<&str, Vec<&MacroDefinition>>::new();
     for definition in &definitions {
+        if definition.environment.is_some() {
+            pending_definitions.push(definition);
+        } else if let Some(command) = definition.command.as_deref() {
+            commands.entry(command).or_default().push(definition);
+        }
+    }
+    while let Some(definition) = pending_definitions.pop() {
         let target = if let Some(name) = &definition.environment {
             format!("environment:{name}")
         } else if let Some(name) = &definition.command {
@@ -3821,11 +3830,21 @@ fn inferred_environment_protection(
         if direct {
             dangerous.insert(target.clone());
         }
+        for base in &bases {
+            if let Some(more) = base
+                .strip_prefix("command:")
+                .and_then(|name| commands.remove(name))
+            {
+                pending_definitions.extend(more);
+            }
+        }
         dependencies
             .entry(target)
             .or_default()
             .extend(bases.iter().cloned());
-        effects.insert(definition.start, (direct, bases));
+        if definition.environment.is_some() {
+            effects.insert(definition.start, (direct, bases));
+        }
     }
     let mut dependents = HashMap::<&str, Vec<&str>>::new();
     for (name, bases) in &dependencies {
@@ -3983,6 +4002,27 @@ fn inferred_environment_protection(
     rules
 }
 
+fn possible_environment_effects(source: &str) -> bool {
+    if source.contains("^^") {
+        return true;
+    }
+    if environment_definition_spellings()
+        .find_iter(source)
+        .any(|found| {
+            let Some((name, end)) = command_at(source, found.start()) else {
+                return true;
+            };
+            macro_body(source, name, end).is_none_or(|body| source[body].contains('\\'))
+        })
+    {
+        return true;
+    }
+    source.match_indices(r"\csname").any(|(at, _)| {
+        command_at(source, at).is_some_and(|(name, _)| name == "csname")
+            && literal_csname(source, at).is_none()
+    })
+}
+
 fn set_environment_protection(
     name: &str,
     sensitive: bool,
@@ -4056,6 +4096,7 @@ pub(crate) struct RawReaderFacts<'a, 's> {
 struct ReaderScan<'a, 's> {
     raw: Option<RawReaderFacts<'a, 's>>,
     tape: Option<&'a protection_tape::TapeFacts>,
+    passive: Option<&'a protection_tape::PassiveRuns>,
     file_endinput: Option<&'a Cell<Option<usize>>>,
     expl3: bool,
     windows: Option<&'a mut Vec<ReaderWindow>>,
@@ -4125,6 +4166,7 @@ struct SettledProtection {
     digest: blake3::Hash,
     config: Arc<declarations::ProtectionConfig>,
     ranges: Arc<Vec<Range<usize>>>,
+    plain_append: bool,
 }
 
 impl ExportProtectionCursor {
@@ -4136,6 +4178,28 @@ impl ExportProtectionCursor {
         raw: Option<RawReaderFacts<'_, '_>>,
     ) -> Result<Arc<Vec<Range<usize>>>, FormatError> {
         let candidates = self.markers.update(source, Some(previous_len));
+        if let Some(prior) = self.settled.as_mut()
+            && prior.plain_append
+            && previous_len == prior.end
+            && let Some(suffix) = source.get(prior.end..)
+            && declarations::plain_protection_text(suffix)
+            && prior.config.matches(config)
+        {
+            let mut digest = blake3::Hasher::new();
+            digest.update(&source.as_bytes()[..prior.end]);
+            if digest.finalize() == prior.digest {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    &*prior.ranges,
+                    &declaration_export_protection(source, config, None)?
+                );
+                digest.update(suffix.as_bytes());
+                prior.digest = digest.finalize();
+                prior.end = source.len();
+                prior.plain_append = source.ends_with('\n');
+                return Ok(Arc::clone(&prior.ranges));
+            }
+        }
         let scanned = protected_ranges_indexed(
             source,
             config,
@@ -4159,6 +4223,8 @@ impl ExportProtectionCursor {
                     end: source.len(),
                     digest: blake3::hash(source.as_bytes()),
                     config: settings,
+                    plain_append: ranges.last().is_none_or(|range| range.end < source.len())
+                        && declarations::plain_protection_boundary(source, config),
                     ranges: Arc::clone(&ranges),
                 });
                 Ok(ranges)
@@ -4197,6 +4263,7 @@ pub(crate) fn protection_snapshot(
             raw,
             expl3: false,
             tape: None,
+            passive: None,
             file_endinput: None,
             windows,
         },
@@ -4220,6 +4287,7 @@ pub(crate) fn protected_ranges_for_expl3_outer(
             raw: None,
             expl3: true,
             tape: None,
+            passive: None,
             file_endinput: None,
             windows: None,
         },
@@ -4260,6 +4328,7 @@ fn protected_ranges_indexed(
     } else {
         None
     };
+    let passive = candidates.and_then(|markers| markers.passive.as_ref().map(|(_, runs)| &**runs));
     let mut ranges = protected_ranges_with_inferred_environments(
         source,
         config,
@@ -4271,6 +4340,7 @@ fn protected_ranges_indexed(
             raw: scan.raw,
             expl3: scan.expl3,
             tape: scan.tape,
+            passive,
             file_endinput: scan.file_endinput,
             windows: scan.windows.as_deref_mut(),
         },
@@ -5547,6 +5617,7 @@ fn protected_ranges_with_inferred_environments(
                 raw: scan.raw,
                 expl3: scan.expl3,
                 tape: scan.tape,
+                passive: scan.passive,
                 file_endinput: scan.file_endinput,
                 windows: None,
             },
@@ -5608,6 +5679,7 @@ fn protected_ranges_with_inferred_environments(
             raw: None,
             expl3: scan.expl3,
             tape: None,
+            passive: None,
             file_endinput: scan.file_endinput,
             windows: scan.windows.is_some().then_some(&mut analysis_windows),
         },
@@ -6270,6 +6342,8 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut at_delimits_verb = false;
     let passive = scan
         .tape
+        .map(|facts| &facts.passive)
+        .or(scan.passive)
         .filter(|_| scan.windows.is_none() && config.syntax.special.is_empty());
     while pos < input_end {
         while verbatim_imports.peek().is_some_and(|(at, _)| *at <= pos) {
@@ -6324,7 +6398,7 @@ fn protected_ranges_with_inferred_environments_inner(
         }
         let c = source.as_bytes()[pos];
         if c != b'\\'
-            && let Some(finish) = passive.and_then(|facts| facts.passive.end(pos, input_end))
+            && let Some(finish) = passive.and_then(|runs| runs.end(pos, input_end))
             && short_verbatim.is_empty()
             && !pending_unless
             && inline_tikz_start.is_none()
@@ -10491,9 +10565,12 @@ fn declaration_reuse_boundary_with_ranges(
     }
     let mut cursor = 0;
     let mut conditions: Vec<(bool, bool)> = Vec::new();
+    let mut remaining = ranges;
     while cursor < source.len() {
-        let index = ranges.partition_point(|range| range.end <= cursor);
-        if let Some(range) = ranges.get(index).filter(|range| range.start <= cursor) {
+        while remaining.first().is_some_and(|range| range.end <= cursor) {
+            remaining = &remaining[1..];
+        }
+        if let Some(range) = remaining.first().filter(|range| range.start <= cursor) {
             if range.start == cursor
                 && let Some((name, end)) = command_at(source, cursor)
                 && (name == "futurelet"
@@ -10517,11 +10594,9 @@ fn declaration_reuse_boundary_with_ranges(
             continue;
         }
         if source.as_bytes()[cursor] != b'\\' {
-            cursor += source[cursor..]
-                .chars()
-                .next()
-                .expect("source character")
-                .len_utf8();
+            let limit = remaining.first().map_or(source.len(), |range| range.start);
+            cursor = memchr::memchr2(b'\\', b'%', &source.as_bytes()[cursor..limit])
+                .map_or(limit, |offset| cursor + offset);
             continue;
         }
         let Some((name, end)) = command_at(source, cursor) else {

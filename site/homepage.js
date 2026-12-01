@@ -1,18 +1,39 @@
 const syntax = {
-  latex: /(?<comment>%[^\r\n]*)|(?<command>\\(?:[\p{L}@:_]+|[^\r\n]))|(?<symbol>[{}[\]&$^_])/gu,
+  latex: /(?<comment>%[^\r\n]*)|(?<linebreak>\\\\)|(?<environment>\\(?:begin|end)\s*[{][^}\r\n]*[}])|(?<math>\\[\[\]()])|(?<command>\\(?:[\p{L}@:_]+|[^\r\n]))|(?<number>(?<![\p{L}\d:])-?(?:\d+(?:\.\d*)?|\.\d+)(?![\p{L}\d:]))|(?<operator>[&$^_=+\-*\/<>|])|(?<bracket>[{}()\[\]])/gu,
   bibtex: /(?<comment>^[ \t]*%[^\r\n]*)|(?<command>@[a-z]+)|(?<field>(?<![\w-])[a-z][\w-]*(?=[ \t]*=))|(?<value>"(?:\\[\s\S]|[^"\\])*"|\b\d+\b)|(?<symbol>[{}(),=#])/gim,
 };
+
+function appendSyntaxToken(fragment, text, kind) {
+  const span = document.createElement("span");
+  span.className = "syntax-" + kind;
+  span.textContent = text;
+  fragment.append(span);
+}
+
+function appendLatexEnvironment(fragment, text) {
+  const match = text.match(/^(\\(?:begin|end))(\s*)([{])([^}]*)([}])$/);
+  if (!match) {
+    return false;
+  }
+  appendSyntaxToken(fragment, match[1], "keyword");
+  fragment.append(match[2]);
+  appendSyntaxToken(fragment, match[3], "bracket");
+  appendSyntaxToken(fragment, match[4], "environment");
+  appendSyntaxToken(fragment, match[5], "bracket");
+  return true;
+}
 
 function highlight(code, text, language) {
   const fragment = document.createDocumentFragment();
   let offset = 0;
   for (const token of text.matchAll(syntax[language])) {
     fragment.append(text.slice(offset, token.index));
-    const span = document.createElement("span");
     const kind = Object.keys(token.groups).find((name) => token.groups[name] !== undefined);
-    span.className = "syntax-" + kind;
-    span.textContent = token[0];
-    fragment.append(span);
+    if (language === "latex" && kind === "environment" && appendLatexEnvironment(fragment, token[0])) {
+      offset = token.index + token[0].length;
+      continue;
+    }
+    appendSyntaxToken(fragment, token[0], kind === "linebreak" ? "operator" : kind);
     offset = token.index + token[0].length;
   }
   fragment.append(text.slice(offset));
@@ -367,6 +388,201 @@ doi={10.1109/CVPR.2016.90}
   });
 }
 
+function setupPageEffects() {
+  const root = document.documentElement;
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const finePointer = window.matchMedia("(pointer: fine)");
+  root.classList.add("js-ready");
+
+  const header = document.querySelector(".site-header");
+  const progress = document.querySelector(".scroll-progress span");
+  const nav = document.querySelector("#site-nav");
+  const menuToggle = document.querySelector(".menu-toggle");
+  let scrollTicking = false;
+
+  function updateScroll() {
+    const scrollable = document.documentElement.scrollHeight - window.innerHeight;
+    if (progress) {
+      progress.style.width = scrollable > 0
+        ? Math.min(100, window.scrollY / scrollable * 100) + "%"
+        : "0%";
+    }
+    header?.classList.toggle("is-scrolled", window.scrollY > 8);
+    scrollTicking = false;
+  }
+
+  function requestScrollUpdate() {
+    if (!scrollTicking) {
+      scrollTicking = true;
+      requestAnimationFrame(updateScroll);
+    }
+  }
+
+  window.addEventListener("scroll", requestScrollUpdate, { passive: true });
+  window.addEventListener("resize", requestScrollUpdate);
+  updateScroll();
+
+  if (menuToggle && nav) {
+    let menuOpen = false;
+    const setMenu = open => {
+      menuOpen = open;
+      menuToggle.setAttribute("aria-expanded", String(open));
+      nav.classList.toggle("is-open", open);
+    };
+
+    menuToggle.addEventListener("click", () => setMenu(!menuOpen));
+    nav.addEventListener("click", ({ target }) => {
+      if (target.closest("a")) {
+        setMenu(false);
+      }
+    });
+    document.addEventListener("click", ({ target }) => {
+      if (menuOpen && !header?.contains(target)) {
+        setMenu(false);
+      }
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && menuOpen) {
+        setMenu(false);
+        menuToggle.focus();
+      }
+    });
+  }
+
+  const sectionLinks = [...document.querySelectorAll("[data-nav]")];
+  const sections = sectionLinks
+    .map(link => document.querySelector("#" + link.dataset.nav))
+    .filter(Boolean);
+  if (sections.length && "IntersectionObserver" in window) {
+    const activeObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) {
+          continue;
+        }
+        for (const link of sectionLinks) {
+          const active = link.dataset.nav === entry.target.id;
+          link.classList.toggle("is-active", active);
+          if (active) {
+            link.setAttribute("aria-current", "location");
+          } else {
+            link.removeAttribute("aria-current");
+          }
+        }
+      }
+    }, { rootMargin: "-35% 0px -55% 0px", threshold: 0 });
+    sections.forEach(section => activeObserver.observe(section));
+  }
+
+  const codeCompare = document.querySelector(".code-compare");
+  if (codeCompare && !reduceMotion.matches) {
+    let scanTimer;
+    let resetTimer;
+    const runScan = () => {
+      codeCompare.classList.remove("is-resetting");
+      codeCompare.classList.add("is-formatting");
+      scanTimer = window.setTimeout(() => {
+        codeCompare.classList.add("is-resetting");
+        codeCompare.classList.remove("is-formatting");
+        resetTimer = window.setTimeout(() => {
+          codeCompare.classList.remove("is-resetting");
+          runScan();
+        }, 90);
+      }, 5200);
+    };
+    runScan();
+    window.addEventListener("pagehide", () => {
+      window.clearTimeout(scanTimer);
+      window.clearTimeout(resetTimer);
+    }, { once: true });
+  }
+
+  const reveals = [...document.querySelectorAll(".reveal")];
+  if (!reduceMotion.matches && "IntersectionObserver" in window) {
+    const pendingReveals = new Set(reveals);
+    const revealObserver = new IntersectionObserver((entries, observer) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("is-visible");
+          pendingReveals.delete(entry.target);
+          observer.unobserve(entry.target);
+        }
+      }
+    }, { rootMargin: "0px 0px 18% 0px", threshold: 0.01 });
+    reveals.forEach(item => revealObserver.observe(item));
+
+    let revealTicking = false;
+    const revealInView = () => {
+      revealTicking = false;
+      const limit = window.innerHeight * 1.15;
+      for (const item of pendingReveals) {
+        if (item.getBoundingClientRect().top < limit) {
+          item.classList.add("is-visible");
+          pendingReveals.delete(item);
+          revealObserver.unobserve(item);
+        }
+      }
+    };
+    const requestRevealUpdate = () => {
+      if (!revealTicking) {
+        revealTicking = true;
+        requestAnimationFrame(revealInView);
+      }
+    };
+    window.addEventListener("scroll", requestRevealUpdate, { passive: true });
+    window.addEventListener("resize", requestRevealUpdate);
+    revealInView();
+  } else {
+    reveals.forEach(item => item.classList.add("is-visible"));
+  }
+
+  if (finePointer.matches && !reduceMotion.matches) {
+    for (const target of document.querySelectorAll("[data-glow]")) {
+      target.addEventListener("pointermove", event => {
+        const rect = target.getBoundingClientRect();
+        target.style.setProperty("--pointer-x", event.clientX - rect.left + "px");
+        target.style.setProperty("--pointer-y", event.clientY - rect.top + "px");
+      }, { passive: true });
+      target.addEventListener("pointerleave", () => {
+        target.style.setProperty("--pointer-x", "50%");
+        target.style.setProperty("--pointer-y", "0%");
+      });
+    }
+
+    const hero = document.querySelector(".hero");
+    if (hero) {
+      hero.addEventListener("pointermove", event => {
+        const rect = hero.getBoundingClientRect();
+        hero.style.setProperty("--hero-x", event.clientX - rect.left + "px");
+        hero.style.setProperty("--hero-y", event.clientY - rect.top + "px");
+      }, { passive: true });
+    }
+
+    for (const target of document.querySelectorAll("[data-tilt]")) {
+      let frame;
+      target.addEventListener("pointermove", event => {
+        if (frame) {
+          return;
+        }
+        frame = requestAnimationFrame(() => {
+          const rect = target.getBoundingClientRect();
+          const x = (event.clientX - rect.left) / rect.width - 0.5;
+          const y = (event.clientY - rect.top) / rect.height - 0.5;
+          target.style.transform = "rotateX(" + (-y * 4).toFixed(2) + "deg) rotateY(" + (x * 4).toFixed(2) + "deg)";
+          frame = undefined;
+        });
+      });
+      target.addEventListener("pointerleave", () => {
+        if (frame) {
+          cancelAnimationFrame(frame);
+        }
+        frame = undefined;
+        target.style.transform = "";
+      });
+    }
+  }
+
+}
+
 async function startFormatter() {
   let formatSnippet;
   try {
@@ -404,12 +620,11 @@ async function startFormatter() {
 if (typeof document === "undefined") {
   startFormatter();
 } else {
+  setupPageEffects();
   setupPlayground();
-  if (navigator.clipboard?.writeText) {
-    const status = document.querySelector("#copy-status");
-    for (const button of document.querySelectorAll(".command .copy")) {
-      bindCopy(button, button.previousElementSibling, status, "Command");
-      button.hidden = false;
-    }
+  const status = document.querySelector("#copy-status");
+  for (const button of document.querySelectorAll(".command .copy")) {
+    bindCopy(button, button.previousElementSibling, status, "Command");
+    button.hidden = false;
   }
 }
