@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
 pub(super) use super::cache_retention::default_directory;
@@ -53,21 +54,15 @@ impl Slot {
 struct Group {
     path: PathBuf,
     lease: OnceLock<Option<super::cache_retention::Lease>>,
-    entries: OnceLock<BTreeMap<String, Entry>>,
-    pending: Mutex<BTreeMap<String, Entry>>,
+    entries: OnceLock<BTreeMap<String, Box<RawValue>>>,
+    pending: Mutex<BTreeMap<String, Box<RawValue>>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupFile {
     schema: u32,
-    entries: BTreeMap<String, Entry>,
-}
-
-#[derive(Serialize)]
-struct GroupWrite<'a> {
-    schema: u32,
-    entries: &'a BTreeMap<String, Entry>,
+    entries: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -242,12 +237,13 @@ impl Request {
     }
 
     pub fn load(&self, source: &str) -> Option<FormatOutput> {
-        let entry = self.slot.group.entries().get(&self.slot.name)?;
+        let raw = self.slot.group.entries().get(&self.slot.name)?;
+        let entry: Entry = serde_json::from_str(raw.get()).ok()?;
         if entry.schema != SCHEMA || entry.key != self.key || entry.checksum != entry.checksum() {
             return None;
         }
         let mut diagnostics = Vec::with_capacity(entry.diagnostics.len());
-        for diagnostic in &entry.diagnostics {
+        for diagnostic in entry.diagnostics {
             if diagnostic.severity != 0
                 || diagnostic.start > diagnostic.end
                 || diagnostic.end > source.len()
@@ -258,12 +254,12 @@ impl Request {
             }
             diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
-                message: diagnostic.message.clone(),
+                message: diagnostic.message,
                 span: diagnostic.start..diagnostic.end,
             });
         }
         Some(FormatOutput {
-            text: entry.text.clone(),
+            text: entry.text,
             diagnostics,
         })
     }
@@ -294,7 +290,9 @@ impl Request {
             checksum: String::new(),
         };
         entry.checksum = entry.checksum();
-        if let Ok(mut pending) = self.slot.group.pending.lock() {
+        if let Ok(entry) = serde_json::value::to_raw_value(&entry)
+            && let Ok(mut pending) = self.slot.group.pending.lock()
+        {
             pending.insert(self.slot.name.clone(), entry);
         }
     }
@@ -307,7 +305,7 @@ impl Group {
             .as_ref()
     }
 
-    fn entries(&self) -> &BTreeMap<String, Entry> {
+    fn entries(&self) -> &BTreeMap<String, Box<RawValue>> {
         self.entries.get_or_init(|| {
             if self.path.is_file() && self.lease().is_some() {
                 read_group(&self.path).unwrap_or_default()
@@ -342,14 +340,16 @@ impl Group {
         };
         let mut merged = read_group(&self.path).unwrap_or_default();
         merged.append(&mut pending);
-        for (slot, entry) in self.entries() {
-            if !merged.contains_key(slot) {
-                merged.insert(slot.clone(), entry.clone());
+        if let Some(previous) = self.entries.get() {
+            for (slot, entry) in previous {
+                if !merged.contains_key(slot) {
+                    merged.insert(slot.clone(), entry.clone());
+                }
             }
         }
-        let file = GroupWrite {
+        let file = GroupFile {
             schema: SCHEMA,
-            entries: &merged,
+            entries: merged,
         };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;
@@ -375,7 +375,7 @@ impl Group {
     }
 }
 
-fn read_group(path: &Path) -> Option<BTreeMap<String, Entry>> {
+fn read_group(path: &Path) -> Option<BTreeMap<String, Box<RawValue>>> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES {
         return None;

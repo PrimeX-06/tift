@@ -547,13 +547,15 @@ fn format_text_with_arguments(
     if !wrap_here && !sentences_here && !headings_here {
         return Ok(source.to_owned());
     }
-    let heading_output = headings_here
-        .then(|| format_heading_arguments(source, config, parsing))
-        .transpose()?;
-    let source = heading_output.as_deref().unwrap_or(source);
+    let heading_output = if headings_here {
+        format_heading_arguments(source, config, parsing)?
+    } else {
+        None
+    };
     if !wrap_here && !sentences_here {
-        return Ok(source.to_owned());
+        return Ok(heading_output.unwrap_or_else(|| source.to_owned()));
     }
+    let source = heading_output.as_deref().unwrap_or(source);
     // The final text stage retains the layout requested by the earlier stage.
     let wrap_active = wrap_here
         || (stage == Stage::After
@@ -1485,16 +1487,11 @@ fn format_heading_arguments(
     source: &str,
     config: &crate::CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<String, crate::FormatError> {
+) -> Result<Option<String>, crate::FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("heading structure");
     let protected = &parsed.protected;
-    let declared = if crate::syntax::has_analysis_declaration_tokens(source) {
-        let definitions = crate::syntax::macro_definitions_with_ranges(source, protected);
-        crate::syntax::declared_command_names_with_ranges(source, protected, &definitions)
-    } else {
-        HashSet::new()
-    };
+    let declared_commands = std::cell::OnceCell::new();
     let mut edits = EditPlan::new();
     for block in blocks.iter().filter(|block| {
         block.kind == crate::syntax::BlockKind::Heading
@@ -1509,7 +1506,6 @@ fn format_heading_arguments(
         };
         let base = name.trim_end_matches('*');
         if !matches!(base, "paragraph" | "subparagraph")
-            || declared.contains(base)
             || config.config.syntax.commands.contains_key(base)
         {
             continue;
@@ -1531,9 +1527,7 @@ fn format_heading_arguments(
             continue;
         };
         let body = cursor + 1..end - 1;
-        if intersects(body.clone(), protected)
-            || !safe_text_body(source, body.clone(), &declared, config)
-        {
+        if intersects(body.clone(), protected) {
             continue;
         }
         let line_start = source[..at].rfind('\n').map_or(0, |index| index + 1);
@@ -1546,6 +1540,17 @@ fn format_heading_arguments(
         {
             continue;
         }
+        let declared = declared_commands.get_or_init(|| {
+            if crate::syntax::has_analysis_declaration_tokens(source) {
+                let definitions = crate::syntax::macro_definitions_with_ranges(source, protected);
+                crate::syntax::declared_command_names_with_ranges(source, protected, &definitions)
+            } else {
+                HashSet::new()
+            }
+        });
+        if declared.contains(base) || !safe_text_body(source, body.clone(), declared, config) {
+            continue;
+        }
         let continuation = " ".repeat(header_width);
         let replacement = wrap_text_argument(
             source,
@@ -1554,13 +1559,17 @@ fn format_heading_arguments(
             &continuation,
             name,
             config,
-            &declared,
+            declared,
         );
         if replacement != source[body.clone()] {
             edits.replace(body, replacement);
         }
     }
-    edits.apply_ordered(source)
+    if edits.is_empty() {
+        Ok(None)
+    } else {
+        edits.apply_ordered(source).map(Some)
+    }
 }
 
 fn argument_continuation(

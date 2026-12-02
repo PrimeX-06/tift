@@ -423,10 +423,6 @@ fn document_prefix(
         };
         Some((at, end))
     };
-    let candidates = source
-        .match_indices(r"\end")
-        .filter_map(candidate)
-        .filter(|(_, end)| *end < content_end);
     let prefix_end = |end: usize| {
         end + if source[end..].starts_with("\r\n") {
             2
@@ -449,8 +445,6 @@ fn document_prefix(
             })
             .map(|b| &b.end)
     }
-    let mut candidates = candidates.peekable();
-    candidates.peek()?;
     let (_, last) = source.rmatch_indices(r"\end").find_map(candidate)?;
     // Include the remainder of the last candidate's physical line. A short
     // verbatim reader can close immediately after the apparent terminator.
@@ -482,7 +476,11 @@ fn document_prefix(
     // A real document may be followed by unparseable material. Validate its
     // prefix independently, keeping reader spans from the untruncated line.
     let protected = model.lexical_protection();
-    for (at, end) in candidates {
+    for (at, end) in source
+        .match_indices(r"\end")
+        .filter_map(candidate)
+        .filter(|(_, end)| *end < content_end)
+    {
         let i = protected.partition_point(|r| r.end <= at);
         if protected
             .get(i)
