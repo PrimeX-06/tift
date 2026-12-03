@@ -437,6 +437,23 @@ impl DeclarationIndex {
     }
 
     #[doc(hidden)]
+    pub fn infer_with_known_exports(
+        &mut self,
+        source: &str,
+        config: &Config,
+        exports: &crate::source_model::ProjectExports,
+    ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
+        infer_declaration_config_impl(
+            source,
+            config,
+            true,
+            true,
+            Some(self),
+            Some(ExportRequest::Known(exports)),
+        )
+    }
+
+    #[doc(hidden)]
     pub fn infer_with_alias_index(
         &mut self,
         source: &str,
@@ -502,6 +519,7 @@ pub fn infer_declaration_config_indexed(
 
 enum ExportRequest<'a> {
     FileOptions,
+    Known(&'a crate::source_model::ProjectExports),
     All(
         &'a mut crate::source_model::ProjectExportIndex,
         &'a mut Option<crate::source_model::ProjectExports>,
@@ -1236,8 +1254,14 @@ fn apply_declaration_aliases(
     // Explicit configuration wins over source declarations.
     let aliases = match exports {
         Some(ExportRequest::FileOptions) => return,
-        Some(ExportRequest::All(index, snapshot)) => {
-            let exports = index.snapshot(source, config, Some(ranges));
+        Some(request @ (ExportRequest::All(..) | ExportRequest::Known(_))) => {
+            let exports = match request {
+                ExportRequest::All(index, snapshot) => {
+                    snapshot.insert(index.snapshot(source, config, Some(ranges)))
+                }
+                ExportRequest::Known(exports) => exports,
+                _ => unreachable!(),
+            };
             for (name, alias) in &exports.0 {
                 if let Some(alias) = alias {
                     output
@@ -1247,7 +1271,6 @@ fn apply_declaration_aliases(
                         .or_insert_with(|| alias.clone());
                 }
             }
-            *snapshot = Some(exports);
             return;
         }
         Some(ExportRequest::Aliases(index)) => index.aliases(source, config, ranges),

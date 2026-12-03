@@ -757,6 +757,7 @@ struct InputGraph {
     protection_run: Option<Arc<ProtectionRun>>,
     forecast: Option<Arc<OnceLock<Option<Arc<ProtectionRun>>>>>,
     export_index: tift::source_model::ProjectExportIndex,
+    exact_exports: Option<(usize, Arc<DeclarationSnapshot>)>,
     inferred_exports: Option<(usize, DeclarationSnapshot)>,
     // Literal binding targets, including definitions with unknown signatures.
     // Their calls may invalidate later dynamic names and must stay in history.
@@ -1370,6 +1371,7 @@ impl InputGraph {
             state
         };
         let snapshot = Arc::new(snapshot);
+        self.exact_exports = Some((self.source.len(), Arc::clone(&snapshot)));
         if boundary {
             if self.source.ends_with('\n') {
                 self.export_boundary_end = self.source.len();
@@ -1856,6 +1858,15 @@ impl InputGraph {
                     }
                     self.source.full.truncate(end);
                     result
+                } else if self.source.compact.is_none()
+                    && let Some((end, exports)) = &self.exact_exports
+                    && *end == self.source.len()
+                {
+                    if self.trace.is_some() {
+                        eprintln!("trace: project-export-reuse: end={end}");
+                    }
+                    self.declaration_index
+                        .infer_with_known_exports(&self.source, config, exports)
                 } else if self.source.compact.is_none() {
                     let mut exports = None;
                     let result = self.declaration_index.infer_with_export_index(
@@ -2304,7 +2315,11 @@ impl ProjectContext {
             } else {
                 let frame = stack.pop().unwrap();
                 active.remove(&frame.path);
-                frame.finish(root, config, graph, ready)?;
+                let next_sibling = stack
+                    .last()
+                    .and_then(|parent| parent.pending.as_ref())
+                    .is_some_and(|pending| pending.children.len() != 0);
+                frame.finish(root, config, graph, ready, next_sibling)?;
             }
         }
         Ok(())
@@ -2335,7 +2350,7 @@ impl InputFrame {
         }
         let capture = (graph.all_members || graph.selected.contains(&path))
             && !graph.files.contains_key(&path);
-        let entry = if capture || graph.source.len() < LARGE_PROJECT_PREFIX {
+        let entry = if capture {
             graph.declaration_snapshot(config)
         } else {
             Arc::default()
@@ -2532,10 +2547,10 @@ impl ProjectContext {
                 frame.file_endinput,
             );
             graph.append_segment(&segment, prefix.reusable);
-            let before = if frame.capture || graph.source.len() < LARGE_PROJECT_PREFIX {
+            let before = if frame.capture {
                 Some(graph.declaration_snapshot_with_preview(config, prefix.preview.as_ref()))
             } else {
-                graph.declarations.clone()
+                None
             };
             graph.append_prepared_input(
                 &source[input.span.clone()],
@@ -2614,9 +2629,6 @@ impl InputFrame {
         let input = &self.file.candidates[self.next - 1];
         graph.append_line("");
         self.cursor = input.span.end;
-        if !self.capture && graph.source.len() >= LARGE_PROJECT_PREFIX {
-            return;
-        }
         let Some(before) = before else {
             return;
         };
@@ -2687,6 +2699,7 @@ impl InputFrame {
         config: &Config,
         graph: &mut InputGraph,
         ready: &mut dyn FnMut(&Path, &FileState),
+        next_sibling: bool,
     ) -> Result<(), String> {
         let path = self.path.as_path();
         let source = self.file.text.as_str();
@@ -2704,7 +2717,7 @@ impl InputFrame {
         if !graph.files.contains_key(path) {
             // Retain the exact first-inclusion state. Incomplete file tails
             // keep lazy restoration; a later source may complete their reader.
-            if self.capture || path != root && graph.source.len() < LARGE_PROJECT_PREFIX {
+            if self.capture || next_sibling && graph.source.len() < LARGE_PROJECT_PREFIX {
                 let location = if path == root {
                     DeclarationBoundary::RootEnd
                 } else if self.before_separator {
