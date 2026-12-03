@@ -7,27 +7,41 @@ use std::ops::{Deref, Range};
 use crate::source_document::SourceDocument;
 use crate::syntax;
 
+/// The lexical category of an original source span, including opaque and invalid input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceTokenKind {
+    /// A backslash and its control word or symbol, or a lone trailing backslash.
     Control,
+    /// A literal `{` outside a control sequence or protected interval.
     OpenGroup,
+    /// A literal `}` outside a control sequence or protected interval.
     CloseGroup,
+    /// A run of ASCII spaces and tabs.
     Space,
+    /// A CR, LF, or CRLF line ending; CRLF occupies one token.
     Newline,
+    /// A percent sign and the following bytes up to, but excluding, the next LF.
     Comment,
+    /// Ordinary source bytes; an equals sign forms a text token of its own.
     Text,
+    /// Bytes covered by a protection range and preserved without tokenizing its contents.
     Opaque,
+    /// An invalid UTF-8 byte sequence retained by the byte-source parser.
     Invalid,
 }
 
+/// A lexical token located by a half-open range in the original bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceToken {
+    /// The lexical category assigned to this span.
     pub kind: SourceTokenKind,
+    /// Half-open byte range of the token's original spelling.
     pub span: Range<usize>,
 }
 
+/// Caches matched brace pairs as the indexed token prefix grows.
 #[derive(Default)]
-pub(crate) struct PrefixGroupPairs {
+pub struct PrefixGroupPairs {
     scanned: usize,
     open: Vec<usize>,
     pairs: HashMap<usize, usize>,
@@ -74,8 +88,11 @@ impl PrefixGroupPairs {
 /// One token in TeX's character-translated input, with its exact raw spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedToken {
+    /// The category recognized in the translated analysis text.
     pub kind: SourceTokenKind,
+    /// Half-open byte range in the text seen by the analysis reader.
     pub analysis: Range<usize>,
+    /// Corresponding byte range in the original input, including any encoded spelling.
     pub source: Range<usize>,
 }
 
@@ -88,7 +105,7 @@ impl SourceToken {
 
 /// The protection reader drives raw tokenization up to its current source
 /// position. Later passes can rewind their cursor over the buffered prefix.
-pub(crate) struct RawTokenStream<'a> {
+pub struct RawTokenStream<'a> {
     reader: SourceTokens<'a>,
     tokens: Cow<'a, [SourceToken]>,
 }
@@ -106,7 +123,7 @@ impl<'a> RawTokenStream<'a> {
         }
     }
 
-    pub(crate) fn buffered(source: &'a str, tokens: &'a [SourceToken]) -> Self {
+    pub(crate) const fn buffered(source: &'a str, tokens: &'a [SourceToken]) -> Self {
         let mut reader = SourceTokens::new(source, &[]);
         reader.position = source.len();
         Self {
@@ -151,7 +168,7 @@ impl<'a> RawTokenStream<'a> {
 
 /// Reusable token partition consumed by the source model and parsing readers.
 #[derive(Debug, Clone)]
-pub(crate) struct LexicalIndex {
+pub struct LexicalIndex {
     tokens: Vec<SourceToken>,
     protected: Box<[Range<usize>]>,
 }
@@ -187,7 +204,7 @@ impl LexicalIndex {
             .bytes()
             .zip(new.bytes())
             .position(|(a, b)| a != b)
-            .unwrap_or(old.len().min(new.len()));
+            .unwrap_or_else(|| old.len().min(new.len()));
         let same_ranges = self
             .protected
             .iter()
@@ -309,8 +326,8 @@ impl LexicalIndex {
                     {
                         let count = self.tokens[first..]
                             .partition_point(|token| token.span.end < before.start);
-                        if count > 0 {
-                            let retained = &self.tokens[first..first + count];
+                        let retained = &self.tokens[first..first + count];
+                        if let Some(last) = retained.last() {
                             if old_base == new_base {
                                 tokens.extend_from_slice(retained);
                             } else {
@@ -320,7 +337,7 @@ impl LexicalIndex {
                                         ..new_base + (token.span.end - old_base),
                                 }));
                             }
-                            reader.position = tokens.last().unwrap().span.end;
+                            reader.position = new_base + (last.span.end - old_base);
                             continue;
                         }
                     }
@@ -393,8 +410,9 @@ fn project_tail(
     }
 }
 
+/// Reuses the token partition of a growing source while accounting for protection changes.
 #[derive(Default)]
-pub(crate) struct AppendProtectedTokens {
+pub struct AppendProtectedTokens {
     tokens: Vec<SourceToken>,
     ranges: Vec<Range<usize>>,
 }
@@ -459,8 +477,9 @@ impl AppendProtectedTokens {
     }
 }
 
+/// Tracks raw and projected tokens for append-only project export scans.
 #[derive(Default)]
-pub(crate) struct AppendLexicalIndex {
+pub struct AppendLexicalIndex {
     raw: Vec<SourceToken>,
     protected: Vec<Range<usize>>,
     projected: Vec<SourceToken>,
@@ -494,13 +513,13 @@ impl AppendLexicalIndex {
                 }
                 SourceTokenKind::Space if matches!(next, b' ' | b'\t') => {
                     restart = last.span.start;
-                    last.span.end = reader.next().unwrap().span.end;
+                    last.span.end = reader.next().expect("appended whitespace token").span.end;
                 }
                 SourceTokenKind::Text
                     if source.as_bytes()[last.span.start] != b'=' && !text_delimiter(next) =>
                 {
                     restart = last.span.start;
-                    last.span.end = reader.next().unwrap().span.end;
+                    last.span.end = reader.next().expect("appended text token").span.end;
                 }
                 SourceTokenKind::Control => {
                     restart = last.span.start;
@@ -576,14 +595,14 @@ impl Deref for LexicalIndex {
 }
 
 /// Streaming partition shared by stored indexes and filtered readers.
-pub(crate) struct SourceTokens<'a> {
+pub struct SourceTokens<'a> {
     source: &'a str,
     ranges: &'a [Range<usize>],
     pub(crate) position: usize,
     protected_index: usize,
 }
 
-fn text_delimiter(byte: u8) -> bool {
+const fn text_delimiter(byte: u8) -> bool {
     matches!(
         byte,
         b'\\' | b'%' | b'{' | b'}' | b'\r' | b'\n' | b' ' | b'\t' | b'='
@@ -606,7 +625,7 @@ impl<'a> SourceTokens<'a> {
             }
         })
     }
-    pub(crate) fn new(source: &'a str, ranges: &'a [Range<usize>]) -> Self {
+    pub(crate) const fn new(source: &'a str, ranges: &'a [Range<usize>]) -> Self {
         Self {
             source,
             ranges,

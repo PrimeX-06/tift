@@ -1,0 +1,505 @@
+//! Split alignment bodies into cell, delimiter and row-tail byte ranges.
+
+use std::ops::Range;
+
+use super::{CompiledRule, DEFAULT_ROW_BREAK, equation_labels};
+use crate::{FormatError, layout, package_tables, packages, syntax, trivia};
+
+#[derive(Debug)]
+pub(super) struct Row {
+    pub(super) cells: Vec<Range<usize>>,
+    pub(super) delimiters: Vec<Range<usize>>,
+    pub(super) tail: Range<usize>,
+    pub(super) full: Range<usize>,
+    pub(super) terminator_length: usize,
+    pub(super) standalone: bool,
+}
+
+impl Row {
+    fn standalone(full: Range<usize>) -> Self {
+        Self {
+            cells: std::iter::once(full.clone()).collect(),
+            delimiters: Vec::new(),
+            tail: full.end..full.end,
+            full,
+            terminator_length: 0,
+            standalone: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimiterKind {
+    Column,
+    Row,
+}
+
+struct DelimiterMatch {
+    start: usize,
+    end: usize,
+    kind: DelimiterKind,
+}
+
+fn row_delimiters(
+    source: &str,
+    range: &Range<usize>,
+    rule: &CompiledRule,
+) -> Result<Vec<DelimiterMatch>, FormatError> {
+    let mut candidates = Vec::new();
+    let mut delimiter_matches = rule
+        .delimiter
+        .find_iter(&source[range.clone()], rule.settings.delimiter_group);
+    let mut row_matches = rule
+        .row_break
+        .find_iter(&source[range.clone()], rule.settings.row_break_group);
+    let mut delimiter_match = delimiter_matches.next().transpose()?;
+    let mut row_match = row_matches.next().transpose()?;
+    loop {
+        let (kind, matched) = match (&delimiter_match, &row_match) {
+            (Some(delimiter), Some(row)) if delimiter.start < row.start => {
+                (DelimiterKind::Column, delimiter.clone())
+            }
+            (_, Some(row)) => (DelimiterKind::Row, row.clone()),
+            (Some(delimiter), None) => (DelimiterKind::Column, delimiter.clone()),
+            (None, None) => break,
+        };
+        match kind {
+            DelimiterKind::Row => row_match = row_matches.next().transpose()?,
+            DelimiterKind::Column => delimiter_match = delimiter_matches.next().transpose()?,
+        }
+        if matched.is_empty() {
+            return Err(FormatError::Syntax(
+                "alignment delimiter matched an empty string".into(),
+            ));
+        }
+        let start = range.start + matched.start;
+        if kind == DelimiterKind::Row
+            && rule.settings.row_break == DEFAULT_ROW_BREAK
+            && source[start..].starts_with("\\tabularnewline")
+            && syntax::command_at(source, start)
+                .is_none_or(|(name, _)| name.trim_end_matches('*') != "tabularnewline")
+        {
+            continue;
+        }
+        candidates.push(DelimiterMatch {
+            start,
+            end: range.start + matched.end,
+            kind,
+        });
+    }
+    Ok(candidates)
+}
+#[derive(Default)]
+struct RowScanner {
+    cursor: usize,
+    next_syntax: usize,
+    depth: usize,
+    candidate_index: usize,
+    opaque_index: usize,
+    row_start: usize,
+    cell_start: usize,
+    rows: Vec<Row>,
+    cells: Vec<Range<usize>>,
+    delimiters: Vec<Range<usize>>,
+}
+impl RowScanner {
+    fn skip_opaque(
+        &mut self,
+        source: &str,
+        range: &Range<usize>,
+        opaque: &[Range<usize>],
+        fold_rows: bool,
+        candidates: &[DelimiterMatch],
+    ) -> bool {
+        let bytes = source.as_bytes();
+        while opaque
+            .get(self.opaque_index)
+            .is_some_and(|r| r.end <= self.cursor)
+        {
+            self.opaque_index += 1;
+        }
+        if let Some(protected) = opaque
+            .get(self.opaque_index)
+            .filter(|r| r.start <= self.cursor && self.cursor < r.end)
+        {
+            // A standalone child block belongs between alignment rows. Keep it
+            // separate from the next first cell so its indentation and markup
+            // never contribute to that cell's measured width.
+            let standalone_end =
+                if source.as_bytes().get(protected.end.wrapping_sub(1)) == Some(&b'\n') {
+                    Some(protected.end)
+                } else {
+                    let mut after = protected.end;
+                    while after < range.end && matches!(bytes[after], b' ' | b'\t' | b'\r') {
+                        after += 1;
+                    }
+                    (bytes.get(after) == Some(&b'\n')).then_some(after + 1)
+                };
+            if self.depth == 0
+                && self.cells.is_empty()
+                && source[self.row_start..protected.start].trim().is_empty()
+                && let Some(end) = standalone_end
+                && !(fold_rows && delimiters_follow(source, end, range.end, candidates))
+            {
+                self.rows.push(Row::standalone(self.row_start..end));
+                self.row_start = end;
+                self.cell_start = end;
+                self.cursor = end;
+                return true;
+            }
+            self.cursor = protected.end;
+            return true;
+        }
+        false
+    }
+    fn take_structural_row(
+        &mut self,
+        source: &str,
+        range: &Range<usize>,
+        rule: &CompiledRule,
+        environment: &str,
+        intertext: bool,
+    ) -> bool {
+        let bytes = source.as_bytes();
+        if intertext
+            && self.depth == 0
+            && bytes[self.cursor] == b'\\'
+            && let Some(end) = equation_labels::intertext_end(source, self.cursor, range.end)
+            && let Some(newline) = source[self.cell_start..self.cursor].rfind('\n')
+            && let boundary = self.cell_start + newline + 1
+            && source[boundary..self.cursor].trim().is_empty()
+            && !source[self.row_start..boundary].trim().is_empty()
+        {
+            self.cells.push(self.cell_start..boundary);
+            self.rows.push(Row {
+                cells: std::mem::take(&mut self.cells),
+                delimiters: std::mem::take(&mut self.delimiters),
+                tail: boundary..boundary,
+                full: self.row_start..boundary,
+                terminator_length: 0,
+                standalone: false,
+            });
+            self.rows.push(Row::standalone(boundary..end));
+            self.row_start = end;
+            self.cell_start = end;
+            self.cursor = end;
+            return true;
+        }
+        if self.depth == 0
+            && self.cells.is_empty()
+            && bytes[self.cursor] == b'\\'
+            && let Some(end) = standalone_rule_end(source, self.cursor, range.end, environment)
+                .or_else(|| {
+                    intertext
+                        .then(|| equation_labels::intertext_end(source, self.cursor, range.end))
+                        .flatten()
+                })
+            && (source[self.row_start..self.cursor].trim().is_empty()
+                || (rule.settings.align_by_section
+                    || package_tables::is_table(environment)
+                        && source[self.cursor..].starts_with(r"\cmidrule"))
+                    && trivia::skip_until(source, self.row_start, self.cursor) == self.cursor)
+        {
+            self.rows.push(Row::standalone(self.row_start..end));
+            self.row_start = end;
+            self.cell_start = end;
+            self.cursor = end;
+            return true;
+        }
+        if environment == "tikzcd"
+            && self.depth == 0
+            && bytes[self.cursor] == b'\\'
+            && let Some(newline) = source[self.cell_start..self.cursor].rfind('\n')
+            && source[self.cell_start + newline + 1..self.cursor]
+                .trim()
+                .is_empty()
+            && trailing_diagram_arrows(source, self.cursor, range.end, rule.settings.tikzcd_arrows)
+        {
+            let end = self.cell_start + newline + 1;
+            self.cells.push(self.cell_start..end);
+            self.rows.push(Row {
+                cells: std::mem::take(&mut self.cells),
+                delimiters: std::mem::take(&mut self.delimiters),
+                tail: range.end..range.end,
+                full: self.row_start..end,
+                terminator_length: 0,
+                standalone: false,
+            });
+            self.rows.push(Row::standalone(end..range.end));
+            self.cell_start = range.end;
+            self.cursor = range.end;
+            return true;
+        }
+        false
+    }
+    fn take_delimiter(
+        &mut self,
+        source: &str,
+        range: &Range<usize>,
+        rule: &CompiledRule,
+        candidates: &[DelimiterMatch],
+    ) -> bool {
+        while candidates
+            .get(self.candidate_index)
+            .is_some_and(|candidate| candidate.start < self.cursor)
+        {
+            self.candidate_index += 1;
+        }
+        if self.depth == 0
+            && let Some(&DelimiterMatch { end, kind, .. }) = candidates
+                .get(self.candidate_index)
+                .filter(|candidate| candidate.start == self.cursor)
+        {
+            self.cells.push(self.cell_start..self.cursor);
+            if kind == DelimiterKind::Row {
+                let (terminator_end, mut tail_end) = row_suffix_end(source, end, range.end);
+                if rule.settings.align_content_after_row_break {
+                    let physical_end = super::line_end(source, terminator_end, range.end);
+                    if !source[terminator_end..physical_end]
+                        .trim_matches([' ', '\t', '\r', '\n'])
+                        .is_empty()
+                    {
+                        tail_end = physical_end;
+                    }
+                }
+                self.rows.push(Row {
+                    cells: std::mem::take(&mut self.cells),
+                    delimiters: std::mem::take(&mut self.delimiters),
+                    tail: self.cursor..tail_end,
+                    full: self.row_start..tail_end,
+                    terminator_length: terminator_end - self.cursor,
+                    standalone: false,
+                });
+                self.row_start = tail_end;
+                self.cell_start = tail_end;
+                self.cursor = tail_end;
+            } else {
+                self.delimiters.push(self.cursor..end);
+                self.cell_start = end;
+                self.cursor = end;
+            }
+            return true;
+        }
+        false
+    }
+    fn advance(
+        &mut self,
+        source: &str,
+        range: &Range<usize>,
+        opaque: &[Range<usize>],
+        candidates: &[DelimiterMatch],
+    ) {
+        let bytes = source.as_bytes();
+        match bytes[self.cursor] {
+            b'\\' => {
+                self.cursor += 1;
+                if self.cursor < range.end {
+                    if bytes[self.cursor].is_ascii_alphabetic() || bytes[self.cursor] == b'@' {
+                        while self.cursor < range.end
+                            && (bytes[self.cursor].is_ascii_alphabetic()
+                                || bytes[self.cursor] == b'@')
+                        {
+                            self.cursor += 1;
+                        }
+                    } else {
+                        self.cursor += source[self.cursor..]
+                            .chars()
+                            .next()
+                            .expect("cursor precedes the end of the source range")
+                            .len_utf8();
+                    }
+                }
+            }
+            b'{' => {
+                self.depth += 1;
+                self.cursor += 1;
+            }
+            b'}' => {
+                self.depth = self.depth.saturating_sub(1);
+                self.cursor += 1;
+            }
+            _ => {
+                self.cursor += source[self.cursor..]
+                    .chars()
+                    .next()
+                    .expect("cursor precedes the end of the source range")
+                    .len_utf8();
+                // Ordinary cell bytes do not change nesting. Stop at the next
+                // delimiter candidate, protected span, or TeX syntax byte.
+                while candidates
+                    .get(self.candidate_index)
+                    .is_some_and(|candidate| candidate.start < self.cursor)
+                {
+                    self.candidate_index += 1;
+                }
+                let stop = candidates
+                    .get(self.candidate_index)
+                    .map_or(range.end, |candidate| candidate.start)
+                    .min(
+                        opaque
+                            .get(self.opaque_index)
+                            .map_or(range.end, |opaque| opaque.start),
+                    );
+                // Keep the first search result across closing braces so a
+                // run of `}` does not rescan the rest of the cell each time.
+                if self.next_syntax < self.cursor {
+                    self.next_syntax =
+                        memchr::memchr3(b'\\', b'%', b'{', &bytes[self.cursor..stop])
+                            .map_or(stop, |at| self.cursor + at);
+                }
+                let stop = stop.min(self.next_syntax);
+                self.cursor = memchr::memchr(b'}', &bytes[self.cursor..stop])
+                    .map_or(stop, |at| self.cursor + at);
+            }
+        }
+    }
+}
+pub(super) fn split_rows(
+    source: &str,
+    range: Range<usize>,
+    rule: &CompiledRule,
+    opaque: &[Range<usize>],
+    environment: &str,
+    fold_rows: bool,
+    intertext: bool,
+) -> Result<Vec<Row>, FormatError> {
+    let candidates = row_delimiters(source, &range, rule)?;
+    let mut scan = RowScanner {
+        cursor: range.start,
+        next_syntax: range.start,
+        row_start: range.start,
+        cell_start: range.start,
+        opaque_index: opaque.partition_point(|span| span.end <= range.start),
+        ..Default::default()
+    };
+    while scan.cursor < range.end {
+        if scan.skip_opaque(source, &range, opaque, fold_rows, &candidates) {
+            continue;
+        }
+        if source.as_bytes()[scan.cursor] == b'%' {
+            scan.cursor = super::line_end(source, scan.cursor, range.end);
+            continue;
+        }
+        if scan.take_structural_row(source, &range, rule, environment, intertext)
+            || scan.take_delimiter(source, &range, rule, &candidates)
+        {
+            continue;
+        }
+        scan.advance(source, &range, opaque, &candidates);
+    }
+    if scan.cell_start < range.end || !scan.cells.is_empty() {
+        scan.cells.push(scan.cell_start..range.end);
+        scan.rows.push(Row {
+            cells: std::mem::take(&mut scan.cells),
+            delimiters: std::mem::take(&mut scan.delimiters),
+            tail: range.end..range.end,
+            full: scan.row_start..range.end,
+            terminator_length: 0,
+            standalone: false,
+        });
+    }
+    Ok(scan.rows)
+}
+
+fn delimiters_follow(
+    source: &str,
+    start: usize,
+    end: usize,
+    candidates: &[DelimiterMatch],
+) -> bool {
+    let next = trivia::skip_until(source, start, end);
+    candidates
+        .get(candidates.partition_point(|candidate| candidate.start < next))
+        .is_some_and(|candidate| candidate.start == next && candidate.kind == DelimiterKind::Column)
+}
+
+fn trailing_diagram_arrows(
+    source: &str,
+    mut cursor: usize,
+    end: usize,
+    explicit_only: bool,
+) -> bool {
+    while let Some((name, after)) = syntax::command_at(source, cursor) {
+        if !matches!(name, "arrow" | "ar") {
+            return false;
+        }
+        let arguments = layout::signature_argument_ranges(source, after..end, b"o".iter().copied());
+        let Some(argument) = arguments.last() else {
+            return false;
+        };
+        if explicit_only
+            && !super::explicit_arrow_source(&source[argument.start + 1..argument.end - 1])
+        {
+            return false;
+        }
+        let next = trivia::skip_until(source, argument.end, end);
+        if next == end {
+            return true;
+        }
+        if !source[argument.end..next].contains('\n') {
+            return false;
+        }
+        cursor = next;
+    }
+    false
+}
+
+/// Standalone table rules sit between logical rows. Their source stays outside
+/// the following first cell, including rule parameters and any trailing
+/// comment.
+fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str) -> Option<usize> {
+    if matches!(
+        environment,
+        "longtable" | "xltabular" | "tabularx" | "longtabu"
+    ) && let Some((name, after)) = syntax::command_at(source, start)
+        && let Some(shape) = match name.trim_end_matches('*') {
+            "caption" | "captionabove" | "captionbelow" => Some("om"),
+            "bicaption" => packages::equation_floats::command_signature(source, name, after),
+            _ => None,
+        }
+        && let Some(caption_end) = syntax::arguments::signature_end(&source[..end], after, shape)
+    {
+        let label = trivia::skip_until(source, caption_end, end);
+        let after = if let Some(("label", after)) = syntax::command_at(source, label) {
+            layout::signature_argument_ranges(source, after..end, b"m".iter().copied())
+                .last()
+                .map_or(caption_end, |argument| argument.end)
+        } else {
+            caption_end
+        };
+        let row_break = trivia::skip_until(source, after, end);
+        if let Some((r"\" | "tabularnewline", after)) = syntax::command_at(source, row_break) {
+            return Some(row_suffix_end(source, after, end).1);
+        }
+    }
+    let mut cursor = crate::table_rules::rule_end(source, start, end, environment)?;
+    while cursor < end {
+        match source.as_bytes()[cursor] {
+            b' ' | b'\t' | b'\r' => cursor += 1,
+            b'\n' => return Some(cursor + 1),
+            b'%' => return Some(super::line_end(source, cursor, end)),
+            b'\\' => {
+                cursor = crate::table_rules::rule_end(source, cursor, end, environment)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(end)
+}
+
+fn row_suffix_end(source: &str, cursor: usize, end: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    // The row regex may have already consumed the star. Only a raw double
+    // backslash can still accept one; a second star belongs to the next row.
+    let allow_star =
+        source[..cursor].ends_with("\\\\") || source[..cursor].ends_with("\\tabularnewline");
+    let mut cursor = layout::row_terminator_end(source, cursor, end, allow_star);
+    let after_option = cursor;
+    while cursor < end && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) == Some(&b'%') {
+        return (after_option, super::line_end(source, cursor, end));
+    }
+    (after_option, after_option)
+}

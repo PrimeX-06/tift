@@ -3,7 +3,7 @@
 mod unicode;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum MathClass {
+pub enum MathClass {
     #[default]
     Ord,
     Bin,
@@ -16,18 +16,18 @@ pub(crate) enum MathClass {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DelimiterRole {
+pub enum DelimiterRole {
     Open,
     Close,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct MathAtomInfo {
+pub struct MathAtomInfo {
     pub class: MathClass,
     pub delimiter: Option<DelimiterRole>,
 }
 
-fn info(class: MathClass) -> MathAtomInfo {
+const fn info(class: MathClass) -> MathAtomInfo {
     MathAtomInfo {
         class,
         delimiter: match class {
@@ -38,7 +38,7 @@ fn info(class: MathClass) -> MathAtomInfo {
     }
 }
 
-pub(crate) fn known_command(name: &str) -> bool {
+pub fn known_command(name: &str) -> bool {
     unicode::COMMANDS
         .binary_search_by_key(&name, |(name, _)| *name)
         .is_ok()
@@ -96,7 +96,7 @@ pub(crate) fn known_command(name: &str) -> bool {
         )
 }
 
-pub(crate) fn character_info(character: char) -> MathAtomInfo {
+pub fn character_info(character: char) -> MathAtomInfo {
     let class = match character {
         '+' | '-' | '*' => MathClass::Bin,
         '=' | '<' | '>' => MathClass::Rel,
@@ -119,22 +119,23 @@ pub(crate) fn character_info(character: char) -> MathAtomInfo {
 
 fn baseline_info(name: &str) -> MathAtomInfo {
     let class = match name {
-        "le" | "ge" | "ne" | "neq" | "to" | "gets" | "iff" | "implies" | "impliedby" | "owns"
-        | "notin" | "colon=" | "doteq" => MathClass::Rel,
-        "cdot" | "land" | "lor" | "circ" | "diamond" | "bigtriangledown" => MathClass::Bin,
+        "cdot" | "land" | "lor" | "circ" | "diamond" | "bigtriangledown" | "mathbin" => {
+            MathClass::Bin
+        }
         "arccos" | "arcsin" | "arctan" | "arg" | "cos" | "cosh" | "cot" | "coth" | "csc"
         | "deg" | "det" | "dim" | "exp" | "gcd" | "hom" | "inf" | "ker" | "lg" | "lim"
         | "liminf" | "limsup" | "ln" | "log" | "max" | "min" | "Pr" | "sec" | "sin" | "sinh"
-        | "sup" | "tan" | "tanh" | "iint" | "iiint" | "iiiint" | "operatorname" => MathClass::Op,
+        | "sup" | "tan" | "tanh" | "iint" | "iiint" | "iiiint" | "operatorname" | "mathop" => {
+            MathClass::Op
+        }
         "lvert" | "lVert" | "langle" | "lbrace" | "lbrack" | "ulcorner" | "llcorner" => {
             MathClass::Open
         }
         "rvert" | "rVert" | "rangle" | "rbrace" | "rbrack" | "urcorner" | "lrcorner" => {
             MathClass::Close
         }
-        "mathbin" => MathClass::Bin,
-        "mathrel" => MathClass::Rel,
-        "mathop" => MathClass::Op,
+        "le" | "ge" | "ne" | "neq" | "to" | "gets" | "iff" | "implies" | "impliedby" | "owns"
+        | "notin" | "colon=" | "doteq" | "mathrel" => MathClass::Rel,
         "mathopen" => MathClass::Open,
         "mathclose" => MathClass::Close,
         "mathpunct" => MathClass::Punct,
@@ -146,7 +147,7 @@ fn baseline_info(name: &str) -> MathAtomInfo {
     info(class)
 }
 
-pub(crate) fn command_info(name: &str) -> MathAtomInfo {
+pub fn command_info(name: &str) -> MathAtomInfo {
     let baseline = baseline_info(name);
     let class = match name {
         // TeX AMS declarations can differ from Unicode's primary spelling and

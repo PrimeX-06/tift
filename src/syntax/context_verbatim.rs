@@ -1,9 +1,9 @@
-//! ConTeXt verbatim input uses literal delimiters and line-oriented buffers.
-use super::{command_at, skip_trivia};
+//! `ConTeXt` verbatim input uses literal delimiters and line-oriented buffers.
+use crate::syntax;
 
 pub(super) fn document(source: &str) -> bool {
-    let start = skip_trivia(source, 0);
-    command_at(source, start).is_some_and(|(name, _)| {
+    let start = syntax::skip_trivia(source, 0);
+    syntax::command_at(source, start).is_some_and(|(name, _)| {
         matches!(
             name,
             "startcomponent"
@@ -22,7 +22,7 @@ pub(super) fn document(source: &str) -> bool {
 
 pub(super) fn reader_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if name == "discretionary" {
-        let class = source[skip_trivia(source, end)..].strip_prefix("class")?;
+        let class = source[syntax::skip_trivia(source, end)..].strip_prefix("class")?;
         let number = class.trim_start();
         let digits = number.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
@@ -30,7 +30,7 @@ pub(super) fn reader_end(source: &str, name: &str, end: usize) -> Option<usize> 
         }
         let mut end = source.len() - number.len() + digits;
         for _ in 0..3 {
-            end = super::balanced_end(source, skip_trivia(source, end), b'{', b'}')?;
+            end = syntax::balanced_end(source, syntax::skip_trivia(source, end), b'{', b'}')?;
         }
         return Some(end);
     }
@@ -40,9 +40,10 @@ pub(super) fn reader_end(source: &str, name: &str, end: usize) -> Option<usize> 
 pub(super) fn literal_reader_end(source: &str, name: &str, end: usize) -> Option<usize> {
     match name {
         "type" | "typ" => {
-            let mut start = skip_trivia(source, end);
+            let mut start = syntax::skip_trivia(source, end);
             if source[start..].starts_with('[') {
-                start = skip_trivia(source, super::balanced_end(source, start, b'[', b']')?);
+                start =
+                    syntax::skip_trivia(source, syntax::balanced_end(source, start, b'[', b']')?);
             }
             let delimiter = source[start..].chars().next()?;
             let body = start + delimiter.len_utf8();
@@ -72,7 +73,7 @@ pub(super) fn literal_reader_end(source: &str, name: &str, end: usize) -> Option
             let mut depth = 1;
             for (offset, _) in source[end..].match_indices('\\') {
                 let at = end + offset;
-                let Some((marker, finish)) = command_at(source, at) else {
+                let Some((marker, finish)) = syntax::command_at(source, at) else {
                     continue;
                 };
                 if marker == name {

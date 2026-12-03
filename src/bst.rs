@@ -34,8 +34,10 @@ fn lexemes(line: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-pub(crate) fn protected_ranges(source: &str, include_literals: bool) -> Vec<Range<usize>> {
-    if !include_literals && !(source.contains("tift:") || source.contains("tex-fmt:")) {
+/// Locate directive-protected bytes and, optionally, strings and comments.
+#[must_use]
+pub fn protected_ranges(source: &str, include_literals: bool) -> Vec<Range<usize>> {
+    if !(include_literals || source.contains("tift:") || source.contains("tex-fmt:")) {
         return Vec::new();
     }
     let mut ranges = Vec::new();
@@ -58,15 +60,7 @@ pub(crate) fn protected_ranges(source: &str, include_literals: bool) -> Vec<Rang
         offset = end;
     }
     directives.finish(source.len(), &mut ranges);
-    ranges.sort_unstable_by_key(|range| range.start);
-    ranges.dedup_by(|later, earlier| {
-        if later.start <= earlier.end {
-            earlier.end = earlier.end.max(later.end);
-            true
-        } else {
-            false
-        }
-    });
+    crate::ranges::merge_ranges(&mut ranges);
     ranges
 }
 
@@ -80,7 +74,7 @@ enum Argument {
 }
 
 fn arguments(command: &str) -> Option<&'static [Argument]> {
-    use Argument::*;
+    use Argument::{Body, Name, Names, String};
     Some(match command.to_ascii_uppercase().as_str() {
         "ENTRY" => &[Names, Names, Names],
         "INTEGERS" | "STRINGS" => &[Names],
@@ -120,8 +114,8 @@ enum Gap {
     Line,
 }
 
-struct Token<'a> {
-    text: &'a str,
+struct Token<'source> {
+    text: &'source str,
     offset: usize,
     line: usize,
     depth: usize,
@@ -136,6 +130,43 @@ struct Group {
     open: usize,
     argument: Argument,
     has_value: bool,
+}
+
+impl Group {
+    fn accept_word(&mut self, word: &str) -> bool {
+        let valid = match self.argument {
+            Argument::Name => !self.has_value && identifier(word),
+            Argument::Names => identifier(word),
+            Argument::String => !self.has_value && word.starts_with('"'),
+            Argument::Body | Argument::Anonymous => word.starts_with('"') || instruction(word),
+        };
+        self.has_value |= valid;
+        valid
+    }
+
+    fn close(self, tokens: &mut [Token<'_>], closing: &mut Token<'_>) -> Result<(), Diagnostic> {
+        if matches!(self.argument, Argument::Name | Argument::String) && !self.has_value {
+            return Err(error(
+                closing.offset..closing.offset + closing.text.len(),
+                "missing name or string in command argument",
+            ));
+        }
+        let empty = self.open + 1 == tokens.len();
+        let open = &mut tokens[self.open];
+        let gap = if open.line != closing.line || self.argument == Argument::Body && !empty {
+            Gap::Line
+        } else if self.argument == Argument::Anonymous && !empty {
+            Gap::Space
+        } else {
+            Gap::Tight
+        };
+        open.after = gap;
+        closing.before = gap;
+        if self.argument == Argument::Anonymous {
+            closing.anonymous_open = Some(self.open);
+        }
+        Ok(())
+    }
 }
 
 fn error(span: Range<usize>, message: &str) -> Diagnostic {
@@ -204,41 +235,15 @@ fn parse<'a>(source: &'a str, opaque: &[Range<usize>]) -> Result<Vec<Token<'a>>,
                 let Some(group) = groups.pop() else {
                     return Err(invalid("unexpected closing brace"));
                 };
-                if matches!(group.argument, Argument::Name | Argument::String) && !group.has_value {
-                    return Err(invalid("missing name or string in command argument"));
-                }
-                let empty = group.open + 1 == tokens.len();
-                let open = &mut tokens[group.open];
-                let gap = if open.line != line_number || group.argument == Argument::Body && !empty
-                {
-                    Gap::Line
-                } else if group.argument == Argument::Anonymous && !empty {
-                    Gap::Space
-                } else {
-                    Gap::Tight
-                };
-                open.after = gap;
-                token.before = gap;
+                group.close(&mut tokens, &mut token)?;
                 token.depth = groups.len();
-                if group.argument == Argument::Anonymous {
-                    token.anonymous_open = Some(group.open);
-                }
             } else if !word.starts_with('%') {
                 if let Some(group) = groups.last_mut() {
-                    let valid = match group.argument {
-                        Argument::Name => !group.has_value && identifier(word),
-                        Argument::Names => identifier(word),
-                        Argument::String => !group.has_value && word.starts_with('"'),
-                        Argument::Body | Argument::Anonymous => {
-                            word.starts_with('"') || instruction(word)
-                        }
-                    };
-                    if !valid {
+                    if !group.accept_word(word) {
                         return Err(invalid(
                             "invalid name, literal, or operand for this argument",
                         ));
                     }
-                    group.has_value = true;
                 } else {
                     if !pending.is_empty() {
                         return Err(invalid("expected a braced command argument"));
@@ -299,10 +304,12 @@ fn layout_functions(tokens: &mut [Token<'_>], config: &CompiledConfig) {
             compact_string_function(&mut tokens[index..], config);
         }
     }
-    let mut extra_depth = 0;
+    let mut extra_depth = 0usize;
     for (token, change) in tokens.iter_mut().zip(branch_depth_changes) {
-        extra_depth += change;
-        token.depth += extra_depth as usize;
+        extra_depth = extra_depth
+            .checked_add_signed(change)
+            .expect("each branch closes after its start");
+        token.depth += extra_depth;
     }
 }
 
@@ -346,7 +353,8 @@ fn compact_string_function(tokens: &mut [Token<'_>], config: &CompiledConfig) {
 fn write_indent(output: &mut String, unit: &str, depth: usize, config: &CompiledConfig) {
     if let Some(maximum) = config.config.indent.maximum {
         let mut width = 0;
-        for byte in unit.bytes().cycle().take(unit.len().saturating_mul(depth)) {
+        let indentation = unit.bytes().cycle().take(unit.len().saturating_mul(depth));
+        for byte in indentation {
             width += if byte == b'\t' {
                 config.config.indent.width
             } else {
@@ -391,7 +399,7 @@ fn render(
             continue;
         }
         let (body, ending) = split_line(line);
-        if row.is_empty() {
+        let Some(last) = row.last() else {
             blanks += 1;
             if whitespace
                 .blank_lines
@@ -404,7 +412,7 @@ fn render(
                 out.push_str(ending);
             }
             continue;
-        }
+        };
         blanks = 0;
         let mut after = Gap::Tight;
         for (i, token) in row.iter().enumerate() {
@@ -429,7 +437,6 @@ fn render(
             after = token.after;
         }
         if !whitespace.remove_trailing {
-            let last = row.last().unwrap();
             out.push_str(&source[last.offset + last.text.len()..start + body.len()]);
         }
         out.push_str(ending);
@@ -437,10 +444,11 @@ fn render(
     out
 }
 
-pub(crate) fn format_style(
-    source: &str,
-    config: &CompiledConfig,
-) -> Result<FormatOutput, FormatError> {
+/// Format a BibTeX style program, preserving malformed input with a diagnostic.
+///
+/// # Errors
+/// Returns an error if comment alignment edits cannot be applied.
+pub fn format_style(source: &str, config: &CompiledConfig) -> Result<FormatOutput, FormatError> {
     let opaque = protected_ranges(source, false);
     // Read through valid disabled lines so braces crossing a directive still
     // determine depth. A disabled fragment may also contain non-BibTeX text.

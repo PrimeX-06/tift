@@ -1,7 +1,7 @@
 //! Prefer boundaries between complete relations to breaks inside either
 //! relation.
 
-use super::{Atom, BreakLayout, DelimiterRole, MathClass, flat_piece, greedy_breaks};
+use super::{Atom, BreakLayout, DelimiterRole, MathClass};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
@@ -9,15 +9,15 @@ pub(super) fn is_sign(text: &str) -> bool {
     matches!(text, "+" | "-" | "−" | "\\pm" | "\\mp" | "±" | "∓")
 }
 
-struct Part<'a> {
+struct Part<'source> {
     atom: usize,
-    text: &'a str,
+    text: &'source str,
     class: MathClass,
     unary_sign: bool,
 }
 
 impl Part<'_> {
-    fn operand(&self) -> bool {
+    const fn operand(&self) -> bool {
         matches!(self.class, MathClass::Ord | MathClass::Inner)
     }
 
@@ -214,7 +214,8 @@ pub(super) fn layout(
             && parts[a - 1].operand()
             && let Some(run) = boundary(source, atoms, &parts[a + 1..b], right)
         {
-            let suffix = (run.start..run.end)
+            let suffix = run
+                .clone()
                 .find(|&at| !matches!(&source[atoms[at].range.clone()], "," | ";"))
                 .unwrap_or(run.end);
             let before = cuts.len();
@@ -239,7 +240,7 @@ pub(super) fn layout(
     for (end, hard_break, suffix) in cuts {
         let clause = &atoms[start..end];
         let range = clause[0].range.start..clause.last()?.range.end;
-        let flat = flat_piece(source, clause, &range)?;
+        let flat = super::flat_piece(source, clause, &range)?;
         let size = UnicodeWidthStr::width(flat.as_str());
         let seam = if start == 0 {
             ""
@@ -259,7 +260,7 @@ pub(super) fn layout(
             let content = &atoms[start..suffix.max(start)];
             if width > layout.line_width
                 && let Some(last) = content.last()
-                && let Some(wrapped) = greedy_breaks(
+                && let Some(wrapped) = super::greedy_breaks(
                     source,
                     content,
                     &candidates[start..suffix.max(start)],

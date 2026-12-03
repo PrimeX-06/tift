@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::config::CommandRule;
 use crate::package_environments::{VerbatimDeclaration, VerbatimTerminator};
 
-pub(crate) fn punctuation_code_end(source: &str, start: usize) -> Option<usize> {
+pub fn punctuation_code_end(source: &str, start: usize) -> Option<usize> {
     let mut cursor = start;
     if !source[cursor..].starts_with('!') {
         return None;
@@ -28,7 +28,7 @@ pub(crate) fn punctuation_code_end(source: &str, start: usize) -> Option<usize> 
 
 /// tex4ht's literate sources store named fragments between \><<< and >>>.
 /// Individual fragments can contain partial TeX definitions and delimiters.
-pub(crate) fn literate_fragment_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn literate_fragment_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if name != "<" {
         return None;
     }
@@ -41,7 +41,7 @@ pub(crate) fn literate_fragment_end(source: &str, name: &str, end: usize) -> Opt
         .map(|(at, _)| body + at + 4)
 }
 
-pub(crate) fn context_verbatim(name: &str, context: &super::InvocationContext<'_>) -> bool {
+pub fn context_verbatim(name: &str, context: &super::InvocationContext<'_>) -> bool {
     // skdoc.cls records fragments independently: their TeX groups can span
     // several displayed MacroCode environments.
     matches!(name, "java" | "scheme" | "assembly" | "pseudocode")
@@ -55,7 +55,7 @@ pub(crate) fn context_verbatim(name: &str, context: &super::InvocationContext<'_
             && context.has_package("tcolorbox.doc.s_main")
 }
 
-pub(crate) fn context_command_data_ranges(
+pub fn context_command_data_ranges(
     source: &str,
     name: &str,
     end: usize,
@@ -65,33 +65,7 @@ pub(crate) fn context_command_data_ranges(
         && context.environment() == Some("songs")
         && context.has_package("songs")
     {
-        // Verse lines carry line breaks and use \[ for chord annotations.
-        // Recognize an explicit closing control on its own physical line.
-        let close = if name == "beginverse" {
-            "endverse"
-        } else {
-            "endchorus"
-        };
-        for (offset, _) in source[end..].match_indices('\\') {
-            let at = end + offset;
-            let Some((word, finish)) = crate::syntax::command_at(source, at) else {
-                continue;
-            };
-            if word == close {
-                let line = &source[crate::syntax::line_start(source, at)..at];
-                if !line.trim().is_empty() {
-                    return None;
-                }
-                return Some(std::iter::once(end..finish).collect());
-            }
-            if matches!(
-                word,
-                "beginverse" | "beginchorus" | "end" | "catcode" | "verb" | "begin"
-            ) {
-                return None;
-            }
-        }
-        return None;
+        return song_body_range(source, name, end);
     }
     if name.trim_end_matches('*') == "qrcode" && context.has_package("qrcode") {
         let header = crate::syntax::arguments::signature_end(source, end, "o")?;
@@ -103,55 +77,10 @@ pub(crate) fn context_command_data_ranges(
         return crate::syntax::arguments::domain_ranges(source, end, "o v m", "TUT");
     }
     if matches!(name, "svnid" | "svnidlong" | "svnkwsave") {
-        // svn-multi reads dollar-delimited keyword data inside each group.
-        let count = if name == "svnidlong" { 4 } else { 1 };
-        let mut cursor = end;
-        let mut ranges = Vec::with_capacity(count);
-        for _ in 0..count {
-            let start = crate::trivia::skip(source, cursor);
-            cursor = raw_group_end(source, start)?;
-            let keyword = source[start + 1..cursor - 1]
-                .strip_prefix('$')?
-                .strip_suffix('$')?;
-            // Embedded files and included chapters often have no package preamble.
-            // In that case require a Subversion keyword in every argument.
-            if !context.has_package("svn-multi")
-                && !matches!(
-                    keyword.split(':').next()?,
-                    "Id" | "Header"
-                        | "Date"
-                        | "LastChangedDate"
-                        | "Revision"
-                        | "Rev"
-                        | "LastChangedRevision"
-                        | "Author"
-                        | "LastChangedBy"
-                        | "URL"
-                        | "HeadURL"
-                )
-            {
-                return None;
-            }
-            ranges.push(start..cursor);
-        }
-        return Some(ranges);
+        return svn_keyword_ranges(source, name, end, context);
     }
     if name == "makepercentother" && context.has_package("mfpic") {
-        // mfpic lets \using read a percent sign as a parameter delimiter.
-        // Check the entire assignment, including the return to normal catcodes.
-        let using = source.len() - source[end..].trim_start().len();
-        let ("using", mut cursor) = crate::syntax::command_at(source, using)? else {
-            return None;
-        };
-        for _ in 0..2 {
-            cursor = source.len() - source[cursor..].trim_start().len();
-            cursor = crate::syntax::literal_group_end(source, cursor)?;
-        }
-        let close = source.len() - source[cursor..].trim_start().len();
-        let ("makepercentcomment", finish) = crate::syntax::command_at(source, close)? else {
-            return None;
-        };
-        return Some(std::iter::once(end..finish).collect());
+        return Some(std::iter::once(mfpic_assignment(source, end)?).collect());
     }
     // doc.sty stores this token list for \Finale, or executes it on the
     // description-only path. Its terminator belongs to the callback.
@@ -231,7 +160,7 @@ pub(crate) fn context_command_data_ranges(
 }
 
 // fancyvrb.sty:1143--1207 and fvextra.sty:1638--1703.
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "BVerbatim*",
     "LVerbatim*",
     "SaveVerbatim",
@@ -265,15 +194,15 @@ pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "pyglist",
 ];
 
-pub(crate) fn obeys_tex_command_boundaries(name: &str) -> bool {
+pub fn obeys_tex_command_boundaries(name: &str) -> bool {
     matches!(name, "alltt" | "semiverbatim")
 }
 
-pub(crate) fn is_line_delimited_environment(name: &str) -> bool {
+pub fn is_line_delimited_environment(name: &str) -> bool {
     matches!(name, "pygmented" | "pyglist")
 }
 
-pub(crate) const INLINE_CODE_COMMANDS: &[&str] = &[
+pub const INLINE_CODE_COMMANDS: &[&str] = &[
     "Verb",
     "SaveVerb",
     "pyginline",
@@ -288,7 +217,7 @@ pub(crate) const INLINE_CODE_COMMANDS: &[&str] = &[
 
 /// Fixed catcode setters in expl3-code.tex:9200--9230. Their N operand is a
 /// character token; expanding arbitrary token-list operands is left to TeX.
-pub(crate) fn catcode_value(name: &str) -> Option<u8> {
+pub fn catcode_value(name: &str) -> Option<u8> {
     Some(match name {
         "char_set_catcode_escape:N" => 0,
         "char_set_catcode_group_begin:N" => 1,
@@ -312,7 +241,7 @@ pub(crate) fn catcode_value(name: &str) -> Option<u8> {
 
 /// Exact switch names assigned by listings.sty/lstmisc.sty through `\let`
 /// or `\lstKV@SetIf`. Their current runtime truth value remains unknown.
-pub(crate) fn is_condition(name: &str) -> bool {
+pub fn is_condition(name: &str) -> bool {
     matches!(
         name,
         "lst@if"
@@ -374,17 +303,16 @@ pub(crate) fn is_condition(name: &str) -> bool {
     )
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
-        "Verbatim" | "Verbatim*" | "BVerbatim" | "BVerbatim*" | "LVerbatim" | "LVerbatim*"
-        | "VerbatimBuffer" | "Example" | "CenterExample" | "SideBySideExample" => "o",
-        "SaveVerbatim" | "SaveVerbatim*" | "VerbatimOut" | "VerbatimOut*" => "om",
+        "SaveVerbatim" | "SaveVerbatim*" | "VerbatimOut" | "VerbatimOut*" | "myverbbox" => "om",
         // Pst@@Example takes one required coordinate pair and optionally a
         // second pair. xparse's delimited grammar expresses that distinction.
         "PCenterExample" | "PSideBySideExample" => "o r() d()",
-        "myverbbox" => "om",
-        "verbbox" | "origverbbox" | "verbnobox" | "codehigh" | "codehigh*" | "demohigh"
-        | "demohigh*" | "pygmented" | "pyglist" => "o",
+        "Verbatim" | "Verbatim*" | "BVerbatim" | "BVerbatim*" | "LVerbatim" | "LVerbatim*"
+        | "VerbatimBuffer" | "Example" | "CenterExample" | "SideBySideExample" | "verbbox"
+        | "origverbbox" | "verbnobox" | "codehigh" | "codehigh*" | "demohigh" | "demohigh*"
+        | "pygmented" | "pyglist" => "o",
         "alltt" | "semiverbatim" => "",
         _ => return None,
     })
@@ -403,7 +331,7 @@ fn skip_space(source: &str, mut position: usize) -> usize {
 
 // FVExtraReadVArg gives braces their grouping catcodes and makes backslashes
 // and percent signs ordinary. Their spelling must not affect brace counting.
-pub(crate) fn raw_group_end(source: &str, start: usize) -> Option<usize> {
+pub fn raw_group_end(source: &str, start: usize) -> Option<usize> {
     if source.as_bytes().get(start) != Some(&b'{') {
         return None;
     }
@@ -424,8 +352,8 @@ pub(crate) fn raw_group_end(source: &str, start: usize) -> Option<usize> {
 }
 
 /// The caller handles explicit syntax rules and source redefinitions first.
-/// FancyVerb's star and key list precede a delimiter; SaveVerb adds a name.
-pub(crate) fn inline_code_end(source: &str, name: &str, position: usize) -> Option<usize> {
+/// `FancyVerb`'s star and key list precede a delimiter; `SaveVerb` adds a name.
+pub fn inline_code_end(source: &str, name: &str, position: usize) -> Option<usize> {
     let base = name.trim_end_matches('*');
     if !INLINE_CODE_COMMANDS.contains(&base) {
         return None;
@@ -549,7 +477,7 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
 /// verbatimcopy makes backslashes, comment characters, and filename spaces
 /// ordinary under its default reader. A closed brace group also works in
 /// compatibility mode, which uses the original TeX argument parser.
-pub(crate) fn verbatim_copy_end(source: &str, name: &str, mut cursor: usize) -> Option<usize> {
+pub fn verbatim_copy_end(source: &str, name: &str, mut cursor: usize) -> Option<usize> {
     let count = match name {
         "VerbatimCopy" => 2,
         "setOutputDir" => 1,
@@ -569,7 +497,7 @@ pub(crate) fn verbatim_copy_end(source: &str, name: &str, mut cursor: usize) -> 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GeneratedInlineKind {
+pub enum GeneratedInlineKind {
     Delimited,
     FancyVerb,
     Minted,
@@ -577,7 +505,7 @@ pub(crate) enum GeneratedInlineKind {
     Listings,
 }
 
-pub(crate) fn forwarded_inline_kind(body: &str) -> Option<GeneratedInlineKind> {
+pub fn forwarded_inline_kind(body: &str) -> Option<GeneratedInlineKind> {
     let start = crate::trivia::skip(body, 0);
     let (reader, mut end) = crate::syntax::command_at(body, start)?;
     let kind = match reader {
@@ -598,12 +526,12 @@ pub(crate) fn forwarded_inline_kind(body: &str) -> Option<GeneratedInlineKind> {
 }
 
 impl GeneratedInlineKind {
-    pub(crate) fn accepts_star_delimiter(self) -> bool {
+    pub(crate) const fn accepts_star_delimiter(self) -> bool {
         matches!(self, Self::Minted | Self::PythonTex)
     }
 }
 
-pub(crate) fn is_inline_factory(name: &str) -> bool {
+pub fn is_inline_factory(name: &str) -> bool {
     matches!(
         name,
         "newverbcommand"
@@ -615,7 +543,7 @@ pub(crate) fn is_inline_factory(name: &str) -> bool {
     )
 }
 
-pub(crate) fn pythontex_inline_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn pythontex_inline_end(source: &str, name: &str, end: usize) -> Option<usize> {
     match name {
         // PythonTeX: default families, including the restricted console forms.
         "py" | "pyb" | "pyc" | "pys" | "pyv" | "pycon" | "pyconc" | "pyconv" | "sympy"
@@ -635,7 +563,95 @@ pub(crate) fn pythontex_inline_end(source: &str, name: &str, end: usize) -> Opti
     }
 }
 
-pub(crate) fn is_pythontex_inline(name: &str) -> bool {
+fn mfpic_assignment(source: &str, end: usize) -> Option<std::ops::Range<usize>> {
+    // mfpic lets \using read a percent sign as a parameter delimiter.
+    // Check the entire assignment, including the return to normal catcodes.
+    let using = source.len() - source[end..].trim_start().len();
+    let ("using", mut cursor) = crate::syntax::command_at(source, using)? else {
+        return None;
+    };
+    for _ in 0..2 {
+        cursor = source.len() - source[cursor..].trim_start().len();
+        cursor = crate::syntax::literal_group_end(source, cursor)?;
+    }
+    let close = source.len() - source[cursor..].trim_start().len();
+    let ("makepercentcomment", finish) = crate::syntax::command_at(source, close)? else {
+        return None;
+    };
+    Some(end..finish)
+}
+
+fn song_body_range(source: &str, name: &str, end: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    // Verse lines carry line breaks and use \[ for chord annotations.
+    // Recognize an explicit closing control on its own physical line.
+    let close = if name == "beginverse" {
+        "endverse"
+    } else {
+        "endchorus"
+    };
+    for (offset, _) in source[end..].match_indices('\\') {
+        let at = end + offset;
+        let Some((word, finish)) = crate::syntax::command_at(source, at) else {
+            continue;
+        };
+        if word == close {
+            let line = &source[crate::syntax::line_start(source, at)..at];
+            if !line.trim().is_empty() {
+                return None;
+            }
+            return Some(std::iter::once(end..finish).collect());
+        }
+        if matches!(
+            word,
+            "beginverse" | "beginchorus" | "end" | "catcode" | "verb" | "begin"
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
+fn svn_keyword_ranges(
+    source: &str,
+    name: &str,
+    end: usize,
+    context: &super::InvocationContext<'_>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    // svn-multi reads dollar-delimited keyword data inside each group.
+    let count = if name == "svnidlong" { 4 } else { 1 };
+    let mut cursor = end;
+    let mut ranges = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = crate::trivia::skip(source, cursor);
+        cursor = raw_group_end(source, start)?;
+        let keyword = source[start + 1..cursor - 1]
+            .strip_prefix('$')?
+            .strip_suffix('$')?;
+        // Embedded files and included chapters often have no package preamble.
+        // In that case require a Subversion keyword in every argument.
+        if !context.has_package("svn-multi")
+            && !matches!(
+                keyword.split(':').next()?,
+                "Id" | "Header"
+                    | "Date"
+                    | "LastChangedDate"
+                    | "Revision"
+                    | "Rev"
+                    | "LastChangedRevision"
+                    | "Author"
+                    | "LastChangedBy"
+                    | "URL"
+                    | "HeadURL"
+            )
+        {
+            return None;
+        }
+        ranges.push(start..cursor);
+    }
+    Some(ranges)
+}
+
+pub fn is_pythontex_inline(name: &str) -> bool {
     matches!(
         name,
         "py" | "pyb"
@@ -668,7 +684,7 @@ pub(crate) fn is_pythontex_inline(name: &str) -> bool {
 
 /// Parse the small set of source-level factories that create known inline
 /// verbatim commands. Unknown reader macros stay outside the inferred set.
-pub(crate) fn source_inline_declaration(
+pub fn source_inline_declaration(
     source: &str,
     command: &str,
     end: usize,
@@ -678,8 +694,7 @@ pub(crate) fn source_inline_declaration(
         "newverbcommand" | "renewverbcommand" | "provideverbcommand" => {
             let target = command_argument_name(source, &mut cursor)?;
             let reader = optional_argument(source, &mut cursor)
-                .map(|range| source[range].trim())
-                .unwrap_or("\\verb");
+                .map_or("\\verb", |range| source[range].trim());
             let kind = match reader {
                 "\\verb" => GeneratedInlineKind::Delimited,
                 "\\Verb" => GeneratedInlineKind::FancyVerb,
@@ -770,9 +785,9 @@ fn pythontex_family<'a>(source: &'a str, cursor: &mut usize) -> Option<(&'a str,
     Some((family, console))
 }
 
-/// End of one generated command body. PythonTeX takes an optional session
+/// End of one generated command body. `PythonTeX` takes an optional session
 /// bracket before a braced or delimiter-terminated code argument.
-pub(crate) fn generated_inline_end(
+pub fn generated_inline_end(
     source: &str,
     kind: GeneratedInlineKind,
     position: usize,
@@ -841,13 +856,9 @@ fn literal_name(value: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Known FancyVerb bases generate literal raw environment names and stars.
+/// Known `FancyVerb` bases generate literal raw environment names and stars.
 /// The surrounding source scanner supplies scope and redefinition guards.
-pub(crate) fn source_declaration(
-    source: &str,
-    command: &str,
-    end: usize,
-) -> Option<VerbatimDeclaration> {
+pub fn source_declaration(source: &str, command: &str, end: usize) -> Option<VerbatimDeclaration> {
     let mut cursor = end;
     match command {
         "DefineVerbatimEnvironment"

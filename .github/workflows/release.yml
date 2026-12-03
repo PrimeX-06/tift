@@ -86,6 +86,8 @@ jobs:
           import os
           import shutil
           import subprocess
+          import tarfile
+          import zipfile
           from pathlib import Path
 
           tag = os.environ["GITHUB_REF_NAME"]
@@ -99,8 +101,19 @@ jobs:
               raise SystemExit("Built binary version does not match the release tag")
           root = temp / "tift-dist"
           root.mkdir(parents=True, exist_ok=True)
-          asset = root / f"tift-{tag}-{target}{binary.suffix}"
-          shutil.copy2(binary, asset)
+          asset = root / (f"tift-{tag}-{target}" + (".zip" if windows else ".tar.gz"))
+          if windows:
+              with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as archive:
+                  archive.write(binary, binary_name)
+          else:
+              with tarfile.open(asset, 'w:gz') as archive:
+                  archive.add(binary, arcname=binary_name)
+          verified = temp / 'verify-runtime'
+          shutil.unpack_archive(asset, verified)
+          if list(verified.iterdir()) != [verified / binary_name]:
+              raise SystemExit('Unexpected archive contents')
+          if subprocess.check_output([verified / binary_name, '--version'], text=True).strip() != f'tift {tag[1:]}':
+              raise SystemExit('Packaged runtime version mismatch')
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"binary={asset}", file=output)
           PY
@@ -136,10 +149,10 @@ jobs:
 
           tag = os.environ["GITHUB_REF_NAME"]
           targets = {
-              "x86_64-unknown-linux-gnu": "",
-              "x86_64-pc-windows-msvc": ".exe",
-              "aarch64-apple-darwin": "",
-              "x86_64-apple-darwin": "",
+              "x86_64-unknown-linux-gnu": ".tar.gz",
+              "x86_64-pc-windows-msvc": ".zip",
+              "aarch64-apple-darwin": ".tar.gz",
+              "x86_64-apple-darwin": ".tar.gz",
           }
           root = Path(os.environ["RUNNER_TEMP"]) / "tift-dist"
           expected = {f"tift-{tag}-{target}{extension}" for target, extension in targets.items()}

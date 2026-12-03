@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::config::CommandRule;
 use crate::syntax::xparse::{ArgumentSlot, Signature};
 
-pub(crate) fn psfrag_ranges(
+pub fn psfrag_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -44,7 +44,7 @@ pub(crate) fn psfrag_ranges(
     Some(Ok(slots))
 }
 
-pub(crate) fn context_command_data_ranges(
+pub fn context_command_data_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -102,7 +102,7 @@ pub(crate) fn context_command_data_ranges(
 /// Record changed visual/science environment and command bindings, preserving
 /// TeX scope recovery. The built-in command and environment names are disjoint.
 #[derive(Default)]
-pub(crate) struct Overrides {
+pub struct Overrides {
     active: HashSet<String>,
     scopes: Vec<Vec<(String, bool)>>,
 }
@@ -154,7 +154,7 @@ impl Overrides {
     }
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     if header_signature(name).is_some() {
         Some(name)
     } else {
@@ -163,12 +163,12 @@ pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
     }
 }
 
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["reactions", "reactions*", "psmatrix"];
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &["reactions", "reactions*", "psmatrix"];
 
 /// Names with a protected data prefix; use the unstarred command as its binding
 /// key. Environment keys remain exact, including their separately defined
 /// stars.
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "switchocg"
@@ -251,7 +251,7 @@ fn mandatory_argument_end(source: &str, start: usize) -> Option<usize> {
 
 /// Complete invocation ranges retain the printed argument after an opaque
 /// metadata prefix and bound ownership before the next document group.
-pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
     if name.trim_end_matches('*') == "psfrag" {
         return Some("smoooom");
     }
@@ -289,10 +289,9 @@ pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<
         "psset" => Some("m"),
         "pnode" => Some("pm"),
         "rnode" => Some("mm"),
-        "rput" => Some("opm"),
+        "rput" | "pscircle" => Some("opm"),
         "cnode" => Some("opmm"),
         "psframe" => Some("opp"),
-        "pscircle" => Some("opm"),
         "psdot" => Some("op"),
         _ => None,
     } {
@@ -304,12 +303,9 @@ pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<
     };
     Some(match name.trim_end_matches('*') {
         "switchocg" | "showocg" | "hideocg" if separated_star() => "momm",
-        "switchocg" | "showocg" | "hideocg" => "omm",
+        "switchocg" | "showocg" | "hideocg" | "toggleocgs" | "showocgs" | "hideocgs" => "omm",
         "actionsocg" if separated_star() => "mommmm",
-        "actionsocg" => "ommmm",
-        "toggleocgs" | "showocgs" | "hideocgs" => "omm",
-        "setocgs" => "ommmm",
-        "animategraphics" => "ommmm",
+        "actionsocg" | "setocgs" | "animategraphics" => "ommmm",
         "newframe" if separated_star() => "mo",
         "newframe" => "o",
         "multiframe" => "mmm",
@@ -320,7 +316,7 @@ pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<
 /// Protect identifiers, frame numbers, variable declarations and deferred
 /// hooks as data. The final OCG link or multiframe body remains ordinary TeX.
 /// The caller gives explicit syntax and source redefinitions precedence.
-pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
     match name.trim_end_matches('*') {
         "smartdiagramset" | "smartdiagramlibrary" | "psset" | "pgfplotstableset" => {
             return crate::syntax::arguments::signature_end(source, end, "m");
@@ -369,31 +365,41 @@ pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option
 
 /// ocg-p.sty reads the column preamble before database and listings options.
 /// Its listings-read table body retains the package's verbatim protection.
-pub(crate) fn column_spec_slot(name: &str) -> Option<usize> {
+pub fn column_spec_slot(name: &str) -> Option<usize> {
     (name == "ocgtabular").then_some(1)
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // ocgx2.sty:180,254; ocg-p.sty:64,180; animate.sty:2101.
         "ocg" | "ocgtabular" => "ommm",
-        "ocmd" | "animateinline" => "om",
+        "ocmd" | "animateinline"
         // overpic.sty:97,105: picture options, then the image filename.
-        "overpic" | "Overpic" => "om",
-        // rotating.sty:73,84,95,166,227.
-        "sideways" => "",
-        "turn" | "rotate" => "m",
-        "sidewaysfigure" | "sidewaysfigure*" | "sidewaystable" | "sidewaystable*" => "o",
-        // wrapfig.sty:40--60 adds a float type before the wrapfigure header.
-        "wrapfloat" => "momom",
-        // floatrow.sty:845,889,892.
-        "floatrow" | "subfloatrow" | "subfloatrow*" => "o",
+        | "overpic" | "Overpic"
         // floatflt.sty:52,96: optional side and width/table object.
-        "floatingfigure" | "floatingtable" => "om",
+        | "floatingfigure" | "floatingtable"
+        | "bgcolorbox" | "fgimagebox" | "fgimagebox*" | "bgimagebox" | "bgimagebox*"
+        | "foregroundbox" | "foregroundbox*" | "backgroundbox" | "backgroundbox*" | "lapbox"
+        | "rndframebox" | "rndfbox"
+        | "psclip" => "om",
+        // rotating.sty:73,84,95,166,227.
+        "sideways"
+        | "pagebreakbox"
+        | "asydef" | "xy"
+        | "TeXtoEPS" | "psfrags"
+        | "fmfgroup" => "",
+        "turn" | "rotate"
         // trimclip.sty:86--127: one trimming/margin argument, collected body.
-        "clipbox" | "clipbox*" | "trimbox" | "trimbox*" | "marginbox" | "marginbox*" => "m",
+        | "clipbox" | "clipbox*" | "trimbox" | "trimbox*" | "marginbox" | "marginbox*"
+        | "bgcolorbox*" | "rndcornersbox" | "adjnofloat"
+        | "gnuplotverbatimwrite"
+        // feynmp.sty / feynmf.sty: file, graph, subgraph and loop dimensions.
+        | "fmffile" | "fmfshrink" => "m",
+        "sidewaysfigure" | "sidewaysfigure*" | "sidewaystable" | "sidewaystable*"
+        // floatrow.sty:845,889,892.
+        | "floatrow" | "subfloatrow" | "subfloatrow*"
         // adjustbox.sty:732--881,1366--1615,1829--1971.
-        "centerbox"
+        | "centerbox"
         | "leftalignbox"
         | "rightalignbox"
         | "outersidebox"
@@ -403,47 +409,37 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         | "pageleftalignbox"
         | "pagerightalignbox"
         | "textarealeftalignbox"
-        | "textarearightalignbox" => "o",
-        "bgcolorbox" | "fgimagebox" | "fgimagebox*" | "bgimagebox" | "bgimagebox*"
-        | "foregroundbox" | "foregroundbox*" | "backgroundbox" | "backgroundbox*" | "lapbox"
-        | "rndframebox" | "rndfbox" => "om",
-        "bgcolorbox*" | "rndcornersbox" | "adjnofloat" => "m",
+        | "textarearightalignbox"
+        // asymptote.sty and gnuplottex.sty use raw line readers.
+        | "asy" | "gnuplot"
+        | "psmatrix"
+        // pst-pdf.sty:141,378,458 stores ordinary TeX/PostScript content.
+        | "postscript"
+        // chemmacros.sty:4896,5360: float placement and experimental options.
+        | "scheme" | "scheme*" | "experimental"
+        // circuitikz.sty:400--403 and tikzlibraryfeynman.code.tex:149--179.
+        | "circuitikz" | "feynman" => "o",
+        // wrapfig.sty:40--60 adds a float type before the wrapfigure header.
+        "wrapfloat" => "momom",
         "stackbox" => "ooo",
         "splitbox" => "mm",
-        "pagebreakbox" => "",
-        // asymptote.sty and gnuplottex.sty use raw line readers.
-        "asy" | "gnuplot" => "o",
-        "asydef" | "xy" => "",
-        "gnuplotverbatimwrite" => "m",
         // mfpic.tex:1344--1346: two scales and four coordinate bounds.
         "mfpic" => "oommmm",
         // PSTricks picture bounds and psgraph's arrows, origin/bounds and size.
         "pspicture" | "pspicture*" => "opp",
         "psgraph" | "psgraph*" => "ogpppmm",
-        "psclip" => "om",
-        "psmatrix" => "o",
-        "TeXtoEPS" | "psfrags" => "",
-        // pst-pdf.sty:141,378,458 stores ordinary TeX/PostScript content.
-        "postscript" => "o",
         // pgfcorescopes.code.tex:206--226: no arguments or four legacy bounds.
         "pgfpicture" => "gggg",
         // chemmacros.sty:4162--4243 uses !O{}: whitespace starts the body.
         "reaction" | "reaction*" | "reactions" | "reactions*" => "O",
-        // chemmacros.sty:4896,5360: float placement and experimental options.
-        "scheme" | "scheme*" | "experimental" => "o",
-        // circuitikz.sty:400--403 and tikzlibraryfeynman.code.tex:149--179.
-        "circuitikz" | "feynman" => "o",
-        // feynmp.sty / feynmf.sty: file, graph, subgraph and loop dimensions.
-        "fmffile" | "fmfshrink" => "m",
         "fmfgraph" | "fmfgraph*" | "fmfchar" | "fmfchar*" => "p",
         "fmfsubgraph" => "pp",
         "fmffor" => "mmmm",
-        "fmfgroup" => "",
         _ => return None,
     })
 }
 
-pub(crate) fn invocation_signature(source: &str, start: usize, name: &str) -> Option<&'static str> {
+pub fn invocation_signature(source: &str, start: usize, name: &str) -> Option<&'static str> {
     if name == "pgfpicture" {
         let next = crate::trivia::skip(source, start);
         Some(if source.as_bytes().get(next) == Some(&b'{') {
@@ -456,24 +452,24 @@ pub(crate) fn invocation_signature(source: &str, start: usize, name: &str) -> Op
     }
 }
 
-pub(crate) fn is_verbatim(name: &str) -> bool {
+pub fn is_verbatim(name: &str) -> bool {
     matches!(
         name,
         "asy" | "asydef" | "gnuplot" | "gnuplotverbatimwrite" | "ocgtabular"
     )
 }
 
-pub(crate) fn has_exact_line_end(name: &str) -> bool {
+pub fn has_exact_line_end(name: &str) -> bool {
     matches!(name, "asy" | "asydef")
 }
 
-pub(crate) fn ignores_end_line_tail(name: &str) -> bool {
+pub fn ignores_end_line_tail(name: &str) -> bool {
     matches!(name, "gnuplot" | "gnuplotverbatimwrite")
 }
 
 /// Asymptote compares the complete line with its literal end spelling.
 /// TeX strips trailing ASCII spaces before tokenization; indentation remains.
-pub(crate) fn exact_line_end(source: &str, begin_end: usize, name: &str) -> Option<usize> {
+pub fn exact_line_end(source: &str, begin_end: usize, name: &str) -> Option<usize> {
     let terminator = format!("\\end{{{name}}}");
     let mut offset = source[begin_end..]
         .find('\n')
@@ -487,11 +483,11 @@ pub(crate) fn exact_line_end(source: &str, begin_end: usize, name: &str) -> Opti
     None
 }
 
-pub(crate) fn is_display_math(name: &str) -> bool {
+pub fn is_display_math(name: &str) -> bool {
     matches!(name, "reaction" | "reaction*" | "reactions" | "reactions*")
 }
 
-pub(crate) fn is_box(name: &str) -> bool {
+pub fn is_box(name: &str) -> bool {
     matches!(
         name,
         "animateinline"
@@ -555,18 +551,18 @@ pub(crate) fn is_box(name: &str) -> bool {
     )
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some()
         && !is_box(name)
         && !is_verbatim(name)
         && !matches!(name, "ocg" | "ocmd")
 }
 
-pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
+pub fn preserves_tight_whitespace(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
-pub(crate) fn is_non_prose(name: &str) -> bool {
+pub fn is_non_prose(name: &str) -> bool {
     is_display_math(name)
         || is_verbatim(name)
         || matches!(

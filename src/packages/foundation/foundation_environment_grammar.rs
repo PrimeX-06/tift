@@ -4,11 +4,11 @@
 //! here. User-defined names and expansion-dependent grammar require source
 //! declarations or configuration.
 
-use crate::trivia::skip as trivia_end;
+use crate::trivia;
 use std::collections::HashMap;
 use std::ops::Range;
 
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     // tabularray.sty amsmath library: O{} +b wrappers around +array.
     "+matrix",
     "+bmatrix",
@@ -64,7 +64,7 @@ pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "tikzcd",
 ];
 
-pub(crate) const ADDITIONAL_VERBATIM_ENVIRONMENTS: &[&str] = &[
+pub const ADDITIONAL_VERBATIM_ENVIRONMENTS: &[&str] = &[
     // moreverb.sty:22, 83, 96, 140, 155. Its listing name also belongs
     // to minted's ordinary float, so listing is selected from source context.
     "verbatimwrite",
@@ -85,7 +85,7 @@ pub(crate) const ADDITIONAL_VERBATIM_ENVIRONMENTS: &[&str] = &[
     "dispListing*",
 ];
 
-pub(crate) const ADDITIONAL_LIST_ENVIRONMENTS: &[&str] = &[
+pub const ADDITIONAL_LIST_ENVIRONMENTS: &[&str] = &[
     "compactenum",
     "compactitem",
     "compactdesc",
@@ -100,7 +100,7 @@ pub(crate) const ADDITIONAL_LIST_ENVIRONMENTS: &[&str] = &[
     "tasks",
 ];
 
-pub(crate) fn is_package_item(name: &str, environment: &str) -> bool {
+pub fn is_package_item(name: &str, environment: &str) -> bool {
     name.trim_end_matches('*') == "task" && environment == "tasks"
         || name == "qitem" && environment == "epigraphs"
         || crate::document_environments::is_item(name, environment)
@@ -108,69 +108,81 @@ pub(crate) fn is_package_item(name: &str, environment: &str) -> bool {
 
 fn additional_header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
+        "minsizebox" | "minsizebox*" | "maxsizebox" | "maxsizebox*"
+        // changepage.sty: two mandatory left/right margin adjustments.
+        | "adjustwidth" | "adjustwidth*" => "mm",
+        // mdframed.sty declares one optional key/value argument.
+        "mdframed"
+        // paralist.sty separates optional enum/item labels from descriptions.
+        | "compactenum" | "compactitem" | "inparaenum" | "inparaitem" | "asparaenum"
+        | "asparaitem" => "o",
+        // framed.sty declares these paragraph wrappers without header arguments.
+        "framed" | "shaded" | "shaded*" | "leftbar" | "snugshade" | "snugshade*" | "oframed"
+        | "compactdesc" | "inparadesc" | "inparablank" | "asparadesc" | "asparablank" => "",
         // adjustbox/collectbox: keys precede the collected body. Min/max size
         // wrappers take a width and a height, with a starred total-height form.
-        "adjustbox" => "m",
-        "minsizebox" | "minsizebox*" | "maxsizebox" | "maxsizebox*" => "mm",
-        // mdframed.sty declares one optional key/value argument.
-        "mdframed" => "o",
-        // framed.sty declares these paragraph wrappers without header arguments.
-        "framed" | "shaded" | "shaded*" | "leftbar" | "snugshade" | "snugshade*" | "oframed" => "",
-        "titled-frame" => "m",
-        // changepage.sty: two mandatory left/right margin adjustments.
-        "adjustwidth" | "adjustwidth*" => "mm",
+        "adjustbox"
+        | "titled-frame" => "m",
         // wrapfig.sty: [line count]{placement}[overhang]{width}.
         "wrapfigure" | "wraptable" => "omom",
         // multicol.sty: {column count}[heading][space before the columns].
-        "multicols" | "multicols*" => "moo",
-        // paralist.sty separates optional enum/item labels from descriptions.
-        "compactenum" | "compactitem" | "inparaenum" | "inparaitem" | "asparaenum"
-        | "asparaitem" => "o",
-        "compactdesc" | "inparadesc" | "inparablank" | "asparadesc" | "asparablank" => "",
+        "multicols" | "multicols*"
+        | "foreigndisplayquote" | "hyphendisplayquote" => "moo",
         // tasks.sty: O{}D(){1}+b. Parenthesized columns belong to the header.
         "tasks" => "op",
         // csquotes.sty: quotation citation and punctuation arguments. Language
         // wrappers prepend the language; cquote forms also consume a cite key.
         "displayquote" => "oo",
-        "foreigndisplayquote" | "hyphendisplayquote" => "moo",
         "displaycquote" => "oomo",
         "foreigndisplaycquote" | "hyphendisplaycquote" => "moomo",
         _ => return None,
     })
 }
 
-pub(crate) fn has_additional_signature(name: &str) -> bool {
+pub fn has_additional_signature(name: &str) -> bool {
     additional_header_signature(name).is_some()
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     if let Some(signature) = additional_header_signature(name) {
         return Some(signature);
     }
     Some(match name {
-        // tabularray.sty:8099--8148, all seven wrappers read inner options.
-        "+matrix" | "+bmatrix" | "+Bmatrix" | "+pmatrix" | "+vmatrix" | "+Vmatrix" | "+cases" => {
-            "o"
-        }
-        "refsection" => "o",
         "refcontext" => "og",
-        "refsegment" => "",
+        "refsegment"
+        // subcaption.sty:60--70 switches the caption subtype inside a group.
+        | "subcaptiongroup" | "subcaptiongroup*"
+        | "psmallmatrix" | "bsmallmatrix" | "Bsmallmatrix" | "vsmallmatrix" | "Vsmallmatrix"
+        | "subequations" | "algomathdisplay" | "RTLcases"
+        | "internallinenumbers" | "internallinenumbers*" | "linenomath" | "linenomath*"
+        | "sideways"
+        | "altverse" | "patverse" | "patverse*"
+        // lscape/pdflscape rotate page content without header parameters.
+        | "landscape"
+        // parnotes.sty prints its notes after each paragraph.
+        | "autopn"
+        // Ordinary bxjscls and bidi text wrappers have no header arguments.
+        | "titlepage" | "chapterabstract" | "LTR" | "LTR*" | "RTL" | "RTL*" | "LTRitems"
+        | "RTLitems" | "LTRbibitems" | "RTLbibitems"
+        // bookcover.cls creates a sequence of bookcovercomponent entries.
+        | "bookcover"
+        | "boxedverbatim" | "listingcont" | "listingcont*" | "comment" | "tcbwritetemp"
+        | "tcboutputlisting" | "dispExample" | "dispListing" => "",
         // amsmath.sty:1004, 1756--1769; mathtools.sty:795, 1651, 1786.
-        "subarray" | "crampedsubarray" | "xalignat" | "xalignat*" | "xxalignat" | "spreadlines" => {
+        "subarray" | "crampedsubarray" | "xalignat" | "xalignat*" | "xxalignat" | "spreadlines"
+        | "turn" | "rotate"
+        // boxedminipage.sty and quoting.sty collect width/local settings.
+        | "boxedminipage"
+        | "verbatimwrite" | "tcbverbatimwrite" | "tcblisting" | "dispExample*" | "dispListing*" => {
             "m"
         }
-        "multlined" => "oo",
-        "lgathered" | "rgathered" => "o",
+        "multlined"
+        // sidecap.sty orders relative caption width before float placement.
+        | "SCfigure" | "SCtable" | "SCfigure*" | "SCtable*" => "oo",
         // subcaption.sty:73--110 delegates these boxes to minipage.
-        "subfigure" | "subtable" | "subcaptionblock" => "ooom",
-        // subcaption.sty:60--70 switches the caption subtype inside a group.
-        "subcaptiongroup" | "subcaptiongroup*" => "",
-        // mathtools.sty:1084--1100 generates both fenced variants.
-        "psmallmatrix*" | "bsmallmatrix*" | "Bsmallmatrix*" | "vsmallmatrix*" | "Vsmallmatrix*" => {
-            "o"
-        }
-        "psmallmatrix" | "bsmallmatrix" | "Bsmallmatrix" | "vsmallmatrix" | "Vsmallmatrix"
-        | "subequations" | "algomathdisplay" | "RTLcases" => "",
+        "subfigure" | "subtable" | "subcaptionblock"
+        // varwidth.sty reads the maximum width before its text body.
+        | "varwidth" => "ooom",
         // nicematrix.sty:2153, 4085--4149. The final option is adjacent.
         "NiceArrayWithDelims" => "mmomO",
         "NiceArray" | "pNiceArray" | "bNiceArray" | "BNiceArray" | "vNiceArray" | "VNiceArray" => {
@@ -190,72 +202,54 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         | "BNiceArrayRC"
         | "vNiceArrayRC"
         | "VNiceArrayRC" => "omo",
-        // tcbraster.code.tex:131, 240, 246, 250.
-        "tcolorbox" | "tcbraster" | "tcbitemize" => "o",
-        // varwidth.sty reads the maximum width before its text body.
-        "varwidth" => "ooom",
-        // lineno.sty wrappers control numbering around their paragraph/math body.
-        "linenumbers" | "linenumbers*" => "o",
-        "internallinenumbers" | "internallinenumbers*" | "linenomath" | "linenomath*" => "",
-        // rotating.sty float wrappers accept ordinary placement metadata.
-        "sidewaysfigure" | "sidewaystable" => "o",
-        "sideways" => "",
-        "turn" | "rotate" => "m",
-        // verse.sty stanza wrappers and its width-limited verse environment.
-        "verse" => "o",
-        "altverse" | "patverse" | "patverse*" => "",
-        // lscape/pdflscape rotate page content without header parameters.
-        "landscape" => "",
-        // boxedminipage.sty and quoting.sty collect width/local settings.
-        "boxedminipage" => "m",
-        "quoting" => "o",
-        // parnotes.sty prints its notes after each paragraph.
-        "autopn" => "",
-        // quotchap.sty saves a chapter epigraph at a caller-selected width.
-        "savequote" => "o",
-        // sidecap.sty orders relative caption width before float placement.
-        "SCfigure" | "SCtable" | "SCfigure*" | "SCtable*" => "oo",
         // parallel.sty uses an optional mode followed by left/right widths.
         "Parallel" => "omm",
         // parcolumns.sty selects a column count after its key list.
-        "parcolumns" => "om",
-        "tcboxedraster" | "tcboxeditemize" => "om",
-        // algorithm2e.sty:2487, 2740--2815; algorithmicx.sty:74.
-        "algorithm" | "algorithm*" | "algorithm2e" | "algorithm2e*" | "algocf" | "algocf*"
-        | "procedure" | "procedure*" | "function" | "function*" | "algorithmic" => "o",
+        "parcolumns"
+        | "tcboxedraster" | "tcboxeditemize"
+        // These signatures also describe the protected opening token.
+        | "minted" | "tcbexternal"
+        | "lstlisting" => "om",
         // forest.sty:8506 has D(){}; its bracketed tree is body syntax.
         "forest" => "p",
-        // tikzlibrarycd.code.tex:125--128.
-        "tikzcd" => "o",
-        // Ordinary bxjscls and bidi text wrappers have no header arguments.
-        "titlepage" | "chapterabstract" | "LTR" | "LTR*" | "RTL" | "RTL*" | "LTRitems"
-        | "RTLitems" | "LTRbibitems" | "RTLbibitems" => "",
-        // bookcover.cls creates a sequence of bookcovercomponent entries.
-        "bookcover" => "",
         "bookcoverelement" => "mmom",
+        // tabularray.sty:8099--8148, all seven wrappers read inner options.
+        "+matrix" | "+bmatrix" | "+Bmatrix" | "+pmatrix" | "+vmatrix" | "+Vmatrix" | "+cases"
+        | "refsection"
+        | "lgathered" | "rgathered"
+        // mathtools.sty:1084--1100 generates both fenced variants.
+        | "psmallmatrix*" | "bsmallmatrix*" | "Bsmallmatrix*" | "vsmallmatrix*" | "Vsmallmatrix*"
+        // tcbraster.code.tex:131, 240, 246, 250.
+        | "tcolorbox" | "tcbraster" | "tcbitemize"
+        // lineno.sty wrappers control numbering around their paragraph/math body.
+        | "linenumbers" | "linenumbers*"
+        // rotating.sty float wrappers accept ordinary placement metadata.
+        | "sidewaysfigure" | "sidewaystable"
+        // verse.sty stanza wrappers and its width-limited verse environment.
+        | "verse"
+        | "quoting"
+        // quotchap.sty saves a chapter epigraph at a caller-selected width.
+        | "savequote"
+        // algorithm2e.sty:2487, 2740--2815; algorithmicx.sty:74.
+        | "algorithm" | "algorithm*" | "algorithm2e" | "algorithm2e*" | "algocf" | "algocf*"
+        | "procedure" | "procedure*" | "function" | "function*" | "algorithmic"
+        // tikzlibrarycd.code.tex:125--128.
+        | "tikzcd"
         // lipsum.sty also exposes its paragraph generator as an environment.
-        "lipsum" => "o",
-        // These signatures also describe the protected opening token.
-        "minted" | "tcbexternal" => "om",
+        | "lipsum"
         // The ordinary minted float uses only positioning. moreverb's
         // conflicting listing environment is protected from source context.
-        "listing" | "listing*" => "o",
-        "lstlisting" => "om",
-        "verbatimwrite" | "tcbverbatimwrite" | "tcblisting" | "dispExample*" | "dispListing*" => {
-            "m"
-        }
-        "verbatimtab" => "o",
-        "boxedverbatim" | "listingcont" | "listingcont*" | "comment" | "tcbwritetemp"
-        | "tcboutputlisting" | "dispExample" | "dispListing" => "",
+        | "listing" | "listing*"
+        | "verbatimtab" => "o",
         _ => return None,
     })
 }
 
 /// Column templates may contain definitions and conditional tokens.
-pub(crate) fn column_spec_slot(name: &str) -> Option<usize> {
+pub fn column_spec_slot(name: &str) -> Option<usize> {
     Some(match name {
-        "+matrix" | "+bmatrix" | "+Bmatrix" | "+pmatrix" | "+vmatrix" | "+Vmatrix" | "+cases" => 0,
-        "subarray" | "crampedsubarray" => 0,
+        "+matrix" | "+bmatrix" | "+Bmatrix" | "+pmatrix" | "+vmatrix" | "+Vmatrix" | "+cases"
+        | "subarray" | "crampedsubarray" => 0,
         "NiceArrayWithDelims" => 3,
         "NiceArray"
         | "pNiceArray"
@@ -279,7 +273,7 @@ pub(crate) fn column_spec_slot(name: &str) -> Option<usize> {
 }
 
 /// Math fragments require their surrounding source tokens to stay adjacent.
-pub(crate) fn is_math(name: &str) -> bool {
+pub fn is_math(name: &str) -> bool {
     matches!(
         name,
         "+array"
@@ -333,7 +327,7 @@ pub(crate) fn is_math(name: &str) -> bool {
     )
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     crate::packages::visual_languages::is_block(name)
         || crate::packages::links_color_columns::is_block(name)
         || crate::packages::page_styles::is_block(name)
@@ -381,7 +375,7 @@ pub(crate) fn is_block(name: &str) -> bool {
         )
 }
 
-pub(crate) fn is_box(name: &str) -> bool {
+pub fn is_box(name: &str) -> bool {
     crate::packages::visual_languages::is_box(name)
         || crate::packages::circuits_timing::is_box(name)
         || crate::packages::tikz_diagrams::is_box(name)
@@ -409,7 +403,7 @@ pub(crate) fn is_box(name: &str) -> bool {
 }
 
 /// These wrappers may expose text whose whitespace survives their begin/end.
-pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
+pub fn preserves_tight_whitespace(name: &str) -> bool {
     crate::packages::visual_languages::preserves_tight_whitespace(name)
         || crate::packages::circuits_timing::preserves_tight_whitespace(name)
         || crate::packages::tikz_diagrams::preserves_tight_whitespace(name)
@@ -446,16 +440,16 @@ pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct VerbatimDeclaration {
+pub struct VerbatimDeclaration {
     pub names: Vec<String>,
     pub end: usize,
     pub terminator: VerbatimTerminator,
 }
 
-pub(crate) use crate::config::VerbatimTerminator;
+pub use crate::config::VerbatimTerminator;
 
 fn argument(source: &str, cursor: &mut usize, open: u8, close: u8) -> Option<Range<usize>> {
-    let start = trivia_end(source, *cursor);
+    let start = trivia::skip(source, *cursor);
     let end = crate::syntax::balanced_end(source, start, open, close)?;
     *cursor = end;
     Some(start + 1..end - 1)
@@ -479,7 +473,7 @@ fn literal_name(value: &str) -> Option<String> {
 }
 
 #[derive(Debug)]
-pub(crate) struct BoxDeclaration {
+pub struct BoxDeclaration {
     pub name: String,
     pub arguments: crate::config::EnvironmentArguments,
     pub end: usize,
@@ -492,12 +486,12 @@ fn fixed_box_specification(
     let mut result = crate::config::EnvironmentArguments::default();
     let mut cursor = range.start;
     while cursor < range.end {
-        cursor = trivia_end(source, cursor);
+        cursor = trivia::skip(source, cursor);
         if cursor >= range.end {
             break;
         }
         if source.as_bytes()[cursor] == b'+' {
-            cursor = trivia_end(source, cursor + 1);
+            cursor = trivia::skip(source, cursor + 1);
             if cursor >= range.end {
                 return None;
             }
@@ -529,11 +523,7 @@ fn fixed_box_specification(
 
 /// tcolorbox.sty:2571--2624 forwards these forms to LaTeX/xparse environment
 /// declarations. Only fixed arity with one leading bracket option is inferred.
-pub(crate) fn literal_box_declaration(
-    source: &str,
-    command: &str,
-    end: usize,
-) -> Option<BoxDeclaration> {
+pub fn literal_box_declaration(source: &str, command: &str, end: usize) -> Option<BoxDeclaration> {
     if !matches!(
         command,
         "newtcolorbox"
@@ -637,7 +627,7 @@ fn macro_declaration(command: &str) -> bool {
 }
 
 fn definition_target(source: &str, command: &str, end: usize) -> Option<(String, usize)> {
-    let mut cursor = trivia_end(source, end);
+    let mut cursor = trivia::skip(source, end);
     if command.contains("environment") || command.contains("Environment") {
         return Some((
             literal_name(&source[mandatory(source, &mut cursor)?])?,
@@ -646,12 +636,12 @@ fn definition_target(source: &str, command: &str, end: usize) -> Option<(String,
     }
     let grouped = source.as_bytes().get(cursor) == Some(&b'{');
     if grouped {
-        cursor = trivia_end(source, cursor + 1);
+        cursor = trivia::skip(source, cursor + 1);
     }
     let (name, end) = crate::syntax::command_at(source, cursor)?;
     cursor = end;
     if grouped {
-        cursor = trivia_end(source, cursor);
+        cursor = trivia::skip(source, cursor);
         if source.as_bytes().get(cursor) != Some(&b'}') {
             return None;
         }
@@ -664,18 +654,18 @@ fn definition_end(source: &str, command: &str, mut cursor: usize) -> Option<usiz
     if matches!(command, "def" | "gdef" | "edef" | "xdef") {
         while cursor < source.len() && source.as_bytes()[cursor] != b'{' {
             if source.as_bytes()[cursor] == b'%' {
-                cursor = trivia_end(source, cursor);
+                cursor = trivia::skip(source, cursor);
             } else {
                 cursor += source[cursor..].chars().next()?.len_utf8();
             }
         }
     } else if matches!(command, "let" | "futurelet") {
-        cursor = trivia_end(source, cursor);
+        cursor = trivia::skip(source, cursor);
         if command == "let" && source.as_bytes().get(cursor) == Some(&b'=') {
-            cursor = trivia_end(source, cursor + 1);
+            cursor = trivia::skip(source, cursor + 1);
         }
         for _ in 0..if command == "futurelet" { 2 } else { 1 } {
-            cursor = trivia_end(source, cursor);
+            cursor = trivia::skip(source, cursor);
             cursor = crate::syntax::command_at(source, cursor).map_or(
                 cursor + source[cursor..].chars().next()?.len_utf8(),
                 |(_, end)| end,
@@ -697,37 +687,12 @@ fn definition_end(source: &str, command: &str, mut cursor: usize) -> Option<usiz
 
 /// Resolve all ordinary box headers in one source scan. The caller supplies
 /// the protection ranges for this exact text and configuration.
-pub(crate) fn source_box_argument_map(
+pub fn source_box_argument_map(
     source: &str,
     config: &crate::Config,
     protected: &[Range<usize>],
 ) -> HashMap<String, crate::config::EnvironmentArguments> {
-    // Every supported factory contains one of these two case-sensitive names.
-    if !source.contains("tcolorbox") && !source.contains("TColorBox") {
-        return HashMap::new();
-    }
-    // Preserve the old raw-source candidate filter independently of the
-    // protected scan. A custom protected range can cut an escaped command
-    // boundary, while another raw candidate for its name can still qualify it.
-    let mut candidates = std::collections::HashSet::new();
-    for (start, _) in source.match_indices('\\') {
-        let Some((command, end)) = crate::syntax::command_at(source, start) else {
-            continue;
-        };
-        if matches!(
-            command,
-            "newtcolorbox"
-                | "renewtcolorbox"
-                | "NewTColorBox"
-                | "RenewTColorBox"
-                | "DeclareTColorBox"
-                | "ProvideTColorBox"
-        ) && !crate::syntax::is_escaped(source, start)
-            && let Some((name, _)) = box_factory_shape(source, command, end)
-        {
-            candidates.insert(name);
-        }
-    }
+    let candidates = box_candidates(source);
     if candidates.is_empty() {
         return HashMap::new();
     }
@@ -759,36 +724,20 @@ pub(crate) fn source_box_argument_map(
         }
         if let Some((command, end)) = crate::syntax::command_at(source, cursor) {
             let base = command.trim_end_matches('*');
-            let factory = if depth == 0
-                && !command.ends_with('*')
-                && !config.syntax.commands.contains_key(base)
-                && !redefined_commands.contains(base)
-            {
-                literal_box_declaration(source, base, end)
-                    .filter(|_| range.is_none_or(|range| readable_factory_end == Some(range.end)))
-            } else {
-                None
-            };
-            if let Some(declaration) = factory {
-                let creates = matches!(base, "newtcolorbox" | "NewTColorBox" | "ProvideTColorBox");
-                if !creates || !declared_environments.contains(&declaration.name) {
-                    selected.insert(declaration.name.clone(), declaration.arguments);
-                    declared_environments.insert(declaration.name);
-                }
-                cursor = declaration.end;
-                continue;
-            }
             if depth == 0
-                && range.is_none()
                 && !command.ends_with('*')
                 && !config.syntax.commands.contains_key(base)
                 && !redefined_commands.contains(base)
-                && let Some((target, finish)) = box_factory_shape(source, base, end)
+                && let Some(finish) = record_box_factory(
+                    source,
+                    base,
+                    end,
+                    range,
+                    readable_factory_end,
+                    &mut selected,
+                    &mut declared_environments,
+                )
             {
-                if base != "ProvideTColorBox" || !declared_environments.contains(&target) {
-                    selected.remove(&target);
-                    declared_environments.insert(target);
-                }
                 cursor = finish;
                 continue;
             }
@@ -813,14 +762,14 @@ pub(crate) fn source_box_argument_map(
             if let Some(range) = range {
                 cursor = range.end;
             } else if base == "string" {
-                let next = trivia_end(source, end);
+                let next = trivia::skip(source, end);
                 // The single-name scanner returns None on an incomplete string
                 // token, discarding any earlier selection for every name.
                 let Some(character) = source[next..].chars().next() else {
                     return HashMap::new();
                 };
                 cursor = crate::syntax::command_at(source, next)
-                    .map_or(next + character.len_utf8(), |(_, end)| end);
+                    .map_or_else(|| next + character.len_utf8(), |(_, end)| end);
             } else {
                 cursor = end;
             }
@@ -847,7 +796,7 @@ pub(crate) fn source_box_argument_map(
 
 /// Parse complete literal factory calls. The caller excludes protected source
 /// and locally redefined factory commands before applying the result.
-pub(crate) fn verbatim_declaration(
+pub fn verbatim_declaration(
     source: &str,
     command: &str,
     end: usize,
@@ -930,7 +879,7 @@ pub(crate) fn verbatim_declaration(
     })
 }
 
-pub(crate) fn is_source_verbatim_environment_outside(
+pub fn is_source_verbatim_environment_outside(
     source: &str,
     name: &str,
     protected: &[Range<usize>],
@@ -985,70 +934,21 @@ pub(crate) fn is_source_verbatim_environment_outside(
                     cursor = declaration.end;
                     continue;
                 }
-                if matches!(command, "verb" | "verb*")
-                    && let Some(delimiter) = source[end..].chars().next()
-                {
-                    let body = end + delimiter.len_utf8();
-                    cursor = source[body..]
-                        .find(delimiter)
-                        .map_or(source.len(), |n| body + n + delimiter.len_utf8());
+                if let Some(finish) = inline_literal_end(source, command, end) {
+                    cursor = finish;
                     continue;
-                }
-                if matches!(
-                    command,
-                    "lstinline" | "lstinline*" | "mintinline" | "mintinline*"
-                ) {
-                    let mut after = end;
-                    option(source, &mut after);
-                    if command.starts_with("mintinline") && mandatory(source, &mut after).is_none()
-                    {
-                        return false;
-                    }
-                    after = trivia_end(source, after);
-                    if source.as_bytes().get(after) == Some(&b'{') {
-                        if mandatory(source, &mut after).is_some() {
-                            cursor = after;
-                            continue;
-                        }
-                    } else if let Some(delimiter) = source[after..].chars().next() {
-                        let body = after + delimiter.len_utf8();
-                        cursor = source[body..]
-                            .find(delimiter)
-                            .map_or(source.len(), |n| body + n + delimiter.len_utf8());
-                        continue;
-                    }
                 }
                 if command == "string" {
-                    let after = trivia_end(source, end);
+                    let after = trivia::skip(source, end);
                     cursor = crate::syntax::command_at(source, after)
-                        .map_or(after.saturating_add(1).min(source.len()), |(_, end)| end);
+                        .map_or_else(|| after.saturating_add(1).min(source.len()), |(_, end)| end);
                     continue;
                 }
-                if command == "begin" {
-                    let mut after = end;
-                    if let Some(environment) = mandatory(source, &mut after) {
-                        let environment = &source[environment];
-                        if matches!(
-                            environment,
-                            "verbatim"
-                                | "verbatim*"
-                                | "Verbatim"
-                                | "Verbatim*"
-                                | "BVerbatim"
-                                | "LVerbatim"
-                                | "minted"
-                                | "lstlisting"
-                                | "comment"
-                        ) || ADDITIONAL_VERBATIM_ENVIRONMENTS.contains(&environment)
-                            || declared_literals.iter().any(|name| name == environment)
-                        {
-                            let terminator = format!("\\end{{{environment}}}");
-                            cursor = source[after..]
-                                .find(&terminator)
-                                .map_or(source.len(), |n| after + n + terminator.len());
-                            continue;
-                        }
-                    }
+                if command == "begin"
+                    && let Some(end) = verbatim_body_end(source, end, &declared_literals)
+                {
+                    cursor = end;
+                    continue;
                 }
                 if depth == 0
                     && matches!(
@@ -1136,4 +1036,120 @@ fn false_branch_end(source: &str, mut cursor: usize) -> usize {
             .len_utf8();
     }
     source.len()
+}
+
+fn box_candidates(source: &str) -> std::collections::HashSet<String> {
+    // Every supported factory contains one of these two case-sensitive names.
+    if !source.contains("tcolorbox") && !source.contains("TColorBox") {
+        return std::collections::HashSet::new();
+    }
+    // Preserve the old raw-source candidate filter independently of the
+    // protected scan. A custom protected range can cut an escaped command
+    // boundary, while another raw candidate for its name can still qualify it.
+    let mut candidates = std::collections::HashSet::new();
+    for (start, _) in source.match_indices('\\') {
+        let Some((command, end)) = crate::syntax::command_at(source, start) else {
+            continue;
+        };
+        if matches!(
+            command,
+            "newtcolorbox"
+                | "renewtcolorbox"
+                | "NewTColorBox"
+                | "RenewTColorBox"
+                | "DeclareTColorBox"
+                | "ProvideTColorBox"
+        ) && !crate::syntax::is_escaped(source, start)
+            && let Some((name, _)) = box_factory_shape(source, command, end)
+        {
+            candidates.insert(name);
+        }
+    }
+    candidates
+}
+
+fn verbatim_body_end(source: &str, end: usize, declared_literals: &[String]) -> Option<usize> {
+    let mut after = end;
+    if let Some(environment) = mandatory(source, &mut after) {
+        let environment = &source[environment];
+        if matches!(
+            environment,
+            "verbatim"
+                | "verbatim*"
+                | "Verbatim"
+                | "Verbatim*"
+                | "BVerbatim"
+                | "LVerbatim"
+                | "minted"
+                | "lstlisting"
+                | "comment"
+        ) || ADDITIONAL_VERBATIM_ENVIRONMENTS.contains(&environment)
+            || declared_literals.iter().any(|name| name == environment)
+        {
+            let terminator = format!("\\end{{{environment}}}");
+            return Some(
+                source[after..]
+                    .find(&terminator)
+                    .map_or(source.len(), |n| after + n + terminator.len()),
+            );
+        }
+    }
+    None
+}
+
+fn record_box_factory(
+    source: &str,
+    base: &str,
+    end: usize,
+    range: Option<&Range<usize>>,
+    readable_end: Option<usize>,
+    selected: &mut HashMap<String, crate::config::EnvironmentArguments>,
+    declared_environments: &mut std::collections::HashSet<String>,
+) -> Option<usize> {
+    if range.is_some_and(|range| Some(range.end) != readable_end) {
+        return None;
+    }
+    if let Some(declaration) = literal_box_declaration(source, base, end) {
+        let creates = matches!(base, "newtcolorbox" | "NewTColorBox" | "ProvideTColorBox");
+        if !creates || !declared_environments.contains(&declaration.name) {
+            selected.insert(declaration.name.clone(), declaration.arguments);
+            declared_environments.insert(declaration.name);
+        }
+        return Some(declaration.end);
+    }
+    if range.is_some() {
+        return None;
+    }
+    let (target, finish) = box_factory_shape(source, base, end)?;
+    if base != "ProvideTColorBox" || !declared_environments.contains(&target) {
+        selected.remove(&target);
+        declared_environments.insert(target);
+    }
+    Some(finish)
+}
+
+fn inline_literal_end(source: &str, command: &str, end: usize) -> Option<usize> {
+    let mut after = end;
+    match command {
+        "verb" | "verb*" => (),
+        "lstinline" | "lstinline*" | "mintinline" | "mintinline*" => {
+            option(source, &mut after);
+            if command.starts_with("mintinline") && mandatory(source, &mut after).is_none() {
+                return Some(source.len());
+            }
+            after = trivia::skip(source, after);
+            if source.as_bytes().get(after) == Some(&b'{') {
+                mandatory(source, &mut after)?;
+                return Some(after);
+            }
+        }
+        _ => return None,
+    }
+    let delimiter = source[after..].chars().next()?;
+    let body = after + delimiter.len_utf8();
+    Some(
+        source[body..]
+            .find(delimiter)
+            .map_or(source.len(), |offset| body + offset + delimiter.len_utf8()),
+    )
 }

@@ -10,8 +10,10 @@ use crate::Config;
 use crate::config::EnvironmentArguments;
 use crate::source_document::SourceDocument;
 use crate::source_model::SourceModel;
+use crate::syntax::{self, CompiledSyntax, MacroDefinition, ReaderWindow};
 
-pub(crate) struct SourceAnalysis<'a> {
+/// Borrows one source snapshot and its settings for on-demand semantic queries.
+pub struct SourceAnalysis<'a> {
     source: &'a str,
     config: &'a Config,
     protected: &'a [Range<usize>],
@@ -19,17 +21,18 @@ pub(crate) struct SourceAnalysis<'a> {
     model_ref: Option<&'a SourceModel>,
 }
 
+/// Stores indexes and declaration facts shared by queries against the same snapshot.
 #[derive(Default)]
-pub(crate) struct AnalysisMemo {
+pub struct AnalysisMemo {
     document: OnceCell<SourceDocument>,
     lexical_protection: Option<Vec<Range<usize>>>,
-    reader_windows: RefCell<Vec<crate::syntax::ReaderWindow>>,
+    reader_windows: RefCell<Vec<ReaderWindow>>,
     model: OnceCell<Rc<SourceModel>>,
     exposed_model: RefCell<Option<Rc<SourceModel>>>,
     declaration_tokens: OnceCell<bool>,
     boxes: OnceCell<HashMap<String, EnvironmentArguments>>,
     arguments: OnceCell<HashMap<String, EnvironmentArguments>>,
-    definitions: OnceCell<Vec<crate::syntax::MacroDefinition>>,
+    definitions: OnceCell<Vec<MacroDefinition>>,
     commands: OnceCell<HashSet<String>>,
     environments: OnceCell<HashSet<String>>,
     visual_headers: OnceCell<Option<HashMap<usize, bool>>>,
@@ -44,7 +47,7 @@ impl AnalysisMemo {
     pub(crate) fn with_document(
         document: SourceDocument,
         lexical_protection: Vec<Range<usize>>,
-        reader_windows: Vec<crate::syntax::ReaderWindow>,
+        reader_windows: Vec<ReaderWindow>,
     ) -> Self {
         Self {
             document: OnceCell::from(document),
@@ -119,7 +122,7 @@ impl<'a> SourceAnalysis<'a> {
         *self
             .memo
             .declaration_tokens
-            .get_or_init(|| crate::syntax::has_analysis_declaration_tokens(self.source))
+            .get_or_init(|| syntax::has_analysis_declaration_tokens(self.source))
     }
 
     pub(crate) fn constructed_commands(
@@ -132,7 +135,7 @@ impl<'a> SourceAnalysis<'a> {
         if std::ptr::eq(self.protected, protected) || self.protected == protected {
             Cow::Borrowed(self.model().constructed_commands())
         } else {
-            Cow::Owned(crate::syntax::constant_constructed_commands(
+            Cow::Owned(syntax::constant_constructed_commands(
                 self.source,
                 self.config,
                 protected,
@@ -154,7 +157,7 @@ impl<'a> SourceAnalysis<'a> {
         self.memo
             .visual_headers
             .get_or_init(|| {
-                crate::syntax::visual_header_bindings(self.source, self.config, self.protected).ok()
+                syntax::visual_header_bindings(self.source, self.config, self.protected).ok()
             })
             .as_ref()
             .and_then(|headers| headers.get(&begin_end))
@@ -181,7 +184,7 @@ impl<'a> SourceAnalysis<'a> {
         }
     }
 
-    pub(crate) fn with_memo(
+    pub(crate) const fn with_memo(
         source: &'a str,
         config: &'a Config,
         protected: &'a [Range<usize>],
@@ -203,7 +206,7 @@ impl<'a> SourceAnalysis<'a> {
 
     pub(crate) fn box_arguments(&self, name: &str) -> Option<Cow<'_, EnvironmentArguments>> {
         let ordinary = self.memo.arguments.get_or_init(|| {
-            crate::syntax::environment_argument_map_with_definitions(
+            syntax::environment_argument_map_with_definitions(
                 self.source,
                 self.config,
                 self.protected,
@@ -229,7 +232,7 @@ impl<'a> SourceAnalysis<'a> {
             .map(Cow::Borrowed)
             .or_else(|| {
                 crate::packages::header_signature(name)
-                    .filter(|signature| crate::syntax::xparse::extended(signature))
+                    .filter(|signature| syntax::xparse::extended(signature))
                     .filter(|_| !self.declared_environments().contains(name))
                     .map(|signature| {
                         Cow::Owned(EnvironmentArguments {
@@ -270,10 +273,10 @@ impl<'a> SourceAnalysis<'a> {
         self.box_arguments(name)
     }
 
-    fn definitions(&self) -> &[crate::syntax::MacroDefinition] {
+    fn definitions(&self) -> &[MacroDefinition] {
         self.memo.definitions.get_or_init(|| {
             if self.has_declaration_tokens() {
-                crate::syntax::macro_definitions_from_model(self.source, self.model())
+                syntax::macro_definitions_from_model(self.source, self.model())
             } else {
                 Vec::new()
             }
@@ -283,7 +286,7 @@ impl<'a> SourceAnalysis<'a> {
     pub(crate) fn declared_commands(&self) -> &HashSet<String> {
         self.memo.commands.get_or_init(|| {
             if self.has_declaration_tokens() {
-                crate::syntax::declared_command_names_with_ranges(
+                syntax::declared_command_names_with_ranges(
                     self.source,
                     self.protected,
                     self.definitions(),
@@ -295,12 +298,12 @@ impl<'a> SourceAnalysis<'a> {
     }
 
     pub(crate) fn declared_environments(&self) -> &HashSet<String> {
-        self.memo.environments.get_or_init(|| {
-            crate::syntax::declared_environment_names_with_definitions(self.definitions())
-        })
+        self.memo
+            .environments
+            .get_or_init(|| syntax::declared_environment_names_with_definitions(self.definitions()))
     }
 
-    pub(crate) fn inferred_lists(&self, compiled: &crate::syntax::CompiledSyntax) -> &[String] {
+    pub(crate) fn inferred_lists(&self, compiled: &CompiledSyntax) -> &[String] {
         self.memo.lists.get_or_init(|| {
             if !self.has_declaration_tokens()
                 || ![
@@ -314,7 +317,7 @@ impl<'a> SourceAnalysis<'a> {
             {
                 return Vec::new();
             }
-            crate::syntax::infer_list_environments_with_definitions(
+            syntax::infer_list_environments_with_definitions(
                 self.source,
                 &self.config.syntax.list_environments,
                 self.config,

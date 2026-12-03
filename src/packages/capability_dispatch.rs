@@ -372,27 +372,27 @@ macro_rules! dispatch {
     };
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     providers!(dispatch, commands, first, (source, name, cursor));
     None
 }
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     providers!(dispatch, headers, first, (name));
     None
 }
-pub(crate) fn command_data_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_data_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     providers!(dispatch, data_ends, first, (source, name, cursor));
     None
 }
-pub(crate) fn has_scoped_command_data(name: &str) -> bool {
+pub fn has_scoped_command_data(name: &str) -> bool {
     providers!(dispatch, metadata, any, (name));
     tikz_diagrams::is_data_command(name)
         || matches!(name, "addplot" | "pgfplotstableread" | "texttiming")
 }
-pub(crate) fn add_commands(commands: &mut BTreeMap<String, CommandRule>) {
+pub fn add_commands(commands: &mut BTreeMap<String, CommandRule>) {
     providers!(dispatch, adders, each, (commands));
 }
-pub(crate) fn command_signature_in_context(
+pub fn command_signature_in_context(
     source: &str,
     name: &str,
     cursor: usize,
@@ -406,7 +406,7 @@ pub(crate) fn command_signature_in_context(
     );
     command_signature(source, name, cursor)
 }
-pub(crate) fn command_data_ranges_in_context(
+pub fn command_data_ranges_in_context(
     source: &str,
     name: &str,
     cursor: usize,
@@ -421,21 +421,18 @@ pub(crate) fn command_data_ranges_in_context(
     providers!(dispatch, data, first, (source, name, cursor));
     None
 }
-pub(crate) fn context_math_signature(
+pub fn context_math_signature(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<math::Signature> {
     providers!(dispatch, context_math, first, (name, context));
     None
 }
-pub(crate) fn context_ambiguous(
-    name: &str,
-    context: &InvocationContext<'_>,
-) -> Option<&'static str> {
+pub fn context_ambiguous(name: &str, context: &InvocationContext<'_>) -> Option<&'static str> {
     providers!(dispatch, context_ambiguous, first, (name, context));
     None
 }
-pub(crate) fn context_invocation_ranges(
+pub fn context_invocation_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -449,22 +446,18 @@ pub(crate) fn context_invocation_ranges(
     );
     None
 }
-pub(crate) fn context_header_signature(
+pub fn context_header_signature(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<&'static str> {
     providers!(dispatch, context_header, first, (name, context));
     None
 }
-pub(crate) fn is_package_item(name: &str, environment: &str) -> bool {
+pub fn is_package_item(name: &str, environment: &str) -> bool {
     providers!(dispatch, items, any, (name, environment));
     false
 }
-pub(crate) fn command_branch_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_branch_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     providers!(dispatch, branches, first, (source, name, cursor));
     None
 }

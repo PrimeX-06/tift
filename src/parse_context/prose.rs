@@ -20,6 +20,89 @@ pub(super) struct TextCheckpoint {
     reader: usize,
 }
 
+fn printed_paragraph_children(
+    blocks: &[Block],
+    body: &Range<usize>,
+    config: &CompiledConfig,
+) -> Option<(Range<usize>, Option<usize>)> {
+    if blocks
+        .windows(2)
+        .any(|p| p[0].begin.start > p[1].begin.start)
+    {
+        return None;
+    }
+    let mut parent = None;
+    let children = blocks.partition_point(|b| b.begin.start < body.start)
+        ..blocks.partition_point(|b| b.begin.start < body.end);
+    for (i, block) in blocks.iter().enumerate().take(children.end) {
+        if children.contains(&i) {
+            if block.end.end > body.end || !prose_block(block, config) {
+                return None;
+            }
+        } else if block.body.end > body.start {
+            if block.body.start > body.start
+                || block.body.end < body.end
+                || !matches!(
+                    block.kind,
+                    syntax::BlockKind::Environment | syntax::BlockKind::Group
+                )
+                || !prose_block(block, config)
+            {
+                return None;
+            }
+            parent = Some(i);
+        }
+    }
+    Some((children, parent))
+}
+
+fn printed_prose(s: &str, syntax_config: &crate::config::SyntaxConfig) -> bool {
+    s.match_indices('\\').all(|(at, _)| {
+        syntax::command_at(s, at).is_some_and(|(name, end)| match name {
+            name if printed_command(name) => s.as_bytes().get(end) == Some(&b'{'),
+            "begin" | "end" => {
+                syntax::env_after_command(s, name, end).is_some_and(|(env, _, _)| {
+                    paragraph_environment(env)
+                        && !syntax_config
+                            .inferred_environment_arguments
+                            .contains_key(env)
+                        && !syntax_config.environment_arguments.contains_key(env)
+                })
+            }
+            _ => false,
+        })
+    }) && s.split(['\\', '{', '}']).all(prose_token)
+}
+
+fn printed_paragraph_span(tokens: &[Token], change: &SourceChange) -> Option<Range<usize>> {
+    let first = tokens.partition_point(|t| t.span.end < change.old.start);
+    let end = tokens.partition_point(|t| t.span.end <= change.old.end);
+    let start = tokens.get(first).filter(|t| {
+        matches!(t.kind, syntax::TokenKind::Text | syntax::TokenKind::Newline)
+            && t.span.start < change.old.start
+    })?;
+    let suffix = &tokens[end..];
+    let tail = suffix
+        .iter()
+        .take_while(|t| {
+            matches!(
+                t.kind,
+                syntax::TokenKind::Space | syntax::TokenKind::Newline
+            )
+        })
+        .count();
+    let finish = suffix
+        .get(tail)
+        .filter(|t| t.kind == syntax::TokenKind::Text)
+        .or_else(|| {
+            tail.checked_sub(1)
+                .and_then(|i| suffix.get(i))
+                .filter(|t| t.kind == syntax::TokenKind::Newline)
+        });
+    let finish = finish.filter(|t| t.span.end > change.old.end)?;
+    Some(start.span.start..finish.span.end)
+}
+
 fn prose_token(text: &str) -> bool {
     text.chars().all(|ch| {
         ch.is_alphanumeric()
@@ -88,7 +171,7 @@ impl ParsedText {
                     }
                     syntax::TokenKind::BeginEnvironment => state.environments += 1,
                     syntax::TokenKind::EndEnvironment => {
-                        state.environments = state.environments.saturating_sub(1)
+                        state.environments = state.environments.saturating_sub(1);
                     }
                     syntax::TokenKind::OpenBrace => state.groups += 1,
                     syntax::TokenKind::CloseBrace => state.groups = state.groups.saturating_sub(1),
@@ -123,14 +206,12 @@ impl ParsedText {
 
 impl ParseContext<'_> {
     pub(super) fn project_plain_text(&mut self, document: &SourceDocument) -> bool {
-        let Some(parsed) = self
-            .parsed
-            .as_ref()
-            .filter(|p| p.tokens.is_some() && p.blocks.is_some())
-        else {
+        let Some(parsed) = self.parsed.as_ref().filter(|p| p.tokens.is_some()) else {
             return false;
         };
-        let Some(model) = parsed.metadata.existing_model() else {
+        let (Some(blocks), Some(model)) =
+            (parsed.blocks.as_deref(), parsed.metadata.existing_model())
+        else {
             return false;
         };
         if model.has_errors() {
@@ -148,14 +229,10 @@ impl ParseContext<'_> {
         if old.contains('\\') || new.contains('\\') {
             return self.project_printed_paragraph(document, &change);
         }
-        if parsed.document.as_str()[change.old.clone()].contains(['{', '}'])
-            || document.as_str()[change.new.clone()].contains(['{', '}'])
-        {
+        if old.contains(['{', '}']) || new.contains(['{', '}']) {
             return self.project_group_edit(document, &change);
         }
-        if !prose_token(&document.as_str()[change.new.clone()])
-            || !prose_token(&parsed.document.as_str()[change.old.clone()])
-        {
+        if !prose_token(new) || !prose_token(old) {
             return false;
         }
         let checkpoints = parsed.text_checkpoints(self.config);
@@ -165,8 +242,7 @@ impl ParseContext<'_> {
         };
         if change.old.start <= checkpoint.span.start
             || change.old.end >= checkpoint.span.end
-            || !model.reader_windows()[checkpoint.reader]
-                .accepts(&document.as_str()[change.new.clone()])
+            || !model.reader_windows()[checkpoint.reader].accepts(new)
         {
             return false;
         }
@@ -187,7 +263,7 @@ impl ParseContext<'_> {
         if (checkpoint.state.environments > 0) != inside_environment {
             return false;
         }
-        if parsed.blocks.as_deref().unwrap().iter().any(|b| {
+        if blocks.iter().any(|b| {
             [&b.begin, &b.end]
                 .iter()
                 .any(|r| r.start < change.old.end && change.old.start < r.end)
@@ -258,9 +334,12 @@ impl ParseContext<'_> {
         }
         let readers = parsed.text_checkpoints(self.config);
         let i = readers.partition_point(|r| r.span.end <= body.start);
+        let Some(model) = parsed.metadata.existing_model() else {
+            return false;
+        };
         if readers.get(i).is_none_or(|r| {
             r.span.start < body.start || r.span.end > body.end || r.state.groups == 0 || {
-                let window = &parsed.metadata.existing_model().unwrap().reader_windows()[r.reader];
+                let window = &model.reader_windows()[r.reader];
                 window.span.start > body.start
                     || window.span.end < body.end
                     || !window.accepts(&document.as_str()[after.clone()])
@@ -292,7 +371,7 @@ impl ParseContext<'_> {
             }
             parent = blocks[id].parent;
         }
-        let local = &document.as_str()[after.clone()];
+        let local = &document.as_str()[after];
         let analysis = SourceAnalysis::new(local, &self.config.config, &[]);
         let Ok((local_tokens, local_blocks)) =
             syntax::shared_blocks_with_analysis(local, self.config, &[], &analysis)
@@ -307,11 +386,7 @@ impl ParseContext<'_> {
         }) {
             return false;
         }
-        let updated = parsed
-            .metadata
-            .existing_model()
-            .expect("semantic snapshot")
-            .project_text(document.clone(), change);
+        let updated = model.project_text(document.clone(), change);
         self.splice_structure(
             change,
             body,
@@ -333,65 +408,14 @@ impl ParseContext<'_> {
         let parsed = self.parsed.as_ref().expect("source snapshot");
         let old = parsed.document.as_str();
         let new = document.as_str();
-        let printed = |s: &str| {
-            s.match_indices('\\').all(|(at, _)| {
-                syntax::command_at(s, at).is_some_and(|(name, end)| match name {
-                    name if printed_command(name) => s.as_bytes().get(end) == Some(&b'{'),
-                    "begin" | "end" => {
-                        syntax::env_after_command(s, name, end).is_some_and(|(env, _, _)| {
-                            paragraph_environment(env)
-                                && !self
-                                    .config
-                                    .config
-                                    .syntax
-                                    .inferred_environment_arguments
-                                    .contains_key(env)
-                                && !self
-                                    .config
-                                    .config
-                                    .syntax
-                                    .environment_arguments
-                                    .contains_key(env)
-                        })
-                    }
-                    _ => false,
-                })
-            }) && s.split(['\\', '{', '}']).all(prose_token)
-        };
+        let printed = |text: &str| printed_prose(text, &self.config.config.syntax);
         if !printed(&old[change.old.clone()]) || !printed(&new[change.new.clone()]) {
             return false;
         }
-        let tokens = parsed.tokens.as_deref().expect("tokens");
-        let first = tokens.partition_point(|t| t.span.end < change.old.start);
-        let end = tokens.partition_point(|t| t.span.end <= change.old.end);
-        let Some(start) = tokens.get(first).filter(|t| {
-            matches!(t.kind, syntax::TokenKind::Text | syntax::TokenKind::Newline)
-                && t.span.start < change.old.start
-        }) else {
+        let Some(body) = printed_paragraph_span(parsed.tokens.as_deref().expect("tokens"), change)
+        else {
             return false;
         };
-        let suffix = &tokens[end..];
-        let tail = suffix
-            .iter()
-            .take_while(|t| {
-                matches!(
-                    t.kind,
-                    syntax::TokenKind::Space | syntax::TokenKind::Newline
-                )
-            })
-            .count();
-        let finish = suffix
-            .get(tail)
-            .filter(|t| t.kind == syntax::TokenKind::Text)
-            .or_else(|| {
-                tail.checked_sub(1)
-                    .and_then(|i| suffix.get(i))
-                    .filter(|t| t.kind == syntax::TokenKind::Newline)
-            });
-        let Some(finish) = finish.filter(|t| t.span.end > change.old.end) else {
-            return false;
-        };
-        let body = start.span.start..finish.span.end;
         let after = body.start..change.position(body.end);
         if !printed(&old[body.clone()])
             || !printed(&new[after.clone()])
@@ -407,35 +431,13 @@ impl ParseContext<'_> {
         {
             return false;
         }
-        let blocks = parsed.blocks.as_deref().expect("blocks");
-        if blocks
-            .windows(2)
-            .any(|p| p[0].begin.start > p[1].begin.start)
-        {
+        let Some((children, parent)) = printed_paragraph_children(
+            parsed.blocks.as_deref().expect("blocks"),
+            &body,
+            self.config,
+        ) else {
             return false;
-        }
-        let mut parent = None;
-        let children = blocks.partition_point(|b| b.begin.start < body.start)
-            ..blocks.partition_point(|b| b.begin.start < body.end);
-        for (i, block) in blocks.iter().enumerate().take(children.end) {
-            if children.contains(&i) {
-                if block.end.end > body.end || !prose_block(block, self.config) {
-                    return false;
-                }
-            } else if block.body.end > body.start {
-                if block.body.start > body.start
-                    || block.body.end < body.end
-                    || !matches!(
-                        block.kind,
-                        syntax::BlockKind::Environment | syntax::BlockKind::Group
-                    )
-                    || !prose_block(block, self.config)
-                {
-                    return false;
-                }
-                parent = Some(i);
-            }
-        }
+        };
         let model = parsed.metadata.existing_model().expect("semantic snapshot");
         let before_context = model.invocation_context_at(body.start);
         let grammar = &self.config.config.syntax;

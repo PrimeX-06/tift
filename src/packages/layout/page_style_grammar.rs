@@ -3,7 +3,7 @@
 use crate::config::CommandRule;
 use std::collections::BTreeMap;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // setspace.sty:489--546. Body text follows the optional spacing factor.
         "spacing" => "m",
@@ -12,11 +12,11 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
-pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
+pub fn preserves_tight_whitespace(name: &str) -> bool {
     // onehalfspace/doublespace change line spacing before ending the paragraph.
     matches!(name, "onehalfspace" | "doublespace")
 }
@@ -146,14 +146,10 @@ fn next_token(source: &str, cursor: usize) -> Option<u8> {
         .copied()
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let base = name.trim_end_matches('*');
     let fixed = match base {
-        // caption.sty: keep caption metadata in the argument parser without
-        // registering it as a caller-defined text command.
-        "captionsetup" => "om",
         "captionof" => "mom",
-        "captionlistentry" => "om",
         "DeclareCaptionFormat"
         | "DeclareCaptionLabelFormat"
         | "DeclareCaptionTextFormat"
@@ -161,25 +157,26 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
         | "DeclareCaptionFont"
         | "DeclareCaptionJustification"
         | "DeclareCaptionStyle" => "mm",
-        "DeclareCaptionSubType" => "om",
+        // caption.sty: keep caption metadata in the argument parser without
+        // registering it as a caller-defined text command.
+        "captionsetup" | "captionlistentry" | "DeclareCaptionSubType" => "om",
         "captionsetupfont" | "captionnamefont" | "captiontitlefont" => "m",
         _ => fixed_signature(name)?,
     };
     let separated_star = !name.ends_with('*') && next_token(source, cursor) == Some(b'*');
     match base {
-        "counterwithin" | "counterwithout" if separated_star => Some("momm"),
         "titleformat" if name.ends_with('*') => Some("mm"),
         "titleformat" if separated_star => Some("mmm"),
         "titlerule" if name.ends_with('*') => Some("om"),
-        "titlerule" if separated_star => Some("mom"),
+        "titlerule" | "titleline" | "textls" | "newkomavar" | "usekomavar" if separated_star => {
+            Some("mom")
+        }
         "titlespacing" if separated_star => Some("mmmmmo"),
-        "titleline" if separated_star => Some("mom"),
-        "fancypagestyle" if separated_star => Some("mmom"),
+        "fancypagestyle" | "setkomavar" if separated_star => Some("mmom"),
         "fancyheadwidth" | "fancyfootwidth" | "fancyhfwidth" if separated_star => Some("moom"),
-        "textls" if separated_star => Some("mom"),
-        "setkomavar" if separated_star => Some("mmom"),
-        "newkomavar" | "usekomavar" if separated_star => Some("mom"),
-        "DeclareMicrotypeSet" if separated_star => Some("momm"),
+        "counterwithin" | "counterwithout" | "DeclareMicrotypeSet" if separated_star => {
+            Some("momm")
+        }
         "DeclareMicrotypeVariants" if separated_star => Some("mm"),
         "defaultfontfeatures" if next_token(source, cursor) == Some(b'+') => Some("mom"),
         "titleclass" => {
@@ -204,19 +201,17 @@ fn mandatory_end(source: &str, start: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     fixed_signature(name).is_some()
 }
 
 /// Settings and delayed page-style/title code are data. Printing commands keep
 /// their final content argument available for ordinary nested formatting.
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let base = name.trim_end_matches('*');
     let signature = match base {
-        "captionof" => return None,
-        // KOMAoptions feeds the ordinary key-value argument formatter.
-        "KOMAoptions" => return None,
-        "textls" => {
+        "textls"
+        | "titleline" => {
             if !name.ends_with('*') && next_token(source, cursor) == Some(b'*') {
                 "mo"
             } else {
@@ -225,14 +220,10 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
         }
         "textmicrotypecontext" | "IfFontExistsTF" | "IfFontFeatureActiveTF" => "m",
         "fancyhdrbox" | "fancycenter" => "oo",
-        "titleline" => {
-            if !name.ends_with('*') && next_token(source, cursor) == Some(b'*') {
-                "mo"
-            } else {
-                "o"
-            }
-        }
-        "leftprotrusion" | "rightprotrusion" | "lslig" | "liningnums" | "iftopfloat"
+        "captionof"
+        // KOMAoptions feeds the ordinary key-value argument formatter.
+        | "KOMAoptions"
+        | "leftprotrusion" | "rightprotrusion" | "lslig" | "liningnums" | "iftopfloat"
         | "ifbotfloat" | "iffloatpage" | "iffootnote" | "fancyplain" => return None,
         _ => command_signature(source, name, cursor)?,
     };

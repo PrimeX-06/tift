@@ -1,3 +1,6 @@
+//! Formats LaTeX and bibliography sources using a reusable [`CompiledConfig`].
+//! Use [`format()`] for a whole document or [`format_ranges`] for a line selection.
+
 #![forbid(unsafe_code)]
 
 extern crate self as tift;
@@ -33,6 +36,8 @@ mod description;
 mod docstrip;
 mod edit_plan;
 mod foreach;
+mod format_error;
+mod format_output;
 mod ist;
 pub mod layout;
 mod lexical_index;
@@ -66,102 +71,9 @@ pub(crate) use packages::{
     lua as luadraw_syntax, table_rules, tables as package_tables,
 };
 
-pub use config::{CompiledConfig, Config, ConfigError, FileKind};
+pub use config::{CompiledConfig, Config, ConfigError, FileKind, compile_config};
+pub use format_error::FormatError;
+pub use format_output::{Diagnostic, FormatOutput, Severity};
+#[doc(inline)]
+pub use layout::format_document as format;
 pub use ranges::{LineRangeError, LineRanges, format_ranges};
-use std::ops::Range;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Warning,
-    Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Diagnostic {
-    pub severity: Severity,
-    pub message: String,
-    pub span: Range<usize>,
-}
-
-#[derive(Debug, Clone)]
-pub struct FormatOutput {
-    pub text: String,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum FormatError {
-    #[error("{0}")]
-    Syntax(String),
-    #[error("{closing} at byte {at}; {opening} at byte {opener}", at = .closer.start)]
-    StructuralMismatch {
-        opening: String,
-        closing: String,
-        opener: usize,
-        closer: Range<usize>,
-    },
-    #[error("replacement failed: {0}")]
-    Replacement(String),
-}
-
-impl FormatError {
-    pub(crate) fn byte_offset(&self) -> Option<usize> {
-        if let Self::StructuralMismatch { closer, .. } = self {
-            return Some(closer.start);
-        }
-        let Self::Syntax(message) = self else {
-            return None;
-        };
-        let (_, rest) = message.split_once(" at byte ")?;
-        rest[..rest.bytes().take_while(u8::is_ascii_digit).count()]
-            .parse()
-            .ok()
-    }
-
-    /// Syntax errors can include both the failing token and the opener.
-    pub(crate) fn map_byte_offsets(self, offset: impl Fn(usize) -> Option<usize>) -> Self {
-        if let Self::StructuralMismatch {
-            opening,
-            closing,
-            opener,
-            closer,
-        } = self
-        {
-            return Self::StructuralMismatch {
-                opening,
-                closing,
-                opener: offset(opener).unwrap_or(opener),
-                closer: offset(closer.start).unwrap_or(closer.start)
-                    ..offset(closer.end).unwrap_or(closer.end),
-            };
-        }
-        let Self::Syntax(message) = self else {
-            return self;
-        };
-        let mut parts = message.split(" at byte ");
-        let mut mapped = String::from(parts.next().unwrap_or_default());
-        for part in parts {
-            mapped.push_str(" at byte ");
-            let count = part.bytes().take_while(u8::is_ascii_digit).count();
-            if let Some(at) = part[..count].parse().ok().and_then(&offset) {
-                mapped.push_str(&at.to_string());
-                mapped.push_str(&part[count..]);
-            } else {
-                mapped.push_str(part);
-            }
-        }
-        Self::Syntax(mapped)
-    }
-}
-
-pub fn compile_config(config: Config) -> Result<CompiledConfig, ConfigError> {
-    CompiledConfig::new(config)
-}
-
-pub fn format(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<FormatOutput, FormatError> {
-    layout::format_document(source, kind, config)
-}

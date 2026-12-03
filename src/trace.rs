@@ -7,25 +7,40 @@
 use std::fmt;
 use std::ops::Range;
 
-use similar::TextDiff;
+use similar::{DiffTag, TextDiff};
 
 use crate::CompiledConfig;
+use crate::edit_plan::EditHistory;
 use crate::syntax::{self, Block, BlockKind};
 
+/// The formatter operation responsible for a recorded edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceAction {
+    /// Break lines at structural boundaries, including tree nodes.
     Structure,
+    /// Set the leading whitespace of a source line.
     Indentation,
+    /// Align columns or lay out a column specification.
     Alignment,
+    /// Lay out command arguments or list entries.
     Arguments,
+    /// Reflow prose or documented-source comments.
     Text,
+    /// Adjust the indentation inside a macro definition.
     MacroBody,
+    /// Apply a configured literal or regular-expression substitution.
     Replacement,
+    /// Clean up whitespace or lay out a `MakeIndex` style file.
     Whitespace,
+    /// Apply newline and other file-boundary policies.
     FileBoundary,
+    /// Lay out bibliography entries or a bibliography style file.
     Bibtex,
+    /// Adjust spacing or line breaks in mathematics.
     Math,
+    /// Project a formatted document onto selected input lines.
     Selection,
+    /// Record a change from a stage without a more specific classification.
     Other,
 }
 
@@ -49,16 +64,21 @@ impl fmt::Display for TraceAction {
     }
 }
 
+/// The text and coordinates of a change made by one formatting stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailTrace {
+    /// Name of the pipeline stage whose output contains the edit.
     pub stage: &'static str,
+    /// Category shared by related stages, suitable for grouping edits.
     pub action: TraceAction,
     /// One-based, end-exclusive physical line range in this stage's input.
     /// An insertion has an empty range at the insertion point.
     pub input_lines: Range<usize>,
     /// One-based, end-exclusive physical line range in this stage's output.
     pub output_lines: Range<usize>,
+    /// Zero-based, end-exclusive UTF-8 byte range in the stage input.
     pub input_bytes: Range<usize>,
+    /// Zero-based, end-exclusive UTF-8 byte range in the stage output.
     pub output_bytes: Range<usize>,
     /// The input region traced back to the original file. A region created
     /// by a configuration replacement points to the original match.
@@ -67,6 +87,7 @@ pub struct DetailTrace {
     pub before: String,
     /// Exact inserted/replacement text, including new line endings.
     pub after: String,
+    /// Kind and, when available, name of the enclosing source construct.
     pub context: Option<String>,
     /// Configuration associated with this stage and enclosing structure.
     pub rule: Option<String>,
@@ -206,6 +227,7 @@ fn rule(stage: &str, block: Option<&Block>, config: &CompiledConfig) -> Option<S
 /// The caller opts into the cost of computing a diff and structure context by
 /// invoking this function. Equal text returns immediately without parsing.
 /// Failed context analysis never changes formatting success or diagnostics.
+#[must_use]
 pub fn stage_changes(
     stage: &'static str,
     before: &str,
@@ -232,10 +254,10 @@ pub fn stage_changes(
     let diff = TextDiff::from_lines(before, after);
     let mut result = Vec::new();
     for group in diff.grouped_ops(0) {
-        let Some(first) = group.first() else {
+        let Some((first, rest)) = group.split_first() else {
             continue;
         };
-        let last = group.last().expect("nonempty diff group");
+        let last = rest.last().unwrap_or(first);
         let old_lines = first.old_range().start..last.old_range().end;
         let new_lines = first.new_range().start..last.new_range().end;
         let input_bytes = old_offsets[old_lines.start]..old_offsets[old_lines.end];
@@ -261,7 +283,14 @@ pub fn stage_changes(
 #[derive(Default)]
 pub(crate) struct DetailJournal {
     pub(crate) records: Vec<DetailTrace>,
-    pub(crate) history: crate::edit_plan::EditHistory,
+    pub(crate) history: EditHistory,
+}
+
+fn character_offsets(text: &str) -> Vec<usize> {
+    text.char_indices()
+        .map(|(offset, _)| offset)
+        .chain([text.len()])
+        .collect()
 }
 
 impl DetailJournal {
@@ -271,7 +300,7 @@ impl DetailJournal {
         before: &str,
         after: &str,
         config: &CompiledConfig,
-        exact: Option<crate::edit_plan::EditHistory>,
+        exact: Option<EditHistory>,
     ) {
         let mut changes = stage_changes(name, before, after, config);
         let mut mappings = Vec::new();
@@ -280,29 +309,20 @@ impl DetailJournal {
             if exact.is_none() {
                 // Refine changed lines only. Equal islands keep their original
                 // coordinates when a later reader addresses one of them.
-                let old: Vec<_> = change
-                    .before
-                    .char_indices()
-                    .map(|(at, _)| at)
-                    .chain([change.before.len()])
-                    .collect();
-                let new: Vec<_> = change
-                    .after
-                    .char_indices()
-                    .map(|(at, _)| at)
-                    .chain([change.after.len()])
-                    .collect();
-                for op in TextDiff::from_chars(&change.before, &change.after).ops() {
-                    if op.tag() == similar::DiffTag::Equal {
+                let old = character_offsets(&change.before);
+                let new = character_offsets(&change.after);
+                let diff = TextDiff::from_chars(&change.before, &change.after);
+                for op in diff.ops() {
+                    if op.tag() == DiffTag::Equal {
                         continue;
                     }
-                    let a = op.old_range();
-                    let b = op.new_range();
+                    let removed = op.old_range();
+                    let inserted = op.new_range();
                     mappings.push((
-                        change.input_bytes.start + old[a.start]
-                            ..change.input_bytes.start + old[a.end],
-                        change.output_bytes.start + new[b.start]
-                            ..change.output_bytes.start + new[b.end],
+                        change.input_bytes.start + old[removed.start]
+                            ..change.input_bytes.start + old[removed.end],
+                        change.output_bytes.start + new[inserted.start]
+                            ..change.output_bytes.start + new[inserted.end],
                     ));
                 }
             }

@@ -49,7 +49,7 @@ fn ebproof_context(context: &InvocationContext<'_>) -> bool {
         && context.environment() == Some("prooftree")
 }
 
-pub(crate) const BUSSPROOFS_ABBREVIATIONS: &[(&str, &str)] = &[
+pub const BUSSPROOFS_ABBREVIATIONS: &[(&str, &str)] = &[
     ("AX", "Axiom"),
     ("AXC", "AxiomC"),
     ("UI", "UnaryInf"),
@@ -67,7 +67,7 @@ pub(crate) const BUSSPROOFS_ABBREVIATIONS: &[(&str, &str)] = &[
     ("DP", "DisplayProof"),
 ];
 
-pub(crate) fn proof_statement_break(
+pub fn proof_statement_break(
     environment: &str,
     name: &str,
     context: &InvocationContext<'_>,

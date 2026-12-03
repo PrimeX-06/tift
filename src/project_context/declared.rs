@@ -70,17 +70,18 @@ pub(super) fn store(
     else {
         return false;
     };
-    let probes = context
-        .input_paths
-        .lock()
-        .unwrap()
-        .clone()
-        .into_iter()
-        .collect();
+    let probes = {
+        let Ok(paths) = context.input_paths.lock() else {
+            return false;
+        };
+        paths.clone()
+    }
+    .into_iter()
+    .collect();
     let manifest = Manifest {
+        decoded,
         hashes,
         probes,
-        decoded,
     };
     let graph_key = cache.key(231, selection);
     let manifest_key = cache.key(230, selection);
@@ -98,7 +99,11 @@ pub(super) mod options {
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
 
-    pub(crate) fn serialize<S: serde::Serializer>(
+    #[expect(
+        clippy::ref_option,
+        reason = "Serde passes the optional manifest field by reference to its serialize_with callback."
+    )]
+    pub fn serialize<S: serde::Serializer>(
         options: &Option<Arc<Config>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -108,7 +113,7 @@ pub(super) mod options {
             .serialize(serializer)
     }
 
-    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Arc<Config>>, D::Error> {
         Ok(Option::<InferredSyntax>::deserialize(deserializer)?

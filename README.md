@@ -19,7 +19,7 @@ tift keeps the source of a shared paper easy to review. Equations and table colu
 
 ## Install
 
-[Download the tift 0.2.4 executable for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.2.4). Rename it to `tift.exe` on Windows or `tift` on Linux and macOS. On Linux and macOS, run `chmod +x tift`. Add its directory to `PATH`.
+[Download the tift 0.2.5 archive for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.2.5), extract the executable and add its directory to `PATH`.
 
 With Rust 1.99.1 or later, you can also install tift using Cargo.
 
@@ -45,30 +45,30 @@ You can also pass a bibliography (`references.bib`) or a BibTeX style file (`jou
 
 ## Performance
 
-tift 0.2.4 took **34 ms** to check the *Web Scraping with R* slides, **202 ms** for the single-file *Think Python* book, and **888 ms** for ten files from *Roots of Language*. These are single-threaded medians on Windows 11, including CLI startup. All 14 workloads completed (49 input files from 13 repositories).
+tift 0.2.5 took **37 ms** to check the *Web Scraping with R* slides, **252 ms** for the single-file *Think Python* book, and **972 ms** for ten files from *Roots of Language*. These are single-threaded medians on Windows 11, including CLI startup. All 14 workloads completed (49 input files from 13 repositories).
 
 <details>
 <summary>All 14 results and how to reproduce them</summary>
 
 | LaTeX project | Input files | Median (ms) | Range (ms) |
 | --- | ---: | ---: | ---: |
-| [emcee](https://github.com/dfm/emcee/tree/ff3dc94006167397e4ee2814fea9cb9532caeecc/document) | 1 | 70 | 64–86 |
-| [Lomb–Scargle](https://github.com/jakevdp/PracticalLombScargle/tree/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e) | 1 | 96 | 92–125 |
-| [Tidy Data](https://github.com/hadley/tidy-data/tree/5623c7a302977e8c88f623a08556d5c08e940d8c) | 1 | 246 | 205–261 |
-| [Think Python](https://github.com/AllenDowney/ThinkPython2/tree/cf3d99c002933e1829e4aa89109d2e1dae809de0/book) | 1 | 202 | 189–234 |
-| [lshort-zh-cn](https://github.com/CTeX-org/lshort-zh-cn/tree/3b6fbb2f88f81eb12a405db0988e53702cac10ee/src) | 17 | 343 | 297–353 |
-| [Roots of Language](https://github.com/langsci/91/tree/bca083ed2f5f30dd4c2d6587366e8e0f649285c3) | 10 | 888 | 781–977 |
-| [Lung tomography thesis](https://github.com/habi/PhD-Thesis/tree/2453f652da5d90887e494d01727e8c3cc474f567) | 10 | 437 | 393–504 |
-| [Web Scraping with R](https://github.com/eduardszoecs/talk_webscrapingr/tree/61587ea5dca920edf0d71ddfc12c9c4bda77b53c) | 1 | 34 | 33–37 |
-| [TeXConf 2022 slides](https://github.com/t-tk/upmendex-package/tree/6850a15281169e1976a2e9dd20fea7fe331052c9/doc/present/src) | 1 | 54 | 49–63 |
-| [Résumé](https://github.com/billryan/resume/tree/eadc3955cf006254dc8f2419e971fbe3f5bab413) | 1 | 60 | 54–68 |
-| [Statistical cookbook](https://github.com/mavam/stat-cookbook/tree/09bd804a5251911088d55f8ce787a991b8b4ba15) | 2 | 191 | 176–225 |
+| [emcee](https://github.com/dfm/emcee/tree/ff3dc94006167397e4ee2814fea9cb9532caeecc/document) | 1 | 87 | 76–96 |
+| [Lomb–Scargle](https://github.com/jakevdp/PracticalLombScargle/tree/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e) | 1 | 134 | 123–149 |
+| [Tidy Data](https://github.com/hadley/tidy-data/tree/5623c7a302977e8c88f623a08556d5c08e940d8c) | 1 | 214 | 205–251 |
+| [Think Python](https://github.com/AllenDowney/ThinkPython2/tree/cf3d99c002933e1829e4aa89109d2e1dae809de0/book) | 1 | 252 | 240–279 |
+| [lshort-zh-cn](https://github.com/CTeX-org/lshort-zh-cn/tree/3b6fbb2f88f81eb12a405db0988e53702cac10ee/src) | 17 | 382 | 365–460 |
+| [Roots of Language](https://github.com/langsci/91/tree/bca083ed2f5f30dd4c2d6587366e8e0f649285c3) | 10 | 972 | 906–1066 |
+| [Lung tomography thesis](https://github.com/habi/PhD-Thesis/tree/2453f652da5d90887e494d01727e8c3cc474f567) | 10 | 534 | 508–608 |
+| [Web Scraping with R](https://github.com/eduardszoecs/talk_webscrapingr/tree/61587ea5dca920edf0d71ddfc12c9c4bda77b53c) | 1 | 37 | 33–42 |
+| [TeXConf 2022 slides](https://github.com/t-tk/upmendex-package/tree/6850a15281169e1976a2e9dd20fea7fe331052c9/doc/present/src) | 1 | 56 | 53–72 |
+| [Résumé](https://github.com/billryan/resume/tree/eadc3955cf006254dc8f2419e971fbe3f5bab413) | 1 | 68 | 65–88 |
+| [Statistical cookbook](https://github.com/mavam/stat-cookbook/tree/09bd804a5251911088d55f8ce787a991b8b4ba15) | 2 | 252 | 228–293 |
 
 | BibTeX bibliography | Input files | Median (ms) | Range (ms) |
 | --- | ---: | ---: | ---: |
-| [Lomb–Scargle references](https://github.com/jakevdp/PracticalLombScargle/blob/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e/PracticalLombScargle.bib) | 1 | 21 | 19–34 |
-| [Grammatical Theory references](https://github.com/langsci/25/blob/59eec1d2f610ef92a57aee8dddba66df82047677/gt.bib) | 1 | 27 | 22–42 |
-| [WALS Online](https://github.com/cldf-datasets/wals/blob/81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd/cldf/sources.bib) | 1 | 44 | 39–48 |
+| [Lomb–Scargle references](https://github.com/jakevdp/PracticalLombScargle/blob/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e/PracticalLombScargle.bib) | 1 | 22 | 19–30 |
+| [Grammatical Theory references](https://github.com/langsci/25/blob/59eec1d2f610ef92a57aee8dddba66df82047677/gt.bib) | 1 | 31 | 28–43 |
+| [WALS Online](https://github.com/cldf-datasets/wals/blob/81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd/cldf/sources.bib) | 1 | 51 | 47–61 |
 
 Each row is one `tift --check` invocation in the original project directory, with one worker and tift's configuration files and cache disabled. After one warm-up per workload, the [benchmark runner](performance/authored_works.py) ran seven measured passes in varying order on a Core i9-14900HX. The range is the fastest to slowest of those seven checks. Downloading and unpacking the pinned sources are outside the timer.
 
@@ -87,11 +87,11 @@ tift uses two-space indentation and preserves prose line breaks by default. To e
 mode = "wrap"
 ```
 
-tift loads the file automatically when you format the project. [Annotated configuration for 0.2.4](https://github.com/PrimeX-06/tift/blob/v0.2.4/examples/tift.toml)
+tift loads the file automatically when you format the project. [Annotated configuration for 0.2.5](https://github.com/PrimeX-06/tift/blob/v0.2.5/examples/tift.toml)
 
 ## Editor
 
-Use the tift extension as your default formatter for LaTeX and BibTeX in VS Code. It bundles the executable and supports selection formatting and format on save. Download the `.vsix` for your platform, run **Extensions: Install from VSIX…**, and choose **tift** under **Format Document With… → Configure Default Formatter**. LaTeX Workshop can continue to compile and preview your documents. [Download the extension](https://github.com/PrimeX-06/tift-vscode/releases/latest) · [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
+Install the [tift extension](https://marketplace.visualstudio.com/items?itemName=PrimeX-06.tift-vscode), then choose **tift** under **Format Document With… → Configure Default Formatter**. It supports selection formatting and format on save alongside LaTeX Workshop. [Offline VSIX downloads](https://github.com/PrimeX-06/tift-vscode/releases/latest) · [Editor guide](https://github.com/PrimeX-06/tift/wiki/VS-Code)
 
 ### Use tift through LaTeX Workshop
 

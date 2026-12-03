@@ -1,0 +1,486 @@
+use super::BoundaryIndex;
+use crate::config::BreakMode;
+use crate::edit_plan::EditOrigin;
+use crate::syntax::{self, SharedBlock as Block};
+use std::collections::HashSet;
+
+pub(super) struct RowBreak {
+    pub(super) position: usize,
+    pub(super) mode: BreakMode,
+    pub(super) before: bool,
+    pub(super) origin: EditOrigin,
+}
+
+impl RowBreak {
+    const fn before(position: usize, mode: BreakMode, origin: EditOrigin) -> Self {
+        Self {
+            position,
+            mode,
+            before: true,
+            origin,
+        }
+    }
+
+    const fn after(position: usize, mode: BreakMode, origin: EditOrigin) -> Self {
+        Self {
+            position,
+            mode,
+            before: false,
+            origin,
+        }
+    }
+}
+
+struct TableCommand<'a, 's> {
+    source: &'a str,
+    token: &'a syntax::Token,
+    block: &'a Block,
+    index: &'a BoundaryIndex<'a, 's>,
+    owner: usize,
+    declared_environments: &'a HashSet<String>,
+    declared_commands: &'a HashSet<String>,
+}
+
+impl TableCommand<'_, '_> {
+    fn name(&self) -> &str {
+        &self.source[self.token.span.start + 1..self.token.span.end]
+    }
+    fn automatic_row(&self) -> bool {
+        let config = self.index.config;
+        let block = self.block;
+        !self.index.filecontents_ancestors[self.owner]
+            && !self.declared_environments.contains(block.name.as_str())
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key(block.name.as_str())
+            && config
+                .config
+                .breaks
+                .rule("environment", &block.name)
+                .is_some_and(|rule| rule.row == BreakMode::Line)
+    }
+
+    fn codebox(&self, output: &mut Vec<RowBreak>) {
+        let source = self.source;
+        let block = self.block;
+        let token = self.token;
+        let index = self.index;
+        let declared_commands = self.declared_commands;
+        let declared_environments = self.declared_environments;
+        let config = self.index.config;
+        let name = self.name();
+        if matches!(name, "li" | "zi")
+            && block.name.as_str() == "codebox"
+            && !index.filecontents_ancestors[self.owner]
+            && !declared_commands.contains(name)
+            && !declared_environments.contains("codebox")
+            && !config.config.syntax.commands.contains_key(name)
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key("codebox")
+            && !config.config.breaks.rules.contains_key(name)
+            && config
+                .config
+                .breaks
+                .rule("environment", "codebox")
+                .is_some_and(|rule| rule.row == BreakMode::Line)
+        {
+            let context = index
+                .analysis
+                .model()
+                .invocation_context_at(token.span.start);
+            if context.has_package("clrscode3e") && !context.possibly_has_package("codebox") {
+                let mode = if source.as_bytes()[token.span.start - 1].is_ascii_whitespace() {
+                    BreakMode::Line
+                } else {
+                    BreakMode::CommentLine
+                };
+                output.push(RowBreak::before(
+                    token.span.start,
+                    mode,
+                    EditOrigin::TableRow,
+                ));
+            }
+        }
+    }
+
+    fn placed_objects(
+        &self,
+        previous_object: &mut Option<(usize, usize)>,
+        output: &mut Vec<RowBreak>,
+    ) -> Option<usize> {
+        let token = self.token;
+        let name = self.name();
+        if matches!(
+            name,
+            "ganttnewline"
+                | "Vertex"
+                | "Edge"
+                | "addlegendimage"
+                | "ffigbox"
+                | "ttabbox"
+                | "floatbox"
+                | "fcapside"
+                | "depedge"
+                | "deproot"
+                | "wordgroup"
+                | "groupedge"
+                | "put"
+                | "multiput"
+        ) && token.span.end <= self.block.body.end
+            && self.automatic_row()
+        {
+            return self.record_object(previous_object, output);
+        }
+        None
+    }
+
+    fn record_object(
+        &self,
+        previous_object: &mut Option<(usize, usize)>,
+        output: &mut Vec<RowBreak>,
+    ) -> Option<usize> {
+        let source = self.source;
+        let block = self.block;
+        let token = self.token;
+        let index = self.index;
+        let declared_commands = self.declared_commands;
+        let config = self.index.config;
+        let name = self.name();
+        let known = |name: &str| {
+            !declared_commands.contains(name)
+                && !config.config.syntax.commands.contains_key(name)
+                && !config.config.breaks.rules.contains_key(name)
+                && !config
+                    .config
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|command| command == name)
+        };
+        if known(name) {
+            let context = index
+                .analysis
+                .model()
+                .invocation_context_at(token.span.start);
+            let input = &source[..block.body.end];
+            if name == "ganttnewline"
+                && block.name.as_str() == "ganttchart"
+                && context.has_package("pgfgantt")
+                && let Some(end) = syntax::arguments::signature_end(input, token.span.end, "o")
+                && let Some(next) = input[end..]
+                    .trim_start_matches([' ', '\t'])
+                    .as_bytes()
+                    .first()
+                && !matches!(next, b'\r' | b'\n' | b'%')
+            {
+                let mode = if input.as_bytes()[end].is_ascii_whitespace() {
+                    BreakMode::Line
+                } else {
+                    BreakMode::CommentLine
+                };
+                output.push(RowBreak::after(end, mode, EditOrigin::TableRow));
+            } else if let Some(end) = crate::packages::circuits_timing::sibling_end(
+                input,
+                token.span.end,
+                &block.name,
+                name,
+                &context,
+                known,
+            )
+            .or_else(|| {
+                crate::packages::placed_object_layout::sibling_end(
+                    input,
+                    token.span.start,
+                    token.span.end,
+                    &block.name,
+                    name,
+                    &context,
+                )
+            }) {
+                if let Some((parent, last)) = *previous_object
+                    && self.owner == parent
+                    && last <= token.span.start
+                    && source[last..token.span.start]
+                        .bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t'))
+                {
+                    let mode = if last == token.span.start {
+                        BreakMode::CommentLine
+                    } else {
+                        BreakMode::Line
+                    };
+                    output.push(RowBreak::before(
+                        token.span.start,
+                        mode,
+                        EditOrigin::TableRow,
+                    ));
+                }
+                *previous_object = Some((self.owner, end));
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    fn proof(&self, output: &mut Vec<RowBreak>) {
+        let source = self.source;
+        let block = self.block;
+        let token = self.token;
+        let index = self.index;
+        let declared_commands = self.declared_commands;
+        let config = self.index.config;
+        if matches!(
+            block.name.as_str(),
+            "prooftree" | "mathpar" | "mathparpagebreakable"
+        ) && self.automatic_row()
+        {
+            let name = &source[token.span.start + 1..token.span.end];
+            let proof_name = index
+                .analysis
+                .model()
+                .invocation_rule(token.span.start)
+                .filter(|rule| {
+                    rule.origin == crate::source_model::RuleOrigin::Builtin && rule.name != name
+                })
+                .map(|rule| rule.name.as_str());
+            let recognized = proof_name.is_some() || !declared_commands.contains(name);
+            if recognized
+                && !config.config.syntax.commands.contains_key(name)
+                && let Some((before, after)) = crate::packages::scientific::proof_statement_break(
+                    &block.name,
+                    proof_name.unwrap_or(name),
+                    &index
+                        .analysis
+                        .model()
+                        .invocation_context_at(token.span.start),
+                    !source.as_bytes()[token.span.start - 1].is_ascii_whitespace(),
+                )
+            {
+                output.push(RowBreak::before(
+                    token.span.start,
+                    before,
+                    EditOrigin::TableRow,
+                ));
+                if after {
+                    output.push(RowBreak::after(
+                        token.span.end,
+                        BreakMode::Line,
+                        EditOrigin::TableRow,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn intertext(&self, output: &mut Vec<RowBreak>, skip_until: &mut usize) -> bool {
+        let source = self.source;
+        let block = self.block;
+        let token = self.token;
+        let index = self.index;
+        let declared_commands = self.declared_commands;
+        let declared_environments = self.declared_environments;
+        let config = self.index.config;
+        if matches!(
+            &source[token.span.clone()],
+            "\\intertext" | "\\shortintertext"
+        ) && matches!(
+            block.name.trim_end_matches('*'),
+            "align" | "alignat" | "flalign" | "xalignat" | "gather"
+        ) && !index.filecontents_ancestors[self.owner]
+            && !declared_environments.contains(block.name.as_str())
+            && !declared_commands.contains(&source[token.span.start + 1..token.span.end])
+            && !config
+                .config
+                .syntax
+                .commands
+                .contains_key(&source[token.span.start + 1..token.span.end])
+            && config
+                .config
+                .breaks
+                .rule("environment", &block.name)
+                .is_some_and(|rule| rule.row == BreakMode::Line)
+        {
+            let start = crate::trivia::skip_until(source, token.span.end, block.body.end);
+            if let Some(end) = syntax::balanced_end(&source[..block.body.end], start, b'{', b'}') {
+                output.push(RowBreak::before(
+                    token.span.start,
+                    BreakMode::Line,
+                    EditOrigin::TableRow,
+                ));
+                output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
+                *skip_until = end;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn horizontal_rule(&self, output: &mut Vec<RowBreak>) -> Option<usize> {
+        let source = self.source;
+        let block = self.block;
+        let token = self.token;
+        let index = self.index;
+        let declared_commands = self.declared_commands;
+        let declared_environments = self.declared_environments;
+        let config = self.index.config;
+        if !(crate::package_tables::is_table(&block.name)
+            || crate::package_environments::column_spec_slot(&block.name).is_some())
+        {
+            return None;
+        }
+        let (name, _) = syntax::command_at(source, token.span.start)?;
+        let named = config
+            .config
+            .breaks
+            .rules
+            .get(name)
+            .or_else(|| config.config.breaks.categories.get("table-rule"));
+        if named.is_none()
+            && (declared_environments.contains(block.name.as_str())
+                || declared_commands.contains(name)
+                || config.config.syntax.commands.contains_key(name)
+                || index.filecontents_ancestors[self.owner])
+        {
+            return None;
+        }
+        let mut end =
+            crate::table_rules::rule_end(source, token.span.start, block.body.end, &block.name)?;
+        // When ranges share a physical line, give the group a single
+        // pair of boundaries. A named break rule takes precedence.
+        let tabularray = crate::package_tables::is_tabularray(&block.name);
+        let merge_cmidrules = named.is_none()
+            && !config.config.breaks.split_cmidrules
+            && if tabularray {
+                matches!(name, "cmidrule" | "cmidrulemore")
+            } else {
+                name == "cmidrule"
+            };
+        if merge_cmidrules {
+            loop {
+                let rest = source[end..block.body.end].trim_start_matches([' ', '\t']);
+                let next = block.body.end - rest.len();
+                let Some((next_name, _)) = syntax::command_at(source, next) else {
+                    break;
+                };
+                let is_cmidrule = if tabularray {
+                    matches!(next_name, "cmidrule" | "cmidrulemore")
+                } else {
+                    next_name == "cmidrule"
+                };
+                if !is_cmidrule {
+                    break;
+                }
+                let Some(close) =
+                    crate::table_rules::rule_end(source, next, block.body.end, &block.name)
+                else {
+                    break;
+                };
+                end = close;
+            }
+        }
+        let (before, after) = if let Some(rule) = named {
+            (rule.begin, rule.after)
+        } else {
+            let rule = config.config.breaks.rule("environment", &block.name)?;
+            (rule.row, rule.row)
+        };
+        let origin = if config.config.breaks.rules.contains_key(name) {
+            EditOrigin::Named
+        } else if named.is_some() {
+            EditOrigin::Category
+        } else if config.config.breaks.rules.contains_key(block.name.as_str()) {
+            EditOrigin::Named
+        } else if config.config.breaks.categories.contains_key("environment") {
+            EditOrigin::Category
+        } else {
+            EditOrigin::TableRule
+        };
+        output.push(RowBreak::before(token.span.start, before, origin));
+        output.push(RowBreak::after(end, after, origin));
+        Some(end)
+    }
+}
+
+pub(super) fn table_rule_boundaries(
+    source: &str,
+    tokens: &[syntax::Token],
+    blocks: &[Block],
+    declared_environments: &std::collections::HashSet<String>,
+    declared_commands: &std::collections::HashSet<String>,
+    index: &BoundaryIndex<'_, '_>,
+) -> Vec<RowBreak> {
+    use syntax::TokenKind;
+    let environments = index.environments();
+    let mut stack = Vec::new();
+    let brackets = index.brackets();
+    let mut depth = 0usize;
+    let mut skip_until = 0;
+    let mut output = Vec::new();
+    let mut previous_object = None;
+    for token in tokens {
+        if token.span.start < skip_until {
+            continue;
+        }
+        match token.kind {
+            TokenKind::BeginEnvironment => {
+                if let Some(&i) = environments.get(&token.span.start) {
+                    stack.push((i, depth));
+                    skip_until = index.header(i);
+                }
+            }
+            TokenKind::EndEnvironment => {
+                if stack
+                    .last()
+                    .is_some_and(|&(i, _)| blocks[i].end.start == token.span.start)
+                {
+                    stack.pop();
+                }
+            }
+            TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseBrace => depth = depth.saturating_sub(1),
+            TokenKind::OpenBracket | TokenKind::CloseBracket => {
+                if let Some(open) = brackets.get(&token.span.start) {
+                    if *open {
+                        depth += 1;
+                    } else {
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+            }
+            TokenKind::Command => {
+                let Some(&(owner, baseline)) = stack.last() else {
+                    continue;
+                };
+                if depth != baseline {
+                    continue;
+                }
+                let command = TableCommand {
+                    source,
+                    token,
+                    owner,
+                    block: &blocks[owner],
+                    index,
+                    declared_commands,
+                    declared_environments,
+                };
+                command.codebox(&mut output);
+                if let Some(end) = command.placed_objects(&mut previous_object, &mut output) {
+                    skip_until = end;
+                }
+                command.proof(&mut output);
+                if !command.intertext(&mut output, &mut skip_until)
+                    && let Some(end) = command.horizontal_rule(&mut output)
+                {
+                    skip_until = end;
+                }
+            }
+            _ => (),
+        }
+    }
+    output
+}

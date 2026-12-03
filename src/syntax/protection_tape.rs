@@ -1,6 +1,4 @@
-#[path = "passive_runs.rs"]
-mod passive_runs;
-pub(super) use passive_runs::PassiveRuns;
+use super::passive_runs::PassiveRuns;
 
 use super::{
     CompiledSyntax, Config, FormatError, ReaderScan, conditional_candidate_at,
@@ -12,7 +10,7 @@ use crate::lexical_index::{RawTokenStream, SourceToken, SourceTokenKind, SourceT
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Default)]
 pub(super) struct RedefinedCommands {
@@ -62,6 +60,7 @@ impl RedefinedCommands {
     }
 }
 
+/// Shares reader indexes across protection scans of exact prefixes of one string.
 pub struct ProtectionTape {
     text: String,
     candidates: OnceLock<Option<Candidates>>,
@@ -69,7 +68,9 @@ pub struct ProtectionTape {
 }
 
 impl ProtectionTape {
-    pub fn new(text: String) -> Self {
+    /// Owns the source; reader indexes are built on first use.
+    #[must_use]
+    pub const fn new(text: String) -> Self {
         Self {
             text,
             candidates: OnceLock::new(),
@@ -77,10 +78,12 @@ impl ProtectionTape {
         }
     }
 
+    /// Borrows a prefix ending at a UTF-8 boundary, or returns `None` for an invalid end.
     pub fn prefix(&self, end: usize) -> Option<&str> {
         self.text.get(..end)
     }
 
+    /// Scans an exact prefix, returning `None` for an invalid end or `Some(Err(_))` on a reader failure.
     pub fn ranges(
         &self,
         end: usize,
@@ -116,7 +119,7 @@ impl ProtectionTape {
 }
 
 pub(super) struct TapeFacts {
-    pub(super) passive: passive_runs::PassiveRuns,
+    pub(super) passive: PassiveRuns,
     raw: Vec<SourceToken>,
     bodies: HashMap<usize, OnceLock<Range<usize>>>,
     groups: OnceLock<HashMap<usize, usize>>,
@@ -149,7 +152,7 @@ impl TapeFacts {
             }
         }
         Self {
-            passive: passive_runs::PassiveRuns::new(text),
+            passive: PassiveRuns::new(text),
             raw,
             bodies,
             groups: OnceLock::new(),
@@ -184,7 +187,7 @@ const MAX_MARKER: usize = r"\ProvideDocumentEnvironment".len();
 #[derive(Clone, Default)]
 pub(super) struct Candidates {
     pub(super) closing: super::protection_branch::ClosingIndex,
-    pub(super) passive: Option<(usize, std::sync::Arc<PassiveRuns>)>,
+    pub(super) passive: Option<(usize, Arc<PassiveRuns>)>,
     definitions: Vec<Range<usize>>,
     branches: Vec<Range<usize>>,
     expl3_end: Option<usize>,
@@ -197,7 +200,9 @@ struct RawReaderPrefix(Mutex<Option<(ProtectConfig, Option<usize>)>>);
 
 impl Clone for RawReaderPrefix {
     fn clone(&self) -> Self {
-        Self(Mutex::new(self.0.lock().unwrap().clone()))
+        Self(Mutex::new(
+            self.0.lock().expect("raw reader prefix poisoned").clone(),
+        ))
     }
 }
 
@@ -206,7 +211,15 @@ impl RawReaderPrefix {
         if source.len() < 32 * 1024 || !source.ends_with('\n') {
             return true;
         }
-        let mut memo = self.0.lock().unwrap();
+        let mut prefix = self.0.lock().expect("raw reader prefix poisoned");
+        Self::check_suffix(&mut prefix, source, config)
+    }
+
+    fn check_suffix(
+        memo: &mut Option<(ProtectConfig, Option<usize>)>,
+        source: &str,
+        config: &Config,
+    ) -> bool {
         let (protect, end) = memo.get_or_insert_with(|| (config.protect.clone(), Some(0)));
         if *protect != config.protect {
             return true;
@@ -350,7 +363,7 @@ impl MarkerCursor {
                 .as_ref()
                 .is_none_or(|(old, _)| end >= old + old / 2)
         {
-            positions.passive = Some((end, std::sync::Arc::new(PassiveRuns::new(&source[..end]))));
+            positions.passive = Some((end, Arc::new(PassiveRuns::new(&source[..end]))));
         }
         self.positions.as_ref()
     }

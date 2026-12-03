@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::config::CommandRule;
-use crate::syntax::arguments::signature_end;
+use crate::syntax::arguments;
 
 macro_rules! commands {
     ($($entries:tt)*) => {
@@ -16,10 +16,10 @@ macro_rules! commands {
 
 #[path = "ifdraft_branch.rs"]
 mod ifdraft_branch;
-pub(crate) use ifdraft_branch::Ifdraft;
+pub use ifdraft_branch::Ifdraft;
 #[path = "review_annotation_grammar.rs"]
 mod review_annotation_grammar;
-pub(crate) use review::{
+pub use review::{
     disabled_missingfigure_end, explicitly_disables_todonotes, missingfigure_binding_uncertain,
 };
 use review_annotation_grammar as review;
@@ -30,7 +30,7 @@ use theorem_environment_grammar as theorems;
 mod document_writing_grammar;
 use document_writing_grammar as writing;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     theorems::header_signature(name).or_else(|| review::header_signature(name))
 }
 
@@ -50,7 +50,7 @@ fn starred(source: &str, name: &str, cursor: usize) -> bool {
     name.ends_with('*') || source.as_bytes().get(crate::trivia::skip(source, cursor)) == Some(&b'*')
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let (shape, _) = specification(name)?;
     let base = name.trim_end_matches('*');
     let star = starred(source, name, cursor);
@@ -68,11 +68,11 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
     Some(shape)
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     specification(name).is_some_and(|(_, prefix)| !prefix.is_empty())
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let (_, mut prefix) = specification(name)?;
     if prefix.is_empty() {
         return None;
@@ -91,6 +91,6 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
     {
         prefix = extended;
     }
-    signature_end(source, cursor, shape)?;
-    signature_end(source, cursor, prefix).filter(|finish| *finish > cursor)
+    arguments::signature_end(source, cursor, shape)?;
+    arguments::signature_end(source, cursor, prefix).filter(|finish| *finish > cursor)
 }

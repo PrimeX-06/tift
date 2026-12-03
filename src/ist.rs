@@ -1,3 +1,5 @@
+//! `MakeIndex` style attribute layout and protection of quoted text.
+
 use std::ops::Range;
 
 use crate::edit_plan::EditPlan;
@@ -122,7 +124,10 @@ impl Style {
     }
 }
 
-pub(crate) fn protected_ranges(source: &str, include_literals: bool) -> Vec<Range<usize>> {
+/// Locate directive-protected bytes. Multiline and unfinished quoted attributes
+/// also need protection even when ordinary literals and comments are excluded.
+#[must_use]
+pub fn protected_ranges(source: &str, include_literals: bool) -> Vec<Range<usize>> {
     let style = Style::scan(source);
     let mut ranges = style.directives;
     if include_literals {
@@ -143,16 +148,18 @@ pub(crate) fn protected_ranges(source: &str, include_literals: bool) -> Vec<Rang
     crate::code_layout::merged(ranges)
 }
 
-struct Field<'a> {
-    margin: &'a str,
-    key: &'a str,
+struct Field<'source> {
+    margin: &'source str,
+    key: &'source str,
     gap: Range<usize>,
 }
 
-pub(crate) fn format_style(
-    source: &str,
-    config: &CompiledConfig,
-) -> Result<FormatOutput, FormatError> {
+/// Align adjacent attributes with the same margin, preserving incomplete input
+/// with a diagnostic at the opening quote.
+///
+/// # Errors
+/// Returns an error if attribute alignment edits cannot be applied.
+pub fn format_style(source: &str, config: &CompiledConfig) -> Result<FormatOutput, FormatError> {
     let style = Style::scan(source);
     if let Some(start) = style.incomplete {
         return Ok(FormatOutput {

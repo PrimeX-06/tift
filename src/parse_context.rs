@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::source_analysis::{AnalysisMemo, SourceAnalysis};
 use crate::source_document::{SourceChange, SourceDocument};
-use crate::syntax::{self, SharedBlock as Block, Token};
+use crate::syntax::{self, Environment, SharedBlock as Block, Token};
 use crate::{CompiledConfig, FormatError};
 
 fn position_independent_grammar(config: &CompiledConfig) -> bool {
@@ -39,19 +39,97 @@ fn position_independent_grammar(config: &CompiledConfig) -> bool {
             .any(|e| e.at != 0 && e.loader.is_none()))
 }
 
-pub(crate) struct ParseContext<'a> {
+fn valid_margin_edits(
+    before: &str,
+    after: &str,
+    mappings: &[(Range<usize>, Range<usize>)],
+    protected: &[Range<usize>],
+    tokens: &[Token],
+) -> bool {
+    let mut before_end = 0;
+    let mut after_end = 0;
+    for (range, output) in mappings {
+        let horizontal = |s: &str| s.bytes().all(|b| matches!(b, b' ' | b'\t'));
+        if !before.get(range.clone()).is_some_and(horizontal)
+            || !after.get(output.clone()).is_some_and(horizontal)
+            || range.start < before_end
+            || output.start < after_end
+            || before[before_end..range.start] != after[after_end..output.start]
+        {
+            return false;
+        }
+        before_end = range.end;
+        after_end = output.end;
+        let leading = before[..range.start]
+            .trim_end_matches([' ', '\t'])
+            .as_bytes()
+            .last()
+            .is_none_or(|&b| b == b'\n');
+        let tail = before[range.end..].trim_start_matches([' ', '\t']);
+        if !(leading || tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n")) {
+            return false;
+        }
+        // Starts and ends at a line's final command move in different
+        // directions when new space is inserted just after the command.
+        if range.is_empty() && !leading {
+            return false;
+        }
+        // Whole-line protection can absorb a new indent at either boundary.
+        let first = protected
+            .partition_point(|r| r.end < range.start || !range.is_empty() && r.end == range.start);
+        if protected.get(first).is_some_and(|r| {
+            r.start < range.end
+                || range.is_empty()
+                    && r.start == range.start
+                    && (r.end == before.len() || before[r.clone()].contains('\n'))
+        }) {
+            return false;
+        }
+        let first = tokens.partition_point(|token| token.span.end <= range.start);
+        let allowed = |token: &Token| {
+            matches!(
+                token.kind,
+                syntax::TokenKind::Space | syntax::TokenKind::Text
+            )
+        };
+        if tokens[first..]
+            .iter()
+            .take_while(|token| token.span.start < range.end)
+            .any(|token| !allowed(token))
+            || range.is_empty()
+                && tokens
+                    .get(first)
+                    .is_some_and(|t| t.span.start < range.start && !allowed(t))
+            || range.is_empty() && range.start > 0 && syntax::is_escaped(before, range.start)
+            || range.is_empty()
+                && first.checked_sub(1).is_some_and(|i| {
+                    let previous = &tokens[i];
+                    previous.span.end == range.start
+                        && previous.kind == syntax::TokenKind::Command
+                        && before[previous.span.clone()].ends_with('\n')
+                })
+        {
+            return false;
+        }
+    }
+    before[before_end..] == after[after_end..]
+}
+
+/// Keeps reusable parse state across formatting stages under a single configuration.
+pub struct ParseContext<'a> {
     config: &'a CompiledConfig,
     parsed: Option<ParsedText>,
     initial: Option<Rc<AnalysisMemo>>,
 }
 
-pub(crate) struct ParsedText {
+/// Holds one source snapshot and the token, block and metadata caches derived from it.
+pub struct ParsedText {
     pub(crate) document: SourceDocument,
     pub(crate) protected: Vec<Range<usize>>,
     pub(crate) tokens: Option<Vec<Token>>,
     pub(crate) blocks: Option<Vec<Block>>,
     pub(crate) metadata: Rc<AnalysisMemo>,
-    environment_ranges: OnceCell<Vec<syntax::Environment>>,
+    environment_ranges: OnceCell<Vec<Environment>>,
     text_readers: OnceCell<Vec<TextCheckpoint>>,
     expl3_protected: Option<Vec<Range<usize>>>,
 }
@@ -83,7 +161,7 @@ impl ParsedText {
     pub(crate) fn environment_ranges(
         &self,
         config: &crate::Config,
-    ) -> Result<&[syntax::Environment], FormatError> {
+    ) -> Result<&[Environment], FormatError> {
         if let Some(ranges) = self.environment_ranges.get() {
             return Ok(ranges);
         }
@@ -118,7 +196,7 @@ impl<'a> ParseContext<'a> {
             initial,
         }
     }
-    pub(crate) fn new(config: &'a CompiledConfig) -> Self {
+    pub(crate) const fn new(config: &'a CompiledConfig) -> Self {
         Self {
             config,
             parsed: None,
@@ -154,74 +232,7 @@ impl<'a> ParseContext<'a> {
         let Some(model) = parsed.metadata.existing_model() else {
             return false;
         };
-        let mut before_end = 0;
-        let mut after_end = 0;
-        for (range, output) in mappings {
-            let horizontal = |s: &str| s.bytes().all(|b| matches!(b, b' ' | b'\t'));
-            if !before.get(range.clone()).is_some_and(horizontal)
-                || !after.get(output.clone()).is_some_and(horizontal)
-                || range.start < before_end
-                || output.start < after_end
-                || before[before_end..range.start] != after[after_end..output.start]
-            {
-                return false;
-            }
-            before_end = range.end;
-            after_end = output.end;
-            let leading = before[..range.start]
-                .trim_end_matches([' ', '\t'])
-                .as_bytes()
-                .last()
-                .is_none_or(|&b| b == b'\n');
-            let tail = before[range.end..].trim_start_matches([' ', '\t']);
-            if !(leading || tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n")) {
-                return false;
-            }
-            // Starts and ends at a line's final command move in different
-            // directions when new space is inserted just after the command.
-            if range.is_empty() && !leading {
-                return false;
-            }
-            // Whole-line protection can absorb a new indent at either boundary.
-            let first = parsed.protected.partition_point(|r| {
-                r.end < range.start || !range.is_empty() && r.end == range.start
-            });
-            if parsed.protected.get(first).is_some_and(|r| {
-                r.start < range.end
-                    || range.is_empty()
-                        && r.start == range.start
-                        && (r.end == before.len() || before[r.clone()].contains('\n'))
-            }) {
-                return false;
-            }
-            let first = tokens.partition_point(|token| token.span.end <= range.start);
-            let allowed = |token: &Token| {
-                matches!(
-                    token.kind,
-                    syntax::TokenKind::Space | syntax::TokenKind::Text
-                )
-            };
-            if tokens[first..]
-                .iter()
-                .take_while(|token| token.span.start < range.end)
-                .any(|token| !allowed(token))
-                || range.is_empty()
-                    && tokens
-                        .get(first)
-                        .is_some_and(|t| t.span.start < range.start && !allowed(t))
-                || range.is_empty() && range.start > 0 && syntax::is_escaped(before, range.start)
-                || range.is_empty()
-                    && first.checked_sub(1).is_some_and(|i| {
-                        let previous = &tokens[i];
-                        previous.span.end == range.start
-                            && previous.kind == syntax::TokenKind::Command
-                            && before[previous.span.clone()].ends_with('\n')
-                    })
-            {
-                return false;
-            }
-        }
-        if before[before_end..] != after[after_end..] {
+        if !valid_margin_edits(before, after, mappings, &parsed.protected, tokens) {
             return false;
         }
         // These feed lexical analysis. The public protection includes ranges

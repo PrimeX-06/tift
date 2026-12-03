@@ -1,5 +1,6 @@
+/// A negative membership check for names. A positive hit requires an exact lookup.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct NameFilter([u64; 4]);
+pub struct NameFilter([u64; 4]);
 
 impl NameFilter {
     #[inline]

@@ -1,5 +1,7 @@
 //! Bounded printers for braced algorithm statements and expl3 calls.
 
+use super::expl3::{self, ArgumentKind, Call};
+use super::{Opaque, scanner};
 use crate::syntax;
 
 const MAX_DEPTH: usize = 256;
@@ -138,6 +140,204 @@ impl Printer<'_> {
         self.append("}");
     }
 
+    fn algorithm_environment(
+        &mut self,
+        source: &str,
+        pending: &str,
+        cursor: usize,
+        end: usize,
+        expl3: bool,
+        depth: usize,
+    ) -> Option<usize> {
+        if let Some((environment, header)) = scanner::environment(source, "begin", end)
+            && super::algorithm_environment(environment)
+            && let Some((_, range)) = scanner::environments(&source[cursor..], &[])
+                .into_iter()
+                .find(|(candidate, range)| *candidate == environment && range.start == 0)
+            && let fragment_end = cursor + range.end
+            && let header = scanner::algorithm_header_end(source, header)
+            && let Some(body_and_close) = source.get(header..fragment_end)
+            && let Some(close) = scanner::commands(body_and_close, &[]).last()
+            && close.name == "end"
+            && scanner::environment(body_and_close, close.name, close.end)
+                == Some((environment, body_and_close.len()))
+        {
+            let closing = header + close.start;
+            self.text(pending, expl3);
+            self.newline();
+            self.append(&compact(&source[cursor..header]));
+            self.newline();
+            self.level += 1;
+            self.body(
+                &source[header..closing],
+                false,
+                self.algorithm_statements || environment.trim_end_matches('*') != "algorithm",
+                depth + 1,
+            );
+            self.newline();
+            self.level -= 1;
+            self.append(&source[closing..fragment_end]);
+            self.newline();
+            return Some(fragment_end);
+        }
+        None
+    }
+
+    fn algorithm_statement(
+        &mut self,
+        source: &str,
+        pending: &str,
+        name: &str,
+        end: usize,
+        statements: bool,
+        depth: usize,
+    ) -> Option<usize> {
+        let shape = match name.trim_end_matches('*') {
+            "For" | "ForEach" | "ForAll" | "While" | "If" | "ElseIf" | "Repeat" => Some((2, 1)),
+            "eIf" => Some((3, 1)),
+            "Else" => Some((1, 0)),
+            _ => None,
+        };
+        if statements && matches!(name, "KwIn" | "KwOut" | "caption") {
+            let signature = if name == "caption" { "om" } else { "m" };
+            let args = crate::layout::signature_argument_ranges(
+                source,
+                end..source.len(),
+                signature.bytes(),
+            );
+            if let Some(last) = args
+                .last()
+                .filter(|arg| source.as_bytes()[arg.start] == b'{')
+            {
+                self.text(pending, false);
+                self.newline();
+                self.append(&compact(&source[..last.end]));
+                if !source[last.end..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with('%')
+                {
+                    self.newline();
+                }
+                return Some(last.end);
+            }
+        }
+        if let Some((count, first_body)) = shape {
+            let arguments = crate::layout::signature_argument_ranges(
+                source,
+                end..source.len(),
+                std::iter::repeat_n(b'm', count),
+            );
+            if arguments.len() == count {
+                self.text(pending, false);
+                self.newline();
+                self.append(&source[..end]);
+                for (index, argument) in arguments.iter().enumerate() {
+                    if index < first_body {
+                        self.append(&compact(&source[argument.clone()]));
+                    } else {
+                        self.group(
+                            &source[argument.start + 1..argument.end - 1],
+                            false,
+                            true,
+                            depth,
+                        );
+                    }
+                }
+                self.newline();
+                return arguments.last().map(|argument| argument.end);
+            }
+        }
+        None
+    }
+
+    fn expl3_arguments(
+        &mut self,
+        source: &str,
+        call: &Call<'_>,
+        end: usize,
+        depth: usize,
+    ) -> usize {
+        let mut finish = end;
+        for (slot, argument) in call.arguments.iter().enumerate() {
+            let range = &argument.range;
+            self.argument_comments(&source[finish..range.start]);
+            if argument.kind == ArgumentKind::ParameterText {
+                let parameters = &source[range.clone()];
+                if !parameters.is_empty() {
+                    self.argument_space();
+                    if parameters.contains('%') {
+                        self.append(parameters.trim_end_matches([' ', '\t']));
+                    } else {
+                        self.append(&compact(parameters));
+                    }
+                }
+            } else if source.as_bytes().get(range.start) == Some(&b'{') {
+                let body = &source[range.start + 1..range.end - 1];
+                let kind = call.signature.as_bytes()[slot];
+                if call.base == "keys_define" && slot == 1 {
+                    self.newline();
+                    self.level += 1;
+                    self.keys_group(body);
+                    self.level -= 1;
+                } else if expl3::is_code_argument(call, slot, kind) {
+                    self.newline();
+                    self.level += 1;
+                    self.group(body, true, false, depth);
+                    self.level -= 1;
+                } else {
+                    self.argument_space();
+                    self.append(&compact(&source[range.clone()]));
+                }
+            } else {
+                self.argument_space();
+                self.append(&source[range.clone()]);
+            }
+            finish = range.end;
+        }
+        // Keep a source-line comment attached to its statement. Moving
+        // it to column zero would turn code comments into DTX prose on
+        // the next pass and change their prefix again.
+        let mut comment = finish;
+        while matches!(source.as_bytes().get(comment), Some(b' ' | b'\t')) {
+            comment += 1;
+        }
+        if source.as_bytes().get(comment) == Some(&b'%') {
+            let end = source[comment..]
+                .find('\n')
+                .map_or(source.len(), |n| comment + n);
+            self.append(" ");
+            self.append(&source[comment..end]);
+            finish = end + usize::from(end < source.len());
+        }
+        self.newline();
+        call.end.max(finish)
+    }
+
+    fn expl3_group(&mut self, pending: &str, command: &str, opening: bool) {
+        self.text(pending, true);
+        if !opening && self.expl3_scope_depth > 0 {
+            self.level = self.level.saturating_sub(1);
+            self.expl3_scope_depth -= 1;
+        }
+        self.newline();
+        self.append(command);
+        self.newline();
+        if opening {
+            self.level += 1;
+            self.expl3_scope_depth += 1;
+        }
+    }
+
+    fn line_comment(&mut self, source: &str) -> usize {
+        if !self.output.is_empty() && !self.output.ends_with(['\n', ' ']) {
+            self.append(" ");
+        }
+        let end = source.find('\n').unwrap_or(source.len());
+        self.append(&source[..end]);
+        self.newline();
+        end + usize::from(end < source.len())
+    }
+
     fn body(&mut self, source: &str, expl3: bool, statements: bool, depth: usize) {
         if depth >= MAX_DEPTH {
             self.append(source);
@@ -152,227 +352,55 @@ impl Printer<'_> {
             }
             if source.as_bytes()[cursor] == b'%' {
                 self.text(&source[text..cursor], expl3);
-                if !self.output.is_empty() && !self.output.ends_with(['\n', ' ']) {
-                    self.append(" ");
-                }
-                let end = source[cursor..]
-                    .find('\n')
-                    .map_or(source.len(), |offset| cursor + offset);
-                self.append(&source[cursor..end]);
-                self.newline();
-                cursor = end + usize::from(end < source.len());
+                cursor += self.line_comment(&source[cursor..]);
                 text = cursor;
                 continue;
             }
             let Some((name, end)) = syntax::command_at(source, cursor) else {
-                cursor += source[cursor..]
-                    .chars()
-                    .next()
-                    .expect("source character")
-                    .len_utf8();
+                cursor = source.ceil_char_boundary(cursor + 1);
                 continue;
             };
-            if name
+            let pending = &source[text..cursor];
+            cursor = if name
                 .strip_prefix(self.marker_prefix)
                 .is_some_and(|suffix| suffix.starts_with("DISPLAY"))
             {
-                self.text(&source[text..cursor], expl3);
+                self.text(pending, expl3);
                 self.newline();
                 let end = end + usize::from(source[end..].starts_with("{}")) * 2;
                 self.append(&source[cursor..end]);
                 self.newline();
-                cursor = end;
-                text = end;
-                continue;
-            }
-            if name == "begin"
-                && let Some((environment, header)) = super::scanner::environment(source, name, end)
-                && super::algorithm_environment(environment)
-                && let Some((_, range)) = super::scanner::environments(&source[cursor..], &[])
-                    .into_iter()
-                    .find(|(candidate, range)| *candidate == environment && range.start == 0)
-                && let fragment_end = cursor + range.end
-                && let header = super::scanner::algorithm_header_end(source, header)
-                && let Some(body_and_close) = source.get(header..fragment_end)
-                && let Some((offset, _, _)) = super::scanner::commands(body_and_close, &[])
-                    .into_iter()
-                    .rev()
-                    .find(|&(_, command, end)| {
-                        command == "end"
-                            && super::scanner::environment(body_and_close, command, end)
-                                == Some((environment, body_and_close.len()))
-                    })
+                end
+            } else if name == "begin"
+                && let Some(next) =
+                    self.algorithm_environment(source, pending, cursor, end, expl3, depth)
             {
-                let closing = header + offset;
-                self.text(&source[text..cursor], expl3);
-                self.newline();
-                self.append(&compact(&source[cursor..header]));
-                self.newline();
-                self.level += 1;
-                self.body(
-                    &source[header..closing],
-                    false,
-                    self.algorithm_statements || environment.trim_end_matches('*') != "algorithm",
-                    depth + 1,
-                );
-                self.newline();
-                self.level -= 1;
-                self.append(&source[closing..fragment_end]);
-                self.newline();
-                cursor = fragment_end;
-                text = cursor;
-                continue;
-            }
-            if expl3 && name == "group_begin:" {
-                self.text(&source[text..cursor], true);
-                self.newline();
-                self.append(&source[cursor..end]);
-                self.newline();
-                self.level += 1;
-                self.expl3_scope_depth += 1;
-                cursor = end;
-                text = cursor;
-                continue;
-            }
-            if expl3 && name == "group_end:" {
-                self.text(&source[text..cursor], true);
-                if self.expl3_scope_depth > 0 {
-                    self.level = self.level.saturating_sub(1);
-                    self.expl3_scope_depth -= 1;
-                }
-                self.newline();
-                self.append(&source[cursor..end]);
-                self.newline();
-                cursor = end;
-                text = cursor;
-                continue;
-            }
-            let shape = match name.trim_end_matches('*') {
-                "For" | "ForEach" | "ForAll" | "While" | "If" | "ElseIf" | "Repeat" => Some((2, 1)),
-                "eIf" => Some((3, 1)),
-                "Else" => Some((1, 0)),
-                _ => None,
-            };
-            if !expl3 && statements && matches!(name, "KwIn" | "KwOut" | "caption") {
-                let signature = if name == "caption" { "om" } else { "m" };
-                let args = crate::layout::signature_argument_ranges(
-                    source,
-                    end..source.len(),
-                    signature.bytes(),
-                );
-                if let Some(last) = args
-                    .last()
-                    .filter(|arg| source.as_bytes()[arg.start] == b'{')
-                {
-                    self.text(&source[text..cursor], false);
-                    self.newline();
-                    self.append(&compact(&source[cursor..last.end]));
-                    if !source[last.end..]
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with('%')
-                    {
-                        self.newline();
-                    }
-                    cursor = last.end;
-                    text = cursor;
-                    continue;
-                }
-            }
-            if !expl3 && let Some((count, first_body)) = shape {
-                let arguments = crate::layout::signature_argument_ranges(
-                    source,
-                    end..source.len(),
-                    std::iter::repeat_n(b'm', count),
-                );
-                if arguments.len() == count {
-                    self.text(&source[text..cursor], expl3);
-                    self.newline();
-                    self.append(&source[cursor..end]);
-                    for (index, argument) in arguments.iter().enumerate() {
-                        if index < first_body {
-                            self.append(&compact(&source[argument.clone()]));
-                        } else {
-                            self.group(
-                                &source[argument.start + 1..argument.end - 1],
-                                false,
-                                true,
-                                depth,
-                            );
-                        }
-                    }
-                    self.newline();
-                    cursor = arguments.last().expect("control arguments").end;
-                    text = cursor;
-                    continue;
-                }
-            }
-            if expl3 && super::expl3::is_expl3_name(name) {
-                let Some(call) = super::expl3::parse_call(source, name, end) else {
-                    self.text(&source[text..cursor], true);
+                next
+            } else if expl3 && matches!(name, "group_begin:" | "group_end:") {
+                self.expl3_group(pending, &source[cursor..end], name == "group_begin:");
+                end
+            } else if !expl3
+                && let Some(consumed) = self.algorithm_statement(
+                    &source[cursor..],
+                    pending,
+                    name,
+                    end - cursor,
+                    statements,
+                    depth,
+                )
+            {
+                cursor + consumed
+            } else if expl3 && expl3::is_expl3_name(name) {
+                let Some(call) = expl3::parse_call(source, name, end) else {
+                    self.text(pending, true);
                     self.append(&source[cursor..]);
                     return;
                 };
-                self.text(&source[text..cursor], expl3);
+                self.text(pending, true);
                 self.newline();
                 self.append(&source[cursor..end]);
-                let mut finish = end;
-                for (slot, argument) in call.arguments.iter().enumerate() {
-                    let range = &argument.range;
-                    self.argument_comments(&source[finish..range.start]);
-                    if argument.kind == super::expl3::ArgumentKind::ParameterText {
-                        let parameters = &source[range.clone()];
-                        if !parameters.is_empty() {
-                            self.argument_space();
-                            if parameters.contains('%') {
-                                self.append(parameters.trim_end_matches([' ', '\t']));
-                            } else {
-                                self.append(&compact(parameters));
-                            }
-                        }
-                    } else if source.as_bytes().get(range.start) == Some(&b'{') {
-                        let body = &source[range.start + 1..range.end - 1];
-                        let kind = call.signature.as_bytes()[slot];
-                        if call.base == "keys_define" && slot == 1 {
-                            self.newline();
-                            self.level += 1;
-                            self.keys_group(body);
-                            self.level -= 1;
-                        } else if super::expl3::is_code_argument(&call, slot, kind) {
-                            self.newline();
-                            self.level += 1;
-                            self.group(body, true, false, depth);
-                            self.level -= 1;
-                        } else {
-                            self.argument_space();
-                            self.append(&compact(&source[range.clone()]));
-                        }
-                    } else {
-                        self.argument_space();
-                        self.append(&source[range.clone()]);
-                    }
-                    finish = range.end;
-                }
-                // Keep a source-line comment attached to its statement. Moving
-                // it to column zero would turn code comments into DTX prose on
-                // the next pass and change their prefix again.
-                let mut comment = finish;
-                while matches!(source.as_bytes().get(comment), Some(b' ' | b'\t')) {
-                    comment += 1;
-                }
-                if source.as_bytes().get(comment) == Some(&b'%') {
-                    let end = source[comment..]
-                        .find('\n')
-                        .map_or(source.len(), |n| comment + n);
-                    self.append(" ");
-                    self.append(&source[comment..end]);
-                    finish = end + usize::from(end < source.len());
-                }
-                self.newline();
-                cursor = call.end.max(finish);
-                text = cursor;
-                continue;
-            }
-            if name == ";" && statements {
+                self.expl3_arguments(source, &call, end, depth)
+            } else if name == ";" && statements {
                 self.text(&source[text..end], expl3);
                 let next = end
                     + source[end..]
@@ -382,18 +410,19 @@ impl Printer<'_> {
                 if source.as_bytes().get(next) != Some(&b'%') {
                     self.newline();
                 }
+                end
+            } else {
                 cursor = end;
-                text = end;
                 continue;
-            }
-            cursor = end;
+            };
+            text = cursor;
         }
         self.text(&source[text..], expl3);
     }
 }
 
 pub(super) fn format(
-    opaque: &super::Opaque,
+    opaque: &Opaque,
     expl3: bool,
     width: usize,
     algorithm_statements: bool,

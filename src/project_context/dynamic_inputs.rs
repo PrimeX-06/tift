@@ -1,5 +1,4 @@
 use super::{Config, ImportSource, syntax};
-use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -84,17 +83,21 @@ impl Batch {
         let mut tape = String::with_capacity(source.len() + tail.len());
         tape.push_str(source);
         tape.push_str(&tail);
-        let cuts = ends
-            .into_par_iter()
-            .map(|end| {
-                let ranges = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    syntax::protected_ranges_with_syntax(&tape[..end], options, &compiled)
-                }))
-                .ok()
-                .and_then(Result::ok);
-                (end, ranges)
-            })
-            .collect();
+        let mut cuts: Vec<_> = ends.into_iter().map(|end| (end, None)).collect();
+        let mut result_slots = std::panic::AssertUnwindSafe(cuts.as_mut_slice());
+        let text = tape.as_str();
+        let syntax = &compiled;
+        let _ = std::panic::catch_unwind(move || {
+            rayon::scope(|scope| {
+                for (end, ranges) in result_slots.iter_mut() {
+                    let prefix = &text[..*end];
+                    scope.spawn(move |_| {
+                        *ranges =
+                            syntax::protected_ranges_with_syntax(prefix, options, syntax).ok();
+                    });
+                }
+            });
+        });
         Some(Self {
             tape,
             options: Arc::clone(options),

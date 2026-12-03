@@ -1,16 +1,17 @@
 //! Align only the separators between complete, adjacent command calls.
+
+use crate::edit_plan::{EditOrigin, EditPlan};
 use crate::parse_context::ParseContext;
 use crate::source_model::{RuleMeaning, SourceModel};
-use crate::wrap::display_width;
-use crate::{CompiledConfig, FormatError, syntax};
+use crate::{CompiledConfig, FormatError, syntax, wrap};
 use std::ops::Range;
 
-struct Row<'a> {
-    name: &'a str,
-    indent: &'a str,
+struct Row<'source> {
+    name: &'source str,
+    indent: &'source str,
     signature: String,
     slots: Vec<usize>,
-    cells: Vec<&'a str>,
+    cells: Vec<&'source str>,
     gaps: Vec<Range<usize>>,
 }
 
@@ -24,7 +25,7 @@ impl Row<'_> {
     }
 }
 
-pub(crate) fn format(
+pub fn format(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
@@ -32,18 +33,18 @@ pub(crate) fn format(
     collect_edits(source, config, parsing)?.apply_ordered(source)
 }
 
-pub(crate) fn collect_edits(
+pub fn collect_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<crate::edit_plan::EditPlan<'static>, FormatError> {
+) -> Result<EditPlan<'static>, FormatError> {
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
     let limit = config.config.wrap.columns;
     let tab = config.config.indent.width.max(1);
     let mut group: Vec<Row<'_>> = Vec::new();
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     let mut offset = 0;
     for physical in source.split_inclusive('\n') {
         let line = physical.trim_end_matches(['\r', '\n']);
@@ -63,6 +64,30 @@ pub(crate) fn collect_edits(
     }
     align(source, &group, limit, tab, &mut edits);
     Ok(edits)
+}
+
+fn alignment_signature(raw: String) -> Option<String> {
+    if syntax::xparse::extended(&raw) {
+        return Some(raw);
+    }
+    if raw.contains('l') {
+        return None;
+    }
+    // The internal compact grammar spells tight brackets O and delimited
+    // options p or d. Translate them to xparse before reading spacing policy.
+    Some(
+        raw.chars()
+            .map(|c| match c {
+                'o' => "o",
+                'O' => "!o",
+                'p' => "d()",
+                'd' => "d<>",
+                'm' => "m",
+                'g' => "g",
+                _ => "",
+            })
+            .collect(),
+    )
 }
 
 fn row<'a>(
@@ -93,26 +118,7 @@ fn row<'a>(
         return None;
     };
     let raw: String = arguments.slots().map(char::from).collect();
-    // The internal compact grammar spells tight brackets O and delimited
-    // options p or d. Translate them to xparse before reading spacing policy.
-    let spec = if !syntax::xparse::extended(&raw) {
-        raw.chars()
-            .map(|c| match c {
-                'o' => "o",
-                'O' => "!o",
-                'p' => "d()",
-                'd' => "d<>",
-                'm' => "m",
-                'g' => "g",
-                _ => "",
-            })
-            .collect::<String>()
-    } else {
-        raw.clone()
-    };
-    if raw.contains('l') && !syntax::xparse::extended(&raw) {
-        return None;
-    }
+    let spec = alignment_signature(raw)?;
     let grammar = syntax::xparse::Signature::parse(&spec)?;
     let spacing = grammar.alignment_slots()?;
     let start = grammar.invocation_cursor(line, end);
@@ -186,13 +192,13 @@ fn row<'a>(
 }
 
 // Measure from the actual column so embedded tabs and wide glyphs align.
-fn starts(rows: &[Row<'_>], limit: usize, tab: usize) -> Option<Vec<usize>> {
+fn fitting_column_starts(rows: &[Row<'_>], limit: usize, tab: usize) -> Option<Vec<usize>> {
     let mut result = vec![0];
     let mut start = 0;
     for col in 0..rows.first()?.cells.len() {
         let end = rows
             .iter()
-            .map(|r| start + display_width(r.cells[col], start, tab))
+            .map(|r| start + wrap::display_width(r.cells[col], start, tab))
             .max()?;
         if end > limit {
             return None;
@@ -203,31 +209,27 @@ fn starts(rows: &[Row<'_>], limit: usize, tab: usize) -> Option<Vec<usize>> {
     Some(result)
 }
 
-fn align(
-    source: &str,
-    mut rows: &[Row<'_>],
-    limit: usize,
-    tab: usize,
-    edits: &mut crate::edit_plan::EditPlan<'_>,
-) {
+fn align(source: &str, mut rows: &[Row<'_>], limit: usize, tab: usize, edits: &mut EditPlan<'_>) {
     while rows.len() >= 2 {
-        if starts(&rows[..2], limit, tab).is_none() {
+        let Some(mut columns) = fitting_column_starts(&rows[..2], limit, tab) else {
             rows = &rows[1..];
             continue;
-        }
+        };
         // Find the maximal fitting prefix without remeasuring every prefix.
         let mut count = 2;
         while count < rows.len() {
             let probe = (count * 2).min(rows.len());
-            if starts(&rows[..probe], limit, tab).is_some() {
+            if let Some(probed_columns) = fitting_column_starts(&rows[..probe], limit, tab) {
                 count = probe;
+                columns = probed_columns;
                 continue;
             }
             let mut high = probe;
             while high - count > 1 {
                 let mid = count + (high - count) / 2;
-                if starts(&rows[..mid], limit, tab).is_some() {
+                if let Some(probed_columns) = fitting_column_starts(&rows[..mid], limit, tab) {
                     count = mid;
+                    columns = probed_columns;
                 } else {
                     high = mid;
                 }
@@ -235,14 +237,13 @@ fn align(
             break;
         }
         let (group, rest) = rows.split_at(count);
-        let columns = starts(group, limit, tab).expect("fitting prefix");
         for row in group {
             for (col, gap) in row.gaps.iter().enumerate() {
-                let end = columns[col] + display_width(row.cells[col], columns[col], tab);
+                let end = columns[col] + wrap::display_width(row.cells[col], columns[col], tab);
                 let spaces = columns[col + 1] - end;
                 if gap.len() != spaces || source[gap.clone()].contains('\t') {
                     edits.replace_from(
-                        crate::edit_plan::EditOrigin::ConsecutiveArguments,
+                        EditOrigin::ConsecutiveArguments,
                         gap.clone(),
                         " ".repeat(spaces),
                     );

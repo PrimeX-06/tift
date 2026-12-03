@@ -1,10 +1,10 @@
 //! Public argument grammar for typography, positioned text and box packages.
 
 use crate::config::CommandRule;
-use crate::syntax::arguments::signature_end;
+use crate::syntax::arguments;
 use std::collections::BTreeMap;
 
-pub(crate) const LIST_ENVIRONMENTS: &[&str] = &[
+pub const LIST_ENVIRONMENTS: &[&str] = &[
     "epigraphs",
     "dinglist",
     "dingautolist",
@@ -12,23 +12,21 @@ pub(crate) const LIST_ENVIRONMENTS: &[&str] = &[
     "Piautolist",
 ];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         "epigraphs" | "flushepinormal" | "flushleftright" | "Sbox" => "",
         // textpos: {width}[reference position](coordinates).
         "textblock" | "textblock*" => "mop",
         "mcellbox" | "Bcenter" | "Bflushleft" | "Bflushright" => "o",
-        "dinglist" | "dingautolist" => "m",
-        "Pilist" | "Piautolist" => "mm",
+        "dinglist" | "dingautolist" | "LandScape" => "m",
+        "Pilist" | "Piautolist" | "landfloat" => "mm",
         "Blist" => "mmo",
         "Landscape" | "Landscape*" => "mmm",
-        "LandScape" => "m",
-        "landfloat" => "mm",
         _ => return None,
     })
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     if header_signature(name).is_some() {
         Some(name)
     } else {
@@ -37,7 +35,7 @@ pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some() && !matches!(name, "Sbox" | "mcellbox")
 }
 
@@ -159,7 +157,7 @@ fn separated_star(source: &str, name: &str, cursor: usize) -> bool {
         && source.as_bytes().get(crate::trivia::skip(source, cursor)) == Some(&b'*')
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let (shape, _) = specification(name)?;
     let base = name.trim_end_matches('*');
     if separated_star(source, name, cursor) {
@@ -172,7 +170,7 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
         }
     }
     if base == "diagbox" {
-        let end = signature_end(source, cursor, shape)?;
+        let end = arguments::signature_end(source, cursor, shape)?;
         if source.as_bytes().get(crate::trivia::skip(source, end)) == Some(&b'{') {
             return Some("ommm");
         }
@@ -180,11 +178,11 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
     Some(shape)
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     specification(name).is_some()
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let (_, data) = specification(name)?;
     let data = if separated_star(source, name, cursor) {
         match name {
@@ -197,5 +195,5 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
     } else {
         data
     };
-    signature_end(source, cursor, data).filter(|&end| end > cursor)
+    arguments::signature_end(source, cursor, data).filter(|&end| end > cursor)
 }

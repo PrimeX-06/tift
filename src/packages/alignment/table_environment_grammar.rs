@@ -4,7 +4,7 @@
 //! whitespace before a bracket option, `O` requires token adjacency, and `m`
 //! consumes one mandatory TeX argument. Environment names are exact.
 
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "tabular",
     "tabu",
     "longtabu",
@@ -34,22 +34,22 @@ pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "NiceTabular*",
 ];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
-        // array.sty: \@array[#1]#2; longtable.sty: \LT@array[#1]#2.
-        // xtab/supertabular likewise read a placement option before columns.
-        "tabular" | "tabu" | "longtabu" | "array" | "longtable" | "xtabular" | "mpxtabular"
-        | "supertabular" | "mpsupertabular" => "om",
         // Width precedes the placement option and column preamble.
         "tabular*" | "tabularx" | "tabulary" | "xtabular*" | "mpxtabular*" | "supertabular*"
         | "mpsupertabular*" => "mom",
         // xltabular consumes placement, then forwards width/columns to tabularx.
         "xltabular" => "omm",
+        // array.sty: \@array[#1]#2; longtable.sty: \LT@array[#1]#2.
+        // xtab/supertabular likewise read a placement option before columns.
+        "tabular" | "tabu" | "longtabu" | "array" | "longtable" | "xtabular" | "mpxtabular"
+        | "supertabular" | "mpsupertabular"
         // tabularray's NewTblrEnviron uses { O{} m +b }. The mandatory inner
         // options include colspec; brackets after them belong to the first cell.
-        "tblr" | "longtblr" | "talltblr" | "booktabs" | "longtabs" | "talltabs" => "om",
+        | "tblr" | "longtblr" | "talltblr" | "booktabs" | "longtabs" | "talltabs"
         // tabularray's amsmath library uses the same inner-option header.
-        "+array" => "om",
+        | "+array" => "om",
         // nicematrix's trailing !O option is tight; spaced brackets are data.
         "NiceTabular" => "omO",
         "NiceTabularX" | "NiceTabular*" => "momO",
@@ -57,12 +57,12 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn is_table(name: &str) -> bool {
+pub fn is_table(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
 /// These environments use tabularray's ordered inner cell/row/column keys.
-pub(crate) fn is_tabularray(name: &str) -> bool {
+pub fn is_tabularray(name: &str) -> bool {
     matches!(
         name,
         "tblr"
@@ -84,21 +84,21 @@ pub(crate) fn is_tabularray(name: &str) -> bool {
 
 /// Tables whose surrounding paragraph may require adjacent box boundaries.
 /// The mathematical array has its own math-context boundary handling.
-pub(crate) fn is_box(name: &str) -> bool {
+pub fn is_box(name: &str) -> bool {
     is_table(name) && !matches!(name, "array" | "+array")
 }
 
 /// Zero-based position in the header signature of the column preamble.
 /// For tabularray this is the entire inner-option argument containing colspec.
 /// In these table signatures it is always the last mandatory argument.
-pub(crate) fn column_spec_slot(name: &str) -> Option<usize> {
+pub fn column_spec_slot(name: &str) -> Option<usize> {
     header_signature(name)?.rfind('m')
 }
 
 /// tabu.sty:639--670 reads a TeX dimension after `to`/`spread`, then
 /// placement and the braced preamble. Width expressions remain opaque;
 /// expansion-dependent arguments or missing terminators have no safe extent.
-pub(crate) fn tabu_column_spec(
+pub fn tabu_column_spec(
     source: &str,
     body: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
@@ -204,7 +204,7 @@ fn tabu_dimension_end(source: &str, start: usize, limit: usize) -> Option<usize>
 
 /// Direct children only: a marker in a grouped cell or a nested environment
 /// belongs to that scope. Both alignment and indentation use the same boundary.
-pub(crate) fn code_after_markers(
+pub fn code_after_markers(
     blocks: &[crate::syntax::SharedBlock],
     config: &crate::Config,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,

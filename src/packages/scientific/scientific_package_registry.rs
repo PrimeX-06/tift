@@ -2,7 +2,7 @@
 
 use crate::config::CommandRule;
 use crate::packages::{InvocationContext, math};
-use crate::syntax::arguments::signature_end;
+use crate::syntax::arguments;
 use crate::syntax::xparse::ArgumentSlot;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -26,7 +26,7 @@ impl CommandSpec {
         }
     }
 
-    fn math_signature(self) -> math::Signature {
+    const fn math_signature(self) -> math::Signature {
         math::Signature {
             shape: self.shape,
             domains: self.domains,
@@ -34,7 +34,7 @@ impl CommandSpec {
     }
 
     fn data_ranges(self, source: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
-        crate::syntax::arguments::domain_ranges(source, cursor, self.shape, self.domains)
+        arguments::domain_ranges(source, cursor, self.shape, self.domains)
     }
 }
 
@@ -68,7 +68,7 @@ macro_rules! specifications {
 #[path = "equation_arrow_grammar.rs"]
 mod equation_arrow_grammar;
 use equation_arrow_grammar as arrows;
-pub(crate) use proofs::{BUSSPROOFS_ABBREVIATIONS, proof_statement_break};
+pub use proofs::{BUSSPROOFS_ABBREVIATIONS, proof_statement_break};
 #[path = "calculus_command_grammar.rs"]
 mod calculus_command_grammar;
 use calculus_command_grammar as calculus;
@@ -101,7 +101,7 @@ macro_rules! domains {
             }
         }
 
-        pub(crate) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
+        pub fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
             $( $module::add_command_rules(commands); )+
         }
     };
@@ -122,29 +122,29 @@ fn contextual_specification(name: &str, context: &InvocationContext<'_>) -> Opti
         .or_else(|| arrows::context_specification(name, context))
 }
 
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = arrows::ALIGNMENT_ENVIRONMENTS;
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = arrows::ALIGNMENT_ENVIRONMENTS;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     arrows::header_signature(name).or_else(|| proofs::mathpartir_environment(name).then_some("o"))
 }
 
-pub(crate) fn is_math_environment(name: &str) -> bool {
+pub fn is_math_environment(name: &str) -> bool {
     ALIGNMENT_ENVIRONMENTS.contains(&name) || proofs::mathpartir_environment(name)
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     arrows::environment_for_command(name)
 }
 
-pub(crate) fn math_signature(name: &str) -> Option<math::Signature> {
+pub fn math_signature(name: &str) -> Option<math::Signature> {
     specification(name).map(CommandSpec::math_signature)
 }
 
-pub(crate) fn factory_math_signature(name: &str) -> Option<math::Signature> {
+pub fn factory_math_signature(name: &str) -> Option<math::Signature> {
     calculus::factory_math_signature(name)
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     specification(name).is_some_and(|specification| specification.domains.contains('U'))
         || units::is_context_metadata(name)
         || chemistry::is_context_metadata(name)
@@ -152,27 +152,20 @@ pub(crate) fn is_metadata_command(name: &str) -> bool {
         || arrows::is_context_metadata(name)
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let specification = specification(name)?;
-    signature_end(source, cursor, specification.data_prefix).filter(|&end| end > cursor)
+    arguments::signature_end(source, cursor, specification.data_prefix).filter(|&end| end > cursor)
 }
 
-pub(crate) fn command_data_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_data_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     specification(name)?.data_ranges(source, cursor)
 }
 
-pub(crate) fn context_ambiguous(
-    name: &str,
-    context: &InvocationContext<'_>,
-) -> Option<&'static str> {
+pub fn context_ambiguous(name: &str, context: &InvocationContext<'_>) -> Option<&'static str> {
     units::context_ambiguous(name, context).or_else(|| proofs::context_ambiguous(name, context))
 }
 
-pub(crate) fn context_command_signature(
+pub fn context_command_signature(
     _source: &str,
     name: &str,
     _cursor: usize,
@@ -181,7 +174,7 @@ pub(crate) fn context_command_signature(
     contextual_specification(name, context).map(|specification| specification.shape)
 }
 
-pub(crate) fn context_command_data_ranges(
+pub fn context_command_data_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -193,7 +186,7 @@ pub(crate) fn context_command_data_ranges(
     contextual_specification(name, context)?.data_ranges(source, cursor)
 }
 
-pub(crate) fn context_invocation_ranges(
+pub fn context_invocation_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -202,14 +195,14 @@ pub(crate) fn context_invocation_ranges(
     arrows::invocation_ranges(source, name, cursor, context)
 }
 
-pub(crate) fn context_math_signature(
+pub fn context_math_signature(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<math::Signature> {
     contextual_specification(name, context).map(CommandSpec::math_signature)
 }
 
-pub(crate) fn context_header_signature(
+pub fn context_header_signature(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<&'static str> {

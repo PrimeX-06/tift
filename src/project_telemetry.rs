@@ -106,9 +106,19 @@ pub(super) struct ProjectReports(Mutex<BTreeMap<PathBuf, ProjectMetrics>>);
 
 impl ProjectReports {
     pub(super) fn finish(&self, root: &Path, graph: &mut InputGraph) {
-        let trace = graph.trace.take().expect("traced graph");
-        debug_assert!(trace.stack.is_empty());
-        let mut metrics = graph.metrics.take().expect("traced graph metrics");
+        let trace = graph
+            .trace
+            .take()
+            .expect("tracing must be enabled before finishing a project report");
+        debug_assert!(
+            trace.stack.is_empty(),
+            "project visits must finish before reporting {}",
+            root.display()
+        );
+        let mut metrics = graph
+            .metrics
+            .take()
+            .expect("a traced graph must have a metrics collector");
         metrics.graphs = 1;
         metrics.files += graph.files.len();
         metrics.visits = trace.visits;
@@ -120,14 +130,20 @@ impl ProjectReports {
         }
         self.0
             .lock()
-            .unwrap()
+            .expect("project reports may be incomplete after a writer panics")
             .entry(root.to_owned())
             .or_default()
             .accumulate(metrics);
     }
 
     pub(super) fn report(&self) {
-        for (root, metrics) in std::mem::take(&mut *self.0.lock().unwrap()) {
+        let reports = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .expect("project reports may be incomplete after a writer panics"),
+        );
+        for (root, metrics) in reports {
             metrics.report(&root);
         }
     }
@@ -147,12 +163,12 @@ pub(super) struct ProjectTrace {
 }
 
 impl ProjectTrace {
-    pub(super) fn new() -> Box<Self> {
-        Box::new(Self {
+    pub(super) fn new() -> Self {
+        Self {
             started: Instant::now(),
             stack: Vec::new(),
             visits: 0,
-        })
+        }
     }
 }
 

@@ -52,7 +52,7 @@ fn simple_boundaries(source: &str, mut cursor: usize) -> Option<Vec<usize>> {
     }
 }
 
-pub(crate) fn boundaries(
+pub fn boundaries(
     source: &str,
     tokens: &[Token],
     config: &CompiledConfig,

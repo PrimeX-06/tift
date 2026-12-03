@@ -1,6 +1,10 @@
 //! Bounded literal column-preamble parsing for source alignment.
 
 use super::Justification;
+use crate::edit_plan::RuleEdits;
+use crate::parse_context::ParseContext;
+use crate::syntax::{Token, TokenKind};
+use crate::{CompiledConfig, FormatError, package_tables, packages, syntax};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -10,16 +14,15 @@ mod tabularray;
 const MAX_COLUMNS: usize = 4096;
 const MAX_DEPTH: usize = 32;
 
-pub(crate) fn preamble_edits(
+pub fn preamble_edits(
     source: &str,
-    config: &crate::CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, crate::FormatError> {
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<RuleEdits, FormatError> {
     use super::ColumnSpecLayout;
-    use crate::syntax;
     use unicode_width::UnicodeWidthStr;
     if !source.contains("\\begin") {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let tokens = parsed
@@ -29,7 +32,7 @@ pub(crate) fn preamble_edits(
     let analysis = parsed.analysis(&config.config);
     let environments = parsed.environment_ranges(&config.config)?;
     let mut declared = None;
-    let mut plan = crate::edit_plan::RuleEdits::default();
+    let mut plan = RuleEdits::default();
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -41,7 +44,7 @@ pub(crate) fn preamble_edits(
             .and_then(|rule| rule.column_spec)
             .unwrap_or(config.config.alignment.column_spec);
         if mode == ColumnSpecLayout::Preserve
-            || crate::packages::column_spec_slot(&env.name).is_none()
+            || packages::column_spec_slot(&env.name).is_none()
             || config
                 .config
                 .syntax
@@ -64,15 +67,20 @@ pub(crate) fn preamble_edits(
         let header = &source[env.body.start..header_end];
         let line = source[..env.begin.start].rfind('\n').map_or(0, |at| at + 1);
         plan.reads.push(line..header_end);
-        let Some(Some(selected)) = header_columns(&env.name, header) else {
+        let Some(selected) = header_columns(&env.name, header).and_then(|header| header.columns)
+        else {
             continue;
         };
         let outer = selected.start + env.body.start - 1..selected.end + env.body.start + 1;
-        let ray = crate::package_tables::is_tabularray(&env.name);
-        let Some((local, grouped)) = preamble_range(header, selected, ray) else {
+        let dialect = if package_tables::is_tabularray(&env.name) {
+            PreambleDialect::Tabularray
+        } else {
+            PreambleDialect::Array
+        };
+        let Some(preamble) = preamble_range(header, selected, dialect) else {
             continue;
         };
-        let body = local.start + env.body.start..local.end + env.body.start;
+        let body = preamble.body.start + env.body.start..preamble.body.end + env.body.start;
         let protected = parsed
             .protected
             .partition_point(|range| range.end <= body.start);
@@ -94,7 +102,7 @@ pub(crate) fn preamble_edits(
         }
         let text = &source[body.clone()];
         let declared = declared.get_or_insert_with(|| declared_types(source, tokens, config));
-        let Some(columns) = layout_columns(text, declared.at(env.begin.start), ray) else {
+        let Some(columns) = layout_columns(text, declared.at(env.begin.start), dialect) else {
             continue;
         };
         if columns.len() < 2 {
@@ -105,26 +113,39 @@ pub(crate) fn preamble_edits(
             .take_while(|c| matches!(c, ' ' | '\t'))
             .collect();
         let unit = config.config.indent.unit("environment", &env.name);
-        let mut replacement = String::new();
-        let mut previous = 0;
-        for (index, range) in columns.iter().enumerate() {
-            let gap = &text[previous..range.start];
-            if grouped || index > 0 {
-                preamble_boundary(&mut replacement, gap, newline, &indent, &unit);
-            } else {
-                replacement.push_str(gap);
-            }
-            replacement.push_str(&text[range.clone()]);
-            previous = range.end;
-        }
-        if grouped {
-            preamble_boundary(&mut replacement, &text[previous..], newline, &indent, "");
-        } else {
-            replacement.push_str(&text[previous..]);
-        }
+        let replacement =
+            render_preamble(text, &columns, preamble.boundary, newline, &indent, &unit);
         plan.edits.replace(body, replacement);
     }
     Ok(plan)
+}
+
+fn render_preamble(
+    text: &str,
+    columns: &[Range<usize>],
+    boundary: PreambleBoundary,
+    newline: &str,
+    indent: &str,
+    unit: &str,
+) -> String {
+    let mut replacement = String::new();
+    let mut previous = 0;
+    for (index, range) in columns.iter().enumerate() {
+        let gap = &text[previous..range.start];
+        if boundary == PreambleBoundary::Braces || index > 0 {
+            preamble_boundary(&mut replacement, gap, newline, indent, unit);
+        } else {
+            replacement.push_str(gap);
+        }
+        replacement.push_str(&text[range.clone()]);
+        previous = range.end;
+    }
+    if boundary == PreambleBoundary::Braces {
+        preamble_boundary(&mut replacement, &text[previous..], newline, indent, "");
+    } else {
+        replacement.push_str(&text[previous..]);
+    }
+    replacement
 }
 
 fn has_format_directive(source: &str) -> bool {
@@ -145,7 +166,7 @@ fn preamble_boundary(output: &mut String, gap: &str, newline: &str, indent: &str
     if let Some(end) = gap.rfind('\n') {
         // Keep existing comments and paragraph boundaries. Only the indent of
         // the following column belongs to this layout stage.
-        output.push_str(&gap[..end + 1]);
+        output.push_str(&gap[..=end]);
     } else {
         // Avoid inserting a TeX space token at a tight boundary.
         if gap.is_empty() {
@@ -157,15 +178,20 @@ fn preamble_boundary(output: &mut String, gap: &str, newline: &str, indent: &str
     output.push_str(unit);
 }
 
-/// Parse the built-in header once for both row alignment and preamble layout.
-/// `Some(None)` is a recognized header with an omitted optional argument.
-fn header_columns(name: &str, header: &str) -> Option<Option<Range<usize>>> {
+struct ParsedHeader {
+    columns: Option<Range<usize>>,
+}
+
+/// A recognized header can omit its optional column argument.
+fn header_columns(name: &str, header: &str) -> Option<ParsedHeader> {
     if matches!(name, "tabu" | "longtabu") {
-        let group = crate::package_tables::tabu_column_spec(header, 0..header.len())?;
-        return Some(Some(group.start + 1..group.end - 1));
+        let group = package_tables::tabu_column_spec(header, 0..header.len())?;
+        return Some(ParsedHeader {
+            columns: Some(group.start + 1..group.end - 1),
+        });
     }
-    let signature = crate::packages::header_signature(name)?;
-    let slot = crate::packages::column_spec_slot(name)?;
+    let signature = packages::header_signature(name)?;
+    let slot = packages::column_spec_slot(name)?;
     let mut at = 0;
     let mut selected = None;
     for (index, kind) in signature.bytes().enumerate() {
@@ -186,12 +212,36 @@ fn header_columns(name: &str, header: &str) -> Option<Option<Range<usize>>> {
             selected = Some(body);
         }
     }
-    Some(selected)
+    Some(ParsedHeader { columns: selected })
 }
 
-fn preamble_range(header: &str, selected: Range<usize>, ray: bool) -> Option<(Range<usize>, bool)> {
-    if !ray {
-        return Some((selected, true));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreambleDialect {
+    Array,
+    Tabularray,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreambleBoundary {
+    Braces,
+    BareValue,
+}
+
+struct PreambleRange {
+    body: Range<usize>,
+    boundary: PreambleBoundary,
+}
+
+fn preamble_range(
+    header: &str,
+    selected: Range<usize>,
+    dialect: PreambleDialect,
+) -> Option<PreambleRange> {
+    if dialect == PreambleDialect::Array {
+        return Some(PreambleRange {
+            body: selected,
+            boundary: PreambleBoundary::Braces,
+        });
     }
     // tabularray accepts a bare preamble, or inner options containing a
     // colspec value. The literal preamble parser distinguishes bare data from
@@ -216,15 +266,24 @@ fn preamble_range(header: &str, selected: Range<usize>, ray: bool) -> Option<(Ra
                     {
                         return None;
                     }
-                    Some((body, true))
+                    Some(PreambleRange {
+                        body,
+                        boundary: PreambleBoundary::Braces,
+                    })
                 } else {
-                    Some((value..significant_end, false))
+                    Some(PreambleRange {
+                        body: value..significant_end,
+                        boundary: PreambleBoundary::BareValue,
+                    })
                 };
             }
         }
         start = end + 1;
     }
-    result.or(Some((selected, true)))
+    result.or(Some(PreambleRange {
+        body: selected,
+        boundary: PreambleBoundary::Braces,
+    }))
 }
 
 #[derive(Default)]
@@ -239,7 +298,8 @@ impl PreambleLayout {
     fn record(&mut self, kind: u8, span: Range<usize>) -> Option<()> {
         match kind {
             b'|' | b':' | b'>' | b'@' | b'!' => {
-                self.pending.get_or_insert(span.clone()).end = span.end;
+                let end = span.end;
+                self.pending.get_or_insert(span).end = end;
             }
             b'<' => {
                 if self.pending.is_some() {
@@ -259,9 +319,13 @@ impl PreambleLayout {
     }
 }
 
-fn layout_columns(source: &str, declared: &DeclaredTypes, ray: bool) -> Option<Vec<Range<usize>>> {
+fn layout_columns(
+    source: &str,
+    declared: &DeclaredTypes,
+    dialect: PreambleDialect,
+) -> Option<Vec<Range<usize>>> {
     let mut layout = PreambleLayout::default();
-    if ray {
+    if dialect == PreambleDialect::Tabularray {
         tabularray::record_preamble(source, declared, &mut layout).ok()?;
     } else {
         parse_into(source, &mut Vec::new(), 0, declared, Some(&mut layout))?;
@@ -336,7 +400,7 @@ pub(super) enum TableSpec {
 }
 
 impl TableSpec {
-    pub fn is_tabularray(&self) -> bool {
+    pub const fn is_tabularray(&self) -> bool {
         matches!(self, Self::Tabularray(_))
     }
 
@@ -364,7 +428,6 @@ impl TableSpec {
     }
 
     pub fn body_styles(
-        &self,
         source: &str,
         opaque: &[Range<usize>],
         cells: impl Iterator<Item = (usize, usize, Range<usize>)>,
@@ -373,7 +436,7 @@ impl TableSpec {
     }
 }
 
-pub(crate) fn column_declaration(source: &str, end: usize) -> Option<(&str, Range<usize>)> {
+pub fn column_declaration(source: &str, end: usize) -> Option<(&str, Range<usize>)> {
     let key = group(source, skip(source, end), b'{', b'}')?;
     let letter = source[key.clone()].trim();
     if letter.len() != 1 || !letter.is_ascii() {
@@ -406,8 +469,8 @@ impl TypeHistory {
 
 pub(super) fn declared_types(
     source: &str,
-    tokens: &[crate::syntax::Token],
-    config: &crate::CompiledConfig,
+    tokens: &[Token],
+    config: &CompiledConfig,
 ) -> TypeHistory {
     use crate::source_model::SourceModel;
     let events = &config.config.syntax.column_import_events;
@@ -443,10 +506,10 @@ pub(super) fn declared_types(
             }
             history.changes.push((at, declared.clone()));
         }
-        if token.kind != crate::syntax::TokenKind::Command {
+        if token.kind != TokenKind::Command {
             continue;
         }
-        let Some((name, end)) = crate::syntax::command_at(source, token.span.start) else {
+        let Some((name, end)) = syntax::command_at(source, token.span.start) else {
             continue;
         };
         if matches!(name, "SetTblrInner" | "SetTblrDefault") {
@@ -523,14 +586,16 @@ pub(super) fn for_environment(
         "split" => return equation_columns("rl"),
         "eqnarray" | "eqnarray*" => return equation_columns("rcl"),
         name if matches!(name, "IEEEeqnarray" | "IEEEeqnarray*")
-            || crate::packages::equation_floats::ieee_box(name) =>
+            || packages::equation_floats::ieee_box(name) =>
         {
             return equation_columns(equation_header_argument(header)?);
         }
         _ => {}
     }
-    let selected = header_columns(name, header)?.map(|body| &header[body]);
-    if crate::package_tables::is_tabularray(name) {
+    let selected = header_columns(name, header)?
+        .columns
+        .map(|body| &header[body]);
+    if package_tables::is_tabularray(name) {
         if declared.tabularray_defaults {
             return None;
         }
@@ -594,7 +659,7 @@ pub(super) fn multicolumn(
     declared: &DeclaredTypes,
     _environment: Option<&str>,
 ) -> Option<(usize, Justification)> {
-    let (command, mut cursor) = crate::syntax::command_at(text, 0)?;
+    let (command, mut cursor) = syntax::command_at(text, 0)?;
     if command != "multicolumn" {
         return None;
     }
@@ -616,6 +681,97 @@ fn parse(source: &str, declared: &DeclaredTypes) -> Option<Vec<CellStyle>> {
     (!columns.is_empty()).then_some(columns)
 }
 
+fn parse_column_style(source: &str, mut cursor: usize, byte: u8) -> Option<(usize, CellStyle)> {
+    let mut decimal = None;
+    let align = match byte {
+        b'l' => Justification::Left,
+        b'c' => Justification::Center,
+        b'r' => Justification::Right,
+        b'p' | b'm' | b'b' => {
+            cursor = skip(source, cursor);
+            let mut align = Justification::Left;
+            if source.as_bytes().get(cursor) == Some(&b'[') {
+                let options = group(source, cursor, b'[', b']')?;
+                align = option_alignment(&source[options.clone()])
+                    .ok()?
+                    .unwrap_or(align);
+                cursor = skip(source, options.end + 1);
+            }
+            cursor = group(source, cursor, b'{', b'}')?.end + 1;
+            align
+        }
+        b'X' | b'Q' | b'L' | b'C' | b'R' => {
+            let align = match byte {
+                b'C' => Justification::Center,
+                b'R' => Justification::Right,
+                _ => Justification::Left,
+            };
+            let after = skip(source, cursor);
+            let align = if source.as_bytes().get(after) == Some(&b'[') {
+                let options = group(source, after, b'[', b']')?;
+                cursor = options.end + 1;
+                option_alignment(&source[options]).ok()?.unwrap_or(align)
+            } else {
+                align
+            };
+            if matches!(byte, b'L' | b'C' | b'R') {
+                let after = skip(source, cursor);
+                if source.as_bytes().get(after) == Some(&b'{') {
+                    cursor = group(source, after, b'{', b'}')?.end + 1;
+                }
+            }
+            align
+        }
+        b'S' | b's' => {
+            decimal = (byte == b'S').then_some(&['.', ','][..]);
+            let after = skip(source, cursor);
+            if source.as_bytes().get(after) == Some(&b'[') {
+                cursor = group(source, after, b'[', b']')?.end + 1;
+            }
+            Justification::Center
+        }
+        // dcolumn.sty defines D{input separator}{output separator}{places}.
+        b'D' => {
+            for argument in 0..3 {
+                cursor = skip(source, cursor);
+                let body = group(source, cursor, b'{', b'}')?;
+                if argument == 0 {
+                    decimal = match &source[body.clone()] {
+                        "." => Some(&['.'][..]),
+                        "," => Some(&[','][..]),
+                        _ => None,
+                    };
+                }
+                cursor = body.end + 1;
+            }
+            Justification::Right
+        }
+        // array.sty 2.6 defines w/W{alignment}{width} fixed-width columns.
+        b'w' | b'W' => {
+            cursor = skip(source, cursor);
+            let alignment_group = group(source, cursor, b'{', b'}')?;
+            let alignment_name = source[alignment_group.clone()].trim();
+            let justification = match alignment_name {
+                "l" => Justification::Left,
+                "c" => Justification::Center,
+                "r" => Justification::Right,
+                _ => return None,
+            };
+            cursor = skip(source, alignment_group.end + 1);
+            cursor = group(source, cursor, b'{', b'}')?.end + 1;
+            justification
+        }
+        _ => return None,
+    };
+    Some((
+        cursor,
+        CellStyle {
+            justification: Some(align),
+            decimal,
+            ..CellStyle::default()
+        },
+    ))
+}
 fn parse_into(
     source: &str,
     output: &mut Vec<CellStyle>,
@@ -651,85 +807,7 @@ fn parse_into(
         if declared.columns.contains(&byte) {
             return None;
         }
-        let mut decimal = None;
-        let align = match byte {
-            b'l' => Justification::Left,
-            b'c' => Justification::Center,
-            b'r' => Justification::Right,
-            b'p' | b'm' | b'b' => {
-                cursor = skip(source, cursor);
-                let mut align = Justification::Left;
-                if source.as_bytes().get(cursor) == Some(&b'[') {
-                    let options = group(source, cursor, b'[', b']')?;
-                    align = option_alignment(&source[options.clone()])
-                        .ok()?
-                        .unwrap_or(align);
-                    cursor = skip(source, options.end + 1);
-                }
-                cursor = group(source, cursor, b'{', b'}')?.end + 1;
-                align
-            }
-            b'X' | b'Q' | b'L' | b'C' | b'R' => {
-                let align = match byte {
-                    b'C' => Justification::Center,
-                    b'R' => Justification::Right,
-                    _ => Justification::Left,
-                };
-                let after = skip(source, cursor);
-                let align = if source.as_bytes().get(after) == Some(&b'[') {
-                    let options = group(source, after, b'[', b']')?;
-                    cursor = options.end + 1;
-                    option_alignment(&source[options]).ok()?.unwrap_or(align)
-                } else {
-                    align
-                };
-                if matches!(byte, b'L' | b'C' | b'R') {
-                    let after = skip(source, cursor);
-                    if source.as_bytes().get(after) == Some(&b'{') {
-                        cursor = group(source, after, b'{', b'}')?.end + 1;
-                    }
-                }
-                align
-            }
-            b'S' | b's' => {
-                decimal = (byte == b'S').then_some(&['.', ','][..]);
-                let after = skip(source, cursor);
-                if source.as_bytes().get(after) == Some(&b'[') {
-                    cursor = group(source, after, b'[', b']')?.end + 1;
-                }
-                Justification::Center
-            }
-            // dcolumn.sty defines D{input separator}{output separator}{places}.
-            b'D' => {
-                for argument in 0..3 {
-                    cursor = skip(source, cursor);
-                    let body = group(source, cursor, b'{', b'}')?;
-                    if argument == 0 {
-                        decimal = match &source[body.clone()] {
-                            "." => Some(&['.'][..]),
-                            "," => Some(&[','][..]),
-                            _ => None,
-                        };
-                    }
-                    cursor = body.end + 1;
-                }
-                Justification::Right
-            }
-            // array.sty 2.6 defines w/W{alignment}{width} fixed-width columns.
-            b'w' | b'W' => {
-                cursor = skip(source, cursor);
-                let alignment_group = group(source, cursor, b'{', b'}')?;
-                let alignment_name = source[alignment_group.clone()].trim();
-                let justification = match alignment_name {
-                    "l" => Justification::Left,
-                    "c" => Justification::Center,
-                    "r" => Justification::Right,
-                    _ => return None,
-                };
-                cursor = skip(source, alignment_group.end + 1);
-                cursor = group(source, cursor, b'{', b'}')?.end + 1;
-                justification
-            }
+        let style = match byte {
             b'|' | b':' => {
                 if let Some(layout) = &mut layout {
                     layout.record(byte, start..cursor)?;
@@ -776,18 +854,18 @@ fn parse_into(
             }
             // Custom column letters can consume arbitrary arguments. Their
             // arity cannot be inferred from the letter alone.
-            _ => return None,
+            _ => {
+                let (end, style) = parse_column_style(source, cursor, byte)?;
+                cursor = end;
+                style
+            }
         };
         // The declared column type remains authoritative; modifier bodies
         // above are retained without evaluating arbitrary TeX commands.
         if let Some(layout) = &mut layout {
             layout.record(byte, start..cursor)?;
         }
-        output.push(CellStyle {
-            justification: Some(align),
-            decimal,
-            ..CellStyle::default()
-        });
+        output.push(style);
         if output.len() > MAX_COLUMNS {
             return None;
         }
@@ -827,7 +905,7 @@ fn literal_column(source: &str, start: usize) -> Option<LiteralColumn> {
                 at = skip(body, at + 1);
                 continue;
             }
-            let (command, end) = crate::syntax::command_at(body, at)?;
+            let (command, end) = syntax::command_at(body, at)?;
             modifier = match command {
                 "raggedright" | "RaggedRight" => Some(Justification::Left),
                 "centering" | "Centering" => Some(Justification::Center),
@@ -854,14 +932,10 @@ fn literal_column(source: &str, start: usize) -> Option<LiteralColumn> {
     };
     Some(LiteralColumn {
         arguments,
-        style: if let Some(align) = modifier {
-            CellStyle {
-                justification: Some(align),
-                ..CellStyle::default()
-            }
-        } else {
-            *style
-        },
+        style: modifier.map_or(*style, |align| CellStyle {
+            justification: Some(align),
+            ..CellStyle::default()
+        }),
     })
 }
 
@@ -895,7 +969,7 @@ fn option_alignment(source: &str) -> Result<Option<Justification>, ()> {
     Ok(result)
 }
 
-pub(crate) fn parts(source: &str) -> Option<Vec<&str>> {
+pub fn parts(source: &str) -> Option<Vec<&str>> {
     let mut result = Vec::new();
     let mut start = 0;
     let mut cursor = 0;
@@ -913,7 +987,7 @@ pub(crate) fn parts(source: &str) -> Option<Vec<&str>> {
             }
             b'%' => cursor = comment_end(source, cursor),
             b'\\' => {
-                cursor = crate::syntax::command_at(source, cursor)?.1;
+                cursor = syntax::command_at(source, cursor)?.1;
             }
             _ => cursor += source[cursor..].chars().next()?.len_utf8(),
         }
@@ -949,7 +1023,7 @@ fn group(source: &str, start: usize, open: u8, close: u8) -> Option<Range<usize>
     let mut cursor = start + 1;
     while cursor < source.len() {
         match source.as_bytes()[cursor] {
-            b'\\' => cursor = crate::syntax::command_at(source, cursor)?.1,
+            b'\\' => cursor = syntax::command_at(source, cursor)?.1,
             b'%' => cursor = comment_end(source, cursor),
             byte if byte == open => {
                 depth += 1;

@@ -5,9 +5,10 @@ use std::ops::Range;
 use crate::source_model::{RuleOrigin, SourceModel};
 use crate::{CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity};
 
-use super::{command_at, env_at, line_end, line_start};
+use crate::syntax;
 
-pub(crate) struct Recovery {
+/// A delimited source unit that can be preserved while layout resumes outside it.
+pub struct Recovery {
     range: Range<usize>,
     opener: usize,
     diagnostic: Diagnostic,
@@ -30,7 +31,7 @@ impl Recovery {
         if open >= close || !source.is_char_boundary(open) || !source.is_char_boundary(close_end) {
             return None;
         }
-        let range = line_start(source, open)..line_end(source, close_end);
+        let range = syntax::line_start(source, open)..syntax::line_end(source, close_end);
         // A virtual boundary must coincide with a real line boundary. Leave
         // commands adjacent to the failing unit to the application's strict path.
         if !source[range.start..open]
@@ -46,7 +47,7 @@ impl Recovery {
         while pos < close_end {
             let ch = source[pos..].chars().next()?;
             if ch == '\\' {
-                if let Some((name, _, end)) = env_at(source, pos) {
+                if let Some((name, _, end)) = syntax::env_at(source, pos) {
                     if groups != 0
                         || model.has_environment_declaration(name)
                         || !name
@@ -58,7 +59,7 @@ impl Recovery {
                     }
                     pos = end;
                 } else {
-                    let (name, end) = command_at(source, pos)?;
+                    let (name, end) = syntax::command_at(source, pos)?;
                     if !matches!(name, "emph" | "textbf" | "textit")
                         || source.as_bytes().get(end) != Some(&b'{')
                         || config.config.syntax.commands.contains_key(name)
@@ -178,8 +179,8 @@ impl Recovery {
             if positions.next().is_some() {
                 return None;
             }
-            let line =
-                line_start(&output.text, start)..line_end(&output.text, start + marker.len());
+            let line = syntax::line_start(&output.text, start)
+                ..syntax::line_end(&output.text, start + marker.len());
             if line.end > next_start || output.text[line.clone()].trim() != marker {
                 return None;
             }

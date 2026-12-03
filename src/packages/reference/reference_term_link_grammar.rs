@@ -190,7 +190,7 @@ commands! {
     "citetext" => ("m", 0, None),
     // natbib also exposes the same alias commands under biblatex's
     // natbib-compatibility module.
-    "bibpunct" => ("ommmmmm", 0b1111111, None),
+    "bibpunct" => ("ommmmmm", 0b111_1111, None),
     "citestyle" | "setcitestyle" => ("m", 0b1, None),
     // bibentry.sty: bibliography entries are referenced by one key; the
     // bibliography file list is delayed metadata.
@@ -321,30 +321,30 @@ commands! {
     "bibprefix" => ("m", 0b1, None),
 }
 
-pub(crate) const LIST_ENVIRONMENTS: &[&str] = &["acronym"];
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[];
+pub const LIST_ENVIRONMENTS: &[&str] = &["acronym"];
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &[];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
-        "acronym" | "bibunit" => "o",
         // bibtopic.sty: \begin{btSect}[<style>]{<bib-files>}.
         "btSect" | "category" => "om",
         // amsrefs keeps bibliography styling in environment headers.
-        "bibdiv" => "",
-        "bibchapter" | "bibsection" => "o",
-        "biblist" => "o s g",
+        "bibdiv"
         // footnoterange environments do not take a begin header.
-        "footnoterange" => "",
+        | "footnoterange" => "",
+        "acronym" | "bibunit"
+        | "bibchapter" | "bibsection" => "o",
+        "biblist" => "o s g",
         _ => return None,
     })
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     let environment = name.strip_prefix("end").unwrap_or(name);
     header_signature(environment).map(|_| environment)
 }
 
-pub(crate) fn is_package_item(name: &str, environment: &str) -> bool {
+pub fn is_package_item(name: &str, environment: &str) -> bool {
     environment == "acronym" && matches!(name, "acro" | "acroplural" | "acroindefinite")
 }
 
@@ -382,7 +382,7 @@ fn command(source: &str, name: &str, cursor: usize) -> Option<Command> {
 
 /// A separated modifier is one token in the compact grammar. Attached stars
 /// already belong to the lexer command token and require no extra operand.
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let command = command(source, name, cursor)?;
     signature(source, name, cursor, command)
 }
@@ -404,6 +404,31 @@ fn signature(source: &str, name: &str, cursor: usize, command: Command) -> Optio
         "mmm" => "mmmm",
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy)]
+enum AcronymPackage {
+    Acro,
+    Acronym,
+    Ambiguous,
+}
+
+fn acronym_package(name: &str, context: &super::InvocationContext<'_>) -> Option<AcronymPackage> {
+    if !matches!(
+        name.trim_end_matches('*'),
+        "acs" | "acsp" | "acl" | "Acl" | "aclp" | "Aclp"
+    ) {
+        return None;
+    }
+    match (
+        context.possibly_has_package("acro"),
+        context.possibly_has_package("acronym"),
+    ) {
+        (false, false) => None,
+        (true, false) if context.has_package("acro") => Some(AcronymPackage::Acro),
+        (false, true) if context.has_package("acronym") => Some(AcronymPackage::Acronym),
+        _ => Some(AcronymPackage::Ambiguous),
+    }
 }
 
 fn contextual_command(name: &str, context: &super::InvocationContext<'_>) -> Option<Command> {
@@ -435,35 +460,22 @@ fn contextual_command(name: &str, context: &super::InvocationContext<'_>) -> Opt
             modifier: Modifier::None,
         });
     }
-    if !matches!(
-        name.trim_end_matches('*'),
-        "acs" | "acsp" | "acl" | "Acl" | "aclp" | "Aclp"
-    ) {
-        return None;
-    }
-    if context_ambiguous(name, context).is_some() {
-        return Some(Command {
+    match acronym_package(name, context)? {
+        AcronymPackage::Ambiguous => Some(Command {
             shape: "",
             data: 0,
             modifier: Modifier::None,
-        });
-    }
-    let acro = context.has_package("acro");
-    let acronym = context.has_package("acronym");
-    if acro && !context.possibly_has_package("acronym") {
-        Some(Command {
+        }),
+        AcronymPackage::Acro => Some(Command {
             shape: "om",
             data: 0b11,
             modifier: Modifier::Star,
-        })
-    } else if acronym && !context.possibly_has_package("acro") {
-        fixed_command(name)
-    } else {
-        None
+        }),
+        AcronymPackage::Acronym => fixed_command(name),
     }
 }
 
-pub(crate) fn context_ambiguous(
+pub fn context_ambiguous(
     name: &str,
     context: &super::InvocationContext<'_>,
 ) -> Option<&'static str> {
@@ -477,12 +489,9 @@ pub(crate) fn context_ambiguous(
         );
     }
     if matches!(
-        name.trim_end_matches('*'),
-        "acs" | "acsp" | "acl" | "Acl" | "aclp" | "Aclp"
-    ) && (context.possibly_has_package("acro") || context.possibly_has_package("acronym"))
-        && !(context.has_package("acro") && !context.possibly_has_package("acronym")
-            || context.has_package("acronym") && !context.possibly_has_package("acro"))
-    {
+        acronym_package(name, context),
+        Some(AcronymPackage::Ambiguous)
+    ) {
         Some(
             "acro and acronym read different optional arguments for this command, or their \
                 package loading is conditional",
@@ -492,7 +501,7 @@ pub(crate) fn context_ambiguous(
     }
 }
 
-pub(crate) fn context_command_signature(
+pub fn context_command_signature(
     source: &str,
     name: &str,
     cursor: usize,
@@ -501,7 +510,7 @@ pub(crate) fn context_command_signature(
     signature(source, name, cursor, contextual_command(name, context)?)
 }
 
-pub(crate) fn context_command_data_ranges(
+pub fn context_command_data_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -511,7 +520,7 @@ pub(crate) fn context_command_data_ranges(
     Some(domain_ranges(source, name, cursor, command, command.data).unwrap_or_default())
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     fixed_command(name).is_some()
 }
 
@@ -522,10 +531,7 @@ fn domain_ranges(
     command: Command,
     data: u16,
 ) -> Option<Vec<Range<usize>>> {
-    let mut cursor = cursor;
-    if modifier_at(source, name, cursor, command.modifier) {
-        cursor = trivia::skip(source, cursor) + 1;
-    }
+    let cursor = after_modifier(source, name, cursor, command.modifier);
     let mut domains = [b'T'; 16];
     for (index, domain) in domains[..command.shape.len()].iter_mut().enumerate() {
         if data & (1 << index) != 0 {
@@ -543,22 +549,14 @@ fn domain_ranges(
 /// Protect label/configuration slots individually, including labels following
 /// printed optional text. Missing or malformed operands receive no guessed
 /// span.
-pub(crate) fn command_data_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_data_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     let command = command(source, name, cursor)?;
     Some(domain_ranges(source, name, cursor, command, command.data).unwrap_or_default())
 }
 
 /// These commands execute one supplied continuation. Definitions in either
 /// continuation have an uncertain lifetime until the condition is evaluated.
-pub(crate) fn command_branch_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_branch_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     let branches = match name {
         "vpagerefcompare" => 0b1100,
         "vpagerefnearby" | "ifglsentryexists" | "ifglsused" | "acroifusedTF" => 0b110,
@@ -579,7 +577,7 @@ pub(crate) fn command_branch_ranges(
 
 /// Compatibility for consumers that can represent only a literal prefix.
 /// The individual-range callback also covers data after printed arguments.
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let command = command(source, name, cursor)?;
     let prefix = command
         .shape
@@ -587,17 +585,22 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
         .enumerate()
         .take_while(|(index, _)| command.data & (1 << index) != 0)
         .count();
-    let mut start = cursor;
-    if modifier_at(source, name, cursor, command.modifier) {
-        start = trivia::skip(source, cursor) + 1;
-    }
+    let start = after_modifier(source, name, cursor, command.modifier);
     let end = crate::syntax::arguments::signature_end(source, start, &command.shape[..prefix])?;
     (end > cursor).then_some(end)
 }
 
+fn after_modifier(source: &str, name: &str, cursor: usize, modifier: Modifier) -> usize {
+    if modifier_at(source, name, cursor, modifier) {
+        trivia::skip(source, cursor) + 1
+    } else {
+        cursor
+    }
+}
+
 /// xv6 book source references are expanded before TeX reads the document.
 /// Regex braces, percent signs and math shifts remain literal pattern data.
-pub(crate) fn preprocessed_reference_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn preprocessed_reference_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if !matches!(name, "lineref" | "linerefs") {
         return None;
     }

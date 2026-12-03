@@ -1,4 +1,4 @@
-pub(in crate::syntax) struct PassiveRuns(Vec<u32>);
+pub(super) struct PassiveRuns(Vec<u32>);
 
 impl PassiveRuns {
     pub(super) fn new(text: &str) -> Self {
@@ -6,19 +6,22 @@ impl PassiveRuns {
             return Self(Vec::new());
         }
         let bytes = text.as_bytes();
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            return Self(Vec::new());
+        };
         let mut ends = vec![0; bytes.len() + 1];
-        ends[bytes.len()] = bytes.len() as u32;
+        ends[bytes.len()] = length;
         let mut line_end = bytes.len();
-        for (start, byte) in bytes.iter().copied().enumerate().rev() {
+        for (offset, byte) in (0..length).zip(bytes.iter().copied()).rev() {
+            let start = offset as usize;
             if byte == b'\n' {
                 line_end = start + 1;
             }
             let next = ends[start + 1];
             ends[start] = match byte {
                 b'^' | b'!' => u32::MAX,
-                b'\\' | b'}' | b'`' => start as u32,
                 b'{' if bytes.get(next as usize) == Some(&b'}') => ends[next as usize + 1],
-                b'{' => start as u32,
+                b'\\' | b'}' | b'`' | b'{' => offset,
                 b'%' => {
                     let comment = text[start + 1..line_end].trim_start();
                     if comment.starts_with('\\')
@@ -26,7 +29,7 @@ impl PassiveRuns {
                         || comment.starts_with("tex-fmt:")
                         || crate::syntax::is_escaped(text, start)
                     {
-                        start as u32
+                        offset
                     } else {
                         ends[line_end]
                     }
@@ -37,7 +40,7 @@ impl PassiveRuns {
         Self(ends)
     }
 
-    pub(in crate::syntax) fn end(&self, start: usize, limit: usize) -> Option<usize> {
+    pub(super) fn end(&self, start: usize, limit: usize) -> Option<usize> {
         let end = *self.0.get(start)? as usize;
         (end > start && end <= limit).then_some(end)
     }

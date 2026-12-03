@@ -10,7 +10,8 @@ use super::config_io;
 use super::source_encoding::SourceFile;
 use tift::LineRanges;
 
-pub(super) struct Changes {
+/// Paths selected by a Git tree comparison and their pre-change blobs, if any.
+pub struct Changes {
     root: PathBuf,
     // A new file has no base blob. Renamed files keep their original blob.
     files: HashMap<PathBuf, Option<String>>,
@@ -34,7 +35,7 @@ fn git(dir: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>, String> {
 #[cfg(unix)]
 fn git_path(bytes: &[u8]) -> Result<&Path, String> {
     use std::os::unix::ffi::OsStrExt;
-    Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
 #[cfg(not(unix))]
@@ -46,7 +47,9 @@ fn git_path(bytes: &[u8]) -> Result<&Path, String> {
 
 impl Changes {
     pub fn load(revision: &str, paths: &[PathBuf]) -> Result<Self, String> {
-        let first = &paths[0];
+        let first = paths
+            .first()
+            .ok_or("--changed-since: expected an input path")?;
         let directory = if first.is_dir() {
             first.as_path()
         } else {
@@ -115,10 +118,12 @@ impl Changes {
             let [old_mode, _, old_blob, _, status] = fields.as_slice() else {
                 return Err(malformed());
             };
-            let mut path = git_path(records.next().ok_or_else(malformed)?)?;
-            if status.starts_with(['R', 'C']) {
-                path = git_path(records.next().ok_or_else(malformed)?)?;
-            }
+            let first = git_path(records.next().ok_or_else(malformed)?)?;
+            let path = if status.starts_with(['R', 'C']) {
+                git_path(records.next().ok_or_else(malformed)?)?
+            } else {
+                first
+            };
             if *status == "D" && !files.contains_key(path) {
                 continue;
             }
@@ -134,7 +139,12 @@ impl Changes {
             .is_ok_and(|relative| self.files.contains_key(relative))
     }
 
-    pub fn ranges(&self, canonical: &Path, current: &str) -> Result<Option<LineRanges>, String> {
+    pub fn ranges(
+        &self,
+        canonical: &Path,
+        current: &str,
+        explicit: Option<&str>,
+    ) -> Result<Option<LineRanges>, String> {
         match canonical
             .strip_prefix(&self.root)
             .ok()
@@ -150,8 +160,11 @@ impl Changes {
                     &path_arg,
                     blob.as_ref(),
                 ];
-                let base = SourceFile::decode(path, git(&self.root, &args)?)
-                    .map_err(|error| format!("{}: Git base: {error}", canonical.display()))?;
+                let base =
+                    SourceFile::decode_snapshot(path, git(&self.root, &args)?, None, explicit)
+                        .map_err(|(error, _)| {
+                            format!("{}: Git base: {error}", canonical.display())
+                        })?;
                 Ok(Some(LineRanges::changed_since(&base.text, current)))
             }
             Some((_, None)) => Ok(None),

@@ -1,11 +1,11 @@
 //! Public author interfaces from ctex, xeCJK, xpinyin, zhnumber, zhlipsum,
-//! CJK, CJKfntef, CJKnumb, xeCJKfntef and luatexja-fontspec.
+//! CJK, `CJKfntef`, `CJKnumb`, xeCJKfntef and luatexja-fontspec.
 
 use crate::config::CommandRule;
-use crate::syntax::arguments::signature_end;
+use crate::syntax::arguments;
 use std::collections::BTreeMap;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     match name {
         "CJK" | "CJK*" => Some("omm"),
         "pinyinscope" => Some("o"),
@@ -14,7 +14,7 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     if header_signature(name).is_some() {
         Some(name)
     } else {
@@ -23,11 +23,16 @@ pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
     }
 }
 
+struct CommandShape {
+    signature: &'static str,
+    data_prefix: &'static str,
+}
+
 macro_rules! commands {
     ($( $($name:literal)|+ => ($shape:literal, $data:literal) ),+ $(,)?) => {
-        fn specification(name: &str) -> Option<(&'static str, &'static str)> {
+        fn specification(name: &str) -> Option<CommandShape> {
             Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => ($shape, $data), )+
+                $( $($name)|+ => CommandShape { signature: $shape, data_prefix: $data }, )+
                 _ => return None,
             })
         }
@@ -136,7 +141,7 @@ fn invocation_shape(source: &str, name: &str, cursor: usize, shape: &'static str
         _ => None,
     };
     if let Some((prefix, without_trailing)) = prefix
-        && let Some(end) = signature_end(source, cursor, prefix)
+        && let Some(end) = arguments::signature_end(source, cursor, prefix)
         && source.as_bytes().get(crate::trivia::skip(source, end)) == Some(&b'[')
     {
         return without_trailing;
@@ -144,31 +149,31 @@ fn invocation_shape(source: &str, name: &str, cursor: usize, shape: &'static str
     shape
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     Some(invocation_shape(
         source,
         name,
         cursor,
-        specification(name)?.0,
+        specification(name)?.signature,
     ))
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     specification(name).is_some()
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
-    let (shape, data) = specification(name)?;
-    let shape = invocation_shape(source, name, cursor, shape);
-    let data = invocation_shape(source, name, cursor, data);
-    signature_end(
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+    let command = specification(name)?;
+    let shape = invocation_shape(source, name, cursor, command.signature);
+    let data = invocation_shape(source, name, cursor, command.data_prefix);
+    arguments::signature_end(
         source,
-        crate::syntax::arguments::invocation_cursor(source, cursor, shape),
+        arguments::invocation_cursor(source, cursor, shape),
         shape,
     )?;
-    signature_end(
+    arguments::signature_end(
         source,
-        crate::syntax::arguments::invocation_cursor(source, cursor, data),
+        arguments::invocation_cursor(source, cursor, data),
         data,
     )
     .filter(|&end| end > cursor)

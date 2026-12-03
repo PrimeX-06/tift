@@ -5,5 +5,5 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> std::process::ExitCode {
-    std::process::ExitCode::from(tift::run_cli() as u8)
+    std::process::ExitCode::from(u8::try_from(tift::run_cli()).unwrap_or(2))
 }

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
-use rayon::prelude::*;
 use tift::config::{ProjectConfig, ProtectConfig, SyntaxConfig};
 use tift::syntax::{self, TokenKind};
 use tift::{CompiledConfig, Config, FileKind};
@@ -45,18 +44,20 @@ impl StoredSource {
             Self::Undecodable { bytes, .. } => bytes,
         }
     }
-    fn load(path: &Path, trace: bool) -> Result<Self, String> {
-        if trace {
+    fn load(path: &Path, sources: &Sources) -> Result<Self, String> {
+        if sources.trace {
             eprintln!("trace: project-read: {}", path.display());
         }
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(match SourceFile::decode_snapshot(path, bytes, None) {
-            Ok(source) => Self::Decoded(Arc::new(source)),
-            Err((error, bytes)) => Self::Undecodable {
-                error: format!("{}: {error}", path.display()),
-                bytes,
+        Ok(
+            match SourceFile::decode_snapshot(path, bytes, None, sources.explicit_encoding(path)) {
+                Ok(source) => Self::Decoded(Arc::new(source)),
+                Err((error, bytes)) => Self::Undecodable {
+                    error: format!("{}: {error}", path.display()),
+                    bytes,
+                },
             },
-        })
+        )
     }
 }
 
@@ -69,6 +70,7 @@ type RootSlot = Arc<OnceLock<Result<Arc<PreparedGraph>, String>>>;
 #[derive(Default)]
 struct Sources {
     trace: bool,
+    explicit: Option<(String, HashSet<PathBuf>)>,
     buffer: OnceLock<PathBuf>,
     files: Mutex<HashMap<PathBuf, Arc<SourceSlot>>>,
     imports: Mutex<HashMap<ImportKey, Arc<ImportSlot>>>,
@@ -93,25 +95,32 @@ impl ImportSource {
 }
 
 impl Sources {
+    fn explicit_encoding(&self, path: &Path) -> Option<&str> {
+        let (label, paths) = self.explicit.as_ref()?;
+        paths.contains(path).then_some(label)
+    }
     fn with_bytes<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
-        let slot = self.slot(path);
-        slot.get_or_init(|| StoredSource::load(path, self.trace))
+        let slot = self.slot(path)?;
+        slot.get_or_init(|| StoredSource::load(path, self))
             .as_ref()
             .map(|stored| read(stored.bytes()))
             .map_err(Clone::clone)
     }
-    fn slot(&self, path: &Path) -> Arc<SourceSlot> {
-        let mut slots = self.files.lock().unwrap();
+    fn slot(&self, path: &Path) -> Result<Arc<SourceSlot>, String> {
+        let mut slots = self
+            .files
+            .lock()
+            .map_err(|_| "source slot index poisoned")?;
         if let Some(slot) = slots.get(path) {
-            return Arc::clone(slot);
+            return Ok(Arc::clone(slot));
         }
-        Arc::clone(slots.entry(path.to_owned()).or_default())
+        Ok(Arc::clone(slots.entry(path.to_owned()).or_default()))
     }
 
     fn read(&self, path: &Path) -> Result<Arc<SourceFile>, String> {
-        let slot = self.slot(path);
+        let slot = self.slot(path)?;
         match slot
-            .get_or_init(|| StoredSource::load(path, self.trace))
+            .get_or_init(|| StoredSource::load(path, self))
             .as_ref()?
         {
             StoredSource::Decoded(source) => Ok(Arc::clone(source)),
@@ -125,18 +134,20 @@ impl Sources {
     }
 
     fn decoded(&self, path: &Path, label: &str) -> Result<Arc<SourceFile>, String> {
-        if self.buffer.get().is_some_and(|buffer| buffer == path) {
+        if self.buffer.get().is_some_and(|buffer| buffer == path)
+            || self.explicit_encoding(path).is_some()
+        {
             return self.read(path);
         }
-        let slot = self.slot(path);
+        let slot = self.slot(path)?;
         let bytes = match slot
-            .get_or_init(|| StoredSource::load(path, self.trace))
+            .get_or_init(|| StoredSource::load(path, self))
             .as_ref()?
         {
             StoredSource::Decoded(source) => source.original_bytes(),
             StoredSource::Undecodable { bytes, .. } => bytes.as_slice(),
         };
-        SourceFile::decode_snapshot(path, bytes.to_vec(), Some(label))
+        SourceFile::decode_snapshot(path, bytes.to_vec(), Some(label), None)
             .map(Arc::new)
             .map_err(|(error, _)| format!("{}: {error}", path.display()))
     }
@@ -155,7 +166,13 @@ impl Sources {
         read: impl FnOnce() -> Result<Arc<String>, String>,
     ) -> Result<Arc<ImportSource>, String> {
         let key = (path.to_path_buf(), codec.map(str::to_owned));
-        let slot = Arc::clone(self.imports.lock().unwrap().entry(key).or_default());
+        let slot = Arc::clone(
+            self.imports
+                .lock()
+                .map_err(|_| "import slot index poisoned")?
+                .entry(key)
+                .or_default(),
+        );
         slot.get_or_init(|| {
             let text = read()?;
             let candidates: Vec<_> = input_candidates(&text).collect();
@@ -168,20 +185,27 @@ impl Sources {
         .clone()
     }
 
-    fn contains(&self, path: &Path) -> bool {
-        self.files
+    fn contains(&self, path: &Path) -> Result<bool, String> {
+        Ok(self
+            .files
             .lock()
-            .unwrap()
+            .map_err(|_| "source slot index poisoned")?
             .get(path)
             .and_then(|slot| slot.get())
-            .is_some_and(Result::is_ok)
+            .is_some_and(Result::is_ok))
     }
+}
+
+/// Membership and cache outcome reported by project initialization.
+pub struct MainInspection {
+    pub(super) members: HashSet<PathBuf>,
+    pub(super) cache_status: &'static str,
 }
 
 /// One dependency is built before its consumer documents enter the worker
 /// queue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum ProjectDependency {
+pub enum ProjectDependency {
     Chapter,
     Standalone,
     Root(PathBuf),
@@ -189,9 +213,9 @@ pub(super) enum ProjectDependency {
 }
 
 #[derive(Default)]
-pub(super) struct ProjectSnapshot {
+pub struct ProjectSnapshot {
     chapter_context: bool,
-    chapter: OnceLock<(Arc<CompiledConfig>, Option<String>)>,
+    chapter: OnceLock<(PreparedSource, Option<String>)>,
     declared: Mutex<HashMap<(usize, PathBuf), RootSlot>>,
     sources: Arc<Sources>,
     cache_enabled: bool,
@@ -199,10 +223,15 @@ pub(super) struct ProjectSnapshot {
 }
 
 impl ProjectSnapshot {
-    pub(super) fn new(cache_enabled: bool, trace: bool) -> Self {
+    pub(super) fn new(
+        cache_enabled: bool,
+        trace: bool,
+        explicit: Option<(String, HashSet<PathBuf>)>,
+    ) -> Self {
         Self {
             sources: Arc::new(Sources {
                 trace,
+                explicit,
                 ..Default::default()
             }),
             cache_enabled,
@@ -210,12 +239,9 @@ impl ProjectSnapshot {
             ..Self::default()
         }
     }
-    pub(super) fn with_chapter_context(mut self, enabled: bool) -> Self {
+    pub(super) const fn with_chapter_context(mut self, enabled: bool) -> Self {
         self.chapter_context = enabled;
         self
-    }
-    pub(super) fn has_prepared_chapter(&self) -> bool {
-        self.chapter.get().is_some()
     }
     pub(super) fn report(&self) {
         if let Some(reports) = &self.reports {
@@ -231,10 +257,10 @@ impl ProjectSnapshot {
         path: &Path,
         config: &Config,
     ) -> Result<Arc<SourceFile>, String> {
-        match config.project.codec(path, None) {
-            Some(label) => self.sources.decoded(path, label),
-            None => self.read(path),
-        }
+        config.project.codec(path, None).map_or_else(
+            || self.read(path),
+            |label| self.sources.decoded(path, label),
+        )
     }
 
     fn context(&self) -> ProjectContext {
@@ -319,103 +345,23 @@ impl ProjectSnapshot {
             } else {
                 &[]
             };
-            for main in roots {
-                let selected = HashSet::from([path.to_owned()]);
-                match self.run_root(
-                    main,
-                    config,
-                    selected,
-                    !mains.is_empty(),
-                    Some(path),
-                    &mut |_, _| {},
-                )? {
-                    RootResult::Chapter(options, label) => {
-                        self.chapter
-                            .set((options, label))
-                            .map_err(|_| "duplicate chapter query")?;
-                        return Ok(ProjectDependency::Chapter);
-                    }
-                    RootResult::Complete(graph) => {
-                        if graph.files.contains_key(path) || inputs.root.is_some() {
-                            let label = graph.input_labels.get(path).cloned().flatten();
-                            let project = PreparedProject {
-                                base: Arc::clone(config),
-                                graph: Some(graph),
-                                compiled_states: Default::default(),
-                                trace: self.reports.is_some(),
-                            };
-                            let prepared = project.for_source(path, source)?;
-                            self.chapter
-                                .set((prepared.config, label))
-                                .map_err(|_| "duplicate chapter query")?;
-                            return Ok(ProjectDependency::Chapter);
-                        }
-                        if graph.figures.contains(path) {
-                            return Ok(ProjectDependency::Root(path.to_owned()));
-                        }
-                    }
-                }
-            }
             if !roots.is_empty() {
-                if source.contains("standalone")
-                    && self.document_class(path, config)? == Some(DocumentClass::Standalone)
-                {
-                    return Ok(ProjectDependency::Root(path.to_owned()));
-                }
-                return Ok(ProjectDependency::Standalone);
+                return self.chapter_dependency(
+                    roots,
+                    path,
+                    config,
+                    source,
+                    inputs.root.is_some(),
+                    !mains.is_empty(),
+                );
             }
         }
-        if inputs.root.is_none()
-            && let Some(mains) = config
-                .config
-                .project
-                .mains
-                .as_ref()
-                .filter(|mains| !mains.is_empty())
-        {
-            if mains.iter().any(|main| main == path) {
-                return Ok(ProjectDependency::Root(path.to_owned()));
-            }
-            for main in mains {
-                let graph = self.declared_graph(main, config)?;
-                if graph.files.contains_key(path) {
-                    if self.reports.is_some() {
-                        eprintln!(
-                            "trace: {}: project root {} (first reachable declared main)",
-                            path.display(),
-                            main.display()
-                        );
-                    }
-                    return Ok(ProjectDependency::Root(main.clone()));
-                }
-                if graph.figures.contains(path) {
-                    if self.reports.is_some() {
-                        eprintln!(
-                            "trace: {}: standalone figure referenced by {}; using figure preamble",
-                            path.display(),
-                            main.display()
-                        );
-                    }
-                    return Ok(ProjectDependency::Root(path.to_owned()));
-                }
-            }
-            if source.contains("standalone")
-                && source.contains("\\documentclass")
-                && self.document_class(path, config)? == Some(DocumentClass::Standalone)
-            {
-                return Ok(ProjectDependency::Root(path.to_owned()));
-            }
-            return Ok(ProjectDependency::Standalone);
+        if inputs.root.is_none() && !mains.is_empty() {
+            return self.declared_dependency(mains, path, config, source);
         }
         let codec = config.config.project.codec(path, None);
         if inputs.root.is_some() {
-            if config
-                .config
-                .project
-                .mains
-                .as_ref()
-                .is_none_or(Vec::is_empty)
-            {
+            if mains.is_empty() {
                 self.sources.import(path, codec)?;
             }
             return Ok(ProjectDependency::Root(root));
@@ -432,6 +378,110 @@ impl ProjectSnapshot {
             return Ok(ProjectDependency::Siblings(
                 path.parent().expect("absolute input").to_path_buf(),
             ));
+        }
+        Ok(ProjectDependency::Standalone)
+    }
+
+    fn chapter_dependency(
+        &self,
+        roots: &[PathBuf],
+        path: &Path,
+        config: &Arc<CompiledConfig>,
+        source: &str,
+        explicit_root: bool,
+        all_members: bool,
+    ) -> Result<ProjectDependency, String> {
+        for main in roots {
+            let selected = HashSet::from([path.to_owned()]);
+            match self.run_root(
+                main,
+                config,
+                selected,
+                all_members,
+                Some(path),
+                &mut |_, _| {},
+            )? {
+                RootResult::Chapter(options, label) => {
+                    self.chapter
+                        .set((options, label))
+                        .map_err(|_| "duplicate chapter query")?;
+                    return Ok(ProjectDependency::Chapter);
+                }
+                RootResult::Complete(graph) => {
+                    if graph.files.contains_key(path) || explicit_root {
+                        let label = graph.input_labels.get(path).cloned().flatten();
+                        let project = PreparedProject {
+                            base: Arc::clone(config),
+                            graph: Some(graph),
+                            chapter_fingerprint: None,
+                            compiled_states: CompiledStates::default(),
+                            trace: self.reports.is_some(),
+                        };
+                        let prepared = project.for_source(path, source)?;
+                        self.chapter
+                            .set((prepared, label))
+                            .map_err(|_| "duplicate chapter query")?;
+                        return Ok(ProjectDependency::Chapter);
+                    }
+                    if graph.figures.contains(path) {
+                        if self.reports.is_some() {
+                            eprintln!(
+                                "trace: {}: standalone figure referenced by {}; using figure preamble",
+                                path.display(),
+                                main.display()
+                            );
+                        }
+                        return Ok(ProjectDependency::Root(path.to_owned()));
+                    }
+                }
+            }
+        }
+        if source.contains("standalone")
+            && self.document_class(path, config)? == Some(DocumentClass::Standalone)
+        {
+            return Ok(ProjectDependency::Root(path.to_owned()));
+        }
+        Ok(ProjectDependency::Standalone)
+    }
+
+    fn declared_dependency(
+        &self,
+        mains: &[PathBuf],
+        path: &Path,
+        config: &Arc<CompiledConfig>,
+        source: &str,
+    ) -> Result<ProjectDependency, String> {
+        if mains.iter().any(|main| main == path) {
+            return Ok(ProjectDependency::Root(path.to_owned()));
+        }
+        for main in mains {
+            let graph = self.declared_graph(main, config)?;
+            if graph.files.contains_key(path) {
+                if self.reports.is_some() {
+                    eprintln!(
+                        "trace: {}: project root {} (first reachable declared main)",
+                        path.display(),
+                        main.display()
+                    );
+                }
+                return Ok(ProjectDependency::Root(main.clone()));
+            }
+            if graph.figures.contains(path) {
+                if self.reports.is_some() {
+                    eprintln!(
+                        "trace: {}: standalone figure referenced by {}; using figure preamble",
+                        path.display(),
+                        main.display()
+                    );
+                }
+                return Ok(ProjectDependency::Root(path.to_owned()));
+            }
+        }
+        if source.contains("standalone")
+            && source.contains("\\documentclass")
+            && self.document_class(path, config)? == Some(DocumentClass::Standalone)
+        {
+            return Ok(ProjectDependency::Root(path.to_owned()));
         }
         Ok(ProjectDependency::Standalone)
     }
@@ -461,7 +511,13 @@ impl ProjectSnapshot {
         base: &Arc<CompiledConfig>,
     ) -> Result<Arc<PreparedGraph>, String> {
         let key = (Arc::as_ptr(base) as usize, root.to_owned());
-        let slot = Arc::clone(self.declared.lock().unwrap().entry(key).or_default());
+        let slot = Arc::clone(
+            self.declared
+                .lock()
+                .map_err(|_| "declared graph index poisoned")?
+                .entry(key)
+                .or_default(),
+        );
         slot.get_or_init(|| self.root_graph(root, base, HashSet::new(), true, &mut |_, _| {}))
             .clone()
     }
@@ -470,12 +526,12 @@ impl ProjectSnapshot {
         &self,
         path: &Path,
         config: &Arc<CompiledConfig>,
-    ) -> Result<(HashSet<PathBuf>, &'static str), String> {
+    ) -> Result<MainInspection, String> {
         let graph = self.declared_graph(path, config)?;
-        Ok((
-            graph.files.keys().chain(&graph.figures).cloned().collect(),
-            graph.cache_status,
-        ))
+        Ok(MainInspection {
+            members: graph.files.keys().chain(&graph.figures).cloned().collect(),
+            cache_status: graph.cache_status,
+        })
     }
 
     pub(super) fn document_class(
@@ -508,9 +564,15 @@ impl ProjectSnapshot {
         mut ready: Option<&mut FileReady<'_>>,
     ) -> Result<PreparedProject, String> {
         let compiled_states = CompiledStates::default();
+        let mut chapter_fingerprint = None;
         let graph = match dependency {
             ProjectDependency::Chapter => {
-                base = Arc::clone(&self.chapter.get().expect("prepared chapter").0);
+                let (config, _) = self
+                    .chapter
+                    .get()
+                    .expect("chapter dependency is recorded after preparation");
+                base = Arc::clone(&config.config);
+                chapter_fingerprint = config.input_graph;
                 None
             }
             ProjectDependency::Root(root)
@@ -551,6 +613,7 @@ impl ProjectSnapshot {
         Ok(PreparedProject {
             base,
             graph,
+            chapter_fingerprint,
             compiled_states,
             trace: self.reports.is_some(),
         })
@@ -581,12 +644,13 @@ impl ProjectSnapshot {
     ) -> Result<RootResult, String> {
         let mut context = self.context();
         context.project = base.config.project.clone();
-        let cache_enabled = chapter.is_none() && self.cache_enabled && base.config.cache.enabled;
+        let cache_enabled = self.cache_enabled && base.config.cache.enabled;
         let selected_cache_key = (cache_enabled
             && !all_members
             && self.sources.buffer.get().is_none()
             && selected.len() == 1)
-            .then(|| selected.iter().next().expect("one selected path"))
+            .then(|| selected.iter().next())
+            .flatten()
             .filter(|path| path.as_path() != root)
             .map(|path| blake3::hash(path.as_os_str().as_encoded_bytes()));
         let mut graph = InputGraph {
@@ -594,10 +658,10 @@ impl ProjectSnapshot {
             lazy_children: chapter.is_some(),
             selected,
             metrics: self.reports.as_ref().map(|_| ProjectMetrics::default()),
-            trace: self.reports.as_ref().map(|_| ProjectTrace::new()),
+            trace: self.reports.as_ref().map(|_| Box::new(ProjectTrace::new())),
             ..Default::default()
         };
-        if cache_enabled && (all_members || selected_cache_key.is_some()) {
+        if cache_enabled && chapter.is_none() && (all_members || selected_cache_key.is_some()) {
             graph.cache = ProjectCache::open(root, &base.config);
             if let Some(saved) = graph.cache.as_ref().and_then(|cache| {
                 declared::restore(cache, &context.sources, selected_cache_key.as_slice())
@@ -610,12 +674,80 @@ impl ProjectSnapshot {
         let source = self
             .sources
             .import(root, base.config.project.codec(root, None))?;
+        let chapter_config = context.expand_root(root, source, base, &mut graph, chapter, ready)?;
+        let fingerprint = cache_enabled.then(|| graph.full_hash.of(&graph.source));
+        if let Some(options) = chapter_config {
+            let path = chapter.expect("only a chapter query can return chapter options");
+            if let Some(reports) = &self.reports {
+                reports.finish(root, &mut graph);
+                eprintln!("trace: chapter-ready: {}", path.display());
+            }
+            if let Some(cache) = graph.cache.as_ref() {
+                cache.flush();
+            }
+            return Ok(RootResult::Chapter(
+                PreparedSource {
+                    config: options,
+                    input_graph: fingerprint,
+                },
+                graph.input_labels.remove(path).flatten(),
+            ));
+        }
+        let mut cache = graph.cache.take();
+        if let Some(reports) = &self.reports {
+            reports.finish(root, &mut graph);
+        }
+        let mut prepared = PreparedGraph {
+            figures: graph.figures,
+            input_labels: graph.input_labels,
+            source: graph.source,
+            files: graph.files,
+            preamble_end: graph.preamble_end,
+            fingerprint,
+            cache_status: "disabled",
+        };
+        if let Some(cache) = &mut cache {
+            if chapter.is_none()
+                && (all_members
+                    || selected_cache_key.is_some()
+                        && prepared.source.len() >= LARGE_PROJECT_PREFIX)
+                && self.sources.buffer.get().is_none()
+            {
+                prepared.cache_status = if declared::store(
+                    cache,
+                    &context,
+                    &prepared,
+                    graph.decoded_hashes,
+                    selected_cache_key.as_slice(),
+                ) {
+                    "stored"
+                } else {
+                    "not stored"
+                };
+            } else if !all_members {
+                cache.flush();
+            }
+        }
+        Ok(RootResult::Complete(Arc::new(prepared)))
+    }
+}
+
+impl ProjectContext {
+    fn expand_root(
+        &mut self,
+        root: &Path,
+        source: Arc<ImportSource>,
+        base: &Arc<CompiledConfig>,
+        graph: &mut InputGraph,
+        chapter: Option<&Path>,
+        ready: &mut dyn FnMut(&Path, &FileState),
+    ) -> Result<Option<Arc<CompiledConfig>>, String> {
         let forecast = Arc::new(OnceLock::new());
         let parallel = chapter.is_none()
             && rayon::current_thread_index().is_some()
             && rayon::current_num_threads() >= 3;
         let predict = parallel
-            && !all_members
+            && !graph.all_members
             && base.config.project.encoding.is_none()
             && base.config.project.encodings.is_empty()
             && source.candidates.len() >= 8
@@ -625,10 +757,10 @@ impl ProjectSnapshot {
                 .is_some_and(ProjectCache::has_saved_entries)
             && (graph.cache_root.is_none() || ProjectCache::absent(root, &base.config));
         let predict_config = &base.config;
-        let traced = self.reports.is_some();
+        let traced = graph.trace.is_some();
         let predict = predict.then(|| {
             let selected = graph.selected.clone();
-            let mut planner = context.clone();
+            let mut planner = self.clone();
             let predictor_source = Arc::clone(&source);
             move || {
                 let started = traced.then(Instant::now);
@@ -655,11 +787,11 @@ impl ProjectSnapshot {
         let mut chapter_config = None;
         let expand = |schedule: Option<&dyn Fn(Arc<ProtectionRun>)>, forecast| {
             graph.forecast = forecast;
-            let result = context.expand_inputs(
+            let result = self.expand_inputs(
                 root,
                 source,
                 &base.config,
-                &mut graph,
+                graph,
                 schedule,
                 &mut |path, state| {
                     if chapter == Some(path)
@@ -709,55 +841,11 @@ impl ProjectSnapshot {
         } else {
             expand(None, None)?;
         }
-        if let Some(options) = chapter_config {
-            let path = chapter.expect("chapter query");
-            if let Some(reports) = &self.reports {
-                reports.finish(root, &mut graph);
-                eprintln!("trace: chapter-ready: {}", path.display());
-            }
-            return Ok(RootResult::Chapter(
-                options,
-                graph.input_labels.remove(path).flatten(),
-            ));
-        }
-        let fingerprint = (chapter.is_none() && self.cache_enabled && base.config.cache.enabled)
-            .then(|| graph.full_hash.of(&graph.source));
-        let mut cache = graph.cache.take();
-        if let Some(reports) = &self.reports {
-            reports.finish(root, &mut graph);
-        }
-        let mut prepared = PreparedGraph {
-            figures: graph.figures,
-            input_labels: graph.input_labels,
-            source: graph.source,
-            files: graph.files,
-            preamble_end: graph.preamble_end,
-            fingerprint,
-            cache_status: "disabled",
-        };
-        if let Some(cache) = &mut cache {
-            if (all_members
-                || selected_cache_key.is_some() && prepared.source.len() >= LARGE_PROJECT_PREFIX)
-                && self.sources.buffer.get().is_none()
-            {
-                prepared.cache_status = if declared::store(
-                    cache,
-                    &context,
-                    &prepared,
-                    graph.decoded_hashes,
-                    selected_cache_key.as_slice(),
-                ) {
-                    "stored"
-                } else {
-                    "not stored"
-                };
-            } else if !all_members {
-                cache.flush();
-            }
-        }
-        Ok(RootResult::Complete(Arc::new(prepared)))
+        Ok(chapter_config)
     }
+}
 
+impl ProjectSnapshot {
     pub(super) fn prepare_buffer(
         &self,
         path: &Path,
@@ -771,7 +859,7 @@ impl ProjectSnapshot {
         let _ = self.sources.buffer.set(path.clone());
         let _ = self
             .sources
-            .slot(&path)
+            .slot(&path)?
             .set(Ok(StoredSource::Decoded(Arc::clone(input))));
         let dependency = self.dependency(&path, Some(&input.text), &config, inputs)?;
         let prepared = self.build(&dependency, config, HashSet::from([path.clone()]))?;
@@ -801,7 +889,13 @@ impl CompiledStates {
             return Ok(Arc::clone(base));
         }
         let key = (syntax.clone(), protect.clone());
-        let slot = Arc::clone(self.0.lock().unwrap().entry(key).or_default());
+        let slot = Arc::clone(
+            self.0
+                .lock()
+                .map_err(|_| "compiled state index poisoned")?
+                .entry(key)
+                .or_default(),
+        );
         slot.get_or_init(|| {
             base.with_project_syntax(syntax, protect)
                 .map(Arc::new)
@@ -811,9 +905,10 @@ impl CompiledStates {
     }
 }
 
-pub(super) struct PreparedProject {
+pub struct PreparedProject {
     base: Arc<CompiledConfig>,
     graph: Option<Arc<PreparedGraph>>,
+    chapter_fingerprint: Option<blake3::Hash>,
     compiled_states: CompiledStates,
     trace: bool,
 }
@@ -833,7 +928,7 @@ struct PreparedGraph {
 
 enum RootResult {
     Complete(Arc<PreparedGraph>),
-    Chapter(Arc<CompiledConfig>, Option<String>),
+    Chapter(PreparedSource, Option<String>),
 }
 
 #[derive(Clone, Default)]
@@ -844,7 +939,7 @@ struct ProjectContext {
     /// Relative requests retain their working directory in the cache key.
     normalized_paths: HashMap<(PathBuf, PathBuf), PathBuf>,
     /// Dependency probes share this invocation's immutable source snapshot.
-    /// Missing candidates are rechecked by the next ProjectContext.
+    /// Missing candidates are rechecked by the next `ProjectContext`.
     input_paths: Arc<Mutex<HashMap<PathBuf, Option<PathBuf>>>>,
 }
 
@@ -854,7 +949,7 @@ pub struct PreparedSource {
     pub input_graph: Option<blake3::Hash>,
 }
 
-/// A literal XeTeX assignment directly preceding a loader selects the codec
+/// A literal `XeTeX` assignment directly preceding a loader selects the codec
 /// of the child. Blank lines and TeX comments can separate the two commands.
 fn preceding_xetex_encoding(prefix: &str) -> Option<&str> {
     let line = prefix.lines().rev().find_map(|line| {
@@ -918,6 +1013,10 @@ impl SourceTape {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Lazy child reads, image mode, member collection, and boundary reuse track independent graph state."
+)]
 struct InputGraph {
     lazy_children: bool,
     figures: HashSet<PathBuf>,
@@ -1155,6 +1254,12 @@ struct Input {
 }
 
 impl Input {
+    fn loader_command<'a>(&self, source: &'a str, syntax: &SyntaxConfig) -> Option<&'a str> {
+        let (command, _) = syntax::command_at(source, self.span.start)?;
+        (!syntax.commands.contains_key(command) && !ignored_resource_input(self, command, syntax))
+            .then_some(command)
+    }
+
     fn plain_file(&self, source: &str, command: &str) -> bool {
         if !matches!(command, "input" | "include")
             || !self
@@ -1174,7 +1279,7 @@ impl Input {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DocumentClass {
+pub enum DocumentClass {
     Standalone,
     Other,
 }
@@ -1223,7 +1328,7 @@ struct LoaderRun {
 }
 
 impl LoaderRun {
-    fn supports_batch(options: &Config) -> bool {
+    const fn supports_batch(options: &Config) -> bool {
         options.syntax.special.is_empty()
             && options.syntax.command_pattern.is_none()
             && options.syntax.environment_pattern.is_none()
@@ -1232,7 +1337,7 @@ impl LoaderRun {
             && options.syntax.argument_between.is_none()
     }
 
-    fn verify(candidates: &[Input], parsed: ParsedInputs) -> Option<Option<usize>> {
+    fn verify(candidates: &[Input], parsed: &ParsedInputs) -> Option<LoaderPosition> {
         (parsed.protected_end <= candidates.first()?.span.start
             && parsed
                 .inputs
@@ -1241,7 +1346,9 @@ impl LoaderRun {
                 .take(candidates.len())
                 .map(|item| &item.span)
                 .eq(candidates.iter().rev().map(|item| &item.span)))
-        .then_some(parsed.document_start)
+        .then_some(LoaderPosition {
+            document_start: parsed.document_start,
+        })
     }
 
     fn same_options(&self, options: &Arc<Config>) -> bool {
@@ -1285,11 +1392,11 @@ impl LoaderRun {
             || {
                 Self::verify(
                     candidates,
-                    literal_inputs_with_syntax(prefix, &options, &compiled).ok()?,
+                    &literal_inputs_with_syntax(prefix, &options, &compiled).ok()?,
                 )
             },
         );
-        if let Some(document_start) = verified {
+        if let Some(LoaderPosition { document_start }) = verified {
             self.options = Some(options);
             self.document_start = document_start;
             self.verified = true;
@@ -1298,6 +1405,10 @@ impl LoaderRun {
         snapshot
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "A missing loader differs from a located loader with no document start offset."
+    )]
     fn locate(
         &mut self,
         graph: &mut InputGraph,
@@ -1341,7 +1452,8 @@ impl LoaderRun {
             if end > index + 1
                 && Self::supports_batch(options)
                 && let Ok(parsed) = graph.literal_inputs(&source[..cursor])
-                && let Some(document_start) = Self::verify(&file.candidates[index..end], parsed)
+                && let Some(LoaderPosition { document_start }) =
+                    Self::verify(&file.candidates[index..end], &parsed)
             {
                 self.verified = true;
                 self.document_start = document_start;
@@ -1364,7 +1476,7 @@ impl LoaderRun {
     }
 }
 
-pub(super) struct ProjectInputs {
+pub struct ProjectInputs {
     root: Option<String>,
 }
 
@@ -1539,8 +1651,8 @@ impl InputGraph {
                 exports,
                 syntax::project_export_boundary(&self.source[self.export_boundary_end..]),
             );
-            if let Some(key) = key {
-                self.cache.as_mut().unwrap().put(key, &state);
+            if let (Some(cache), Some(key)) = (&mut self.cache, key) {
+                cache.put(key, &state);
             }
             state
         };
@@ -1843,13 +1955,11 @@ impl InputGraph {
         if reusable
             && source.is_empty()
             && self.declarations.is_none()
-            && self
-                .inferred_exports
-                .as_ref()
-                .is_some_and(|(end, _)| *end == self.source.len())
-            && syntax::project_export_boundary(&self.source[self.export_boundary_end..])
+            && let Some((_, exports)) = self.inferred_exports.take_if(|(end, _)| {
+                *end == self.source.len()
+                    && syntax::project_export_boundary(&self.source[self.export_boundary_end..])
+            })
         {
-            let (_, exports) = self.inferred_exports.take().unwrap();
             self.declarations = Some(Arc::new(exports));
             if self.source.ends_with('\n') {
                 self.export_boundary_end = self.source.len();
@@ -1860,7 +1970,7 @@ impl InputGraph {
         if reusable {
             self.last_options
                 .as_mut()
-                .expect("reusable options")
+                .expect("reuse requires memoized options for the current revision")
                 .revision = self.revision;
         }
     }
@@ -1874,7 +1984,7 @@ impl InputGraph {
         if reusable {
             self.last_options
                 .as_mut()
-                .expect("reusable options")
+                .expect("a reusable input prefix carries forward memoized options")
                 .revision = self.revision;
         }
     }
@@ -1918,161 +2028,7 @@ impl InputGraph {
                 self.deferred_scans.push(self.source.inference().len());
                 (options.apply(config), append, safe, refused, reader)
             } else {
-                self.restore_index(config);
-                let started = self.metrics.as_ref().map(|_| Instant::now());
-                let mut reader_elapsed = None;
-                let predicted = self
-                    .source
-                    .compact
-                    .is_none()
-                    .then(|| {
-                        self.protection_run.as_ref()?.infer_at(
-                            &self.source,
-                            &self.declaration_index,
-                            &mut self.export_index,
-                        )
-                    })
-                    .flatten();
-                if predicted.is_none()
-                    && self.source.compact.is_none()
-                    && let Some(ranges) = self
-                        .protection_run
-                        .as_ref()
-                        .and_then(|run| run.shared_at(&self.source))
-                {
-                    self.declaration_index.supply_protection(
-                        &self.source,
-                        config,
-                        Arc::clone(ranges),
-                    );
-                } else if predicted.is_none()
-                    && self.source.compact.is_none()
-                    && let Some(ranges) = self.export_index.settled_protection(&self.source, config)
-                {
-                    // The export snapshot already scanned these exact bytes
-                    // under the same protection settings.
-                    #[cfg(debug_assertions)]
-                    assert_eq!(
-                        syntax::declaration_export_protection(&self.source, config, None).ok(),
-                        Some(ranges.as_ref().clone()),
-                        "export protection differs from a declaration scan at byte {}",
-                        self.source.len()
-                    );
-                    self.declaration_index
-                        .supply_protection(&self.source, config, ranges);
-                }
-                let result = if let Some(state) = predicted {
-                    self.declaration_index = state.reader.clone();
-                    if let Some(exports) = &state.exports {
-                        self.inferred_exports = Some((self.source.len(), exports.clone()));
-                    }
-                    let mut options = state.options.clone();
-                    if location == DeclarationBoundary::RootEnd {
-                        options
-                            .syntax
-                            .inferred_environment_aliases
-                            .clone_from(&config.syntax.inferred_environment_aliases);
-                    }
-                    Ok((options, state.independent, state.boundary))
-                } else if location == DeclarationBoundary::RootEnd {
-                    self.declaration_index
-                        .infer_without_exported_aliases(self.source.inference(), config)
-                } else if (self.source.compact.is_some() || self.protection_run.is_none())
-                    && location == DeclarationBoundary::BeforeSeparator
-                    && self.declarations.is_none()
-                    && self.source.len() >= LARGE_PROJECT_PREFIX
-                    && rayon::current_thread_index().is_some()
-                    && rayon::current_num_threads() > 1
-                    && !self
-                        .cache
-                        .as_ref()
-                        .is_some_and(ProjectCache::has_saved_entries)
-                {
-                    let end = self.source.len();
-                    self.source.full.push('\n');
-                    let inferred_source = self
-                        .source
-                        .compact
-                        .as_deref()
-                        .unwrap_or(&self.source[..end]);
-                    let (result, (exports, export_elapsed, ahead)) = rayon::join(
-                        || {
-                            let result = self.declaration_index.infer_with_alias_index(
-                                inferred_source,
-                                config,
-                                &mut self.alias_index,
-                            );
-                            reader_elapsed = started.map(|start| start.elapsed());
-                            result
-                        },
-                        || {
-                            let started = self.metrics.as_ref().map(|_| Instant::now());
-                            let protection = self
-                                .protection_run
-                                .as_ref()
-                                .and_then(|run| run.at(&self.source));
-                            let exports =
-                                self.export_index.snapshot(&self.source, config, protection);
-                            (
-                                exports,
-                                started.map(|start| start.elapsed()),
-                                protection.is_some(),
-                            )
-                        },
-                    );
-                    self.inferred_exports = Some((self.source.len(), exports));
-                    if let (Some(metrics), Some(elapsed)) = (&mut self.metrics, export_elapsed) {
-                        metrics.export_calls += 1;
-                        metrics.export_input_bytes += self.source.len();
-                        metrics.export_ahead_hits += usize::from(ahead);
-                        metrics.export_protection_input_bytes +=
-                            usize::from(!ahead) * self.source.len();
-                        metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
-                        metrics.export_elapsed += elapsed;
-                    }
-                    self.source.full.truncate(end);
-                    result
-                } else if self.source.compact.is_none()
-                    && let Some((end, exports)) = &self.exact_exports
-                    && *end == self.source.len()
-                {
-                    if self.trace.is_some() {
-                        eprintln!("trace: project-export-reuse: end={end}");
-                    }
-                    self.declaration_index
-                        .infer_with_known_exports(&self.source, config, exports)
-                } else if self.source.compact.is_none() {
-                    let mut exports = None;
-                    let result = self.declaration_index.infer_with_export_index(
-                        &self.source,
-                        config,
-                        &mut self.export_index,
-                        &mut exports,
-                    );
-                    if let Some(exports) = exports {
-                        self.inferred_exports = Some((self.source.len(), exports));
-                        if let Some(metrics) = &mut self.metrics {
-                            metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
-                        }
-                    }
-                    result
-                } else {
-                    self.declaration_index.infer_with_alias_index(
-                        self.source.inference(),
-                        config,
-                        &mut self.alias_index,
-                    )
-                };
-                let work = self.declaration_index.scan_work();
-                let protection_bytes = self.declaration_index.protection_scan_bytes();
-                self.record_declaration_work(
-                    self.source.inference().len(),
-                    reader_elapsed.or_else(|| started.map(|start| start.elapsed())),
-                    protection_bytes,
-                    work,
-                );
-                // Re-run failures against the full source so error positions and the
-                // established diagnostic remain exact after neutral text compaction.
+                let result = self.scan_boundary(config, location);
                 let (inferred, independent_append_safe, inferred_boundary) = result
                     .or_else(|error| {
                         if self.source.compact.is_some() {
@@ -2084,7 +2040,6 @@ impl InputGraph {
                     .map_err(|error| {
                         format!("{}: project declarations: {error}", path.display())
                     })?;
-
                 let boundary = if self.boundary_policy_refused {
                     syntax::DeclarationReuseBoundary::PolicyRefused
                 } else if self.source.compact.is_none() {
@@ -2092,12 +2047,11 @@ impl InputGraph {
                 } else {
                     syntax::declaration_reuse_boundary_status(&self.source, config)
                 };
-
                 let refused = boundary == syntax::DeclarationReuseBoundary::PolicyRefused;
                 let safe = boundary == syntax::DeclarationReuseBoundary::Safe;
                 let reader = self.declaration_index.reader_settled();
-                if let Some(key) = key {
-                    self.cache.as_mut().unwrap().put(
+                if let (Some(cache), Some(key)) = (&mut self.cache, key) {
+                    cache.put(
                         key,
                         &(
                             InferredSyntax::from_config(&inferred),
@@ -2133,6 +2087,180 @@ impl InputGraph {
             compiled,
         });
         Ok(options)
+    }
+
+    fn scan_boundary(
+        &mut self,
+        config: &Config,
+        location: DeclarationBoundary,
+    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+        self.restore_index(config);
+        let started = self.metrics.as_ref().map(|_| Instant::now());
+        let mut reader_elapsed = None;
+        let predicted = self
+            .source
+            .compact
+            .is_none()
+            .then(|| {
+                self.protection_run.as_ref()?.infer_at(
+                    &self.source,
+                    &self.declaration_index,
+                    &mut self.export_index,
+                )
+            })
+            .flatten();
+        if predicted.is_none()
+            && self.source.compact.is_none()
+            && let Some(ranges) = self
+                .protection_run
+                .as_ref()
+                .and_then(|run| run.shared_at(&self.source))
+        {
+            self.declaration_index
+                .supply_protection(&self.source, config, Arc::clone(ranges));
+        } else if predicted.is_none()
+            && self.source.compact.is_none()
+            && let Some(ranges) = self.export_index.settled_protection(&self.source, config)
+        {
+            // The export snapshot already scanned these exact bytes
+            // under the same protection settings.
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                syntax::declaration_export_protection(&self.source, config, None).ok(),
+                Some(ranges.as_ref().clone()),
+                "export protection differs from a declaration scan at byte {}",
+                self.source.len()
+            );
+            self.declaration_index
+                .supply_protection(&self.source, config, ranges);
+        }
+        let result = if let Some(state) = predicted {
+            self.declaration_index = state.reader.clone();
+            if let Some(exports) = &state.exports {
+                self.inferred_exports = Some((self.source.len(), exports.clone()));
+            }
+            let mut options = state.options.clone();
+            if location == DeclarationBoundary::RootEnd {
+                options
+                    .syntax
+                    .inferred_environment_aliases
+                    .clone_from(&config.syntax.inferred_environment_aliases);
+            }
+            Ok((options, state.independent, state.boundary))
+        } else if location == DeclarationBoundary::RootEnd {
+            self.declaration_index
+                .infer_without_exported_aliases(self.source.inference(), config)
+        } else if (self.source.compact.is_some() || self.protection_run.is_none())
+            && location == DeclarationBoundary::BeforeSeparator
+            && self.declarations.is_none()
+            && self.source.len() >= LARGE_PROJECT_PREFIX
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1
+            && !self
+                .cache
+                .as_ref()
+                .is_some_and(ProjectCache::has_saved_entries)
+        {
+            self.scan_with_parallel_exports(config, started, &mut reader_elapsed)
+        } else {
+            self.scan_with_current_exports(config)
+        };
+        let work = self.declaration_index.scan_work();
+        let protection_bytes = self.declaration_index.protection_scan_bytes();
+        self.record_declaration_work(
+            self.source.inference().len(),
+            reader_elapsed.or_else(|| started.map(|start| start.elapsed())),
+            protection_bytes,
+            work,
+        );
+        result
+    }
+
+    fn scan_with_parallel_exports(
+        &mut self,
+        config: &Config,
+        started: Option<Instant>,
+        reader_elapsed: &mut Option<Duration>,
+    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+        let end = self.source.len();
+        self.source.full.push('\n');
+        let inferred_source = self
+            .source
+            .compact
+            .as_deref()
+            .unwrap_or(&self.source[..end]);
+        let (result, (exports, export_elapsed, ahead)) = rayon::join(
+            || {
+                let result = self.declaration_index.infer_with_alias_index(
+                    inferred_source,
+                    config,
+                    &mut self.alias_index,
+                );
+                *reader_elapsed = started.map(|start| start.elapsed());
+                result
+            },
+            || {
+                let started = self.metrics.as_ref().map(|_| Instant::now());
+                let protection = self
+                    .protection_run
+                    .as_ref()
+                    .and_then(|run| run.at(&self.source));
+                let exports = self.export_index.snapshot(&self.source, config, protection);
+                (
+                    exports,
+                    started.map(|start| start.elapsed()),
+                    protection.is_some(),
+                )
+            },
+        );
+        self.inferred_exports = Some((self.source.len(), exports));
+        if let (Some(metrics), Some(elapsed)) = (&mut self.metrics, export_elapsed) {
+            metrics.export_calls += 1;
+            metrics.export_input_bytes += self.source.len();
+            metrics.export_ahead_hits += usize::from(ahead);
+            metrics.export_protection_input_bytes += usize::from(!ahead) * self.source.len();
+            metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
+            metrics.export_elapsed += elapsed;
+        }
+        self.source.full.truncate(end);
+        result
+    }
+
+    fn scan_with_current_exports(
+        &mut self,
+        config: &Config,
+    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+        if self.source.compact.is_none()
+            && let Some((end, exports)) = &self.exact_exports
+            && *end == self.source.len()
+        {
+            if self.trace.is_some() {
+                eprintln!("trace: project-export-reuse: end={end}");
+            }
+            self.declaration_index
+                .infer_with_known_exports(&self.source, config, exports)
+        } else if self.source.compact.is_none() {
+            let mut exports = None;
+            let result = self.declaration_index.infer_with_export_index(
+                &self.source,
+                config,
+                &mut self.export_index,
+                &mut exports,
+            );
+            if let Some(exports) = exports {
+                self.inferred_exports = Some((self.source.len(), exports));
+                if let Some(metrics) = &mut self.metrics {
+                    metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
+                }
+            }
+            result
+        } else {
+            self.declaration_index.infer_with_alias_index(
+                self.source.inference(),
+                config,
+                &mut self.alias_index,
+            )
+        }
     }
 
     fn prepare_prefix(
@@ -2178,6 +2306,16 @@ impl InputGraph {
                 });
             }
         }
+        self.preview_prefix(suffix, path, config, dynamic)
+    }
+
+    fn preview_prefix(
+        &mut self,
+        suffix: &str,
+        path: &Path,
+        config: &Config,
+        dynamic: bool,
+    ) -> Result<PreparedPrefix, String> {
         let preview_started = self.metrics.as_ref().map(|_| Instant::now());
         if let Some(metrics) = &mut self.metrics {
             metrics.prefix_preview_calls += 1;
@@ -2252,11 +2390,8 @@ impl InputGraph {
         });
 
         self.source.inference_mut().truncate(length);
-        if let (Some(key), Ok(options)) = (key, &inferred) {
-            self.cache
-                .as_mut()
-                .unwrap()
-                .put(key, &InferredSyntax::from_config(options));
+        if let (Some(cache), Some(key), Ok(options)) = (&mut self.cache, key, &inferred) {
+            cache.put(key, &InferredSyntax::from_config(options));
         }
         if let (Some(started), Some(metrics)) = (preview_started, &mut self.metrics) {
             metrics.prefix_elapsed += started.elapsed();
@@ -2309,11 +2444,10 @@ impl InputGraph {
         let memo = self.last_options.as_ref().expect("input options inferred");
         debug_assert_eq!(memo.revision, self.revision);
 
-        if let Some(compiled) = &memo.compiled {
-            literal_inputs_with_syntax(source, &memo.options, compiled)
-        } else {
-            literal_inputs(source, &memo.options)
-        }
+        memo.compiled.as_ref().map_or_else(
+            || literal_inputs(source, &memo.options),
+            |compiled| literal_inputs_with_syntax(source, &memo.options, compiled),
+        )
     }
 }
 
@@ -2379,7 +2513,7 @@ impl ProjectContext {
         resolved
     }
 
-    fn read_normalized_source(&mut self, path: &Path) -> Result<Arc<String>, String> {
+    fn read_normalized_source(&self, path: &Path) -> Result<Arc<String>, String> {
         if let Some(label) = self.project.codec(path, None) {
             return self.sources.read_with_codec(path, label);
         }
@@ -2397,16 +2531,14 @@ impl ProjectContext {
     ) -> bool {
         let source = file.text.as_str();
         let mut viable = |input: &Input| {
-            let loader = syntax::command_at(source, input.span.start)
-                .expect("input candidate")
-                .0;
-            !config.config.syntax.commands.contains_key(loader)
-                && !ignored_resource_input(input, loader, &config.config.syntax)
-                && (matches!(loader, "input" | "include")
-                    || input
-                        .name
-                        .split(',')
-                        .any(|name| self.input_path(name, path, root).ok().flatten().is_some()))
+            let Some(loader) = input.loader_command(source, &config.config.syntax) else {
+                return false;
+            };
+            matches!(loader, "input" | "include")
+                || input
+                    .name
+                    .split(',')
+                    .any(|name| self.input_path(name, path, root).ok().flatten().is_some())
         };
         file.candidates.iter().any(&mut viable)
             && literal_inputs_with_syntax(source, &config.config, config.compiled_syntax())
@@ -2496,7 +2628,8 @@ impl ProjectContext {
                         graph,
                     ));
                 } else {
-                    let before = frame.pending.take().unwrap().before;
+                    let before = pending.before.take();
+                    frame.pending = None;
                     frame.finish_loader(before, config, graph);
                 }
             } else if let Some(pending) =
@@ -2504,7 +2637,9 @@ impl ProjectContext {
             {
                 frame.pending = Some(pending);
             } else {
-                let frame = stack.pop().unwrap();
+                let frame = stack
+                    .pop()
+                    .expect("the current frame remains on the stack until finished");
                 active.remove(&frame.path);
                 let next_sibling = stack
                     .last()
@@ -2651,14 +2786,9 @@ impl ProjectContext {
             }
             let index = frame.next;
             frame.next += 1;
-            let command = syntax::command_at(source, input.span.start)
-                .expect("input command")
-                .0;
-            if config.syntax.commands.contains_key(command)
-                || ignored_resource_input(input, command, &config.syntax)
-            {
+            let Some(command) = input.loader_command(source, &config.syntax) else {
                 continue;
-            }
+            };
             // A literal loader without a local target contributes only its
             // original source text. Leave it in the pending suffix instead of
             // creating a declaration checkpoint and scanning the cumulative
@@ -2683,23 +2813,13 @@ impl ProjectContext {
             // Read only as far as this candidate. Later text can use raw
             // environments whose definitions have not been imported yet.
             let options = graph.infer(path, config)?;
-            let plain = input.plain_file(source, command);
-            let started = graph.metrics.as_ref().map(|_| Instant::now());
-            let located = graph
-                .protection_run
-                .as_ref()
-                .and_then(|run| run.loader(graph.source.len(), input_source, input, &options));
-            let Some(document_start) = located
-                .unwrap_or_else(|| frame.loaders.locate(graph, input_source, index, &options))
+            let Some(LoaderPosition { document_start }) =
+                frame
+                    .loaders
+                    .locate_with_prediction(graph, input_source, index, &options)
             else {
                 continue;
             };
-            if let Some(start) = started {
-                eprintln!(
-                    "trace: project-loader: elapsed={:.3} ms",
-                    start.elapsed().as_secs_f64() * 1000.0
-                );
-            }
             let prefix = graph.prepare_loader_prefix(
                 &source[cursor..input.span.start],
                 path,
@@ -2720,32 +2840,10 @@ impl ProjectContext {
                 graph.figures.extend(literal_paths);
                 continue;
             }
-            if let Some(schedule) = schedule
-                && config.project.encoding.is_none()
-                && config.project.encodings.is_empty()
-                && path == root
-                && frame.capture
-                && frame.loaders.verified
-                && frame.loaders.end >= index + 3
-                && graph.protection_run.is_none()
-                && graph.forecast.is_none()
-                && graph.source.len() >= LARGE_PROJECT_PREFIX
-                && !graph
-                    .cache
-                    .as_ref()
-                    .is_some_and(ProjectCache::has_saved_entries)
-                && let Some(run) = ProtectionRun::from_cached_leaves(
-                    &graph.source,
-                    input_source,
-                    cursor,
-                    &input_source.candidates[index..frame.loaders.end],
-                    path,
-                    &self.sources,
-                    config,
-                )
+            if path == root
+                && let Some(schedule) = schedule
             {
-                schedule(Arc::clone(&run));
-                graph.protection_run = Some(run);
+                frame.schedule_protection(graph, index, &self.sources, config, schedule);
             }
             let children = if dynamic {
                 let name = graph.expand_input_name(
@@ -2770,86 +2868,175 @@ impl ProjectContext {
                 graph.preamble_end =
                     document_start.map(|start| graph.source.len() + start.saturating_sub(cursor));
             }
-            let segment = project_file_segment(
-                &source[cursor..input.span.start],
-                cursor,
-                frame.file_endinput,
-            );
-            graph.append_segment(&segment, prefix.reusable);
-            let before = if frame.capture {
-                Some(graph.declaration_snapshot_with_preview(config, prefix.preview.as_ref()))
-            } else {
-                None
-            };
-            graph.append_prepared_input(
-                &source[input.span.clone()],
-                prefix.reusable,
-                prefix.reusable
-                    && plain
-                    && (command == "include" || syntax::input_package(&input.name).is_none())
-                    && before
-                        .as_ref()
-                        .is_some_and(|snapshot| !snapshot.3.contains_key(command)),
-            );
-            let children = if active.len() < MAX_INPUT_DEPTH {
-                let children: Vec<_> = children
-                    .into_iter()
-                    .filter(|child| !active.contains(child))
-                    .collect();
-                if graph.lazy_children {
-                    if graph.all_members && children.len() > 1 {
-                        for target in children
-                            .iter()
-                            .filter(|child| graph.selected.contains(*child))
-                        {
-                            graph.input_labels.entry(target.clone()).or_insert_with(|| {
-                                self.read_child(target, &source[..input.span.start], config)
-                                    .1
-                                    .map(str::to_owned)
-                            });
-                        }
-                    }
-                    return Ok(Some(PendingLoader {
-                        children: PendingChildren::Paths(children.into_iter()),
-                        before,
-                        options,
-                    }));
-                }
-                // A multi-file loader exposes all child inputs at once. Only
-                // the immutable reads and lexical scans can run independently.
-                let read = |child: PathBuf| {
-                    let (input, label) =
-                        self.read_child(&child, &source[..input.span.start], config);
-                    (child, input, label)
-                };
-                let loaded: Vec<_> =
-                    if children.len() > 1 && rayon::current_thread_index().is_some() {
-                        children.into_par_iter().map(read).collect()
-                    } else {
-                        children.into_iter().map(read).collect()
-                    };
-                loaded
-                    .into_iter()
-                    .map(|(child, input, label)| {
-                        if graph.all_members {
-                            graph
-                                .input_labels
-                                .entry(child.clone())
-                                .or_insert_with(|| label.map(str::to_owned));
-                        }
-                        (child, input)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let before = frame.append_loader(graph, input, config, &prefix, command);
+            let children =
+                self.pending_children(children, active, graph, &source[..input.span.start], config);
             return Ok(Some(PendingLoader {
-                children: PendingChildren::Loaded(children.into_iter()),
+                children,
                 before,
                 options,
             }));
         }
         Ok(None)
+    }
+
+    fn pending_children(
+        &self,
+        children: Vec<PathBuf>,
+        active: &HashSet<PathBuf>,
+        graph: &mut InputGraph,
+        prefix: &str,
+        config: &Config,
+    ) -> PendingChildren {
+        let children = if active.len() < MAX_INPUT_DEPTH {
+            let children: Vec<_> = children
+                .into_iter()
+                .filter(|child| !active.contains(child))
+                .collect();
+            if graph.lazy_children {
+                if graph.all_members && children.len() > 1 {
+                    for target in children
+                        .iter()
+                        .filter(|child| graph.selected.contains(*child))
+                    {
+                        graph.input_labels.entry(target.clone()).or_insert_with(|| {
+                            self.read_child(target, prefix, config).1.map(str::to_owned)
+                        });
+                    }
+                }
+                return PendingChildren::Paths(children.into_iter());
+            }
+            let read = |child: PathBuf| {
+                let (input, label) = self.read_child(&child, prefix, config);
+                (child, input, label)
+            };
+            let loaded: Vec<_> = if children.len() > 1 && rayon::current_thread_index().is_some() {
+                use rayon::iter::{IntoParallelIterator, ParallelIterator};
+                children.into_par_iter().map(read).collect()
+            } else {
+                children.into_iter().map(read).collect()
+            };
+            loaded
+                .into_iter()
+                .map(|(child, input, label)| {
+                    if graph.all_members {
+                        graph
+                            .input_labels
+                            .entry(child.clone())
+                            .or_insert_with(|| label.map(str::to_owned));
+                    }
+                    (child, input)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        PendingChildren::Loaded(children.into_iter())
+    }
+}
+
+impl LoaderRun {
+    fn locate_with_prediction(
+        &mut self,
+        graph: &mut InputGraph,
+        file: &Arc<ImportSource>,
+        index: usize,
+        options: &Arc<Config>,
+    ) -> Option<LoaderPosition> {
+        let started = graph.metrics.as_ref().map(|_| Instant::now());
+        let located = graph
+            .protection_run
+            .as_ref()
+            .and_then(|run| run.loader(graph.source.len(), file, &file.candidates[index], options));
+        let position = match located {
+            Some(prediction) => prediction.position?,
+            None => LoaderPosition {
+                document_start: self.locate(graph, file, index, options)?,
+            },
+        };
+        if let Some(start) = started {
+            eprintln!(
+                "trace: project-loader: elapsed={:.3} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Some(position)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoaderPosition {
+    document_start: Option<usize>,
+}
+
+impl InputFrame {
+    fn schedule_protection(
+        &self,
+        graph: &mut InputGraph,
+        index: usize,
+        sources: &Sources,
+        config: &Config,
+        schedule: &dyn Fn(Arc<ProtectionRun>),
+    ) {
+        if config.project.encoding.is_none()
+            && config.project.encodings.is_empty()
+            && self.capture
+            && self.loaders.verified
+            && self.loaders.end >= index + 3
+            && graph.protection_run.is_none()
+            && graph.forecast.is_none()
+            && graph.source.len() >= LARGE_PROJECT_PREFIX
+            && !graph
+                .cache
+                .as_ref()
+                .is_some_and(ProjectCache::has_saved_entries)
+            && let Some(run) = ProtectionRun::from_cached_leaves(
+                &graph.source,
+                &self.file,
+                self.cursor,
+                &self.file.candidates[index..self.loaders.end],
+                &self.path,
+                sources,
+                config,
+            )
+        {
+            schedule(Arc::clone(&run));
+            graph.protection_run = Some(run);
+        }
+    }
+
+    fn append_loader(
+        &self,
+        graph: &mut InputGraph,
+        input: &Input,
+        config: &Config,
+        prefix: &PreparedPrefix,
+        command: &str,
+    ) -> Option<Arc<DeclarationSnapshot>> {
+        let source = self.file.text.as_str();
+        let cursor = self.cursor;
+        let segment = project_file_segment(
+            &source[cursor..input.span.start],
+            cursor,
+            self.file_endinput,
+        );
+        graph.append_segment(&segment, prefix.reusable);
+        let before = if self.capture {
+            Some(graph.declaration_snapshot_with_preview(config, prefix.preview.as_ref()))
+        } else {
+            None
+        };
+        graph.append_prepared_input(
+            &source[input.span.clone()],
+            prefix.reusable,
+            prefix.reusable
+                && input.plain_file(source, command)
+                && (command == "include" || syntax::input_package(&input.name).is_none())
+                && before
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.3.contains_key(command)),
+        );
+        before
     }
 }
 
@@ -3056,29 +3243,35 @@ impl ProjectContext {
             for candidate in tex_candidate.into_iter().chain(std::iter::once(candidate)) {
                 // An explicitly supplied in-memory source is already part of
                 // this invocation's snapshot, even if a prior probe missed it.
-                let result = if self.sources.contains(&candidate) {
+                let result = if self.sources.contains(&candidate)? {
                     self.input_paths
                         .lock()
-                        .unwrap()
+                        .map_err(|_| "input path index poisoned")?
                         .insert(candidate.clone(), Some(candidate.clone()));
                     Some(candidate)
-                } else if let Some(cached) =
-                    { self.input_paths.lock().unwrap().get(&candidate).cloned() }
-                {
-                    cached.or_else(|| {
+                } else if let Some(cached) = {
+                    self.input_paths
+                        .lock()
+                        .map_err(|_| "input path index poisoned")?
+                        .get(&candidate)
+                        .cloned()
+                } {
+                    if cached.is_some() {
+                        cached
+                    } else {
                         let path = self
                             .normalized_paths
                             .get(&(candidate.clone(), PathBuf::new()))
                             .cloned()
                             .unwrap_or_else(|| absolute(&candidate, Path::new("")));
-                        self.sources.contains(&path).then_some(path)
-                    })
+                        self.sources.contains(&path)?.then_some(path)
+                    }
                 } else {
                     let path = self.normalized_path(&candidate)?;
-                    let result = (self.sources.contains(&path) || path.is_file()).then_some(path);
+                    let result = (self.sources.contains(&path)? || path.is_file()).then_some(path);
                     self.input_paths
                         .lock()
-                        .unwrap()
+                        .map_err(|_| "input path index poisoned")?
                         .insert(candidate, result.clone());
                     result
                 };
@@ -3100,7 +3293,7 @@ impl ProjectContext {
             .hidden(false)
             .follow_links(false)
             .max_depth(Some(1))
-            .sort_by_file_path(|a, b| a.cmp(b))
+            .sort_by_file_path(Ord::cmp)
             .build()
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -3134,6 +3327,7 @@ impl ProjectContext {
             ))
         };
         let dependencies: Vec<_> = if rayon::current_thread_index().is_some() && paths.len() > 1 {
+            use rayon::iter::{IntoParallelIterator, ParallelIterator};
             paths.into_par_iter().filter_map(declarations).collect()
         } else {
             paths.into_iter().filter_map(declarations).collect()
@@ -3162,7 +3356,8 @@ impl ProjectContext {
 
 impl PreparedProject {
     pub(super) fn input_graph(&self) -> Option<blake3::Hash> {
-        self.graph.as_ref().and_then(|graph| graph.fingerprint)
+        self.chapter_fingerprint
+            .or_else(|| self.graph.as_ref().and_then(|graph| graph.fingerprint))
     }
 
     /// Expand imports once in TeX execution order, then use the frozen
@@ -3185,7 +3380,7 @@ impl PreparedProject {
         let Some(graph) = &self.graph else {
             return Ok(PreparedSource {
                 config: Arc::clone(config),
-                input_graph: None,
+                input_graph: self.chapter_fingerprint,
             });
         };
         let file = graph.files.get(path);
@@ -3198,10 +3393,10 @@ impl PreparedProject {
                 &config.config,
             )
             .or_else(|error| {
-                if inference_end != file.end {
-                    syntax::infer_declaration_config(&graph.source[..file.end], &config.config)
-                } else {
+                if inference_end == file.end {
                     Err(error)
+                } else {
+                    syntax::infer_declaration_config(&graph.source[..file.end], &config.config)
                 }
             })
             .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
@@ -3236,8 +3431,14 @@ fn root_marker(source: &str, config: &CompiledConfig) -> Result<Option<String>, 
     };
     let regex = ROOT.get_or_init(compile);
     for matched in regex.captures_iter(source) {
-        let comment = matched.get(0).expect("whole match");
-        let percent = comment.start() + comment.as_str().find('%').expect("root comment");
+        let comment = matched
+            .get(0)
+            .expect("capture group zero spans the entire match");
+        let percent = comment.start()
+            + comment
+                .as_str()
+                .find('%')
+                .expect("the root marker pattern requires a literal percent sign");
         // Validate only the prefix: later chapter text may require declarations
         // from this very root before its raw content can be parsed correctly.
         let prefix = &source[..comment.end()];
@@ -3287,7 +3488,7 @@ fn root_marker(source: &str, config: &CompiledConfig) -> Result<Option<String>, 
 }
 
 fn literal_inputs(source: &str, config: &Config) -> Result<ParsedInputs, String> {
-    let compiled = syntax::compile(&config.syntax).map_err(|error| error.to_string())?;
+    let compiled = syntax::compile(&config.syntax)?;
     literal_inputs_with_syntax(source, config, &compiled)
 }
 
@@ -3409,7 +3610,7 @@ fn input_candidates(source: &str) -> impl Iterator<Item = Input> + '_ {
         .filter_map(|start| input_at(source, start))
 }
 
-pub(super) fn parallel_prefixes(source: &str) -> bool {
+pub fn parallel_prefixes(source: &str) -> bool {
     source.len() >= LARGE_PROJECT_PREFIX && input_candidates(source).nth(7).is_some()
 }
 
@@ -3430,15 +3631,18 @@ fn ignored_input_extension(name: &str, config: &SyntaxConfig) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            if let Some(extensions) = &config.input_ignore_extensions {
-                extensions.iter().any(|ignored| {
-                    extension.eq_ignore_ascii_case(ignored.strip_prefix('.').unwrap_or(ignored))
-                })
-            } else {
-                RESOURCES
-                    .iter()
-                    .any(|ignored| extension.eq_ignore_ascii_case(ignored))
-            }
+            config.input_ignore_extensions.as_ref().map_or_else(
+                || {
+                    RESOURCES
+                        .iter()
+                        .any(|ignored| extension.eq_ignore_ascii_case(ignored))
+                },
+                |extensions| {
+                    extensions.iter().any(|ignored| {
+                        extension.eq_ignore_ascii_case(ignored.strip_prefix('.').unwrap_or(ignored))
+                    })
+                },
+            )
         })
 }
 

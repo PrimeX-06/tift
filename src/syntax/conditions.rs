@@ -4,11 +4,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{
-    CompiledSyntax, TokenKind, command_at, env_at, is_condition_command, latex_macro_definition,
-    lex_with_ranges, line_end, skip_trivia, tex_token_end, untranslated_character_sequence_at,
-};
 use crate::Config;
+use crate::syntax::{self, CompiledSyntax, TokenKind};
 
 /// Engine and output switches supplied by iftex and its compatibility packages.
 /// Their truth values depend on the TeX run and remain unknown to source
@@ -74,7 +71,7 @@ struct ConditionalBindingScope {
 }
 
 impl ConditionalBindings {
-    pub(super) fn has_global_prefix(&self) -> bool {
+    pub(super) const fn has_global_prefix(&self) -> bool {
         self.global
     }
 
@@ -90,16 +87,14 @@ impl ConditionalBindings {
             return *meaning;
         }
         match name {
-            "iftrue" => ConditionalMeaning::True,
-            "iffalse" => ConditionalMeaning::False,
-            "if_true:" => ConditionalMeaning::True,
-            "if_false:" => ConditionalMeaning::False,
+            "iffalse" | "if_false:" => ConditionalMeaning::False,
+            "iftrue" | "if_true:" => ConditionalMeaning::True,
             "ifcase" | "if_case:w" => ConditionalMeaning::Case,
             "else" => ConditionalMeaning::Else,
             "or" => ConditionalMeaning::Or,
             "fi" => ConditionalMeaning::Fi,
             "unless" => ConditionalMeaning::Unless,
-            _ if is_condition_command(name, config) => ConditionalMeaning::Other,
+            _ if syntax::is_condition_command(name, config) => ConditionalMeaning::Other,
             _ => ConditionalMeaning::Ordinary,
         }
     }
@@ -113,7 +108,7 @@ impl ConditionalBindings {
                 .any(|scope| scope.values.contains_key(name))
     }
 
-    pub(super) fn enter(&mut self) {
+    pub(super) const fn enter(&mut self) {
         self.depth += 1;
     }
 
@@ -210,30 +205,31 @@ impl ConditionalBindings {
         }
         let primitive = matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet");
         if primitive
-            || latex_macro_definition(base)
+            || syntax::latex_macro_definition(base)
                 && !base.ends_with("environment")
                 && !base.ends_with("Environment")
         {
-            let mut target = skip_trivia(source, end);
+            let mut target = syntax::skip_trivia(source, end);
             if source.as_bytes().get(target) == Some(&b'{') {
-                target = skip_trivia(source, target + 1);
+                target = syntax::skip_trivia(source, target + 1);
             }
-            if let Some((target_name, target_end)) = command_at(source, target) {
-                let mut meaning = ConditionalMeaning::Ordinary;
-                if let Some(body) = body()
-                    && super::opens_final_condition(&source[body.start + 1..body.end - 1])
-                {
-                    meaning = ConditionalMeaning::Other;
-                }
+            if let Some((target_name, target_end)) = syntax::command_at(source, target) {
+                let mut meaning = if body().is_some_and(|body| {
+                    super::opens_final_condition(&source[body.start + 1..body.end - 1])
+                }) {
+                    ConditionalMeaning::Other
+                } else {
+                    ConditionalMeaning::Ordinary
+                };
                 if matches!(base, "let" | "futurelet") {
-                    let mut operand = skip_trivia(source, target_end);
+                    let mut operand = syntax::skip_trivia(source, target_end);
                     if base == "futurelet" {
-                        operand = tex_token_end(source, operand)
-                            .map_or(source.len(), |finish| skip_trivia(source, finish));
+                        operand = syntax::tex_token_end(source, operand)
+                            .map_or(source.len(), |finish| syntax::skip_trivia(source, finish));
                     } else if source.as_bytes().get(operand) == Some(&b'=') {
-                        operand = skip_trivia(source, operand + 1);
+                        operand = syntax::skip_trivia(source, operand + 1);
                     }
-                    if let Some((value, _)) = command_at(source, operand) {
+                    if let Some((value, _)) = syntax::command_at(source, operand) {
                         meaning = self.meaning(value.trim_end_matches('*'), config);
                     }
                 }
@@ -259,16 +255,13 @@ impl ConditionalBindings {
 pub(super) fn canonical_condition_control(name: &str) -> &str {
     match name {
         "MH_let:NwN" => "let",
-        "MH_else:" => "else",
-        "MH_or:" => "or",
-        "MH_fi:" => "fi",
+        "MH_else:" | "else:" => "else",
+        "MH_or:" | "or:" => "or",
+        "MH_fi:" | "fi:" => "fi",
         "MH_if_num:w" => "ifnum",
         "MH_if_dim:w" => "ifdim",
         "MH_if_case:w" => "ifcase",
         "ltx@newif" | "newife" => "newif",
-        "else:" => "else",
-        "or:" => "or",
-        "fi:" => "fi",
         _ => name,
     }
 }
@@ -284,13 +277,13 @@ pub(super) struct ActiveCondition {
 // Read operands whose token boundaries are fixed without macro expansion.
 // A comment or an expandable continuation keeps the test dynamic.
 pub(super) fn literal_integer(source: &str, start: usize) -> Option<(i64, usize)> {
-    let mut cursor = skip_trivia(source, start);
+    let mut cursor = syntax::skip_trivia(source, start);
     let mut sign = 1i64;
     while matches!(source.as_bytes().get(cursor), Some(b'+' | b'-')) {
         if source.as_bytes()[cursor] == b'-' {
             sign = -sign;
         }
-        cursor = skip_trivia(source, cursor + 1);
+        cursor = syntax::skip_trivia(source, cursor + 1);
     }
     if source.as_bytes().get(cursor) == Some(&b'`') {
         cursor += 1;
@@ -327,7 +320,7 @@ pub(super) fn literal_integer(source: &str, start: usize) -> Option<(i64, usize)
             cursor = finish;
             i64::from(value)
         } else if escaped {
-            let (name, end) = command_at(source, cursor)?;
+            let (name, end) = syntax::command_at(source, cursor)?;
             if name.chars().count() != 1 {
                 return None;
             }
@@ -369,13 +362,13 @@ pub(super) fn literal_integer(source: &str, start: usize) -> Option<(i64, usize)
 }
 
 fn literal_dimension(source: &str, start: usize) -> Option<(i64, usize)> {
-    let mut cursor = skip_trivia(source, start);
+    let mut cursor = syntax::skip_trivia(source, start);
     let mut sign = 1i64;
     while matches!(source.as_bytes().get(cursor), Some(b'+' | b'-')) {
         if source.as_bytes()[cursor] == b'-' {
             sign = -sign;
         }
-        cursor = skip_trivia(source, cursor + 1);
+        cursor = syntax::skip_trivia(source, cursor + 1);
     }
     let begin = cursor;
     while source
@@ -412,7 +405,7 @@ fn literal_dimension(source: &str, start: usize) -> Option<(i64, usize)> {
     if !digits || source.as_bytes().get(cursor) == Some(&b'%') {
         return None;
     }
-    cursor = skip_trivia(source, cursor);
+    cursor = syntax::skip_trivia(source, cursor);
     let unit = source.get(cursor..cursor + 2)?.to_ascii_lowercase();
     if unit == "sp" {
         return Some((sign * integer, cursor + 2));
@@ -441,7 +434,7 @@ fn literal_dimension(source: &str, start: usize) -> Option<(i64, usize)> {
 
 fn numeric_operand_end(source: &str, mut start: usize, dimension: bool) -> Option<usize> {
     loop {
-        start = skip_trivia(source, start);
+        start = syntax::skip_trivia(source, start);
         let literal = if dimension {
             literal_dimension(source, start)
         } else {
@@ -451,9 +444,9 @@ fn numeric_operand_end(source: &str, mut start: usize, dimension: bool) -> Optio
             return Some(end);
         }
         while matches!(source.as_bytes().get(start), Some(b'+' | b'-')) {
-            start = skip_trivia(source, start + 1);
+            start = syntax::skip_trivia(source, start + 1);
         }
-        let (name, end) = command_at(source, start)?;
+        let (name, end) = syntax::command_at(source, start)?;
         // A conditional can expand to the number being scanned. Keep its
         // control tokens visible so its own branches are paired independently.
         if super::primitive_condition(name) {
@@ -470,8 +463,8 @@ fn numeric_operand_end(source: &str, mut start: usize, dimension: bool) -> Optio
                 let mut cursor = end;
                 while cursor < source.len() {
                     if source.as_bytes()[cursor] == b'%' {
-                        cursor = line_end(source, cursor);
-                    } else if let Some((name, finish)) = command_at(source, cursor) {
+                        cursor = syntax::line_end(source, cursor);
+                    } else if let Some((name, finish)) = syntax::command_at(source, cursor) {
                         if super::primitive_condition(name) {
                             return None;
                         }
@@ -491,9 +484,9 @@ fn numeric_operand_end(source: &str, mut start: usize, dimension: bool) -> Optio
 }
 
 fn integer_operand_is_group_character(source: &str, start: usize) -> bool {
-    let mut cursor = skip_trivia(source, start);
+    let mut cursor = syntax::skip_trivia(source, start);
     while matches!(source.as_bytes().get(cursor), Some(b'+' | b'-')) {
-        cursor = skip_trivia(source, cursor + 1);
+        cursor = syntax::skip_trivia(source, cursor + 1);
     }
     if source.as_bytes().get(cursor) != Some(&b'`') {
         return false;
@@ -510,7 +503,7 @@ pub(super) fn numeric_test_end(source: &str, name: &str, start: usize) -> Option
     if name == "ifodd" {
         return Some(left);
     }
-    let relation = skip_trivia(source, left);
+    let relation = syntax::skip_trivia(source, left);
     if !matches!(source.as_bytes().get(relation), Some(b'<' | b'=' | b'>')) {
         return None;
     }
@@ -547,7 +540,7 @@ pub(super) fn literal_numeric_condition(
     let result = if name == "ifodd" {
         left % 2 != 0
     } else {
-        let relation = skip_trivia(source, finish);
+        let relation = syntax::skip_trivia(source, finish);
         let operator = *source.as_bytes().get(relation)?;
         if !matches!(operator, b'<' | b'=' | b'>') {
             return None;
@@ -571,7 +564,7 @@ pub(super) fn literal_numeric_condition(
         return None;
     }
     if source.as_bytes().get(finish) == Some(&b'\\') {
-        let (continuation, _) = command_at(source, finish)?;
+        let (continuation, _) = syntax::command_at(source, finish)?;
         if continuation != "relax" || bindings.assigned(continuation) {
             return None;
         }
@@ -606,7 +599,7 @@ pub(super) fn literal_case_number(
     match source.as_bytes().get(cursor) {
         Some(b'%') => return None,
         Some(b'\\') => {
-            let (name, _) = command_at(source, cursor)?;
+            let (name, _) = syntax::command_at(source, cursor)?;
             if name != "relax" || bindings.assigned(name) {
                 return None;
             }
@@ -640,18 +633,17 @@ pub(super) fn inactive_branch_marker(
             pos
         };
         if config.protect.dynamic_catcodes
-            && untranslated_character_sequence_at(source, sequence_start).is_some()
+            && syntax::untranslated_character_sequence_at(source, sequence_start).is_some()
         {
-            pos = line_end(source, pos);
+            pos = syntax::line_end(source, pos);
             continue;
         }
         match source.as_bytes()[pos] {
             b'%' => {
-                pos = line_end(source, pos);
-                continue;
+                pos = syntax::line_end(source, pos);
             }
             b'\\' => {
-                let (name, end) = command_at(source, pos)?;
+                let (name, end) = syntax::command_at(source, pos)?;
                 let meaning = bindings.meaning(name.trim_end_matches('*'), config);
                 if matches!(
                     meaning,
@@ -674,7 +666,6 @@ pub(super) fn inactive_branch_marker(
                     return Some((meaning, pos..end));
                 }
                 pos = end;
-                continue;
             }
             _ => pos += source[pos..].chars().next()?.len_utf8(),
         }
@@ -689,15 +680,15 @@ pub(super) fn dead_branch_needs_protection(
     compiled: &CompiledSyntax,
     bindings: &ConditionalBindings,
 ) -> bool {
-    let text = &source[range];
-    let Ok(tokens) = lex_with_ranges(text, config, compiled, &[]) else {
-        return true;
-    };
     #[derive(PartialEq, Eq)]
     enum Scope<'a> {
         Group,
         Environment(&'a str),
     }
+    let text = &source[range];
+    let Ok(tokens) = syntax::lex_with_ranges(text, config, compiled, &[]) else {
+        return true;
+    };
     let mut stack = Vec::new();
     let mut conditions = 0usize;
     for token in &tokens {
@@ -713,17 +704,19 @@ pub(super) fn dead_branch_needs_protection(
                 }
             }
             TokenKind::BeginEnvironment => {
-                let (name, _, _) = env_at(text, token.span.start).expect("environment token");
+                let (name, _, _) =
+                    syntax::env_at(text, token.span.start).expect("environment token");
                 stack.push(Scope::Environment(name));
             }
             TokenKind::EndEnvironment => {
-                let (name, _, _) = env_at(text, token.span.start).expect("environment token");
+                let (name, _, _) =
+                    syntax::env_at(text, token.span.start).expect("environment token");
                 if stack.pop() != Some(Scope::Environment(name)) {
                     return true;
                 }
             }
             TokenKind::Command => {
-                let name = command_at(text, token.span.start)
+                let name = syntax::command_at(text, token.span.start)
                     .expect("command token")
                     .0
                     .trim_end_matches('*');

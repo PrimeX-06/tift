@@ -35,7 +35,7 @@ fn coordinate_end(source: &str, start: usize) -> Option<usize> {
     Some(source.len() - tail.len())
 }
 
-pub(crate) fn sibling_end(
+pub fn sibling_end(
     source: &str,
     _at: usize,
     end: usize,

@@ -1,9 +1,7 @@
 //! Literal tabularray inner keys, applied in their original order.
 
-use super::{
-    CellStyle, DeclaredTypes, Justification, MAX_COLUMNS, MAX_DEPTH, PreambleLayout, group, parts,
-    skip,
-};
+use super::{CellStyle, DeclaredTypes, Justification, MAX_COLUMNS, MAX_DEPTH, PreambleLayout};
+use crate::syntax;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -26,7 +24,7 @@ enum Rule {
 
 /// Table commands are extracted in row-major source order after inner keys.
 /// A later row or column command also applies to earlier source cells.
-pub(crate) struct BodyStyles {
+pub struct BodyStyles {
     rules: Vec<(BodySelection, CellStyle)>,
     invalid_rows: HashSet<usize>,
 }
@@ -52,7 +50,7 @@ impl BodyStyles {
             let text = &source[range.clone()];
             let mut cursor = 0;
             while cursor < text.len() {
-                cursor = skip(text, cursor);
+                cursor = super::skip(text, cursor);
                 let absolute = range.start + cursor;
                 let protected = opaque.partition_point(|item| item.end <= absolute);
                 if let Some(item) = opaque.get(protected)
@@ -64,10 +62,10 @@ impl BodyStyles {
                 }
                 match text.as_bytes().get(cursor) {
                     Some(b'{') => {
-                        cursor = group(text, cursor, b'{', b'}').ok_or(())?.end + 1;
+                        cursor = super::group(text, cursor, b'{', b'}').ok_or(())?.end + 1;
                     }
                     Some(b'\\') => {
-                        let (name, end) = crate::syntax::command_at(text, cursor).ok_or(())?;
+                        let (name, end) = syntax::command_at(text, cursor).ok_or(())?;
                         cursor = end;
                         if name == "begin" {
                             cursor = nested_environment_end(text, cursor)?;
@@ -129,19 +127,20 @@ impl BodyStyles {
 }
 
 fn nested_environment_end(source: &str, start: usize) -> Result<usize, ()> {
-    let name = group(source, skip(source, start), b'{', b'}').ok_or(())?;
+    let name = super::group(source, super::skip(source, start), b'{', b'}').ok_or(())?;
     let expected = &source[name.clone()];
     let mut cursor = name.end + 1;
     let mut depth = 1usize;
     while cursor < source.len() {
-        cursor = skip(source, cursor);
+        cursor = super::skip(source, cursor);
         match source.as_bytes().get(cursor) {
-            Some(b'{') => cursor = group(source, cursor, b'{', b'}').ok_or(())?.end + 1,
+            Some(b'{') => cursor = super::group(source, cursor, b'{', b'}').ok_or(())?.end + 1,
             Some(b'\\') => {
-                let (name, end) = crate::syntax::command_at(source, cursor).ok_or(())?;
+                let (name, end) = syntax::command_at(source, cursor).ok_or(())?;
                 cursor = end;
                 if matches!(name, "begin" | "end") {
-                    let environment = group(source, skip(source, cursor), b'{', b'}').ok_or(())?;
+                    let environment =
+                        super::group(source, super::skip(source, cursor), b'{', b'}').ok_or(())?;
                     if &source[environment.clone()] == expected {
                         if name == "begin" {
                             depth += 1;
@@ -172,15 +171,15 @@ fn body_command(source: &str, start: usize, name: &str) -> Result<(CellStyle, us
         rowspan: cell.then_some(1),
         ..CellStyle::default()
     };
-    let mut cursor = skip(source, start);
+    let mut cursor = super::skip(source, start);
     if source.as_bytes().get(cursor) == Some(&b'[') {
-        let options = group(source, cursor, b'[', b']').ok_or(())?;
+        let options = super::group(source, cursor, b'[', b']').ok_or(())?;
         if cell {
             style.overlay(span_keys(&source[options.clone()])?);
         }
-        cursor = skip(source, options.end + 1);
+        cursor = super::skip(source, options.end + 1);
     }
-    let body = group(source, cursor, b'{', b'}').ok_or(())?;
+    let body = super::group(source, cursor, b'{', b'}').ok_or(())?;
     style.overlay(alignment_keys(&source[body.clone()])?);
     Ok((style, body.end + 1))
 }
@@ -205,7 +204,7 @@ impl Spec {
             result.rules.push(Rule::Columns(columns));
             return Ok(result);
         }
-        for entry in parts(source).ok_or(())? {
+        for entry in super::parts(source).ok_or(())? {
             let entry = clean(entry);
             let entry = entry.trim();
             if entry.is_empty() {
@@ -256,7 +255,7 @@ impl Spec {
         Ok(result)
     }
 
-    pub fn column_count(&self) -> usize {
+    pub const fn column_count(&self) -> usize {
         self.columns
     }
 
@@ -301,8 +300,7 @@ fn clean(source: &str) -> String {
                 output.push(' ');
             }
             b'\\' => {
-                let end =
-                    crate::syntax::command_at(source, cursor).map_or(cursor + 1, |(_, end)| end);
+                let end = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, end)| end);
                 output.push_str(&source[cursor..end]);
                 cursor = end;
             }
@@ -321,8 +319,8 @@ fn unbrace(source: &str) -> Result<&str, ()> {
     if !source.starts_with('{') {
         return Ok(source);
     }
-    let body = group(source, 0, b'{', b'}').ok_or(())?;
-    if skip(source, body.end + 1) != source.len() {
+    let body = super::group(source, 0, b'{', b'}').ok_or(())?;
+    if super::skip(source, body.end + 1) != source.len() {
         return Err(());
     }
     Ok(&source[body])
@@ -336,14 +334,14 @@ fn style_value(source: &str, cell: bool) -> Result<CellStyle, ()> {
         ..CellStyle::default()
     };
     if source.starts_with('{') {
-        let first = group(source, 0, b'{', b'}').ok_or(())?;
-        let cursor = skip(source, first.end + 1);
+        let first = super::group(source, 0, b'{', b'}').ok_or(())?;
+        let cursor = super::skip(source, first.end + 1);
         if cursor == source.len() {
             result.overlay(alignment_keys(&source[first])?);
             return Ok(result);
         }
-        let second = group(source, cursor, b'{', b'}').ok_or(())?;
-        if skip(source, second.end + 1) != source.len() {
+        let second = super::group(source, cursor, b'{', b'}').ok_or(())?;
+        if super::skip(source, second.end + 1) != source.len() {
             return Err(());
         }
         // Row/column commands currently ignore their first argument in the
@@ -360,7 +358,7 @@ fn style_value(source: &str, cell: bool) -> Result<CellStyle, ()> {
 
 fn alignment_keys(source: &str) -> Result<CellStyle, ()> {
     let mut style = CellStyle::default();
-    for option in parts(source).ok_or(())? {
+    for option in super::parts(source).ok_or(())? {
         let option = option.trim();
         if option.is_empty() {
             continue;
@@ -381,8 +379,8 @@ fn alignment_keys(source: &str) -> Result<CellStyle, ()> {
                 | "abovesep+" | "belowsep+" | "leftspace" | "rightspace" | "abovespace"
                 | "belowspace" | "leftspace+" | "rightspace+" | "abovespace+" | "belowspace+",
                 _,
-            ) => {}
-            ("t" | "p" | "m" | "b" | "h" | "f" | "$" | "$$", None) => {}
+            )
+            | ("t" | "p" | "m" | "b" | "h" | "f" | "$" | "$$", None) => {}
             // Unkeyed literal dimensions, coefficients and colors are allowed
             // by tabularray's own unknown-key handler. TeX commands require
             // expansion and cannot be classified as harmless style metadata.
@@ -407,7 +405,7 @@ fn alignment(source: &str) -> Result<Justification, ()> {
 
 fn span_keys(source: &str) -> Result<CellStyle, ()> {
     let mut result = CellStyle::default();
-    for option in parts(source).ok_or(())? {
+    for option in super::parts(source).ok_or(())? {
         let option = option.trim();
         if option.is_empty() {
             continue;
@@ -443,6 +441,71 @@ pub(super) fn record_preamble(
     preamble_into(source, declared, &mut Vec::new(), 0, Some(layout))
 }
 
+fn parse_column_style(
+    source: &str,
+    mut cursor: usize,
+    kind: u8,
+) -> Result<(usize, usize, CellStyle), ()> {
+    let mut end = cursor;
+    let style = match kind {
+        b'l' | b'c' | b'r' | b'j' => CellStyle {
+            justification: Some(alignment(&source[cursor - 1..cursor])?),
+            ..CellStyle::default()
+        },
+        b'L' | b'C' | b'R' => {
+            let justification = match kind {
+                b'C' => Justification::Center,
+                b'R' => Justification::Right,
+                _ => Justification::Left,
+            };
+            let mut style = CellStyle {
+                justification: Some(justification),
+                ..CellStyle::default()
+            };
+            cursor = super::skip(source, cursor);
+            if source.as_bytes().get(cursor) == Some(&b'[') {
+                let options = super::group(source, cursor, b'[', b']').ok_or(())?;
+                style.overlay(alignment_keys(&source[options.clone()])?);
+                end = options.end + 1;
+                cursor = super::skip(source, end);
+            }
+            if source.as_bytes().get(cursor) == Some(&b'{') {
+                cursor = super::group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
+                end = cursor;
+            }
+            style
+        }
+        b'Q' | b'X' | b'S' | b's' => {
+            cursor = super::skip(source, cursor);
+            let mut style = if matches!(kind, b'S' | b's') {
+                CellStyle {
+                    justification: Some(Justification::Center),
+                    decimal: (kind == b'S').then_some(&['.', ','][..]),
+                    ..CellStyle::default()
+                }
+            } else {
+                CellStyle::default()
+            };
+            if source.as_bytes().get(cursor) == Some(&b'[') {
+                let options = super::group(source, cursor, b'[', b']').ok_or(())?;
+                if !matches!(kind, b'S' | b's') {
+                    style.overlay(alignment_keys(&source[options.clone()])?);
+                }
+                cursor = options.end + 1;
+                end = cursor;
+            }
+            style
+        }
+        b't' | b'p' | b'm' | b'b' | b'h' | b'f' => {
+            cursor = super::skip(source, cursor);
+            cursor = super::group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
+            end = cursor;
+            CellStyle::default()
+        }
+        _ => return Err(()),
+    };
+    Ok((cursor, end, style))
+}
 fn preamble_into(
     source: &str,
     declared: &DeclaredTypes,
@@ -455,7 +518,7 @@ fn preamble_into(
     }
     let mut cursor = 0;
     while cursor < source.len() {
-        cursor = skip(source, cursor);
+        cursor = super::skip(source, cursor);
         let Some(&kind) = source.as_bytes().get(cursor) else {
             break;
         };
@@ -466,8 +529,8 @@ fn preamble_into(
         let mut end = cursor;
         if let Some(column) = declared.literal_columns.get(&kind) {
             for _ in 0..column.arguments {
-                cursor = skip(source, cursor);
-                cursor = group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
+                cursor = super::skip(source, cursor);
+                cursor = super::group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
             }
             if let Some(layout) = &mut layout {
                 layout.record(kind, start..cursor).ok_or(())?;
@@ -482,64 +545,10 @@ fn preamble_into(
             return Err(());
         }
         let style = match kind {
-            b'l' | b'c' | b'r' | b'j' => CellStyle {
-                justification: Some(alignment(&source[cursor - 1..cursor])?),
-                ..CellStyle::default()
-            },
-            b'L' | b'C' | b'R' => {
-                let justification = match kind {
-                    b'C' => Justification::Center,
-                    b'R' => Justification::Right,
-                    _ => Justification::Left,
-                };
-                let mut style = CellStyle {
-                    justification: Some(justification),
-                    ..CellStyle::default()
-                };
-                cursor = skip(source, cursor);
-                if source.as_bytes().get(cursor) == Some(&b'[') {
-                    let options = group(source, cursor, b'[', b']').ok_or(())?;
-                    style.overlay(alignment_keys(&source[options.clone()])?);
-                    end = options.end + 1;
-                    cursor = skip(source, end);
-                }
-                if source.as_bytes().get(cursor) == Some(&b'{') {
-                    cursor = group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
-                    end = cursor;
-                }
-                style
-            }
-            b'Q' | b'X' | b'S' | b's' => {
-                cursor = skip(source, cursor);
-                let mut style = if matches!(kind, b'S' | b's') {
-                    CellStyle {
-                        justification: Some(Justification::Center),
-                        decimal: (kind == b'S').then_some(&['.', ','][..]),
-                        ..CellStyle::default()
-                    }
-                } else {
-                    CellStyle::default()
-                };
-                if source.as_bytes().get(cursor) == Some(&b'[') {
-                    let options = group(source, cursor, b'[', b']').ok_or(())?;
-                    if !matches!(kind, b'S' | b's') {
-                        style.overlay(alignment_keys(&source[options.clone()])?);
-                    }
-                    cursor = options.end + 1;
-                    end = cursor;
-                }
-                style
-            }
-            b't' | b'p' | b'm' | b'b' | b'h' | b'f' => {
-                cursor = skip(source, cursor);
-                cursor = group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
-                end = cursor;
-                CellStyle::default()
-            }
             b'|' | b':' => {
-                cursor = skip(source, cursor);
+                cursor = super::skip(source, cursor);
                 if source.as_bytes().get(cursor) == Some(&b'[') {
-                    cursor = group(source, cursor, b'[', b']').ok_or(())?.end + 1;
+                    cursor = super::group(source, cursor, b'[', b']').ok_or(())?.end + 1;
                     end = cursor;
                 }
                 if let Some(layout) = &mut layout {
@@ -548,49 +557,31 @@ fn preamble_into(
                 continue;
             }
             b'>' | b'<' | b'@' | b'!' => {
-                cursor = skip(source, cursor);
+                cursor = super::skip(source, cursor);
                 if source.as_bytes().get(cursor) == Some(&b'[') {
-                    cursor = skip(source, group(source, cursor, b'[', b']').ok_or(())?.end + 1);
+                    cursor = super::skip(
+                        source,
+                        super::group(source, cursor, b'[', b']').ok_or(())?.end + 1,
+                    );
                 }
-                cursor = group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
+                cursor = super::group(source, cursor, b'{', b'}').ok_or(())?.end + 1;
                 if let Some(layout) = &mut layout {
                     layout.record(kind, start..cursor).ok_or(())?;
                 }
                 continue;
             }
             b'*' => {
-                cursor = skip(source, cursor);
-                let count = group(source, cursor, b'{', b'}').ok_or(())?;
-                let count_value = source[count.clone()]
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| ())?;
-                cursor = skip(source, count.end + 1);
-                let body = group(source, cursor, b'{', b'}').ok_or(())?;
-                let mut repeated = Vec::new();
-                preamble_into(
-                    &source[body.clone()],
-                    declared,
-                    &mut repeated,
-                    depth + 1,
-                    None,
-                )?;
-                let additional = repeated.len().checked_mul(count_value).ok_or(())?;
-                if result.len().checked_add(additional).ok_or(())? > MAX_COLUMNS {
-                    return Err(());
-                }
-                if !repeated.is_empty() {
-                    for _ in 0..count_value {
-                        result.extend_from_slice(&repeated);
-                    }
-                }
-                cursor = body.end + 1;
+                cursor = append_repeated_columns(source, cursor, declared, result, depth)?;
                 if let Some(layout) = &mut layout {
                     layout.record(kind, start..cursor).ok_or(())?;
                 }
                 continue;
             }
-            _ => return Err(()),
+            _ => {
+                let style;
+                (cursor, end, style) = parse_column_style(source, cursor, kind)?;
+                style
+            }
         };
         if let Some(layout) = &mut layout {
             layout.record(kind, start..end).ok_or(())?;
@@ -601,6 +592,39 @@ fn preamble_into(
         }
     }
     Ok(())
+}
+
+fn append_repeated_columns(
+    source: &str,
+    cursor: usize,
+    declared: &DeclaredTypes,
+    columns: &mut Vec<CellStyle>,
+    depth: usize,
+) -> Result<usize, ()> {
+    let count = super::group(source, super::skip(source, cursor), b'{', b'}').ok_or(())?;
+    let repeats = source[count.clone()]
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| ())?;
+    let body = super::group(source, super::skip(source, count.end + 1), b'{', b'}').ok_or(())?;
+    let mut pattern = Vec::new();
+    preamble_into(
+        &source[body.clone()],
+        declared,
+        &mut pattern,
+        depth + 1,
+        None,
+    )?;
+    let additional = pattern.len().checked_mul(repeats).ok_or(())?;
+    if columns.len().checked_add(additional).ok_or(())? > MAX_COLUMNS {
+        return Err(());
+    }
+    if !pattern.is_empty() {
+        for _ in 0..repeats {
+            columns.extend_from_slice(&pattern);
+        }
+    }
+    Ok(body.end + 1)
 }
 
 #[derive(Clone)]
@@ -644,7 +668,7 @@ impl Selector {
 
     fn parse(source: &str, declared: &DeclaredTypes) -> Result<Self, ()> {
         let mut result = Vec::new();
-        for item in parts(source).ok_or(())? {
+        for item in super::parts(source).ok_or(())? {
             let item = item.trim();
             if item == "-" {
                 result.push(Part::All);
@@ -656,7 +680,7 @@ impl Selector {
                 }
                 let mut cursor = name.len();
                 let first = optional_integer(item, &mut cursor)?.unwrap_or(if odd { 1 } else { 2 });
-                if skip(item, cursor) != item.len() || first == 0 {
+                if super::skip(item, cursor) != item.len() || first == 0 {
                     return Err(());
                 }
                 result.push(Part::Parity { odd, first });
@@ -669,11 +693,11 @@ impl Selector {
                 if !(1..=MAX_COLUMNS).contains(&step) {
                     return Err(());
                 }
-                cursor = skip(item, cursor);
-                let first = group(item, cursor, b'{', b'}').ok_or(())?;
-                cursor = skip(item, first.end + 1);
-                let last = group(item, cursor, b'{', b'}').ok_or(())?;
-                if skip(item, last.end + 1) != item.len() {
+                cursor = super::skip(item, cursor);
+                let first = super::group(item, cursor, b'{', b'}').ok_or(())?;
+                cursor = super::skip(item, first.end + 1);
+                let last = super::group(item, cursor, b'{', b'}').ok_or(())?;
+                if super::skip(item, last.end + 1) != item.len() {
                     return Err(());
                 }
                 result.push(Part::Every {
@@ -718,11 +742,11 @@ impl Selector {
 }
 
 fn optional_integer(source: &str, cursor: &mut usize) -> Result<Option<usize>, ()> {
-    *cursor = skip(source, *cursor);
+    *cursor = super::skip(source, *cursor);
     if source.as_bytes().get(*cursor) != Some(&b'[') {
         return Ok(None);
     }
-    let body = group(source, *cursor, b'[', b']').ok_or(())?;
+    let body = super::group(source, *cursor, b'[', b']').ok_or(())?;
     *cursor = body.end + 1;
     Ok(Some(source[body].trim().parse::<usize>().map_err(|_| ())?))
 }
@@ -736,7 +760,7 @@ fn index(source: &str, declared: &DeclaredTypes) -> Result<Index, ()> {
         return Ok(if value < 0 {
             Index::Last(value.unsigned_abs())
         } else {
-            Index::Literal(value as usize)
+            Index::Literal(value.cast_unsigned())
         });
     }
     let Some(&letter) = source.as_bytes().first() else {
@@ -747,7 +771,7 @@ fn index(source: &str, declared: &DeclaredTypes) -> Result<Index, ()> {
     }
     let mut cursor = 1;
     let optional = optional_integer(source, &mut cursor)?;
-    if skip(source, cursor) != source.len() || optional.is_some() && letter != b'Z' {
+    if super::skip(source, cursor) != source.len() || optional.is_some() && letter != b'Z' {
         return Err(());
     }
     let offset = optional.unwrap_or((b'Z' - letter + 1) as usize);
@@ -762,8 +786,8 @@ fn key_selection(source: &str, declared: &DeclaredTypes) -> Result<Vec<(Selector
         .find('{')
         .map(|position| (&source[..position], position))
         .ok_or(())?;
-    let first = group(source, cursor, b'{', b'}').ok_or(())?;
-    cursor = skip(source, first.end + 1);
+    let first = super::group(source, cursor, b'{', b'}').ok_or(())?;
+    cursor = super::skip(source, first.end + 1);
     match name {
         "row" | "column" if cursor == source.len() => {
             let selected = Selector::parse(&source[first], declared)?;
@@ -774,8 +798,8 @@ fn key_selection(source: &str, declared: &DeclaredTypes) -> Result<Vec<(Selector
             })
         }
         "cell" if cursor < source.len() => {
-            let second = group(source, cursor, b'{', b'}').ok_or(())?;
-            if skip(source, second.end + 1) != source.len() {
+            let second = super::group(source, cursor, b'{', b'}').ok_or(())?;
+            if super::skip(source, second.end + 1) != source.len() {
                 return Err(());
             }
             Ok(vec![(
@@ -785,11 +809,12 @@ fn key_selection(source: &str, declared: &DeclaredTypes) -> Result<Vec<(Selector
         }
         "cell" => {
             let mut result = Vec::new();
-            for pair in parts(&source[first]).ok_or(())? {
+            for pair in super::parts(&source[first]).ok_or(())? {
                 let pair = pair.trim();
-                let row = group(pair, 0, b'{', b'}').ok_or(())?;
-                let column = group(pair, skip(pair, row.end + 1), b'{', b'}').ok_or(())?;
-                if skip(pair, column.end + 1) != pair.len() {
+                let row = super::group(pair, 0, b'{', b'}').ok_or(())?;
+                let column =
+                    super::group(pair, super::skip(pair, row.end + 1), b'{', b'}').ok_or(())?;
+                if super::skip(pair, column.end + 1) != pair.len() {
                     return Err(());
                 }
                 result.push((

@@ -4,34 +4,49 @@
 //! Standard text arguments have a separate whitespace-safe wrap pass.
 //! Multi-line atomic spans form paragraph boundaries.
 
-use crate::edit_plan::EditPlan;
+use crate::edit_plan::{EditOrigin, EditPlan, RuleEdits};
+use crate::parse_context::ParseContext;
+use crate::syntax::{BlockKind, SharedBlock};
+use crate::{CompiledConfig, Config, FormatError};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
+/// Places prose processing before or after alignment in the TeX pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    /// Process prose before aligning tables and equations.
     #[default]
     Before,
+    /// Process prose after aligning tables and equations.
     After,
 }
 
+/// Layout of the text following a description label or paragraph heading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LabelMode {
+    /// Keep the label and its text inline without requesting a hanging layout.
     #[default]
     Inline,
+    /// Use an indented continuation for the label's body or the heading text.
     Hanging,
+    /// Keep short labels or titles inline when they fit the available width.
     Auto,
 }
 
+/// Controls prose reflow, including which TeX arguments are eligible for wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each switch controls an independently configurable prose behavior."
+)]
 pub struct WrapConfig {
     /// Align the body text and its continuation lines in description lists.
     pub align_description: bool,
@@ -43,6 +58,7 @@ pub struct WrapConfig {
     pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
+    /// Target display width; tabs and Unicode graphemes count by column, not byte.
     pub columns: usize,
     /// Prefer nearby sentence endings, then Chinese clause punctuation, on
     /// overflow.
@@ -53,6 +69,7 @@ pub struct WrapConfig {
     pub keep_number_units: bool,
     /// Keep the last two English words together when they fit on a continuation.
     pub avoid_lone_last_word: bool,
+    /// Pipeline stage for prose wrapping, independent of sentence splitting.
     #[serde(rename = "stage")]
     pub when: Stage,
     /// Additional control-word names allowed to begin prose lines.
@@ -114,14 +131,18 @@ impl WrapConfig {
     }
 }
 
+/// Controls sentence boundaries and continuation indentation independently of wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SentenceConfig {
+    /// Start each detected sentence in eligible prose on its own line.
     pub enabled: bool,
     /// Keep existing physical line boundaries inside a sentence.
     pub preserve_line_breaks: bool,
+    /// Pipeline stage for sentence splitting, independent of prose wrapping.
     #[serde(rename = "stage")]
     pub when: Stage,
+    /// Abbreviations such as `Dr.` whose final period should not end a sentence.
     pub abbreviations: Vec<String>,
     /// Optional regex matching the beginning of the following sentence.
     pub begin_pattern: Option<String>,
@@ -144,7 +165,7 @@ impl Default for SentenceConfig {
                 "vs.", "cf.", "Fig.", "Figs.", "Eq.", "Eqs.", "Sec.", "Secs.", "No.",
             ]
             .map(String::from)
-            .to_vec(),
+            .into(),
             begin_pattern: None,
             end_pattern: None,
             indent: String::new(),
@@ -161,14 +182,16 @@ enum Pattern {
 
 impl Pattern {
     fn compile(pattern: &str) -> Result<Self, String> {
-        match regex::Regex::new(pattern) {
-            Ok(regex) => Ok(Self::Linear(regex)),
-            Err(_) => fancy_regex::RegexBuilder::new(pattern)
-                .backtrack_limit(1_000_000)
-                .build()
-                .map(Self::Advanced)
-                .map_err(|error| error.to_string()),
-        }
+        regex::Regex::new(pattern).map_or_else(
+            |_| {
+                fancy_regex::RegexBuilder::new(pattern)
+                    .backtrack_limit(1_000_000)
+                    .build()
+                    .map(Self::Advanced)
+                    .map_err(|error| error.to_string())
+            },
+            |regex| Ok(Self::Linear(regex)),
+        )
     }
 
     fn find(&self, text: &str) -> Result<Option<Range<usize>>, String> {
@@ -192,6 +215,7 @@ impl Pattern {
     }
 }
 
+/// Patterns and command lookups shared by prose passes using the same configuration.
 #[derive(Debug)]
 pub struct CompiledText {
     sentence_begin: Option<Pattern>,
@@ -208,19 +232,7 @@ pub struct CompiledText {
     break_chars: HashSet<char>,
 }
 
-pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<CompiledText, String> {
-    if !matches!(
-        wrap.mode.as_str(),
-        "preserve" | "wrap" | "stable" | "unwrap" | "rewrap"
-    ) {
-        return Err("wrap.mode must be preserve, wrap, stable, unwrap, or rewrap".into());
-    }
-    if wrap.columns == 0 || wrap.columns > 1_000_000 {
-        return Err("wrap.columns must be between 1 and 1000000".into());
-    }
-    if !matches!(wrap.huge.as_str(), "overflow" | "break") {
-        return Err("wrap.long-words must be overflow or break".into());
-    }
+fn compile_wrap_commands(wrap: &WrapConfig) -> Result<(HashSet<String>, HashSet<String>), String> {
     let mut prose_commands = HashSet::new();
     for name in &wrap.prose_commands {
         let name = name.strip_prefix('\\').unwrap_or(name);
@@ -251,6 +263,48 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
         }
         text_commands.insert(name.to_owned());
     }
+    Ok((prose_commands, text_commands))
+}
+
+fn optional_pattern(
+    value: Option<&str>,
+    name: &str,
+    start: bool,
+    end: bool,
+) -> Result<Option<Pattern>, String> {
+    value
+        .map(|pattern| {
+            let pattern = if start {
+                format!(r"\A(?:{pattern})")
+            } else if end {
+                format!(r"(?:{pattern})\z")
+            } else {
+                pattern.to_owned()
+            };
+            Pattern::compile(&pattern).map_err(|error| format!("{name}: {error}"))
+        })
+        .transpose()
+}
+
+/// Compile prose wrapping and sentence-boundary settings.
+///
+/// # Errors
+///
+/// Returns an error when a configured pattern or boundary is invalid.
+pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<CompiledText, String> {
+    if !matches!(
+        wrap.mode.as_str(),
+        "preserve" | "wrap" | "stable" | "unwrap" | "rewrap"
+    ) {
+        return Err("wrap.mode must be preserve, wrap, stable, unwrap, or rewrap".into());
+    }
+    if wrap.columns == 0 || wrap.columns > 1_000_000 {
+        return Err("wrap.columns must be between 1 and 1000000".into());
+    }
+    if !matches!(wrap.huge.as_str(), "overflow" | "break") {
+        return Err("wrap.long-words must be overflow or break".into());
+    }
+    let (prose_commands, text_commands) = compile_wrap_commands(wrap)?;
     if wrap.break_chars.iter().any(|character| {
         character.is_whitespace()
             || character.is_control()
@@ -280,23 +334,8 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
         .map(|pattern| Pattern::compile(&format!(r"\A(?:{pattern})")))
         .transpose()
         .map_err(|error| format!("sentences.begin-pattern: {error}"))?;
-    let optional = |value: &Option<String>, name: &str, start: bool, end: bool| {
-        value
-            .as_ref()
-            .map(|pattern| {
-                let pattern = if start {
-                    format!(r"\A(?:{pattern})")
-                } else if end {
-                    format!(r"(?:{pattern})\z")
-                } else {
-                    pattern.clone()
-                };
-                Pattern::compile(&pattern).map_err(|error| format!("{name}: {error}"))
-            })
-            .transpose()
-    };
-    let block_end = optional(
-        &wrap.end_before_pattern,
+    let block_end = optional_pattern(
+        wrap.end_before_pattern.as_deref(),
         "wrap.end-before-pattern",
         false,
         false,
@@ -327,11 +366,21 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
             .filter(|entry| !entry.is_empty())
             .map(|entry| entry.to_lowercase())
             .collect(),
-        block_begin: optional(&wrap.begin_pattern, "wrap.begin-pattern", true, false)?,
+        block_begin: optional_pattern(
+            wrap.begin_pattern.as_deref(),
+            "wrap.begin-pattern",
+            true,
+            false,
+        )?,
         block_end,
-        block_follow: optional(&wrap.follow_pattern, "wrap.follow-pattern", false, true)?,
-        sentence_exclude: optional(
-            &sentences.exclude_pattern,
+        block_follow: optional_pattern(
+            wrap.follow_pattern.as_deref(),
+            "wrap.follow-pattern",
+            false,
+            true,
+        )?,
+        sentence_exclude: optional_pattern(
+            sentences.exclude_pattern.as_deref(),
             "sentences.exclude-pattern",
             false,
             false,
@@ -377,18 +426,18 @@ struct HardBreak {
 }
 
 /// Apply active text transformations at the requested pipeline stage.
-pub(crate) fn is_active(config: &crate::CompiledConfig, stage: Stage) -> bool {
-    config.config.wrap.mode != "preserve" && config.config.wrap.when == stage
-        || config.config.wrap.paragraph_mode != LabelMode::Inline
-            && config.config.wrap.when == stage
+pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
+    (config.config.wrap.paragraph_mode != LabelMode::Inline
+        || config.config.wrap.mode != "preserve")
+        && config.config.wrap.when == stage
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
 pub(crate) fn prose_space_edits(
     source: &str,
-    config: &crate::CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, crate::FormatError> {
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<RuleEdits, FormatError> {
     let grammar = &config.config.syntax;
     if grammar.command_pattern.is_some()
         || grammar.environment_pattern.is_some()
@@ -398,7 +447,7 @@ pub(crate) fn prose_space_edits(
         || !grammar.special.is_empty()
         || !config.config.protect.dynamic_catcodes
     {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
 
     let needs_environments = source.contains("\\begin") || source.contains("\\end");
@@ -410,7 +459,7 @@ pub(crate) fn prose_space_edits(
     let mut body = 0..source.len();
     if needs_environments {
         let Ok(environments) = parsed.environment_ranges(&config.config) else {
-            return Ok(Default::default());
+            return Ok(RuleEdits::default());
         };
         for environment in environments {
             if environment.name == "document" {
@@ -427,17 +476,20 @@ pub(crate) fn prose_space_edits(
             }
         }
     }
-    merge_ranges(&mut opaque);
+    crate::ranges::merge_ranges(&mut opaque);
     let candidates = prose_space_candidates(source, body, &opaque);
     if candidates.is_empty() {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
     add_inline_atoms_to_merged(source, &mut opaque, &config.config, declared_commands, true);
 
     let mut edits = EditPlan::new();
     for line in candidates.chunk_by(|left, right| left.0 == right.0) {
-        let end = line.last().unwrap().1.end;
-        let end_prose = comment_start(source, line[0].0..end, &opaque).unwrap_or(end);
+        let Some((line_start, last_spaces)) = line.last() else {
+            continue;
+        };
+        let end = last_spaces.end;
+        let end_prose = comment_start(source, *line_start..end, &opaque).unwrap_or(end);
         for (_, spaces) in line
             .iter()
             .take_while(|(_, spaces)| spaces.end <= end_prose)
@@ -448,9 +500,9 @@ pub(crate) fn prose_space_edits(
         }
     }
     if !edits.is_empty() && has_deferred_space_setter(source, &parsed.protected) {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
-    Ok(crate::edit_plan::RuleEdits {
+    Ok(RuleEdits {
         edits,
         reads: std::iter::once(0..source.len()).collect(),
     })
@@ -511,35 +563,35 @@ fn prose_space_candidates(
     candidates
 }
 
+/// Format prose and configured text arguments in `source`.
+///
+/// # Errors
+///
+/// Returns an error when parsing or text-layout planning fails.
 pub fn format_text(
     source: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     stage: Stage,
-) -> Result<String, crate::FormatError> {
-    format_text_with_context(
-        source,
-        config,
-        stage,
-        &mut crate::parse_context::ParseContext::new(config),
-    )
+) -> Result<String, FormatError> {
+    format_text_with_context(source, config, stage, &mut ParseContext::new(config))
 }
 
 pub(crate) fn format_text_with_context(
     source: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     stage: Stage,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<String, crate::FormatError> {
+    parsing: &mut ParseContext<'_>,
+) -> Result<String, FormatError> {
     format_text_with_arguments(source, config, stage, parsing, true)
 }
 
 fn format_text_with_arguments(
     source: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     stage: Stage,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
     arguments: bool,
-) -> Result<String, crate::FormatError> {
+) -> Result<String, FormatError> {
     let wrap_here = config.config.wrap.mode != "preserve" && config.config.wrap.when == stage;
     let headings_here =
         config.config.wrap.paragraph_mode != LabelMode::Inline && config.config.wrap.when == stage;
@@ -572,472 +624,25 @@ fn format_text_with_arguments(
         || sentences_active
             && config.config.sentences.preserve_line_breaks
             && !(wrap_active && config.config.wrap.mode == "rewrap");
-    let needs_environments = config.config.syntax.environment_pattern.is_some()
-        || source.contains("\\begin")
-        || source.contains("\\end");
-    let inline_paths = (config.config.breaks.tikz_paths
-        || config.config.breaks.pgfplots_coordinates)
-        && source.contains("\\tikz");
-    let parsed = parsing.snapshot(source, needs_environments || inline_paths, inline_paths)?;
-    let mut opaque = parsed.protected.clone();
-    let environments = if needs_environments {
-        parsed.environment_ranges(&config.config)?
-    } else {
-        &[]
-    };
-    let analysis = parsed.analysis(&config.config);
-    let declared_commands = analysis.declared_commands();
-    if inline_paths && let Some(blocks) = &parsed.blocks {
-        opaque.extend(
-            blocks
-                .iter()
-                .filter(|block| {
-                    block.kind == crate::syntax::BlockKind::TikzPath
-                        && !block.begin.is_empty()
-                        && matches!(block.name.as_str(), "tikz-inline" | "tikz-scope")
-                })
-                .map(|block| block.begin.start..block.end.end),
-        );
-    }
-    merge_ranges(&mut opaque);
-    add_inline_atoms_to_merged(
-        source,
-        &mut opaque,
-        &config.config,
-        declared_commands,
-        false,
-    );
-    for environment in environments {
-        if is_non_prose_environment(&environment.name, config) {
-            opaque.push(environment.begin.start..environment.end.end);
-        }
-    }
-    merge_ranges(&mut opaque);
-    let blocked: Vec<_> = opaque
+    let opaque = paragraph_opaque(source, config, parsing)?;
+    let blocked = opaque
         .iter()
         .filter(|range| source[(*range).clone()].contains('\n'))
         .cloned()
         .collect();
-    let mut edits = EditPlan::new();
-    let mut paragraph: Option<Paragraph> = None;
-    let mut blocked_item: Option<(usize, String)> = None;
-    let mut offset = 0;
-    let mut previous_content = "";
-    for line in source.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let content_end = start + line.trim_end_matches(['\r', '\n']).len();
-        let content = &source[start..content_end];
-        let ending = &source[content_end..offset];
-        let indent_len = content.len() - content.trim_start_matches([' ', '\t']).len();
-        let body_start = start + indent_len;
-        let body = &source[body_start..content_end];
-        let exterior_continuation = if blocked_item.as_ref().is_some_and(|(end, _)| *end <= start) {
-            blocked_item.take().map(|(_, prefix)| prefix)
-        } else {
-            None
-        };
-        let follows = config
-            .text
-            .block_follow
-            .as_ref()
-            .map(|pattern| {
-                pattern
-                    .find(previous_content)
-                    .map(|matched| matched.is_some())
-            })
-            .transpose()
-            .map_err(crate::FormatError::Syntax)?
-            .unwrap_or(true);
-        previous_content = content;
-        if config.text.block_follow.is_some() && follows {
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-        }
-        let comment = comment_prefix(body);
-        let blocked_line = intersects(start..offset, &blocked)
-            || containing(start, &opaque).is_some_and(|range| range.end >= content_end)
-            || body.is_empty();
-        if blocked_line {
-            if wrap_active
-                && let Some(length) = item_body(body, &config.config.syntax.items)
-                && !contains_definition(body)
-                && let Some(atom) = blocked
-                    .get(blocked.partition_point(|range| range.end <= body_start))
-                    .filter(|range| body_start < range.start && range.start < content_end)
-            {
-                // The inline atom can span several lines, while the following
-                // prose still belongs to the item's hanging paragraph.
-                blocked_item = Some((
-                    atom.end,
-                    item_continuation(
-                        &source[start..body_start],
-                        &body[..length],
-                        config.config.indent.width,
-                    ),
-                ));
-            }
-            let continuation = if let Some(current) = paragraph.as_ref().filter(|paragraph| {
-                !paragraph.comment && paragraph.prefix != paragraph.continuation
-            }) {
-                let first = blocked.partition_point(|range| range.start <= body_start);
-                let atom = blocked[first..]
-                    .iter()
-                    .take_while(|range| range.start < content_end)
-                    .find(|range| {
-                        range.start > body_start
-                            && range.start < content_end
-                            && range.end >= offset
-                            && !has_comment(source, body_start..range.start, &opaque)
-                    });
-                if atom.is_some()
-                    && !contains_definition(body)
-                    && allows_prose_start(body, &config.text).map_err(crate::FormatError::Syntax)?
-                {
-                    blocked_continuation(
-                        current,
-                        source,
-                        body_start..content_end,
-                        &opaque,
-                        config,
-                        sentences_active,
-                    )?
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-            if let Some(prefix) = continuation {
-                // Only the indentation before the multiline atom is adjusted;
-                // its contents and the blocked-line protection stay intact.
-                if prefix != source[start..body_start] {
-                    edits.replace(start..body_start, prefix);
-                }
-            }
-            continue;
-        }
-        if let Some(prefix_len) = comment {
-            let comment_text = &body[prefix_len..];
-            if !wrap_active
-                || !config.config.comments.wrap
-                || comment_text.trim().is_empty()
-                || comment_text.starts_with("arara:")
-            {
-                flush(
-                    &mut paragraph,
-                    source,
-                    &opaque,
-                    config,
-                    wrap_active,
-                    sentences_active,
-                    &mut edits,
-                )?;
-                continue;
-            }
-            let base_prefix = format!(
-                "{}{} ",
-                &content[..indent_len],
-                body[..prefix_len].trim_end()
-            );
-            let raw_prefix = &content[..indent_len + prefix_len];
-            let list_marker = comment_list_marker(&body[prefix_len..]);
-            if paragraph.as_ref().is_some_and(|p| {
-                !p.comment
-                    || list_marker.is_some()
-                    || (p.continuation != base_prefix && p.continuation != raw_prefix)
-            }) {
-                flush(
-                    &mut paragraph,
-                    source,
-                    &opaque,
-                    config,
-                    wrap_active,
-                    sentences_active,
-                    &mut edits,
-                )?;
-            }
-            let paragraph = paragraph.get_or_insert_with(|| {
-                let (prefix, continuation) = match list_marker {
-                    Some(marker) => (
-                        format!("{raw_prefix}{marker}"),
-                        comment_item_continuation(raw_prefix, marker, config.config.indent.width),
-                    ),
-                    None => (base_prefix.clone(), base_prefix),
-                };
-                Paragraph {
-                    span: start..offset,
-                    regions: Vec::new(),
-                    continuation,
-                    prefix,
-                    ending: String::new(),
-                    newline: if ending == "\r\n" { "\r\n" } else { "\n" },
-                    comment: true,
-                    join_with_space: true,
-                }
-            });
-            paragraph.regions.push(Region {
-                range: body_start + prefix_len + list_marker.map_or(0, str::len)..content_end,
-                space_before: true,
-                newline_before: paragraph_boundary(&paragraph.ending),
-            });
-            paragraph.span.end = offset;
-            paragraph.ending = ending.into();
-            continue;
-        }
-        if wrap_active
-            && config.config.comments.wrap
-            && let Some(comment_start) = comment_start(source, body_start..content_end, &opaque)
-        {
-            let prefix_len =
-                comment_prefix(&source[comment_start..content_end]).expect("comment marker");
-            let text_start = comment_start + prefix_len;
-            let marker = source[comment_start..text_start].trim_end_matches([' ', '\t']);
-            let next_content = source[offset..]
-                .split('\n')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('\r');
-            let next_body = next_content.trim_start_matches([' ', '\t']);
-            let continues = comment_prefix(next_body).is_some_and(|prefix_len| {
-                !next_body[prefix_len..].trim().is_empty()
-                    && !next_body[prefix_len..].starts_with("arara:")
-                    && next_content[..next_content.len() - next_body.len()] == content[..indent_len]
-                    && next_body[..prefix_len].trim_end_matches([' ', '\t']) == marker
-            });
-            if !source[text_start..content_end].trim().is_empty()
-                && (matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
-                    || continues
-                    || display_width(content, 0, config.config.indent.width)
-                        > config.config.wrap.columns)
-            {
-                flush(
-                    &mut paragraph,
-                    source,
-                    &opaque,
-                    config,
-                    wrap_active,
-                    sentences_active,
-                    &mut edits,
-                )?;
-                let list_marker = comment_list_marker(&source[text_start..content_end]);
-                let body_start = text_start + list_marker.map_or(0, str::len);
-                let continuation = if let Some(item) = list_marker {
-                    let base = format!(
-                        "{}{}",
-                        &content[..indent_len],
-                        &source[comment_start..text_start]
-                    );
-                    comment_item_continuation(&base, item, config.config.indent.width)
-                } else {
-                    format!("{}{} ", &content[..indent_len], marker)
-                };
-                paragraph = Some(Paragraph {
-                    span: start..offset,
-                    regions: vec![Region {
-                        range: body_start..content_end,
-                        space_before: true,
-                        newline_before: None,
-                    }],
-                    prefix: source[start..body_start].to_owned(),
-                    continuation,
-                    ending: ending.into(),
-                    newline: if ending == "\r\n" { "\r\n" } else { "\n" },
-                    comment: true,
-                    join_with_space: true,
-                });
-                continue;
-            }
-        }
-        let item = item_body(body, &config.config.syntax.items);
-        // Empty trailing comments suppress TeX's newline space. Unwrap can
-        // remove that physical boundary while retaining any space before '%'.
-        let generated_break =
-            comment_start(source, body_start..content_end, &opaque).and_then(|marker| {
-                let prefix = &source[body_start..marker];
-                let custom_break = prefix
-                    .chars()
-                    .next_back()
-                    .is_some_and(|character| config.text.break_chars.contains(&character));
-                if ending.is_empty()
-                    || !(wrap_active
-                        || sentences_active && config.config.sentences.preserve_line_breaks)
-                    || !source[marker + 1..content_end]
-                        .trim_matches([' ', '\t'])
-                        .is_empty()
-                    || ends_control_word(prefix)
-                    || !(preserve_lines
-                        || matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
-                        || config.config.wrap.separator.starts_with('%')
-                        || config.config.wrap.huge == "break"
-                        || custom_break)
-                    || (!preserve_lines
-                        && !matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
-                        && !prefix.ends_with([' ', '\t'])
-                        && config.config.wrap.huge != "break"
-                        && !custom_break)
-                {
-                    None
-                } else {
-                    Some((marker, prefix.ends_with([' ', '\t'])))
-                }
-            });
-        let prose_end = generated_break.map_or(content_end, |(marker, _)| marker);
-        let unsafe_line = has_comment(source, body_start..prose_end, &opaque)
-            || (body.starts_with('\\')
-                && item.is_none()
-                && !allows_prose_start(body, &config.text).map_err(crate::FormatError::Syntax)?
-                && containing(body_start, &opaque).is_none())
-            || contains_definition(body);
-        if unsafe_line {
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-            continue;
-        }
-        if item.is_some() || paragraph.as_ref().is_some_and(|p| p.comment) {
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-        }
-        let text_start = body_start + item.unwrap_or(0);
-        let begins = config
-            .text
-            .block_begin
-            .as_ref()
-            .map(|pattern| {
-                pattern
-                    .find(&source[text_start..prose_end])
-                    .map(|matched| matched.is_some())
-            })
-            .transpose()
-            .map_err(crate::FormatError::Syntax)?
-            .unwrap_or(true);
-        if paragraph.is_none() && (!begins || !follows) {
-            continue;
-        }
-        let end_before = config
-            .text
-            .block_end
-            .as_ref()
-            .map(|pattern| pattern.matches(&source[text_start..prose_end]))
-            .transpose()
-            .map_err(crate::FormatError::Syntax)?
-            .and_then(|matches| {
-                matches.into_iter().find(|range| {
-                    !intersects(text_start + range.start..text_start + range.end, &opaque)
-                })
-            })
-            .map(|range| text_start + range.start);
-        if end_before == Some(text_start) {
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-            continue;
-        }
-        let exterior_continuation = exterior_continuation.filter(|_| item.is_none());
-        let prefix = exterior_continuation
-            .as_deref()
-            .unwrap_or(&source[start..text_start]);
-        let continuation = if let Some(item_length) = item {
-            item_continuation(
-                &source[start..body_start],
-                &body[..item_length],
-                config.config.indent.width,
-            )
-        } else if let Some(prefix) = &exterior_continuation {
-            prefix.clone()
-        } else {
-            source[start..body_start].to_owned()
-        };
-        let current = paragraph.get_or_insert_with(|| Paragraph {
-            span: start..offset,
-            regions: Vec::new(),
-            prefix: prefix.into(),
-            continuation,
-            ending: String::new(),
-            newline: if ending == "\r\n" { "\r\n" } else { "\n" },
-            comment: false,
-            join_with_space: true,
-        });
-        current.regions.push(Region {
-            range: text_start..end_before.unwrap_or(prose_end),
-            space_before: current.join_with_space,
-            newline_before: paragraph_boundary(&current.ending),
-        });
-        current.span.end = offset;
-        current.join_with_space = generated_break.is_none_or(|(_, space)| space);
-        current.ending = match generated_break {
-            Some((marker, space)) => format!(
-                "{}{}",
-                if space { " " } else { "" },
-                &source[marker..offset]
-            ),
-            None => ending.into(),
-        };
-        if let Some(boundary) = end_before {
-            // Keep the whitespace at the exclusion boundary and all following
-            // source bytes. No synthetic newline is inserted before the suffix.
-            let whitespace = &source[text_start..boundary];
-            let retained_start =
-                boundary - (whitespace.len() - whitespace.trim_end_matches([' ', '\t']).len());
-            current.span.end = retained_start;
-            current.ending.clear();
-            flush(
-                &mut paragraph,
-                source,
-                &opaque,
-                config,
-                wrap_active,
-                sentences_active,
-                &mut edits,
-            )?;
-        }
-    }
-    flush(
-        &mut paragraph,
+    let output = ParagraphPass {
         source,
-        &opaque,
         config,
+        opaque,
+        blocked,
         wrap_active,
         sentences_active,
-        &mut edits,
-    )?;
-    let output = edits.apply_ordered(source)?;
+        preserve_lines,
+        edits: EditPlan::new(),
+        paragraph: None,
+        blocked_item: None,
+    }
+    .run()?;
     if arguments
         && wrap_active
         && matches!(
@@ -1060,14 +665,534 @@ fn format_text_with_arguments(
     }
 }
 
+fn paragraph_opaque(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Vec<Range<usize>>, FormatError> {
+    let needs_environments = config.config.syntax.environment_pattern.is_some()
+        || source.contains("\\begin")
+        || source.contains("\\end");
+    let inline_paths = (config.config.breaks.tikz_paths
+        || config.config.breaks.pgfplots_coordinates)
+        && source.contains("\\tikz");
+    let parsed = parsing.snapshot(source, needs_environments || inline_paths, inline_paths)?;
+    let mut opaque = parsed.protected.clone();
+    let environments = if needs_environments {
+        parsed.environment_ranges(&config.config)?
+    } else {
+        &[]
+    };
+    let analysis = parsed.analysis(&config.config);
+    let declared_commands = analysis.declared_commands();
+    if inline_paths && let Some(blocks) = &parsed.blocks {
+        opaque.extend(
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.kind == BlockKind::TikzPath
+                        && !block.begin.is_empty()
+                        && matches!(block.name.as_str(), "tikz-inline" | "tikz-scope")
+                })
+                .map(|block| block.begin.start..block.end.end),
+        );
+    }
+    crate::ranges::merge_ranges(&mut opaque);
+    add_inline_atoms_to_merged(
+        source,
+        &mut opaque,
+        &config.config,
+        declared_commands,
+        false,
+    );
+    for environment in environments {
+        if is_non_prose_environment(&environment.name, config) {
+            opaque.push(environment.begin.start..environment.end.end);
+        }
+    }
+    crate::ranges::merge_ranges(&mut opaque);
+    Ok(opaque)
+}
+
+struct ParagraphPass<'a> {
+    source: &'a str,
+    config: &'a CompiledConfig,
+    opaque: Vec<Range<usize>>,
+    blocked: Vec<Range<usize>>,
+    paragraph: Option<Paragraph>,
+    edits: EditPlan<'static>,
+    blocked_item: Option<(usize, String)>,
+    wrap_active: bool,
+    sentences_active: bool,
+    preserve_lines: bool,
+}
+
+struct ProseLine<'a> {
+    start: usize,
+    body_start: usize,
+    content_end: usize,
+    end: usize,
+    body: &'a str,
+    content: &'a str,
+    ending: &'a str,
+}
+
+impl<'a> ProseLine<'a> {
+    fn new(line: &'a str, start: usize) -> Self {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let body = content.trim_start_matches([' ', '\t']);
+        Self {
+            start,
+            body_start: start + (content.len() - body.len()),
+            content_end: start + content.len(),
+            end: start + line.len(),
+            body,
+            content,
+            ending: &line[content.len()..],
+        }
+    }
+}
+
+impl ParagraphPass<'_> {
+    fn run(mut self) -> Result<String, FormatError> {
+        let source = self.source;
+        let config = self.config;
+        let mut offset = 0;
+        let mut previous_content = "";
+        for line in source.split_inclusive('\n') {
+            let line = ProseLine::new(line, offset);
+            offset = line.end;
+            let exterior_continuation = self
+                .blocked_item
+                .take_if(|(end, _)| *end <= line.start)
+                .map(|(_, prefix)| prefix);
+            let follows = config
+                .text
+                .block_follow
+                .as_ref()
+                .map(|pattern| {
+                    pattern
+                        .find(previous_content)
+                        .map(|matched| matched.is_some())
+                })
+                .transpose()
+                .map_err(FormatError::Syntax)?
+                .unwrap_or(true);
+            previous_content = line.content;
+            if config.text.block_follow.is_some() && follows {
+                self.flush()?;
+            }
+            let blocked_line = intersects(line.start..line.end, &self.blocked)
+                || containing(line.start, &self.opaque)
+                    .is_some_and(|range| range.end >= line.content_end)
+                || line.body.is_empty();
+            if blocked_line {
+                self.blocked_line(&line)?;
+            } else if let Some(prefix_len) = comment_prefix(line.body) {
+                self.comment_line(&line, prefix_len)?;
+            } else {
+                self.prose_line(&line, follows, exterior_continuation.as_deref())?;
+            }
+        }
+        self.flush()?;
+        self.edits.apply_ordered(source)
+    }
+
+    fn blocked_line(&mut self, line: &ProseLine<'_>) -> Result<(), FormatError> {
+        let ProseLine {
+            start,
+            body_start,
+            content_end,
+            end: offset,
+            body,
+            ..
+        } = *line;
+        let source = self.source;
+        let config = self.config;
+        let blocked = &self.blocked;
+        if self.wrap_active
+            && let Some(length) = item_body(body, &config.config.syntax.items)
+            && !contains_definition(body)
+            && let Some(atom) = blocked
+                .get(blocked.partition_point(|range| range.end <= body_start))
+                .filter(|range| body_start < range.start && range.start < content_end)
+        {
+            // The inline atom can span several lines, while the following
+            // prose still belongs to the item's hanging paragraph.
+            self.blocked_item = Some((
+                atom.end,
+                item_continuation(
+                    &source[start..body_start],
+                    &body[..length],
+                    config.config.indent.width,
+                ),
+            ));
+        }
+        let continuation =
+            if let Some(current) = self.paragraph.as_ref().filter(|paragraph| {
+                !paragraph.comment && paragraph.prefix != paragraph.continuation
+            }) {
+                let first = blocked.partition_point(|range| range.start <= body_start);
+                let atom = blocked[first..]
+                    .iter()
+                    .take_while(|range| range.start < content_end)
+                    .find(|range| {
+                        range.start > body_start
+                            && range.start < content_end
+                            && range.end >= offset
+                            && !has_comment(source, body_start..range.start, &self.opaque)
+                    });
+                if atom.is_some()
+                    && !contains_definition(body)
+                    && allows_prose_start(body, &config.text).map_err(FormatError::Syntax)?
+                {
+                    blocked_continuation(
+                        current,
+                        source,
+                        body_start..content_end,
+                        &self.opaque,
+                        config,
+                        self.sentences_active,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        self.flush()?;
+        if let Some(prefix) = continuation {
+            // Only the indentation before the multiline atom is adjusted;
+            // its contents and the blocked-line protection stay intact.
+            if prefix != source[start..body_start] {
+                self.edits.replace(start..body_start, prefix);
+            }
+        }
+        Ok(())
+    }
+
+    fn comment_line(&mut self, line: &ProseLine<'_>, prefix_len: usize) -> Result<(), FormatError> {
+        let ProseLine {
+            start,
+            body_start,
+            content_end,
+            end: offset,
+            content,
+            body,
+            ending,
+        } = *line;
+        let indent_len = body_start - start;
+        let config = self.config;
+        let comment_text = &body[prefix_len..];
+        if !self.wrap_active
+            || !config.config.comments.wrap
+            || comment_text.trim().is_empty()
+            || comment_text.starts_with("arara:")
+        {
+            return self.flush();
+        }
+        let base_prefix = format!(
+            "{}{} ",
+            &content[..indent_len],
+            body[..prefix_len].trim_end()
+        );
+        let raw_prefix = &content[..indent_len + prefix_len];
+        let list_marker = comment_list_marker(&body[prefix_len..]);
+        if self.paragraph.as_ref().is_some_and(|p| {
+            !p.comment
+                || list_marker.is_some()
+                || (p.continuation != base_prefix && p.continuation != raw_prefix)
+        }) {
+            self.flush()?;
+        }
+        let paragraph = self.paragraph.get_or_insert_with(|| {
+            let (prefix, continuation) = list_marker.map_or_else(
+                || (base_prefix.clone(), base_prefix),
+                |marker| {
+                    (
+                        format!("{raw_prefix}{marker}"),
+                        comment_item_continuation(raw_prefix, marker, config.config.indent.width),
+                    )
+                },
+            );
+            Paragraph {
+                span: start..offset,
+                regions: Vec::new(),
+                continuation,
+                prefix,
+                ending: String::new(),
+                newline: if ending == "\r\n" { "\r\n" } else { "\n" },
+                comment: true,
+                join_with_space: true,
+            }
+        });
+        paragraph.regions.push(Region {
+            range: body_start + prefix_len + list_marker.map_or(0, str::len)..content_end,
+            space_before: true,
+            newline_before: paragraph_boundary(&paragraph.ending),
+        });
+        paragraph.span.end = offset;
+        paragraph.ending = ending.into();
+        Ok(())
+    }
+
+    fn trailing_comment(
+        &mut self,
+        line: &ProseLine<'_>,
+        comment_start: usize,
+    ) -> Result<bool, FormatError> {
+        let ProseLine {
+            start,
+            body_start,
+            content_end,
+            end: offset,
+            content,
+            ending,
+            ..
+        } = *line;
+        let indent_len = body_start - start;
+        let source = self.source;
+        let config = self.config;
+        let prefix_len =
+            comment_prefix(&source[comment_start..content_end]).expect("comment marker");
+        let text_start = comment_start + prefix_len;
+        let marker = source[comment_start..text_start].trim_end_matches([' ', '\t']);
+        let next_content = source[offset..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        let next_body = next_content.trim_start_matches([' ', '\t']);
+        let continues = comment_prefix(next_body).is_some_and(|prefix_len| {
+            !next_body[prefix_len..].trim().is_empty()
+                && !next_body[prefix_len..].starts_with("arara:")
+                && next_content[..next_content.len() - next_body.len()] == content[..indent_len]
+                && next_body[..prefix_len].trim_end_matches([' ', '\t']) == marker
+        });
+        if !source[text_start..content_end].trim().is_empty()
+            && (matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
+                || continues
+                || display_width(content, 0, config.config.indent.width)
+                    > config.config.wrap.columns)
+        {
+            self.flush()?;
+            let list_marker = comment_list_marker(&source[text_start..content_end]);
+            let body_start = text_start + list_marker.map_or(0, str::len);
+            let continuation = list_marker.map_or_else(
+                || format!("{}{} ", &content[..indent_len], marker),
+                |item| {
+                    let base = format!(
+                        "{}{}",
+                        &content[..indent_len],
+                        &source[comment_start..text_start]
+                    );
+                    comment_item_continuation(&base, item, config.config.indent.width)
+                },
+            );
+            self.paragraph = Some(Paragraph {
+                span: start..offset,
+                regions: vec![Region {
+                    range: body_start..content_end,
+                    space_before: true,
+                    newline_before: None,
+                }],
+                prefix: source[start..body_start].to_owned(),
+                continuation,
+                ending: ending.into(),
+                newline: if ending == "\r\n" { "\r\n" } else { "\n" },
+                comment: true,
+                join_with_space: true,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn generated_break(&self, line: &ProseLine<'_>, marker: usize) -> Option<(usize, bool)> {
+        let ProseLine {
+            body_start,
+            content_end,
+            ending,
+            ..
+        } = *line;
+        let source = self.source;
+        let config = self.config;
+        // Empty trailing comments suppress TeX's newline space. Unwrap can
+        // remove that physical boundary while retaining any space before '%'.
+        let prefix = &source[body_start..marker];
+        let custom_break = prefix
+            .chars()
+            .next_back()
+            .is_some_and(|character| config.text.break_chars.contains(&character));
+        if ending.is_empty()
+            || !(self.wrap_active
+                || self.sentences_active && config.config.sentences.preserve_line_breaks)
+            || !source[marker + 1..content_end]
+                .trim_matches([' ', '\t'])
+                .is_empty()
+            || ends_control_word(prefix)
+            || !(self.preserve_lines
+                || matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
+                || config.config.wrap.separator.starts_with('%')
+                || config.config.wrap.huge == "break"
+                || custom_break)
+            || (!self.preserve_lines
+                && !matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
+                && !prefix.ends_with([' ', '\t'])
+                && config.config.wrap.huge != "break"
+                && !custom_break)
+        {
+            None
+        } else {
+            Some((marker, prefix.ends_with([' ', '\t'])))
+        }
+    }
+
+    fn prose_line(
+        &mut self,
+        line: &ProseLine<'_>,
+        follows: bool,
+        exterior_continuation: Option<&str>,
+    ) -> Result<(), FormatError> {
+        let ProseLine {
+            body_start,
+            content_end,
+            body,
+            ..
+        } = *line;
+        let source = self.source;
+        let config = self.config;
+        let comment = comment_start(source, body_start..content_end, &self.opaque);
+        if self.wrap_active
+            && config.config.comments.wrap
+            && let Some(marker) = comment
+            && self.trailing_comment(line, marker)?
+        {
+            return Ok(());
+        }
+        let item = item_body(body, &config.config.syntax.items);
+        let generated_break = comment.and_then(|marker| self.generated_break(line, marker));
+        let prose_end = generated_break.map_or(content_end, |(marker, _)| marker);
+        let unsafe_line = (comment.is_some() && generated_break.is_none())
+            || (body.starts_with('\\')
+                && item.is_none()
+                && !allows_prose_start(body, &config.text).map_err(FormatError::Syntax)?
+                && containing(body_start, &self.opaque).is_none())
+            || contains_definition(body);
+        if unsafe_line {
+            return self.flush();
+        }
+        if item.is_some() || self.paragraph.as_ref().is_some_and(|p| p.comment) {
+            self.flush()?;
+        }
+        let text_start = body_start + item.unwrap_or(0);
+        let begins = config
+            .text
+            .block_begin
+            .as_ref()
+            .map(|pattern| {
+                pattern
+                    .find(&source[text_start..prose_end])
+                    .map(|matched| matched.is_some())
+            })
+            .transpose()
+            .map_err(FormatError::Syntax)?
+            .unwrap_or(true);
+        if self.paragraph.is_none() && (!begins || !follows) {
+            return Ok(());
+        }
+        let end_before = config
+            .text
+            .block_end
+            .as_ref()
+            .map(|pattern| pattern.matches(&source[text_start..prose_end]))
+            .transpose()
+            .map_err(FormatError::Syntax)?
+            .and_then(|matches| {
+                matches.into_iter().find(|range| {
+                    !intersects(
+                        text_start + range.start..text_start + range.end,
+                        &self.opaque,
+                    )
+                })
+            })
+            .map(|range| text_start + range.start);
+        if end_before == Some(text_start) {
+            return self.flush();
+        }
+        let current = self.paragraph.get_or_insert_with(|| {
+            line.new_paragraph(
+                source,
+                item,
+                exterior_continuation,
+                config.config.indent.width,
+            )
+        });
+        current.regions.push(Region {
+            range: text_start..end_before.unwrap_or(prose_end),
+            space_before: current.join_with_space,
+            newline_before: paragraph_boundary(&current.ending),
+        });
+        current.span.end = line.end;
+        current.join_with_space = generated_break.is_none_or(|(_, space)| space);
+        current.ending = match generated_break {
+            Some((marker, space)) => format!(
+                "{}{}",
+                if space { " " } else { "" },
+                &source[marker..line.end]
+            ),
+            None => line.ending.into(),
+        };
+        if let Some(boundary) = end_before {
+            // Keep the whitespace at the exclusion boundary and all following
+            // source bytes. No synthetic newline is inserted before the suffix.
+            let whitespace = &source[text_start..boundary];
+            let retained_start =
+                boundary - (whitespace.len() - whitespace.trim_end_matches([' ', '\t']).len());
+            current.span.end = retained_start;
+            current.ending.clear();
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl ProseLine<'_> {
+    fn new_paragraph(
+        &self,
+        source: &str,
+        item: Option<usize>,
+        exterior: Option<&str>,
+        tab_width: usize,
+    ) -> Paragraph {
+        let exterior = exterior.filter(|_| item.is_none());
+        let indent = &source[self.start..self.body_start];
+        Paragraph {
+            span: self.start..self.end,
+            regions: Vec::new(),
+            prefix: exterior
+                .unwrap_or_else(|| &source[self.start..self.body_start + item.unwrap_or(0)])
+                .to_owned(),
+            continuation: item.map_or_else(
+                || exterior.unwrap_or(indent).to_owned(),
+                |length| item_continuation(indent, &self.body[..length], tab_width),
+            ),
+            ending: String::new(),
+            newline: if self.ending == "\r\n" { "\r\n" } else { "\n" },
+            comment: false,
+            join_with_space: true,
+        }
+    }
+}
+
 fn blocked_continuation(
     paragraph: &Paragraph,
     source: &str,
     range: Range<usize>,
     opaque: &[Range<usize>],
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     sentences_active: bool,
-) -> Result<Option<String>, crate::FormatError> {
+) -> Result<Option<String>, FormatError> {
     if item_body(&source[range.clone()], &config.config.syntax.items).is_some() {
         return Ok(None);
     }
@@ -1077,7 +1202,7 @@ fn blocked_continuation(
         .as_ref()
         .map(|pattern| pattern.matches(&source[range.clone()]))
         .transpose()
-        .map_err(crate::FormatError::Syntax)?
+        .map_err(FormatError::Syntax)?
         .is_some_and(|matches| {
             matches.into_iter().any(|boundary| {
                 !intersects(
@@ -1111,11 +1236,11 @@ fn blocked_continuation(
         .as_ref()
         .map(|pattern| pattern.find(&canonical.text).map(|value| value.is_some()))
         .transpose()
-        .map_err(crate::FormatError::Syntax)?
+        .map_err(FormatError::Syntax)?
         .unwrap_or(false);
     if !excluded
         && sentence_ranges(&canonical, &config.text)
-            .map_err(crate::FormatError::Syntax)?
+            .map_err(FormatError::Syntax)?
             .len()
             > 1
     {
@@ -1149,19 +1274,18 @@ fn paragraph_boundary(text: &str) -> Option<Cow<'static, str>> {
 fn text_argument_signature(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "caption" | "caption*" | "footnote" | "footnotetext" => &["om"],
-        "author" | "thanks" => &["m"],
         "captionof" | "captionof*" => &["mom"],
         "textcolor" => &["omm"],
         "bicaption" | "bisubcaption" | "subbicaption" => &["om", "om"],
         "bicaption*" | "bisubcaption*" | "subbicaption*" => &["m", "m"],
         "emph" | "textbf" | "textit" | "textsf" | "textrm" | "textsc" | "textnormal" | "textup"
-        | "textsl" | "underline" => &["m"],
+        | "textsl" | "underline" | "author" | "thanks" => &["m"],
         _ => return None,
     })
 }
 
 fn default_text_commands() -> &'static [String] {
-    static COMMANDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static COMMANDS: OnceLock<Vec<String>> = OnceLock::new();
     COMMANDS.get_or_init(|| {
         [
             "caption",
@@ -1191,7 +1315,7 @@ fn default_text_commands() -> &'static [String] {
             "textcolor",
         ]
         .map(String::from)
-        .to_vec()
+        .into()
     })
 }
 
@@ -1237,7 +1361,7 @@ fn safe_text_body(
     source: &str,
     range: Range<usize>,
     declared: &HashSet<String>,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
 ) -> bool {
     let mut cursor = range.start;
     while cursor < range.end {
@@ -1320,18 +1444,14 @@ fn safe_text_body(
                     .chars()
                     .next()
                     .expect("character")
-                    .len_utf8()
+                    .len_utf8();
             }
         }
     }
     true
 }
 
-fn format_text_arguments(
-    source: &str,
-    config: &crate::CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<(String, bool), crate::FormatError> {
+fn can_wrap_text_arguments(source: &str, config: &CompiledConfig) -> bool {
     // Custom grammar can assign these tokens another role or alter the group
     // ownership used for indentation. Preserve text arguments in that case.
     let grammar = &config.config.syntax;
@@ -1343,12 +1463,20 @@ fn format_text_arguments(
         || !grammar.special.is_empty()
         || !config.config.protect.dynamic_catcodes
     {
-        return Ok((source.to_owned(), false));
+        return false;
     }
-    if !memchr::memchr_iter(b'\\', source.as_bytes()).any(|offset| {
+    memchr::memchr_iter(b'\\', source.as_bytes()).any(|offset| {
         crate::syntax::command_at(source, offset)
             .is_some_and(|(name, _)| config.text.text_commands.contains(name))
-    }) {
+    })
+}
+
+fn format_text_arguments(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<(String, bool), FormatError> {
+    if !can_wrap_text_arguments(source, config) {
         return Ok((source.to_owned(), false));
     }
     let mut protected = parsing.snapshot(source, false, false)?.protected.clone();
@@ -1357,24 +1485,19 @@ fn format_text_arguments(
     };
     let blocks = parsed.blocks.as_deref().expect("text argument structure");
     for block in blocks {
-        if block.kind == crate::syntax::BlockKind::Environment
-            && is_non_prose_environment(&block.name, config)
-        {
+        if block.kind == BlockKind::Environment && is_non_prose_environment(&block.name, config) {
             protected.push(block.begin.start..block.end.end);
         }
     }
-    merge_ranges(&mut protected);
+    crate::ranges::merge_ranges(&mut protected);
     let declared = if crate::syntax::has_analysis_declaration_tokens(source) {
         let definitions = crate::syntax::macro_definitions_with_ranges(source, &protected);
         crate::syntax::declared_command_names_with_ranges(source, &protected, &definitions)
     } else {
         HashSet::new()
     };
-    let mut edits = EditPlan::new();
-    let mut previous_line = String::new();
-    let mut copied = 0;
+    let mut layout = ArgumentEdits::default();
     let mut cursor = 0;
-    let mut unblocked = false;
     while cursor < source.len() {
         if let Some(range) = containing(cursor, &protected) {
             cursor = range.end;
@@ -1412,14 +1535,7 @@ fn format_text_arguments(
                     continue;
                 };
                 cursor = end;
-                let base = name.trim_end_matches('*');
-                if !config.text.text_commands.contains(name)
-                    || declared.contains(base)
-                    || config.config.syntax.commands.contains_key(base)
-                    || grammar.headings.contains_key(base)
-                    || grammar.items.iter().any(|name| name == base)
-                    || grammar.conditions.iter().any(|name| name == base)
-                {
+                if !is_wrappable_command(name, config, &declared) {
                     continue;
                 }
                 let Some(bodies) = standard_arguments(source, cursor, name, &protected) else {
@@ -1432,35 +1548,7 @@ fn format_text_arguments(
                     {
                         continue;
                     }
-                    let pending = &source[copied..body.start];
-                    let header = if let Some(newline) = pending.rfind('\n') {
-                        Cow::Borrowed(&pending[newline + 1..])
-                    } else {
-                        Cow::Owned(format!("{}{}", previous_line, pending))
-                    };
-                    let continuation = argument_continuation(source, body.start, blocks, config);
-                    let replacement = wrap_text_argument(
-                        source,
-                        body.clone(),
-                        &header,
-                        &continuation,
-                        name,
-                        config,
-                        &declared,
-                    );
-                    if replacement != source[body.clone()] {
-                        unblocked |=
-                            source[body.clone()].contains('\n') && !replacement.contains('\n');
-                        previous_line = if let Some((_, line)) = replacement.rsplit_once('\n') {
-                            line.to_owned()
-                        } else {
-                            let mut line = header.into_owned();
-                            line.push_str(&replacement);
-                            line
-                        };
-                        copied = body.end;
-                        edits.replace(body, replacement);
-                    }
+                    layout.wrap_body(source, body, name, blocks, config, &declared);
                 }
             }
             b'$' => {
@@ -1476,25 +1564,85 @@ fn format_text_arguments(
                     .chars()
                     .next()
                     .expect("character")
-                    .len_utf8()
+                    .len_utf8();
             }
         }
     }
-    Ok((edits.apply_ordered(source)?, unblocked))
+    Ok((layout.edits.apply_ordered(source)?, layout.unblocked))
+}
+
+fn is_wrappable_command(name: &str, config: &CompiledConfig, declared: &HashSet<String>) -> bool {
+    let grammar = &config.config.syntax;
+    let base = name.trim_end_matches('*');
+    config.text.text_commands.contains(name)
+        && !declared.contains(base)
+        && !grammar.commands.contains_key(base)
+        && !grammar.headings.contains_key(base)
+        && !grammar.items.iter().any(|name| name == base)
+        && !grammar.conditions.iter().any(|name| name == base)
+}
+
+#[derive(Default)]
+struct ArgumentEdits {
+    previous_line: String,
+    copied: usize,
+    edits: EditPlan<'static>,
+    unblocked: bool,
+}
+
+impl ArgumentEdits {
+    fn wrap_body(
+        &mut self,
+        source: &str,
+        body: Range<usize>,
+        name: &str,
+        blocks: &[SharedBlock],
+        config: &CompiledConfig,
+        declared: &HashSet<String>,
+    ) {
+        let original = &source[body.clone()];
+        let pending = &source[self.copied..body.start];
+        let header = pending.rfind('\n').map_or_else(
+            || Cow::Owned(format!("{}{pending}", self.previous_line)),
+            |newline| Cow::Borrowed(&pending[newline + 1..]),
+        );
+        let continuation = argument_continuation(source, body.start, blocks, config);
+        let replacement = wrap_text_argument(
+            source,
+            body.clone(),
+            &header,
+            &continuation,
+            name,
+            config,
+            declared,
+        );
+        if replacement != original {
+            self.unblocked |= original.contains('\n') && !replacement.contains('\n');
+            self.previous_line = if let Some((_, line)) = replacement.rsplit_once('\n') {
+                line.to_owned()
+            } else {
+                let mut line = header.into_owned();
+                line.push_str(&replacement);
+                line
+            };
+            self.copied = body.end;
+            self.edits.replace(body, replacement);
+        }
+    }
 }
 
 fn format_heading_arguments(
     source: &str,
-    config: &crate::CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<Option<String>, crate::FormatError> {
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Option<String>, FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("heading structure");
     let protected = &parsed.protected;
     let declared_commands = std::cell::OnceCell::new();
     let mut edits = EditPlan::new();
     for block in blocks.iter().filter(|block| {
-        block.kind == crate::syntax::BlockKind::Heading
+        block.kind == BlockKind::Heading
             && matches!(
                 block.name.trim_end_matches('*'),
                 "paragraph" | "subparagraph"
@@ -1575,10 +1723,9 @@ fn format_heading_arguments(
 fn argument_continuation(
     source: &str,
     position: usize,
-    blocks: &[crate::syntax::SharedBlock],
-    config: &crate::CompiledConfig,
+    blocks: &[SharedBlock],
+    config: &CompiledConfig,
 ) -> String {
-    use crate::syntax::BlockKind;
     let preamble_end = blocks
         .iter()
         .filter(|block| block.kind == BlockKind::Environment && block.name == "document")
@@ -1631,13 +1778,32 @@ fn argument_continuation(
     prefix
 }
 
+fn protect_argument_words(canonical: &mut Canonical) {
+    // Argument layout changes existing whitespace only; non-ASCII words
+    // remain indivisible even when prose can break at a CJK boundary.
+    let mut word_start = 0;
+    for (position, character) in canonical
+        .text
+        .char_indices()
+        .chain(std::iter::once((canonical.text.len(), ' ')))
+    {
+        if matches!(character, ' ' | '\t') {
+            if word_start < position && !canonical.text[word_start..position].is_ascii() {
+                canonical.opaque.push(word_start..position);
+            }
+            word_start = position + character.len_utf8();
+        }
+    }
+    crate::ranges::merge_ranges(&mut canonical.opaque);
+}
+
 fn wrap_text_argument(
     source: &str,
     body: Range<usize>,
     header: &str,
     continuation: &str,
     name: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     declared: &HashSet<String>,
 ) -> String {
     let original = &source[body.clone()];
@@ -1682,22 +1848,7 @@ fn wrap_text_argument(
                 newline_before: None,
             };
             let mut canonical = canonicalize(original, &[region], &atoms, false);
-            // CJK and configured punctuation can create no-space wrap points in
-            // ordinary prose. Text arguments only replace existing ASCII spaces.
-            let mut word_start = 0;
-            for (position, character) in canonical
-                .text
-                .char_indices()
-                .chain(std::iter::once((canonical.text.len(), ' ')))
-            {
-                if matches!(character, ' ' | '\t') {
-                    if word_start < position && !canonical.text[word_start..position].is_ascii() {
-                        canonical.opaque.push(word_start..position);
-                    }
-                    word_start = position + character.len_utf8();
-                }
-            }
-            merge_ranges(&mut canonical.opaque);
+            protect_argument_words(&mut canonical);
             let external = if index == 0 { header } else { "" };
             let indent = if index > 0
                 && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph")
@@ -1786,7 +1937,7 @@ fn hanging_authors(
     let mut copied = 0;
     for (cursor, _) in body.match_indices(r"\and") {
         if containing(cursor, protected).is_some()
-            || !crate::syntax::command_at(body, cursor).is_some_and(|(name, _)| name == "and")
+            || crate::syntax::command_at(body, cursor).is_none_or(|(name, _)| name != "and")
         {
             continue;
         }
@@ -1816,7 +1967,7 @@ fn rewrap_text_argument(
     header: &str,
     continuation: &str,
     newline: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
 ) -> String {
     let mut output = String::with_capacity(original.len());
     let mut lines = original.split_inclusive('\n').peekable();
@@ -1844,11 +1995,10 @@ fn rewrap_text_argument(
                 newline_before: None,
             });
             offset += current.len();
-            if lines
-                .peek()
-                .is_some_and(|next| !next.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+            if let Some(next) =
+                lines.next_if(|next| !next.trim_matches([' ', '\t', '\r', '\n']).is_empty())
             {
-                current = lines.next().expect("peeked argument line");
+                current = next;
             } else {
                 break (&content[end..], line_ending(current).unwrap_or(""));
             }
@@ -1859,22 +2009,7 @@ fn rewrap_text_argument(
             atoms,
             config.config.wrap.collapse_spaces,
         );
-        // Argument layout changes existing whitespace only; non-ASCII words
-        // remain indivisible even when prose can break at a CJK boundary.
-        let mut word_start = 0;
-        for (position, character) in canonical
-            .text
-            .char_indices()
-            .chain(std::iter::once((canonical.text.len(), ' ')))
-        {
-            if matches!(character, ' ' | '\t') {
-                if word_start < position && !canonical.text[word_start..position].is_ascii() {
-                    canonical.opaque.push(word_start..position);
-                }
-                word_start = position + character.len_utf8();
-            }
-        }
-        merge_ranges(&mut canonical.opaque);
+        protect_argument_words(&mut canonical);
         let mut formatted = String::new();
         emit_argument_layout(
             &canonical,
@@ -1896,7 +2031,7 @@ fn emit_argument_layout(
     prefix: &str,
     continuation: &str,
     newline: &str,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     output: &mut String,
 ) {
     output.push_str(prefix);
@@ -1905,7 +2040,7 @@ fn emit_argument_layout(
     let mut has_text = false;
     visit_atoms(text, 0..text.text.len(), &HashSet::new(), |atom| {
         let separator = &text.text[atom.separator.clone()];
-        let value = &text.text[atom.range.clone()];
+        let value = &text.text[atom.range];
         let separator_width = display_width(separator, width, config.config.indent.width);
         let mut value_width =
             display_width(value, width + separator_width, config.config.indent.width);
@@ -1927,147 +2062,158 @@ fn emit_argument_layout(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush(
-    paragraph: &mut Option<Paragraph>,
-    source: &str,
-    opaque: &[Range<usize>],
-    config: &crate::CompiledConfig,
-    wrap_active: bool,
-    sentences_active: bool,
-    edits: &mut EditPlan<'_>,
-) -> Result<(), crate::FormatError> {
-    let Some(paragraph) = paragraph.take() else {
-        return Ok(());
-    };
-    let mut canonical = canonicalize(
-        source,
-        &paragraph.regions,
-        opaque,
-        config.config.wrap.collapse_spaces,
-    );
-    if wrap_active
-        && !paragraph.comment
-        && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "stable" | "rewrap"
-        )
-    {
-        keep_prose_pairs(&mut canonical, &paragraph.continuation, config);
-    }
-    let sentence_excluded = config
-        .text
-        .sentence_exclude
-        .as_ref()
-        .map(|pattern| {
-            pattern
-                .find(&canonical.text)
-                .map(|matched| matched.is_some())
-        })
-        .transpose()
-        .map_err(crate::FormatError::Syntax)?
-        .unwrap_or(false);
-    let split_sentences = sentences_active && !paragraph.comment && !sentence_excluded;
-    let prefer_endings = wrap_active
-        && config.config.wrap.prefer_sentence_ends
-        && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "rewrap" | "stable"
-        )
-        && !paragraph.comment
-        && !sentence_excluded;
-    let detected = if split_sentences || prefer_endings {
-        sentence_ranges(&canonical, &config.text).map_err(crate::FormatError::Syntax)?
-    } else {
-        Vec::new()
-    };
-    let paragraph_range = 0..canonical.text.len();
-    let sentences = if split_sentences {
-        detected.as_slice()
-    } else {
-        std::slice::from_ref(&paragraph_range)
-    };
-    let preserve_lines = wrap_active
-        && matches!(config.config.wrap.mode.as_str(), "wrap" | "stable")
-        || sentences_active
+impl ParagraphPass<'_> {
+    fn flush(&mut self) -> Result<(), FormatError> {
+        let Some(paragraph) = self.paragraph.take() else {
+            return Ok(());
+        };
+        let config = self.config;
+        let mut canonical = canonicalize(
+            self.source,
+            &paragraph.regions,
+            &self.opaque,
+            config.config.wrap.collapse_spaces,
+        );
+        if self.wrap_active
             && !paragraph.comment
-            && !sentence_excluded
-            && config.config.sentences.preserve_line_breaks
-            && !(wrap_active && config.config.wrap.mode == "rewrap");
-    let sentence_prefix = (sentences.len() > 1).then(|| {
-        format!(
-            "{}{}",
-            paragraph.continuation, config.config.sentences.indent
-        )
-    });
-    let mut output = String::with_capacity(paragraph.span.len());
-    for (index, sentence) in sentences.iter().enumerate() {
-        if index > 0 {
-            output.push_str(
-                preserve_lines
-                    .then(|| {
-                        canonical.hard_breaks.get(
-                            canonical
-                                .hard_breaks
-                                .partition_point(|boundary| boundary.after < sentence.start),
-                        )
-                    })
-                    .flatten()
-                    .filter(|boundary| boundary.after == sentence.start)
-                    .map_or(paragraph.newline, |boundary| boundary.newline.as_ref()),
-            );
+            && matches!(
+                config.config.wrap.mode.as_str(),
+                "wrap" | "stable" | "rewrap"
+            )
+        {
+            keep_prose_pairs(&mut canonical, &paragraph.continuation, config);
         }
-        let prefix = if index == 0 {
-            paragraph.prefix.as_str()
+        let output = self.render_paragraph(&paragraph, &canonical)?;
+        if output != self.source[paragraph.span.clone()] {
+            self.edits.replace(paragraph.span, output);
+        }
+        Ok(())
+    }
+
+    fn render_paragraph(
+        &self,
+        paragraph: &Paragraph,
+        canonical: &Canonical,
+    ) -> Result<String, FormatError> {
+        let config = self.config;
+        let wrap_active = self.wrap_active;
+        let sentences_active = self.sentences_active;
+        let sentence_excluded = config
+            .text
+            .sentence_exclude
+            .as_ref()
+            .map(|pattern| {
+                pattern
+                    .find(&canonical.text)
+                    .map(|matched| matched.is_some())
+            })
+            .transpose()
+            .map_err(FormatError::Syntax)?
+            .unwrap_or(false);
+        let split_sentences = sentences_active && !paragraph.comment && !sentence_excluded;
+        let prefer_endings = wrap_active
+            && config.config.wrap.prefer_sentence_ends
+            && matches!(
+                config.config.wrap.mode.as_str(),
+                "wrap" | "rewrap" | "stable"
+            )
+            && !paragraph.comment
+            && !sentence_excluded;
+        let detected = if split_sentences || prefer_endings {
+            sentence_ranges(canonical, &config.text).map_err(FormatError::Syntax)?
         } else {
-            sentence_prefix
-                .as_deref()
-                .expect("sentence continuation prefix")
+            Vec::new()
         };
-        let continuation = if index == 0 {
-            paragraph.continuation.as_str()
+        let paragraph_range = 0..canonical.text.len();
+        let sentences = if split_sentences {
+            detected.as_slice()
         } else {
-            prefix
+            std::slice::from_ref(&paragraph_range)
         };
-        emit_lines(
-            &canonical,
-            sentence.clone(),
-            prefer_endings.then_some(detected.as_slice()),
-            prefix,
-            continuation,
-            if config.config.wrap.separator.is_empty() {
-                paragraph.newline
-            } else if paragraph.comment {
-                config.config.wrap.separator.trim_start_matches('%')
+        let preserve_lines = wrap_active
+            && matches!(config.config.wrap.mode.as_str(), "wrap" | "stable")
+            || sentences_active
+                && !paragraph.comment
+                && !sentence_excluded
+                && config.config.sentences.preserve_line_breaks
+                && !(wrap_active && config.config.wrap.mode == "rewrap");
+        let sentence_prefix = (sentences.len() > 1).then(|| {
+            format!(
+                "{}{}",
+                paragraph.continuation, config.config.sentences.indent
+            )
+        });
+        let mut output = String::with_capacity(paragraph.span.len());
+        for (index, sentence) in sentences.iter().enumerate() {
+            if index > 0 {
+                output.push_str(
+                    preserve_lines
+                        .then(|| canonical.hard_newline_at(sentence.start))
+                        .flatten()
+                        .unwrap_or(paragraph.newline),
+                );
+            }
+            let prefix = if index == 0 {
+                paragraph.prefix.as_str()
             } else {
-                &config.config.wrap.separator
-            },
-            wrap_active
-                && matches!(
-                    config.config.wrap.mode.as_str(),
-                    "wrap" | "stable" | "rewrap"
-                ),
-            preserve_lines,
-            paragraph.comment,
-            config,
-            &mut output,
-        )?;
+                sentence_prefix
+                    .as_deref()
+                    .expect("sentence continuation prefix")
+            };
+            let continuation = if index == 0 {
+                paragraph.continuation.as_str()
+            } else {
+                prefix
+            };
+            emit_lines(
+                canonical,
+                sentence.clone(),
+                prefer_endings.then_some(detected.as_slice()),
+                prefix,
+                continuation,
+                if config.config.wrap.separator.is_empty() {
+                    paragraph.newline
+                } else if paragraph.comment {
+                    config.config.wrap.separator.trim_start_matches('%')
+                } else {
+                    &config.config.wrap.separator
+                },
+                wrap_active
+                    && matches!(
+                        config.config.wrap.mode.as_str(),
+                        "wrap" | "stable" | "rewrap"
+                    ),
+                preserve_lines,
+                paragraph.comment,
+                config,
+                &mut output,
+            )?;
+        }
+        output.push_str(&paragraph.ending);
+        Ok(output)
     }
-    output.push_str(&paragraph.ending);
-    if output != source[paragraph.span.clone()] {
-        edits.replace(paragraph.span, output);
-    }
-    Ok(())
 }
 
-fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &crate::CompiledConfig) {
+impl Canonical {
+    fn hard_newline_at(&self, start: usize) -> Option<&str> {
+        let index = self
+            .hard_breaks
+            .partition_point(|boundary| boundary.after < start);
+        self.hard_breaks
+            .get(index)
+            .filter(|boundary| boundary.after == start)
+            .map(|boundary| boundary.newline.as_ref())
+    }
+}
+
+fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledConfig) {
     let wrap = &config.config.wrap;
     let mut pairs = Vec::new();
     if wrap.keep_number_units {
         text.quantities = quantity_ranges(text);
     }
     if wrap.keep_reference_names && text.text.contains("ref") {
-        static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(concat!(
                 r"\b(?:",
                 r"(?i:figures?|figs?\.|tables?|tabs?\.|sections?|secs?\.|chapters?|chaps?\.|ch\.|",
@@ -2077,7 +2223,7 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &crate::Co
                 r"(?i:equations?|eqs?\.)[ \t]+\\(?:eqref|ref)|(?i:pages?|pp?\.)[ \t]+\\pageref",
                 r")\*?\{[^{}\\%\s]+\}",
             ))
-            .unwrap()
+            .expect("built-in reference-name pattern must compile")
         });
         let tab_width = config.config.indent.width;
         let indent = display_width(continuation, 0, tab_width);
@@ -2117,18 +2263,18 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &crate::Co
     }
     if !pairs.is_empty() {
         text.opaque.extend(pairs);
-        merge_ranges(&mut text.opaque);
+        crate::ranges::merge_ranges(&mut text.opaque);
     }
 }
 
 fn quantity_ranges(text: &Canonical) -> Vec<Range<usize>> {
-    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static QUANTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t]+",
             r"(?:°[CF]|min|mol|[kMGT]i?B|[kMG]?Hz|[kMh]?Pa|[μµnm]s|[μµncmk]m|",
             r"[μµmk]g|[μµm]L|[μµmk][AVW]|kJ|[KshmgLAVWBJ])"
         ))
-        .unwrap()
+        .expect("built-in quantity pattern must compile")
     });
     let word_char = |c: char| c == '_' || (c.is_alphanumeric() && !is_cjk(c));
     QUANTITY
@@ -2258,7 +2404,7 @@ fn sentence_ranges(text: &Canonical, config: &CompiledText) -> Result<Vec<Range<
         let ending = &text.text[boundary.clone()];
         if config.default_ending {
             let next = text.text[boundary.end..].chars().next();
-            if ending.ends_with('.') && next.is_some_and(|c| c.is_alphanumeric()) {
+            if ending.ends_with('.') && next.is_some_and(char::is_alphanumeric) {
                 continue;
             }
             let context_start = text.text[..boundary.end]
@@ -2381,60 +2527,72 @@ fn visit_atoms(
                 cjk: false,
             });
         } else {
-            let mut run_start = word_start;
-            let mut graphemes = text.text[word_start..position]
-                .grapheme_indices(true)
-                .peekable();
-            while let Some((relative, grapheme)) = graphemes.next() {
-                let offset = word_start + relative;
-                if grapheme.chars().next().is_some_and(is_cjk) {
-                    let start = run_start
-                        + text.text[run_start..offset]
-                            .trim_end_matches(['“', '‘'])
-                            .len();
-                    if run_start < start {
-                        visit(Atom {
-                            range: run_start..start,
-                            separator: previous_end..run_start,
-                            cjk: false,
-                        });
-                        previous_end = start;
-                    }
-                    let mut end = offset + grapheme.len();
-                    while let Some((_, quote)) =
-                        graphemes.next_if(|(_, quote)| matches!(*quote, "”" | "’"))
-                    {
-                        end += quote.len();
-                    }
-                    visit(Atom {
-                        range: start..end,
-                        separator: previous_end..start,
-                        cjk: true,
-                    });
-                    previous_end = end;
-                    run_start = end;
-                } else if grapheme.chars().next().is_some_and(|character| {
-                    character.len_utf8() == grapheme.len() && break_chars.contains(&character)
-                }) {
-                    let end = offset + grapheme.len();
-                    visit(Atom {
-                        range: run_start..end,
-                        separator: previous_end..run_start,
-                        cjk: false,
-                    });
-                    previous_end = end;
-                    run_start = end;
-                }
-            }
-            if run_start < position {
+            visit_word_graphemes(
+                &text.text,
+                word_start..position,
+                previous_end,
+                break_chars,
+                &mut visit,
+            );
+        }
+        previous_end = position;
+    }
+}
+
+fn visit_word_graphemes(
+    text: &str,
+    word: Range<usize>,
+    mut previous_end: usize,
+    break_chars: &HashSet<char>,
+    visit: &mut impl FnMut(Atom),
+) {
+    let word_start = word.start;
+    let position = word.end;
+    let mut run_start = word_start;
+    let mut graphemes = text[word_start..position].grapheme_indices(true).peekable();
+    while let Some((relative, grapheme)) = graphemes.next() {
+        let offset = word_start + relative;
+        if grapheme.chars().next().is_some_and(is_cjk) {
+            let start = run_start + text[run_start..offset].trim_end_matches(['“', '‘']).len();
+            if run_start < start {
                 visit(Atom {
-                    range: run_start..position,
+                    range: run_start..start,
                     separator: previous_end..run_start,
                     cjk: false,
                 });
+                previous_end = start;
             }
+            let mut end = offset + grapheme.len();
+            while let Some((_, quote)) = graphemes.next_if(|(_, quote)| matches!(*quote, "”" | "’"))
+            {
+                end += quote.len();
+            }
+            visit(Atom {
+                range: start..end,
+                separator: previous_end..start,
+                cjk: true,
+            });
+            previous_end = end;
+            run_start = end;
+        } else if grapheme.chars().next().is_some_and(|character| {
+            character.len_utf8() == grapheme.len() && break_chars.contains(&character)
+        }) {
+            let end = offset + grapheme.len();
+            visit(Atom {
+                range: run_start..end,
+                separator: previous_end..run_start,
+                cjk: false,
+            });
+            previous_end = end;
+            run_start = end;
         }
-        previous_end = position;
+    }
+    if run_start < position {
+        visit(Atom {
+            range: run_start..position,
+            separator: previous_end..run_start,
+            cjk: false,
+        });
     }
 }
 
@@ -2458,11 +2616,13 @@ fn visit_prose_atoms(
     let mut held: Option<Atom> = None;
     visit_atoms(text, sentence, break_chars, |atom| {
         let end = atom.range.end;
-        let group = held.get_or_insert(atom);
+        let mut group = held.take().unwrap_or(atom);
         group.range.end = end;
         while quantities.next_if(|r| r.end <= end).is_some() {}
         if quantities.peek().is_none_or(|r| r.start >= end) {
-            visit(held.take().expect("current atom"));
+            visit(group);
+        } else {
+            held = Some(group);
         }
     });
     if let Some(group) = held {
@@ -2481,9 +2641,9 @@ fn emit_lines(
     wrap: bool,
     preserve_lines: bool,
     comment: bool,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     output: &mut String,
-) -> Result<(), crate::FormatError> {
+) -> Result<(), FormatError> {
     let mut start = sentence.start;
     let mut current_prefix = prefix;
     if preserve_lines {
@@ -2537,6 +2697,68 @@ fn emit_lines(
     .map(|_| ())
 }
 
+fn allows_atom_break(
+    text: &Canonical,
+    previous: Option<&Atom>,
+    atom: &Atom,
+    comment: bool,
+    config: &CompiledText,
+) -> Result<bool, String> {
+    let value = &text.text[atom.range.clone()];
+    // A generated line must remain eligible prose on the next formatting
+    // pass. Keep unfamiliar commands attached to the preceding source word.
+    if !comment
+        && containing(atom.range.start, &text.opaque).is_none()
+        && !allows_prose_start(value, config)?
+    {
+        return Ok(false);
+    }
+    Ok(!atom.separator.is_empty()
+        || previous.is_some_and(|previous| {
+            let last = text.text[previous.range.clone()].chars().next_back();
+            last.is_some_and(|character| config.break_chars.contains(&character))
+                || (previous.cjk || atom.cjk)
+                    && !value.chars().next().is_some_and(is_closing_punctuation)
+                    && !last.is_some_and(is_opening_punctuation)
+        }))
+}
+
+struct WrapMargin<'a> {
+    prefix: &'a str,
+    newline: &'a str,
+    prefix_width: usize,
+    columns: usize,
+    tab_width: usize,
+    comment: bool,
+}
+
+impl WrapMargin<'_> {
+    fn emit_huge_word(&self, value: &str, width: &mut usize, output: &mut String) -> bool {
+        let mut split = false;
+        let mut previous_grapheme = None;
+        for grapheme in value.graphemes(true) {
+            let mut grapheme_width = display_width(grapheme, *width, self.tab_width);
+            if previous_grapheme.is_some()
+                && !matches!(previous_grapheme, Some("“" | "‘"))
+                && !matches!(grapheme, "”" | "’")
+                && *width + grapheme_width > self.columns
+            {
+                // A hard break inside a source word suppresses TeX's newline
+                // space. Grapheme boundaries preserve combining sequences.
+                push_wrap_break(output, "", self.newline, self.comment);
+                output.push_str(self.prefix);
+                *width = self.prefix_width;
+                grapheme_width = display_width(grapheme, *width, self.tab_width);
+                split = true;
+            }
+            output.push_str(grapheme);
+            *width += grapheme_width;
+            previous_grapheme = Some(grapheme);
+        }
+        split
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_layout(
     text: &Canonical,
@@ -2547,9 +2769,9 @@ fn emit_layout(
     newline: &str,
     wrap: bool,
     comment: bool,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
     output: &mut String,
-) -> Result<Option<(usize, usize)>, crate::FormatError> {
+) -> Result<Option<(usize, usize)>, FormatError> {
     output.push_str(prefix);
     if !wrap {
         output.push_str(&text.text[sentence]);
@@ -2560,6 +2782,14 @@ fn emit_layout(
     let break_huge = config.config.wrap.huge == "break";
     let mut width = display_width(prefix, 0, tab_width);
     let continuation_width = display_width(continuation, 0, tab_width);
+    let margin = WrapMargin {
+        prefix: continuation,
+        newline,
+        prefix_width: continuation_width,
+        columns,
+        tab_width,
+        comment,
+    };
     let mut line_has_text = false;
     let mut previous: Option<Atom> = None;
     let mut carry = None;
@@ -2571,36 +2801,14 @@ fn emit_layout(
         }
         let value = &text.text[atom.range.clone()];
         let separator = &text.text[atom.separator.clone()];
-        // A generated line must remain eligible prose on the next formatting
-        // pass. Keep unfamiliar commands attached to the preceding source word.
-        let prose_start = if comment || containing(atom.range.start, &text.opaque).is_some() {
-            true
-        } else {
-            match allows_prose_start(value, &config.text) {
-                Ok(eligible) => eligible,
+        let can_break =
+            match allows_atom_break(text, previous.as_ref(), &atom, comment, &config.text) {
+                Ok(allowed) => allowed,
                 Err(message) => {
-                    error = Some(crate::FormatError::Syntax(message));
+                    error = Some(FormatError::Syntax(message));
                     return;
                 }
-            }
-        };
-        let custom_break = previous.as_ref().is_some_and(|previous| {
-            text.text[previous.range.clone()]
-                .chars()
-                .next_back()
-                .is_some_and(|character| config.text.break_chars.contains(&character))
-        });
-        let can_break = prose_start
-            && (!separator.is_empty()
-                || custom_break
-                || previous.as_ref().is_some_and(|previous| {
-                    (previous.cjk || atom.cjk)
-                        && !value.chars().next().is_some_and(is_closing_punctuation)
-                        && !text.text[previous.range.clone()]
-                            .chars()
-                            .next_back()
-                            .is_some_and(is_opening_punctuation)
-                }));
+            };
         let mut separator_width = display_width(separator, width, tab_width);
         let mut value_width = display_width(value, width + separator_width, tab_width);
         if let Some(boundaries) = sentence_boundaries
@@ -2626,19 +2834,9 @@ fn emit_layout(
             && width + separator_width + value_width > columns
             && let Some(point) = preferred.take().filter(|p| p.output_at < output.len())
         {
-            // Move the already emitted start of the next sentence onto its continuation.
-            let suffix = output.split_off(point.output_at + point.separator.len());
-            output.truncate(point.output_at);
-            push_wrap_break(
-                output,
-                &text.text[point.separator.clone()],
-                newline,
-                comment,
-            );
-            carry = Some((point.separator.end, output.len()));
-            output.push_str(continuation);
-            output.push_str(&suffix);
-            width = continuation_width + display_width(&suffix, continuation_width, tab_width);
+            let (next_width, indent_at) = point.move_suffix(&text.text, &margin, output);
+            width = next_width;
+            carry = Some((point.separator.end, indent_at));
             separator_width = display_width(separator, width, tab_width);
             value_width = display_width(value, width + separator_width, tab_width);
         }
@@ -2659,29 +2857,9 @@ fn emit_layout(
             && !intersects(atom.range.clone(), &text.quantities)
             && !value.contains(['\\', '~', '\u{a0}', '\u{202f}', '\u{2060}'])
         {
-            let mut previous_grapheme = None;
-            for grapheme in value.graphemes(true) {
-                let mut grapheme_width = display_width(grapheme, width, tab_width);
-                if previous_grapheme.is_some()
-                    && !matches!(previous_grapheme, Some("“" | "‘"))
-                    && !matches!(grapheme, "”" | "’")
-                    && width + grapheme_width > columns
-                {
-                    // A hard break inside a source word suppresses TeX's newline
-                    // space. Grapheme boundaries preserve combining sequences.
-                    if !comment {
-                        output.push('%');
-                    }
-                    output.push_str(newline.trim_start_matches('%'));
-                    carry = None;
-                    preferred = None;
-                    output.push_str(continuation);
-                    width = continuation_width;
-                    grapheme_width = display_width(grapheme, width, tab_width);
-                }
-                output.push_str(grapheme);
-                width += grapheme_width;
-                previous_grapheme = Some(grapheme);
+            if margin.emit_huge_word(value, &mut width, output) {
+                carry = None;
+                preferred = None;
             }
         } else {
             output.push_str(value);
@@ -2697,6 +2875,32 @@ struct PreferredBreak {
     separator: Range<usize>,
     output_at: usize,
     sentence_end: bool,
+}
+
+impl PreferredBreak {
+    fn move_suffix(
+        &self,
+        source: &str,
+        margin: &WrapMargin<'_>,
+        output: &mut String,
+    ) -> (usize, usize) {
+        // Move the already emitted start of the next sentence onto its continuation.
+        let suffix = output.split_off(self.output_at + self.separator.len());
+        output.truncate(self.output_at);
+        push_wrap_break(
+            output,
+            &source[self.separator.clone()],
+            margin.newline,
+            margin.comment,
+        );
+        let indent_at = output.len();
+        output.push_str(margin.prefix);
+        output.push_str(&suffix);
+        (
+            margin.prefix_width + display_width(&suffix, margin.prefix_width, margin.tab_width),
+            indent_at,
+        )
+    }
 }
 
 fn push_wrap_break(output: &mut String, separator: &str, newline: &str, comment: bool) {
@@ -2715,6 +2919,8 @@ fn push_wrap_break(output: &mut String, separator: &str, newline: &str, comment:
 }
 
 pub(crate) fn display_width(text: &str, start: usize, tab_width: usize) -> usize {
+    use unicode_width::UnicodeWidthStr;
+
     if text.bytes().all(|byte| (32..127).contains(&byte)) {
         return text.len();
     }
@@ -2729,14 +2935,14 @@ pub(crate) fn display_width(text: &str, start: usize, tab_width: usize) -> usize
     column - start
 }
 
-fn is_cjk(character: char) -> bool {
+const fn is_cjk(character: char) -> bool {
     matches!(
         character as u32,
         0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x3134f
     ) || is_cjk_punctuation(character)
 }
 
-fn is_cjk_punctuation(character: char) -> bool {
+const fn is_cjk_punctuation(character: char) -> bool {
     matches!(
         character,
         '。' | '！'
@@ -2758,7 +2964,7 @@ fn is_cjk_punctuation(character: char) -> bool {
     )
 }
 
-fn is_closing_punctuation(character: char) -> bool {
+const fn is_closing_punctuation(character: char) -> bool {
     matches!(
         character,
         '。' | '！'
@@ -2780,7 +2986,7 @@ fn is_closing_punctuation(character: char) -> bool {
     )
 }
 
-fn is_opening_punctuation(character: char) -> bool {
+const fn is_opening_punctuation(character: char) -> bool {
     matches!(
         character,
         '（' | '【' | '《' | '〈' | '「' | '『' | '〔' | '〖' | '“' | '‘'
@@ -2941,7 +3147,7 @@ fn builtin_prose_command(name: &str) -> bool {
     )
 }
 
-fn is_non_prose_environment(name: &str, config: &crate::CompiledConfig) -> bool {
+fn is_non_prose_environment(name: &str, config: &CompiledConfig) -> bool {
     crate::packages::visual_languages::is_non_prose(name)
         || crate::packages::circuits_timing::is_non_prose(name)
         || crate::packages::tikz_diagrams::is_non_prose(name)
@@ -3000,32 +3206,16 @@ fn intersects(range: Range<usize>, ranges: &[Range<usize>]) -> bool {
         .is_some_and(|candidate| candidate.start < range.end)
 }
 
-fn merge_ranges(ranges: &mut Vec<Range<usize>>) {
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut result: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        if let Some(previous) = result
-            .last_mut()
-            .filter(|previous| previous.end >= range.start)
-        {
-            previous.end = previous.end.max(range.end);
-        } else {
-            result.push(range);
-        }
-    }
-    *ranges = result;
-}
-
 fn has_comment(source: &str, range: Range<usize>, opaque: &[Range<usize>]) -> bool {
     comment_start(source, range, opaque).is_some()
 }
 
 pub(crate) fn align_comments_after_edits(
     source: &str,
-    config: &crate::CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
-    mut edits: crate::edit_plan::EditPlan<'_>,
-) -> Result<String, crate::FormatError> {
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+    mut edits: EditPlan<'_>,
+) -> Result<String, FormatError> {
     if !source.contains('%') {
         return edits.apply_ordered(source);
     }
@@ -3066,8 +3256,8 @@ pub(crate) fn align_comments_after_edits(
 pub(crate) fn align_comment_groups(
     source: &str,
     groups: &[(usize, usize, &str, Range<usize>, usize)],
-) -> Result<String, crate::FormatError> {
-    let mut edits = crate::edit_plan::EditPlan::new();
+) -> Result<String, FormatError> {
+    let mut edits = EditPlan::new();
     collect_comment_edits(source, groups, &mut edits);
     edits.apply_ordered(source)
 }
@@ -3075,21 +3265,23 @@ pub(crate) fn align_comment_groups(
 fn collect_comment_edits(
     source: &str,
     groups: &[(usize, usize, &str, Range<usize>, usize)],
-    edits: &mut crate::edit_plan::EditPlan<'_>,
+    edits: &mut EditPlan<'_>,
 ) {
-    for group in groups.chunk_by(|a, b| a.1 == b.0 && a.2 == b.2) {
-        if group.len() < 2 {
+    for group in groups.chunk_by(|(_, next_line, indent, ..), (line, _, next_indent, ..)| {
+        next_line == line && indent == next_indent
+    }) {
+        let [first, second, remaining @ ..] = group else {
             continue;
-        }
-        let target = group.iter().map(|v| v.4).max().unwrap() + 1;
+        };
+        let widest = remaining
+            .iter()
+            .map(|(_, _, _, _, width)| *width)
+            .fold(first.4.max(second.4), usize::max);
+        let target = widest + 1;
         for (_, _, _, gap, width) in group {
             let pad = target - width;
             if gap.len() != pad || source[gap.clone()].contains('\t') {
-                edits.replace_from(
-                    crate::edit_plan::EditOrigin::TrailingComment,
-                    gap.clone(),
-                    " ".repeat(pad),
-                );
+                edits.replace_from(EditOrigin::TrailingComment, gap.clone(), " ".repeat(pad));
             }
         }
     }
@@ -3112,6 +3304,11 @@ fn ends_control_word(text: &str) -> bool {
     slashes % 2 == 1
 }
 
+const fn after_escaped_char(source: &str, backslash: usize) -> usize {
+    let escaped_start = backslash + 1;
+    source.ceil_char_boundary(escaped_start + 1)
+}
+
 fn comment_start(source: &str, range: Range<usize>, opaque: &[Range<usize>]) -> Option<usize> {
     if !source[range.clone()].contains('%') {
         return None;
@@ -3123,12 +3320,7 @@ fn comment_start(source: &str, range: Range<usize>, opaque: &[Range<usize>]) -> 
             continue;
         }
         match source.as_bytes()[position] {
-            b'\\' => {
-                position += 1;
-                if position < range.end {
-                    position += source[position..].chars().next().unwrap().len_utf8();
-                }
-            }
+            b'\\' => position = after_escaped_char(&source[..range.end], position),
             b'%' => return Some(position),
             _ => {
                 position = memchr::memchr2(b'\\', b'%', &source.as_bytes()[position..range.end])
@@ -3154,19 +3346,14 @@ fn balanced_end(
             continue;
         }
         match source.as_bytes()[position] {
-            b'\\' => {
-                position += 1;
-                if position < source.len() {
-                    position += source[position..].chars().next().unwrap().len_utf8();
-                }
-            }
+            b'\\' => position = after_escaped_char(source, position),
             b'%' => {
                 position = source[position..]
                     .find('\n')
-                    .map_or(source.len(), |offset| position + offset + 1)
+                    .map_or(source.len(), |offset| position + offset + 1);
             }
             b'{' if open == b'[' => {
-                position = balanced_end(source, position, b'{', b'}', protected)?
+                position = balanced_end(source, position, b'{', b'}', protected)?;
             }
             byte if byte == open => {
                 depth += 1;
@@ -3179,7 +3366,7 @@ fn balanced_end(
                     return Some(position);
                 }
             }
-            _ => position += source[position..].chars().next().unwrap().len_utf8(),
+            _ => position = source.ceil_char_boundary(position + 1),
         }
     }
     None
@@ -3196,18 +3383,13 @@ fn math_end(source: &str, start: usize, delimiter: &str, protected: &[Range<usiz
             return position + delimiter.len();
         }
         match source.as_bytes()[position] {
-            b'\\' => {
-                position += 1;
-                if position < source.len() {
-                    position += source[position..].chars().next().unwrap().len_utf8();
-                }
-            }
+            b'\\' => position = after_escaped_char(source, position),
             b'%' => {
                 position = source[position..]
                     .find('\n')
-                    .map_or(source.len(), |offset| position + offset + 1)
+                    .map_or(source.len(), |offset| position + offset + 1);
             }
-            _ => position += source[position..].chars().next().unwrap().len_utf8(),
+            _ => position = source.ceil_char_boundary(position + 1),
         }
     }
     source.len()
@@ -3216,16 +3398,22 @@ fn math_end(source: &str, start: usize, delimiter: &str, protected: &[Range<usiz
 fn add_inline_atoms_to_merged(
     source: &str,
     ranges: &mut Vec<Range<usize>>,
-    config: &crate::Config,
-    declared_commands: &std::collections::HashSet<String>,
+    config: &Config,
+    declared_commands: &HashSet<String>,
     expose_text_arguments: bool,
 ) {
-    let protected = ranges.clone();
+    let protected_count = ranges.len();
     let mut position = 0;
     let mut optional_argument = false;
-    let mut text_openings = HashSet::new();
+    let mut commands = InlineCommands {
+        config,
+        declared_commands,
+        expose_text_arguments,
+        text_openings: HashSet::new(),
+    };
     while position < source.len() {
-        if let Some(range) = containing(position, &protected) {
+        let protected = &ranges[..protected_count];
+        if let Some(range) = containing(position, protected) {
             position = range.end;
             optional_argument = false;
             continue;
@@ -3235,7 +3423,7 @@ fn add_inline_atoms_to_merged(
             b'%' => {
                 position = source[position..]
                     .find('\n')
-                    .map_or(source.len(), |offset| position + offset + 1)
+                    .map_or(source.len(), |offset| position + offset + 1);
             }
             b'\\'
                 if source[position..].starts_with("\\(")
@@ -3246,54 +3434,15 @@ fn add_inline_atoms_to_merged(
                 } else {
                     "\\]"
                 };
-                position = math_end(source, position + 2, close, &protected);
+                position = math_end(source, position + 2, close, protected);
                 ranges.push(start..position);
                 optional_argument = false;
             }
             b'\\' => {
-                if let Some((name, end)) = crate::syntax::command_at(source, position) {
-                    position = end;
-                    let base = name.trim_end_matches('*');
-                    if expose_text_arguments
-                        && !declared_commands.contains(base)
-                        && !config.syntax.commands.contains_key(base)
-                        && let Some(bodies) = standard_arguments(source, end, name, &protected)
-                    {
-                        let mut prefix = start;
-                        for body in &bodies {
-                            ranges.push(prefix..body.start);
-                            if prefix != start {
-                                text_openings.insert(body.start - 1);
-                            }
-                            prefix = body.end;
-                        }
-                        position = bodies[0].start;
-                        optional_argument = false;
-                        continue;
-                    }
-                    if name.chars().next().is_some_and(|symbol| {
-                        symbol.is_ascii_alphabetic() || "@_:".contains(symbol)
-                    }) {
-                        optional_argument = config
-                            .syntax
-                            .commands
-                            .get(name.trim_end_matches('*'))
-                            .or_else(|| {
-                                crate::package_commands::builtin_command_rule(name).filter(|_| {
-                                    !declared_commands.contains(name.trim_end_matches('*'))
-                                })
-                            })
-                            .is_none_or(|rule| rule.optional_arguments);
-                    } else {
-                        optional_argument = false;
-                        ranges.push(start..position);
-                    }
-                } else {
-                    position += 1;
-                    optional_argument = false;
-                }
+                (position, optional_argument) =
+                    commands.scan(source, start, protected_count, ranges);
             }
-            b'{' if text_openings.remove(&position) => {
+            b'{' if commands.text_openings.remove(&position) => {
                 position += 1;
                 optional_argument = false;
             }
@@ -3304,7 +3453,7 @@ fn add_inline_atoms_to_merged(
                     position,
                     open,
                     if open == b'{' { b'}' } else { b']' },
-                    &protected,
+                    protected,
                 )
                 .unwrap_or(source.len());
                 ranges.push(start..position);
@@ -3319,7 +3468,7 @@ fn add_inline_atoms_to_merged(
                 } else {
                     "$"
                 };
-                position = math_end(source, position + delimiter.len(), delimiter, &protected);
+                position = math_end(source, position + delimiter.len(), delimiter, protected);
                 ranges.push(start..position);
                 optional_argument = false;
             }
@@ -3339,5 +3488,62 @@ fn add_inline_atoms_to_merged(
             }
         }
     }
-    merge_ranges(ranges);
+    crate::ranges::merge_ranges(ranges);
+}
+
+struct InlineCommands<'a> {
+    config: &'a Config,
+    declared_commands: &'a HashSet<String>,
+    expose_text_arguments: bool,
+    text_openings: HashSet<usize>,
+}
+
+impl InlineCommands<'_> {
+    fn scan(
+        &mut self,
+        source: &str,
+        start: usize,
+        protected_count: usize,
+        ranges: &mut Vec<Range<usize>>,
+    ) -> (usize, bool) {
+        let Some((name, end)) = crate::syntax::command_at(source, start) else {
+            return (start + 1, false);
+        };
+        let base = name.trim_end_matches('*');
+        if self.expose_text_arguments
+            && !self.declared_commands.contains(base)
+            && !self.config.syntax.commands.contains_key(base)
+            && let Some(bodies) = standard_arguments(source, end, name, &ranges[..protected_count])
+        {
+            let mut prefix = start;
+            for body in &bodies {
+                ranges.push(prefix..body.start);
+                if prefix != start {
+                    self.text_openings.insert(body.start - 1);
+                }
+                prefix = body.end;
+            }
+            return (bodies[0].start, false);
+        }
+        if name
+            .chars()
+            .next()
+            .is_some_and(|symbol| symbol.is_ascii_alphabetic() || "@_:".contains(symbol))
+        {
+            let optional = self
+                .config
+                .syntax
+                .commands
+                .get(base)
+                .or_else(|| {
+                    crate::package_commands::builtin_command_rule(name)
+                        .filter(|_| !self.declared_commands.contains(base))
+                })
+                .is_none_or(|rule| rule.optional_arguments);
+            (end, optional)
+        } else {
+            ranges.push(start..end);
+            (end, false)
+        }
+    }
 }

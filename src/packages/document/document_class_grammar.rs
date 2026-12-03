@@ -1,10 +1,10 @@
 //! Environment signatures shared by theorem, presentation and book sources.
 //! Metadata is selected by the environment invocation, without class loading.
 
-use crate::trivia::header_trivia_end;
+use crate::trivia;
 use std::ops::Range;
 
-pub(crate) const LIST_ENVIRONMENTS: &[&str] = &["introduction", "problemset", "change"];
+pub const LIST_ENVIRONMENTS: &[&str] = &["introduction", "problemset", "change"];
 
 const THEOREM_ENVIRONMENTS: &[&str] = &[
     "theorem",
@@ -28,27 +28,22 @@ fn theorem_environment(name: &str) -> bool {
     THEOREM_ENVIRONMENTS.contains(&name.strip_suffix('*').unwrap_or(name))
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     if theorem_environment(name) {
         return Some("o");
     }
     Some(match name {
-        "introduction" | "problemset" => "o",
-        "custom" => "m",
-        "assumption" | "conclusion" | "property" | "change" => "",
-        "abstract" | "abstract*" | "titlepage" | "theindex" => "",
-        "thebibliography" => "m",
-        "adjustwidth" | "adjustwidth*" => "mm",
+        "introduction" | "problemset" | "overprint" | "column*" => "o",
+        "custom" | "thebibliography" => "m",
+        "assumption" | "conclusion" | "property" | "change" | "abstract" | "abstract*"
+        | "titlepage" | "theindex" | "semiverbatim" => "",
+        "adjustwidth" | "adjustwidth*" | "overlayarea" => "mm",
         "alertblock" | "exampleblock" => "dm",
-        "overlayarea" => "mm",
-        "overprint" => "o",
         "onlyenv" | "uncoverenv" | "visibleenv" | "invisibleenv" => "d",
         "altenv" => "dmmmm",
-        "semiverbatim" => "",
         // Shared by presentation columns with widths and paracol's immediate
         // column body. The required width is recognized per invocation.
         "column" => "do",
-        "column*" => "o",
         _ => return None,
     })
 }
@@ -57,16 +52,12 @@ fn argument_end(source: &str, start: usize, limit: usize, open: u8, close: u8) -
     crate::syntax::balanced_end(source, start, open, close).filter(|end| *end <= limit)
 }
 
-/// amsthm consumes `[title]`; ElegantBook also accepts a braced title and a
+/// amsthm consumes `[title]`; `ElegantBook` also accepts a braced title and a
 /// braced label. A leading brace group alone cannot distinguish a title from
 /// grouped body text. Those groups remain in the body unless configured.
 /// A literal `\label{key}` immediately after the optional title is unambiguous
 /// metadata in either grammar and can stay attached to the opening token.
-pub(crate) fn invocation_signature(
-    source: &str,
-    body: Range<usize>,
-    name: &str,
-) -> Option<&'static str> {
+pub fn invocation_signature(source: &str, body: Range<usize>, name: &str) -> Option<&'static str> {
     let default = header_signature(name)?;
     if name == "column" {
         source.get(body.clone())?;
@@ -76,42 +67,38 @@ pub(crate) fn invocation_signature(
         return None;
     }
     source.get(body.clone())?;
-    let Some(mut cursor) = header_trivia_end(source, body.start, body.end) else {
+    let Some(header) = trivia::header_trivia_end(source, body.start, body.end) else {
         return Some(default);
     };
-    let overlay = if let Some(end) = argument_end(source, cursor, body.end, b'<', b'>') {
-        cursor = end;
-        true
-    } else {
-        false
-    };
-    let fallback = if overlay { "do" } else { default };
-    let Some(start) = header_trivia_end(source, cursor, body.end) else {
+    let overlay_end = argument_end(source, header, body.end, b'<', b'>');
+    let fallback = if overlay_end.is_some() { "do" } else { default };
+    let Some(start) = trivia::header_trivia_end(source, overlay_end.unwrap_or(header), body.end)
+    else {
         return Some(fallback);
     };
-    cursor = argument_end(source, start, body.end, b'[', b']').unwrap_or(start);
-    let Some(start) = header_trivia_end(source, cursor, body.end) else {
+    let cursor = argument_end(source, start, body.end, b'[', b']').unwrap_or(start);
+    let Some(start) = trivia::header_trivia_end(source, cursor, body.end) else {
         return Some(fallback);
     };
     let Some(("label", end)) = crate::syntax::command_at(source, start) else {
         return Some(fallback);
     };
-    let Some(start) = header_trivia_end(source, end, body.end) else {
+    let Some(start) = trivia::header_trivia_end(source, end, body.end) else {
         return Some(fallback);
     };
     if argument_end(source, start, body.end, b'{', b'}').is_none() {
         return Some(fallback);
     }
-    Some(if overlay { "dolm" } else { "olm" })
+    Some(if overlay_end.is_some() { "dolm" } else { "olm" })
 }
 
 fn column_signature(source: &str, body: Range<usize>) -> &'static str {
-    let Some(mut cursor) = header_trivia_end(source, body.start, body.end) else {
+    let Some(mut cursor) = trivia::header_trivia_end(source, body.start, body.end) else {
         return "do";
     };
     for (open, close) in [(b'<', b'>'), (b'[', b']')] {
         if let Some(end) = argument_end(source, cursor, body.end, open, close) {
-            let Some(next) = header_trivia_end(source, end, body.end) else {
+            let Some(next) = trivia::header_trivia_end(source, end, body.end) else {
                 return "do";
             };
             cursor = next;
@@ -128,7 +115,7 @@ fn column_signature(source: &str, body: Range<usize>) -> &'static str {
 }
 
 fn column_width(value: &str) -> bool {
-    let mut cursor = crate::trivia::skip(value, 0);
+    let mut cursor = trivia::skip(value, 0);
     if value[cursor..].starts_with("\\dimexpr") {
         return crate::syntax::command_at(value, cursor).is_some_and(|(name, _)| name == "dimexpr");
     }
@@ -151,7 +138,7 @@ fn column_width(value: &str) -> bool {
     if cursor > number_start && !has_number {
         return false;
     }
-    cursor = crate::trivia::skip(value, cursor);
+    cursor = trivia::skip(value, cursor);
     let end = if let Some((name, end)) = crate::syntax::command_at(value, cursor) {
         if !matches!(
             name,
@@ -170,11 +157,11 @@ fn column_width(value: &str) -> bool {
     } else {
         return false;
     };
-    let end = crate::trivia::skip(value, end);
+    let end = trivia::skip(value, end);
     end == value.len() || value.get(end..) == Some("\\relax")
 }
 
-pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
+pub fn preserves_tight_whitespace(name: &str) -> bool {
     theorem_environment(name)
         || matches!(
             name,

@@ -3,7 +3,7 @@
 
 use crate::config::CommandRule;
 
-pub(crate) const LIST_ENVIRONMENTS: &[&str] = &[
+pub const LIST_ENVIRONMENTS: &[&str] = &[
     // exam-zh notice wraps enumerate; choices and select split collected bodies
     // at item/item* and sitem/sitem*, respectively.
     "notice",
@@ -20,11 +20,11 @@ pub(crate) const LIST_ENVIRONMENTS: &[&str] = &[
     "oneparcheckboxes",
 ];
 
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &["frame*"];
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &["frame*"];
 
 /// scrguide.cls chooses one of these two document variants. A common
 /// literal environment opening has the same stack effect in either edition.
-pub(crate) fn branch_environment_boundary(
+pub fn branch_environment_boundary(
     source: &str,
     name: &str,
     end: usize,
@@ -68,7 +68,7 @@ pub(crate) fn branch_environment_boundary(
     ))
 }
 
-pub(crate) fn documentation_short_verbatim(class: Option<&str>) -> Option<&'static str> {
+pub fn documentation_short_verbatim(class: Option<&str>) -> Option<&'static str> {
     // ltxdoc.cls:72 activates the doc package's short verbatim bar for its
     // documentation. The delimiter is scoped to that documentation view.
     (class == Some("ltxdoc")).then_some("|")
@@ -76,39 +76,39 @@ pub(crate) fn documentation_short_verbatim(class: Option<&str>) -> Option<&'stat
 
 /// Overlay <...> is `d`; square-bracket options are `o`; required groups are
 /// `m`.
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // l3doc: a variant/options list followed by control-sequence names.
         "function" | "variable" | "codedescribe" => "om",
         // exam-zh-{question,choices,chinese-english}.sty, installed 2026 release.
         "question" | "problem" | "solution" | "choices" | "select" | "lineto" | "material"
-        | "poem" | "writingbox" => "o",
+        | "poem" | "writingbox"
+        | "solutionorbox" | "solutionorlines" | "solutionordottedlines" | "solutionorgrid"
+        | "overprint"
+        | "itemize" | "enumerate" | "description" => "o",
         // notice: O{}O{}; calculations and multifigures: O{}+O{}.
         "notice" | "calculations" | "multifigures" => "oo",
         // exam.cls:2917,3263,3385,3401,4199--4395,7711--8066.
         "questions" | "parts" | "subparts" | "subsubparts" | "oneparchoices" | "checkboxes"
         | "oneparcheckboxes" | "coverpages" => "",
-        "solutionorbox" | "solutionorlines" | "solutionordottedlines" | "solutionorgrid" => "o",
         "solutionbox" => "m",
         // ltx-talk.cls frame, column, block and overlay declarations.
         // The frame-title-arg setting adds a required title; explicit configured
         // signature "dom" disambiguates that form from a braced first body token.
-        "frame" => "do",
-        "columns" => "do",
-        "column" => "do",
+        "frame"
+        | "columns"
+        | "column"
+        // Overlay-capable standard paragraph/list and float environments.
+        | "quote" | "quotation" | "verse"
+        | "figure" | "table" => "do",
         "block" => "dm",
         "actionenv" | "alertenv" | "onlyenv" | "invisibleenv" | "uncoverenv" | "visibleenv" => "d",
         "overlayarea" => "mm",
-        "overprint" => "o",
-        // Overlay-capable standard paragraph/list and float environments.
-        "quote" | "quotation" | "verse" => "do",
-        "itemize" | "enumerate" | "description" => "o",
-        "figure" | "table" => "do",
         _ => return None,
     })
 }
 
-pub(crate) fn is_item(name: &str, environment: &str) -> bool {
+pub fn is_item(name: &str, environment: &str) -> bool {
     exam_item(name).is_some_and(|(scopes, _)| scopes.contains(&environment))
         || matches!(
             (name.trim_end_matches('*'), environment),
@@ -135,7 +135,7 @@ fn exam_item(name: &str) -> Option<(&'static [&'static str], &'static str)> {
     })
 }
 
-pub(crate) fn context_command_signature(
+pub fn context_command_signature(
     _: &str,
     name: &str,
     _: usize,
@@ -167,7 +167,7 @@ pub(crate) fn context_command_signature(
 
 /// File readers end with a filename. Earlier arguments (including graphics
 /// keys and listings captions) remain available to their own formatters.
-pub(crate) fn is_file_reader(name: &str) -> bool {
+pub fn is_file_reader(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "includegraphics"
@@ -180,7 +180,7 @@ pub(crate) fn is_file_reader(name: &str) -> bool {
     )
 }
 
-pub(crate) fn filename_ranges(
+pub fn filename_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -204,14 +204,14 @@ pub(crate) fn filename_ranges(
 macro_rules! command_signatures {
     ($( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
         /// Exact leading grammar, including overlays and optional key lists.
-        pub(crate) fn command_signature(name: &str) -> Option<&'static str> {
+        pub fn command_signature(name: &str) -> Option<&'static str> {
             Some(match name.trim_end_matches('*') {
                 $( $($name)|+ => $signature, )+
                 _ => return None,
             })
         }
 
-        pub(crate) fn command_rule(name: &str) -> Option<&'static CommandRule> {
+        pub fn command_rule(name: &str) -> Option<&'static CommandRule> {
             static COMMANDS: std::sync::OnceLock<std::collections::BTreeMap<String, CommandRule>> =
                 std::sync::OnceLock::new();
             COMMANDS.get_or_init(|| {

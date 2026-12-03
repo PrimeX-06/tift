@@ -1,12 +1,12 @@
 //! Delimited package arguments that must stay opaque to outer row/column scans.
 
 use crate::syntax;
-use crate::trivia::skip as trivia;
+use crate::trivia;
 
 /// Citation arguments and bibliography customization commands from biblatex.
 /// Explicit user declarations replace these defaults through the normal table.
-pub(crate) fn default_biblatex_commands()
--> std::collections::BTreeMap<String, crate::config::CommandRule> {
+pub fn default_biblatex_commands() -> std::collections::BTreeMap<String, crate::config::CommandRule>
+{
     use crate::config::CommandRule;
     let mut commands = std::collections::BTreeMap::new();
     for name in [
@@ -73,61 +73,7 @@ pub(crate) fn default_biblatex_commands()
             },
         );
     }
-    for (name, count, optional) in [
-        ("addbibresource", 1, true),
-        ("addglobalbib", 1, true),
-        ("addsectionbib", 1, true),
-        ("nocite", 1, false),
-        ("printbibliography", 0, true),
-        ("printbibheading", 0, true),
-        ("printbiblist", 1, true),
-        ("ExecuteBibliographyOptions", 1, true),
-        ("DeclareBibliographyDriver", 2, false),
-        ("DeclareFieldFormat", 2, true),
-        ("DeclareNameFormat", 2, true),
-        ("DeclareListFormat", 2, true),
-        ("DeclareIndexFieldFormat", 2, true),
-        ("DeclareIndexNameFormat", 2, true),
-        ("DeclareIndexListFormat", 2, true),
-        ("DeclareBibliographyAlias", 2, false),
-        ("DeclareFieldAlias", 2, true),
-        ("DeclareNameAlias", 2, true),
-        ("DeclareListAlias", 2, true),
-        ("defbibheading", 2, true),
-        ("defbibenvironment", 4, false),
-        ("defbibfilter", 2, false),
-        ("defbibcheck", 2, false),
-        ("defbibnote", 2, false),
-        ("DeclareSourcemap", 1, false),
-        ("DeclareStyleSourcemap", 1, false),
-        ("DeclareSortingTemplate", 2, false),
-        ("DeclareRefcontext", 2, false),
-        // biblatex.sty:10464--10553 accepts [keys] and an optional braced name.
-        // This table limits adjacent braced arguments without requiring them.
-        ("newrefcontext", 1, true),
-        ("localrefcontext", 1, true),
-        ("endrefcontext", 0, false),
-        ("assignrefcontextcats", 1, true),
-        ("assignrefcontextentries", 1, true),
-        ("assignrefcontextkeyws", 1, true),
-        // Annotation predicates consume their true/false branches; accessors
-        // only take bracketed field/annotation-name options.
-        ("iffieldannotation", 3, true),
-        ("hasfieldannotation", 2, true),
-        ("getfieldannotation", 0, true),
-        ("AtEveryBibitem", 1, false),
-        ("AtEveryCitekey", 1, false),
-        ("AtBeginBibliography", 1, false),
-    ] {
-        commands.insert(
-            name.into(),
-            CommandRule {
-                arguments: Some(count),
-                optional_arguments: optional,
-                ..Default::default()
-            },
-        );
-    }
+    super::extend_commands(&mut commands, BIBLATEX_COMMANDS);
     commands
 }
 
@@ -158,116 +104,11 @@ fn default_package_commands() -> std::collections::BTreeMap<String, crate::confi
             },
         );
     }
-    for (name, count, optional) in [
-        // adjustbox commands collect their final content argument.
-        ("adjustbox", 2, false),
-        ("adjustboxset", 1, false),
-        ("adjustimage", 2, false),
-        ("adjincludegraphics", 1, true),
-        ("minsizebox", 3, false),
-        ("maxsizebox", 3, false),
-        // mdframed and changepage configuration.
-        ("mdfsetup", 1, false),
-        ("mdfdefinestyle", 2, false),
-        ("changepage", 9, false),
-        ("changetext", 5, false),
-        ("checkoddpage", 0, false),
-        // multicol's explicit break supports an optional break penalty.
-        ("columnbreak", 0, true),
-        // tasks configuration and an explicit new-row command.
-        ("settasks", 1, false),
-        ("startnewitemline", 0, false),
-        // csquotes plain, text and integrated citation variants.
-        ("enquote", 1, false),
-        ("foreignquote", 2, false),
-        ("hyphenquote", 2, false),
-        ("textquote", 1, true),
-        ("blockquote", 1, true),
-        ("foreigntextquote", 2, true),
-        ("hyphentextquote", 2, true),
-        ("foreignblockquote", 2, true),
-        ("hyphenblockquote", 2, true),
-        ("textcquote", 2, true),
-        ("blockcquote", 2, true),
-        ("foreigntextcquote", 3, true),
-        ("hyphentextcquote", 3, true),
-        ("foreignblockcquote", 3, true),
-        ("hyphenblockcquote", 3, true),
-        // pdfpages keeps page/merge options attached to the filename argument.
-        ("includepdf", 1, true),
-        ("includepdfmerge", 1, true),
-        // soul's text decorators consume one text argument. Following braces
-        // belong to the surrounding paragraph, rather than another argument.
-        ("ul", 1, false),
-        ("st", 1, false),
-        ("hl", 1, false),
-        ("so", 1, false),
-        ("caps", 1, false),
-        ("setul", 2, false),
-        ("setulcolor", 1, false),
-        ("setstcolor", 1, false),
-        ("sethlcolor", 1, false),
-        // Kernel line-breaking and page-breaking controls.
-        ("linebreak", 0, true),
-        ("nolinebreak", 0, true),
-        ("pagebreak", 0, true),
-        ("nopagebreak", 0, true),
-        ("newpage", 0, false),
-        ("clearpage", 0, false),
-        ("cleardoublepage", 0, false),
-        ("hyphenation", 1, false),
-        ("discretionary", 3, false),
-        // Text accents and accent composition commands.
-        ("'", 1, false),
-        ("`", 1, false),
-        ("^", 1, false),
-        ("\"", 1, false),
-        ("~", 1, false),
-        ("=", 1, false),
-        (".", 1, false),
-        ("u", 1, false),
-        ("v", 1, false),
-        ("H", 1, false),
-        ("c", 1, false),
-        ("k", 1, false),
-        ("b", 1, false),
-        ("d", 1, false),
-        ("r", 1, false),
-        ("textcircled", 1, false),
-        ("textcompwordmark", 0, false),
-        ("textcopyright", 0, false),
-        ("textregistered", 0, false),
-        ("texttrademark", 0, false),
-        ("textdegree", 0, false),
-        ("textbullet", 0, false),
-        ("textellipsis", 0, false),
-        ("textemdash", 0, false),
-        ("textendash", 0, false),
-        ("textbackslash", 0, false),
-        ("textasciitilde", 0, false),
-        ("textasciicircum", 0, false),
-        ("textunderscore", 0, false),
-        ("textbar", 0, false),
-        ("textless", 0, false),
-        ("textgreater", 0, false),
-        ("kvsetkeys", 2, false),
-        ("kv@define@key", 3, true),
-        ("hologo", 1, false),
-        ("Hologo", 1, false),
-    ] {
-        commands.insert(
-            name.into(),
-            CommandRule {
-                arguments: Some(count),
-                optional_arguments: optional,
-                ..Default::default()
-            },
-        );
-    }
+    super::extend_commands(&mut commands, PACKAGE_COMMANDS);
     commands
 }
 
-pub(crate) fn builtin_command_rule(name: &str) -> Option<&'static crate::config::CommandRule> {
+pub fn builtin_command_rule(name: &str) -> Option<&'static crate::config::CommandRule> {
     static COMMANDS: std::sync::OnceLock<
         std::collections::BTreeMap<String, crate::config::CommandRule>,
     > = std::sync::OnceLock::new();
@@ -278,26 +119,25 @@ pub(crate) fn builtin_command_rule(name: &str) -> Option<&'static crate::config:
 }
 
 fn separated_star(source: &str, name: &str, end: usize) -> bool {
-    !name.ends_with('*') && source.as_bytes().get(trivia(source, end)) == Some(&b'*')
+    !name.ends_with('*') && source.as_bytes().get(trivia::skip(source, end)) == Some(&b'*')
 }
 
 /// Complete call shapes used when measuring standalone kernel declarations.
-pub(crate) fn declaration_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
+pub fn declaration_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
     match name {
         "setlength" | "addtolength" => Some("mm"),
-        "DeclareMathOperator" | "DeclareMathOperator*" => Some("smm"),
+        "DeclareMathOperator" | "DeclareMathOperator*" | "newtheorem*" => Some("smm"),
         "put" => Some("r()m"),
         "newtheorem" => {
             let after_name = syntax::arguments::signature_end(source, end, "m")?;
             Some(
-                if source.as_bytes().get(trivia(source, after_name)) == Some(&b'[') {
+                if source.as_bytes().get(trivia::skip(source, after_name)) == Some(&b'[') {
                     "mom"
                 } else {
                     "mmo"
                 },
             )
         }
-        "newtheorem*" => Some("smm"),
         _ => None,
     }
 }
@@ -317,14 +157,14 @@ fn string_arguments(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Ordered citation notes and delayed macro-patching arguments.
-pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
     if let Some((shape, _)) = string_arguments(name) {
         return Some(shape);
     }
     if name == "setbeamertemplate" {
         let after_name = syntax::arguments::signature_end(source, end, "m")?;
         return Some(
-            if source.as_bytes().get(trivia(source, after_name)) == Some(&b'[') {
+            if source.as_bytes().get(trivia::skip(source, after_name)) == Some(&b'[') {
                 "mo"
             } else {
                 "mm"
@@ -348,33 +188,33 @@ pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<
             }
         }
         "patchcmd" | "xpatchcmd" => "ommmmm",
-        "@ifundefined" | "@ifpackageloaded" | "@ifclassloaded" => "mmm",
-        "@ifpackagewith" | "@ifclasswith" => "mmmm",
-        "apptocmd" | "pretocmd" | "xapptocmd" | "xpretocmd" => "ommmm",
-        "appto" | "preto" => "mm",
-        "ifpatchable" if name.ends_with('*') => "mmm",
-        "ifpatchable" => "mmmm",
+        "@ifundefined" | "@ifpackageloaded" | "@ifclassloaded"
         // etoolbox.sty:130ff: one tested token/name, then two branch arguments.
-        "notbool" | "nottoggle" | "ifundef" | "ifcsundef" | "ifdef" | "ifcsdef" | "ifdefvoid"
+        | "notbool" | "nottoggle" | "ifundef" | "ifcsundef" | "ifdef" | "ifcsdef" | "ifdefvoid"
         | "ifcsvoid" | "ifdefempty" | "ifcsempty" | "ifblank" | "ifstrempty" | "iftoggle"
         | "ifbool" => "mmm",
-        "ifstrequal" | "ifdefequal" | "ifcsequal" | "ifdefstring" | "ifcsstring" => "mmmm",
-        "ifnumcomp" | "ifdimcomp" => "mmmmm",
-        // KOMA-Script TOC hooks; titling.sty title/author/date hooks.
-        "BeforeStartingTOC" | "AfterStartingTOC" => "om",
-        "pretitle" | "posttitle" | "preauthor" | "postauthor" | "predate" | "postdate" => "m",
-        // doc.sty:380--388 reads a comma list of control-sequence names.
-        "regexp" | "dirname" | "DoNotIndex" => "m",
-        "lily" | "lilypond" => "om",
+        "apptocmd" | "pretocmd" | "xapptocmd" | "xpretocmd" => "ommmm",
+        "appto" | "preto"
         // lyluatex.sty:254--280 stores the display wrappers as source data;
         // lyenv only changes optional-argument dispatch for a literal name.
-        "lysetverbenv" => "mm",
-        "lyenv" => "m",
+        | "lysetverbenv" => "mm",
+        "ifpatchable" if name.ends_with('*') => "mmm",
+        "@ifpackagewith" | "@ifclasswith"
+        | "ifpatchable"
+        | "ifstrequal" | "ifdefequal" | "ifcsequal" | "ifdefstring" | "ifcsstring" => "mmmm",
+        "ifnumcomp" | "ifdimcomp" => "mmmmm",
+        // KOMA-Script TOC hooks; titling.sty title/author/date hooks.
+        "BeforeStartingTOC" | "AfterStartingTOC"
+        | "lily" | "lilypond" => "om",
+        "pretitle" | "posttitle" | "preauthor" | "postauthor" | "predate" | "postdate"
+        // doc.sty:380--388 reads a comma list of control-sequence names.
+        | "regexp" | "dirname" | "DoNotIndex"
+        | "lyenv" => "m",
         _ => return subcaption_command_signature(source, name, end),
     })
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     string_arguments(name).is_some()
         || matches!(name, "algblockdefx" | "algcblockdefx")
         || stored_kernel_signature(name).is_some()
@@ -416,7 +256,7 @@ pub(crate) fn is_metadata_command(name: &str) -> bool {
 /// Recording sinks consume source data without executing a supplied TeX body.
 /// Deferred hooks and patches have a different effect even though their stored
 /// arguments are opaque while the registration command itself is parsed.
-pub(crate) fn is_recording_command(name: &str) -> bool {
+pub fn is_recording_command(name: &str) -> bool {
     matches!(
         name,
         "lily"
@@ -432,7 +272,7 @@ pub(crate) fn is_recording_command(name: &str) -> bool {
 
 /// Search/replacement tokens and appended code retain their source bytes.
 /// Immediate success/failure branches remain available for nested formatting.
-pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if let Some((_, data)) = string_arguments(name) {
         return syntax::arguments::signature_end(source, end, data);
     }
@@ -450,19 +290,16 @@ pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option
     }
     let shape = match name.trim_end_matches('*') {
         "patchcmd" | "xpatchcmd" => "ommm",
-        "@ifundefined" | "@ifpackageloaded" | "@ifclassloaded" => "m",
-        "@ifpackagewith" | "@ifclasswith" => "mm",
+        "@ifundefined" | "@ifpackageloaded" | "@ifclassloaded" | "pretitle" | "posttitle"
+        | "preauthor" | "postauthor" | "predate" | "postdate" | "regexp" | "dirname"
+        | "DoNotIndex" | "lyenv" => "m",
         "apptocmd" | "pretocmd" | "xapptocmd" | "xpretocmd" => "omm",
-        "appto" | "preto" => "mm",
         "ifpatchable" if separated_star(source, name, end) => "mm",
         "ifpatchable" if name.ends_with('*') => "m",
-        "ifpatchable" => "mm",
-        "BeforeStartingTOC" | "AfterStartingTOC" => "om",
-        "pretitle" | "posttitle" | "preauthor" | "postauthor" | "predate" | "postdate"
-        | "regexp" | "dirname" | "DoNotIndex" => "m",
-        "lily" | "lilypond" => "om",
-        "lysetverbenv" => "mm",
-        "lyenv" => "m",
+        "@ifpackagewith" | "@ifclasswith" | "appto" | "preto" | "ifpatchable" | "lysetverbenv" => {
+            "mm"
+        }
+        "BeforeStartingTOC" | "AfterStartingTOC" | "lily" | "lilypond" => "om",
         _ => return subcaption_command_header_end(source, name, end),
     };
     // Incomplete calls do not establish a metadata boundary.
@@ -470,7 +307,7 @@ pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option
     crate::syntax::arguments::signature_end(source, end, shape).filter(|&finish| finish > end)
 }
 
-pub(crate) fn command_data_ranges(
+pub fn command_data_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -478,10 +315,10 @@ pub(crate) fn command_data_ranges(
     if !matches!(name, "DeclareOption" | "DeclareOption*") {
         return None;
     }
-    let mut start = crate::trivia::skip(source, cursor);
+    let mut start = trivia::skip(source, cursor);
     if name == "DeclareOption" {
         start = syntax::balanced_end(source, start, b'{', b'}')?;
-        start = crate::trivia::skip(source, start);
+        start = trivia::skip(source, start);
     }
     let finish = syntax::balanced_end(source, start, b'{', b'}')?;
     Some(std::iter::once(start + 1..finish - 1).collect())
@@ -495,48 +332,60 @@ fn algorithmic_block_signature(source: &str, name: &str, end: usize) -> Option<&
         "algcblockdefx" => ("om", "ommmoomoom", "ommmoom"),
         _ => return None,
     };
-    let at = trivia(
+    let at = trivia::skip(
         source,
         syntax::arguments::signature_end(source, end, prefix)?,
     );
     let empty = source.as_bytes().get(at) == Some(&b'{')
-        && source.as_bytes().get(trivia(source, at + 1)) == Some(&b'}');
+        && source.as_bytes().get(trivia::skip(source, at + 1)) == Some(&b'}');
     Some(if empty { end_only } else { full })
 }
 
 fn stored_kernel_signature(name: &str) -> Option<&'static str> {
     match name.trim_end_matches('*') {
-        // The kernel stores this control-sequence name in its preamble list.
-        "@onlypreamble" => Some("m"),
-        "xintdefinfix" => Some("mmmmm"),
+        "xintdefinfix"
+        | "DeclareTemplateCode" => Some("mmmmm"),
         // beamerbasetemplates.sty:51--63 stores the template body after
         // its element/name, argument count and optional default value.
-        "defbeamertemplate" => Some("mmoom"),
-        "markdownSetup" => Some("m"),
+        "defbeamertemplate"
+        | "DeclareTextCommand" | "ProvideTextCommand" => Some("mmoom"),
         // bookcover.cls component selection separates type, part, optional
         // margins, and printable content. hologo remains a single logo name.
         "bookcovercomponent" => Some("mmom"),
+        "DeclareOptionX"
+        // Hook registrations store their replacement text for a later run.
+        | "AddToHook" | "AddToHookNext" | "AddToHookWithArguments"
+        | "defbibheading"
+        | "KOMA@key" => Some("mom"),
+        // LaTeX package/class option declarations and forwarding.
+        "DeclareOption" if name.ends_with('*') => Some("m"),
         "newbookcovercomponenttype"
         | "renewbookcovercomponenttype"
         | "newnamebookcovercomponenttype"
         | "letnamebookcovercomponenttype"
         | "newbookcoverpart"
         | "renewbookcoverpart"
-        | "newnamebookcoverpart" => Some("mm"),
-        "setbookcover" => Some("m"),
-        "DeclareOptionX" => Some("mom"),
-        // LaTeX package/class option declarations and forwarding.
-        "DeclareOption" if name.ends_with('*') => Some("m"),
-        "DeclareOption" => Some("mm"),
+        | "newnamebookcoverpart"
+        | "DeclareOption"
+        | "PassOptionsToPackage" | "PassOptionsToClass"
+        | "defbibfilter" | "defbibcheck" | "defbibnote"
+        | "ekvdefinekeys"
+        | "displaycmd"
+        // xpatch's named-format append/prepend operations store their patch.
+        | "xapptonameformat" | "xpretonameformat" | "xapptobibmacro" | "xpretobibmacro" => Some("mm"),
         "ProcessOptions" => Some("o"),
-        "ExecuteOptions" => Some("m"),
-        "PassOptionsToPackage" | "PassOptionsToClass" => Some("mm"),
-        // Hook registrations store their replacement text for a later run.
-        "AddToHook" | "AddToHookNext" | "AddToHookWithArguments" => Some("mom"),
-        "DeclareHook" => Some("om"),
-        "DeclareHookRule" => Some("mmmm"),
-        "UseHook" => Some("om"),
-        "RemoveFromHook" => Some("om"),
+        "DeclareHook"
+        | "UseHook"
+        | "RemoveFromHook"
+        | "owneroftoc"
+        | "DeclareNewLayer" | "DeclareLayer" | "RedeclareLayer"
+        | "AtBeginSection" | "AtBeginSubsection" | "AtBeginSubsubsection"
+        | "tsobj" => Some("om"),
+        "DeclareHookRule"
+        | "defbibenvironment"
+        | "NewPitonEnvironment" | "RenewPitonEnvironment"
+        | "DeclareTemplateInterface"
+        | "makeoddfoot" | "makeevenfoot" | "makeoddhead" | "makeevenhead" => Some("mmmm"),
         "AtBeginDocument"
         | "AtEndDocument"
         | "AtEndOfPackage"
@@ -555,44 +404,32 @@ fn stored_kernel_signature(name: &str) -> Option<&'static str> {
             "mm"
         }),
         "titlecontents" => Some("mommmmo"),
-        // biblatex's declaration languages contain replacement tokens and
-        // regular expressions whose dollar signs are ordinary source data.
-        "DeclareSourcemap" | "DeclareStyleSourcemap" => Some("m"),
-        "defbibheading" => Some("mom"),
-        "defbibenvironment" => Some("mmmm"),
-        "defbibfilter" | "defbibcheck" | "defbibnote" => Some("mm"),
-        "KOMA@key" => Some("mom"),
         "FamilyKey" => Some("ommm"),
         "TOCEntryStyleStartInitCode" | "TOCEntryStyleInitCode" | "TOCEntryStyleEndInitCode" => {
             Some("mm")
         }
-        "owneroftoc" => Some("om"),
-        "DeclareNewLayer" | "DeclareLayer" | "RedeclareLayer" => Some("om"),
-        "AtBeginSection" | "AtBeginSubsection" | "AtBeginSubsubsection" => Some("om"),
-        "ekvdefinekeys" => Some("mm"),
-        "changemenuelement" => Some("mmm"),
+        "changemenuelement"
+        | "DeclarePairedDelimiter"
+        | "reDeclarePairedDelimiterInnerWrapper"
+        | "plIncludeInRelease" | "IncludeInRelease"
+        | "SetForm" => Some("mmm"),
         "DeclareSubstanceProperty" => Some("moo"),
         "algcdefx" => Some("ommmoom"),
-        "pdfstringdefDisableCommands" => Some("m"),
-        "fakeverb" => Some("m"),
-        "tsobj" => Some("om"),
         "tsmacro" => Some("omm"),
-        "NoDescribeMacro" | "DescribeMacro" | "DescribeEnv" => Some("m"),
-        "DeclarePairedDelimiter" => Some("mmm"),
+        // The kernel stores this control-sequence name in its preamble list.
+        "@onlypreamble"
+        | "markdownSetup"
+        | "setbookcover"
+        | "ExecuteOptions"
+        // biblatex's declaration languages contain replacement tokens and
+        // regular expressions whose dollar signs are ordinary source data.
+        | "DeclareSourcemap" | "DeclareStyleSourcemap"
+        | "pdfstringdefDisableCommands"
+        | "fakeverb"
+        | "NoDescribeMacro" | "DescribeMacro" | "DescribeEnv" => Some("m"),
         "DeclarePairedDelimiterX" => Some("mommm"),
         "DeclarePairedDelimiterXPP" => Some("mommmmm"),
-        "reDeclarePairedDelimiterInnerWrapper" => Some("mmm"),
-        "displaycmd" => Some("mm"),
-        "NewPitonEnvironment" | "RenewPitonEnvironment" => Some("mmmm"),
         "DeclareTextCommandDefault" | "ProvideTextCommandDefault" => Some("moom"),
-        "DeclareTextCommand" | "ProvideTextCommand" => Some("mmoom"),
-        "plIncludeInRelease" | "IncludeInRelease" => Some("mmm"),
-        "DeclareTemplateInterface" => Some("mmmm"),
-        "DeclareTemplateCode" => Some("mmmmm"),
-        "SetForm" => Some("mmm"),
-        "makeoddfoot" | "makeevenfoot" | "makeoddhead" | "makeevenhead" => Some("mmmm"),
-        // xpatch's named-format append/prepend operations store their patch.
-        "xapptonameformat" | "xpretonameformat" | "xapptobibmacro" | "xpretobibmacro" => Some("mm"),
         _ => None,
     }
 }
@@ -609,29 +446,27 @@ fn mandatory_argument_end(source: &str, start: usize) -> Option<usize> {
 
 /// Caption metadata stays opaque while the final content argument remains
 /// available for ordinary group and nested-environment formatting.
-pub(crate) fn subcaption_command_signature(
-    source: &str,
-    name: &str,
-    end: usize,
-) -> Option<&'static str> {
+pub fn subcaption_command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
     Some(match name {
         "subfigure" | "subtable" | "subfloat" => "oom",
         "subcaptionbox*" => "moom",
-        "subcaptionbox" if source.as_bytes().get(trivia(source, end)) == Some(&b'*') => "mmoom",
+        "subcaptionbox" if source.as_bytes().get(trivia::skip(source, end)) == Some(&b'*') => {
+            "mmoom"
+        }
         "subcaptionbox" => "omoom",
         _ => return None,
     })
 }
 
 /// The protected prefix stops before the final printable content argument.
-pub(crate) fn subcaption_command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn subcaption_command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
     let mut cursor = end;
     match name {
         // subfigure.sty:210--236 and subfig.sty:319--354 take at most two
         // bracketed list-entry/caption arguments before the content token.
         "subfigure" | "subtable" | "subfloat" => {
             for _ in 0..2 {
-                let start = trivia(source, cursor);
+                let start = trivia::skip(source, cursor);
                 if source.as_bytes().get(start) != Some(&b'[') {
                     break;
                 }
@@ -645,18 +480,18 @@ pub(crate) fn subcaption_command_header_end(source: &str, name: &str, end: usize
         // s o m o o m. The starred variant omits the list entry.
         "subcaptionbox" | "subcaptionbox*" => {
             let mut starred = name.ends_with('*');
-            let start = trivia(source, cursor);
+            let start = trivia::skip(source, cursor);
             if !starred && source.as_bytes().get(start) == Some(&b'*') {
                 starred = true;
                 cursor = start + 1;
             }
-            let start = trivia(source, cursor);
+            let start = trivia::skip(source, cursor);
             if !starred && source.as_bytes().get(start) == Some(&b'[') {
                 cursor = syntax::balanced_end(source, start, b'[', b']')?;
             }
-            cursor = mandatory_argument_end(source, trivia(source, cursor))?;
+            cursor = mandatory_argument_end(source, trivia::skip(source, cursor))?;
             for _ in 0..2 {
-                let start = trivia(source, cursor);
+                let start = trivia::skip(source, cursor);
                 if source.as_bytes().get(start) != Some(&b'[') {
                     break;
                 }
@@ -665,7 +500,7 @@ pub(crate) fn subcaption_command_header_end(source: &str, name: &str, end: usize
         }
         _ => return None,
     }
-    mandatory_argument_end(source, trivia(source, cursor))?;
+    mandatory_argument_end(source, trivia::skip(source, cursor))?;
     Some(cursor)
 }
 
@@ -681,7 +516,7 @@ fn delimited_end(source: &str, start: usize, open: u8, close: u8) -> Option<usiz
             b'%' => {
                 cursor = source[cursor..]
                     .find('\n')
-                    .map_or(source.len(), |i| cursor + i + 1)
+                    .map_or(source.len(), |i| cursor + i + 1);
             }
             b'{' => cursor = syntax::balanced_end(source, cursor, b'{', b'}')?,
             byte if byte == close => {
@@ -703,7 +538,7 @@ fn delimited_end(source: &str, start: usize, open: u8, close: u8) -> Option<usiz
 
 /// physics.sty:75,109 reads `s g o d() d||`. Internal alignment tokens
 /// belong to those arguments even when they have no surrounding brace group.
-pub(crate) fn physics_matrix_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn physics_matrix_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if !matches!(
         name.trim_end_matches('*'),
         "mqty" | "matrixquantity" | "smqty" | "smallmatrixquantity"
@@ -711,13 +546,13 @@ pub(crate) fn physics_matrix_end(source: &str, name: &str, end: usize) -> Option
         return None;
     }
     let mut cursor = end;
-    let star = trivia(source, cursor);
+    let star = trivia::skip(source, cursor);
     if !name.ends_with('*') && source.as_bytes().get(star) == Some(&b'*') {
         cursor = star + 1;
     }
     let mut found = false;
     for (open, close) in [(b'{', b'}'), (b'[', b']'), (b'(', b')'), (b'|', b'|')] {
-        let start = trivia(source, cursor);
+        let start = trivia::skip(source, cursor);
         if source.as_bytes().get(start) != Some(&open) {
             continue;
         }
@@ -731,14 +566,14 @@ pub(crate) fn physics_matrix_end(source: &str, name: &str, end: usize) -> Option
     found.then_some(cursor)
 }
 
-pub(crate) fn single_physics_matrix(
+pub fn single_physics_matrix(
     source: &str,
     end: usize,
     limit: usize,
 ) -> Option<std::ops::Range<usize>> {
-    let mut start = trivia(source, end);
+    let mut start = trivia::skip(source, end);
     if source.as_bytes().get(start) == Some(&b'*') {
-        start = trivia(source, start + 1);
+        start = trivia::skip(source, start + 1);
     }
     let close = match *source.as_bytes().get(start)? {
         b'(' => b')',
@@ -755,3 +590,148 @@ pub(crate) fn single_physics_matrix(
     };
     (finish == limit).then_some(start..finish)
 }
+
+const BIBLATEX_COMMANDS: &[(&str, usize, bool)] = &[
+    ("addbibresource", 1, true),
+    ("addglobalbib", 1, true),
+    ("addsectionbib", 1, true),
+    ("nocite", 1, false),
+    ("printbibliography", 0, true),
+    ("printbibheading", 0, true),
+    ("printbiblist", 1, true),
+    ("ExecuteBibliographyOptions", 1, true),
+    ("DeclareBibliographyDriver", 2, false),
+    ("DeclareFieldFormat", 2, true),
+    ("DeclareNameFormat", 2, true),
+    ("DeclareListFormat", 2, true),
+    ("DeclareIndexFieldFormat", 2, true),
+    ("DeclareIndexNameFormat", 2, true),
+    ("DeclareIndexListFormat", 2, true),
+    ("DeclareBibliographyAlias", 2, false),
+    ("DeclareFieldAlias", 2, true),
+    ("DeclareNameAlias", 2, true),
+    ("DeclareListAlias", 2, true),
+    ("defbibheading", 2, true),
+    ("defbibenvironment", 4, false),
+    ("defbibfilter", 2, false),
+    ("defbibcheck", 2, false),
+    ("defbibnote", 2, false),
+    ("DeclareSourcemap", 1, false),
+    ("DeclareStyleSourcemap", 1, false),
+    ("DeclareSortingTemplate", 2, false),
+    ("DeclareRefcontext", 2, false),
+    // biblatex.sty:10464--10553 accepts [keys] and an optional braced name.
+    // This table limits adjacent braced arguments without requiring them.
+    ("newrefcontext", 1, true),
+    ("localrefcontext", 1, true),
+    ("endrefcontext", 0, false),
+    ("assignrefcontextcats", 1, true),
+    ("assignrefcontextentries", 1, true),
+    ("assignrefcontextkeyws", 1, true),
+    // Annotation predicates consume their true/false branches; accessors
+    // only take bracketed field/annotation-name options.
+    ("iffieldannotation", 3, true),
+    ("hasfieldannotation", 2, true),
+    ("getfieldannotation", 0, true),
+    ("AtEveryBibitem", 1, false),
+    ("AtEveryCitekey", 1, false),
+    ("AtBeginBibliography", 1, false),
+];
+
+const PACKAGE_COMMANDS: &[(&str, usize, bool)] = &[
+    // adjustbox commands collect their final content argument.
+    ("adjustbox", 2, false),
+    ("adjustboxset", 1, false),
+    ("adjustimage", 2, false),
+    ("adjincludegraphics", 1, true),
+    ("minsizebox", 3, false),
+    ("maxsizebox", 3, false),
+    // mdframed and changepage configuration.
+    ("mdfsetup", 1, false),
+    ("mdfdefinestyle", 2, false),
+    ("changepage", 9, false),
+    ("changetext", 5, false),
+    ("checkoddpage", 0, false),
+    // multicol's explicit break supports an optional break penalty.
+    ("columnbreak", 0, true),
+    // tasks configuration and an explicit new-row command.
+    ("settasks", 1, false),
+    ("startnewitemline", 0, false),
+    // csquotes plain, text and integrated citation variants.
+    ("enquote", 1, false),
+    ("foreignquote", 2, false),
+    ("hyphenquote", 2, false),
+    ("textquote", 1, true),
+    ("blockquote", 1, true),
+    ("foreigntextquote", 2, true),
+    ("hyphentextquote", 2, true),
+    ("foreignblockquote", 2, true),
+    ("hyphenblockquote", 2, true),
+    ("textcquote", 2, true),
+    ("blockcquote", 2, true),
+    ("foreigntextcquote", 3, true),
+    ("hyphentextcquote", 3, true),
+    ("foreignblockcquote", 3, true),
+    ("hyphenblockcquote", 3, true),
+    // pdfpages keeps page/merge options attached to the filename argument.
+    ("includepdf", 1, true),
+    ("includepdfmerge", 1, true),
+    // soul's text decorators consume one text argument. Following braces
+    // belong to the surrounding paragraph, rather than another argument.
+    ("ul", 1, false),
+    ("st", 1, false),
+    ("hl", 1, false),
+    ("so", 1, false),
+    ("caps", 1, false),
+    ("setul", 2, false),
+    ("setulcolor", 1, false),
+    ("setstcolor", 1, false),
+    ("sethlcolor", 1, false),
+    // Kernel line-breaking and page-breaking controls.
+    ("linebreak", 0, true),
+    ("nolinebreak", 0, true),
+    ("pagebreak", 0, true),
+    ("nopagebreak", 0, true),
+    ("newpage", 0, false),
+    ("clearpage", 0, false),
+    ("cleardoublepage", 0, false),
+    ("hyphenation", 1, false),
+    ("discretionary", 3, false),
+    // Text accents and accent composition commands.
+    ("'", 1, false),
+    ("`", 1, false),
+    ("^", 1, false),
+    ("\"", 1, false),
+    ("~", 1, false),
+    ("=", 1, false),
+    (".", 1, false),
+    ("u", 1, false),
+    ("v", 1, false),
+    ("H", 1, false),
+    ("c", 1, false),
+    ("k", 1, false),
+    ("b", 1, false),
+    ("d", 1, false),
+    ("r", 1, false),
+    ("textcircled", 1, false),
+    ("textcompwordmark", 0, false),
+    ("textcopyright", 0, false),
+    ("textregistered", 0, false),
+    ("texttrademark", 0, false),
+    ("textdegree", 0, false),
+    ("textbullet", 0, false),
+    ("textellipsis", 0, false),
+    ("textemdash", 0, false),
+    ("textendash", 0, false),
+    ("textbackslash", 0, false),
+    ("textasciitilde", 0, false),
+    ("textasciicircum", 0, false),
+    ("textunderscore", 0, false),
+    ("textbar", 0, false),
+    ("textless", 0, false),
+    ("textgreater", 0, false),
+    ("kvsetkeys", 2, false),
+    ("kv@define@key", 3, true),
+    ("hologo", 1, false),
+    ("Hologo", 1, false),
+];

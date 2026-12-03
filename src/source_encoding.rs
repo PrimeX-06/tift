@@ -20,7 +20,10 @@ enum Codec {
 // VISCII 1.1 (RFC 1456) assigns six C0 bytes to Vietnamese capitals.
 // Its other ASCII positions and the ordering of its upper half are fixed.
 static VISCII: LazyLock<[char; 256]> = LazyLock::new(|| {
-    let mut table = std::array::from_fn(|index| char::from(index as u8));
+    let mut table = ['\0'; 256];
+    for byte in 0..=u8::MAX {
+        table[usize::from(byte)] = char::from(byte);
+    }
     for (byte, letter) in [
         (2, 'Ẳ'),
         (5, 'Ẵ'),
@@ -48,7 +51,7 @@ static VISCII: LazyLock<[char; 256]> = LazyLock::new(|| {
 });
 
 /// Unicode text for the formatter and the exact bytes used for write guards.
-pub(super) struct SourceFile {
+pub struct SourceFile {
     pub text: Arc<String>,
     original: Option<Vec<u8>>,
     codec: Codec,
@@ -58,6 +61,7 @@ pub(super) struct SourceFile {
 #[derive(Clone, Copy)]
 enum EncodingFallback {
     UnicodeBuffer,
+    Explicit,
     Utf8,
     TexDeclaration,
     Default(Codec),
@@ -78,38 +82,49 @@ impl SourceFile {
         path: &Path,
         bytes: Vec<u8>,
         project_label: Option<&str>,
+        explicit: Option<&str>,
+        editor: Option<&str>,
     ) -> Result<Self, String> {
-        if let Some(label) = project_label {
-            if !bytes.contains(&0)
-                && !Self::pgf_image(path, &bytes)
-                && std::str::from_utf8(&bytes).is_ok()
-            {
-                return Ok(Self {
-                    text: Arc::new(String::from_utf8(bytes).expect("valid UTF-8")),
-                    original: None,
-                    codec: Codec::Utf8,
-                    fallback: EncodingFallback::UnicodeBuffer,
-                });
-            }
-            return Self::decode_snapshot(path, bytes, Some(label)).map_err(|(error, _)| error);
+        if explicit.is_some() || editor.is_some() {
+            return Self::decode_snapshot(path, bytes, project_label.or(editor), explicit)
+                .map_err(|(error, _)| error);
         }
-        Self::decode(path, bytes)
+        if let Some(label) = project_label {
+            let bytes = if bytes.contains(&0) || Self::pgf_image(path, &bytes) {
+                bytes
+            } else {
+                match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        return Ok(Self {
+                            text: Arc::new(text),
+                            original: None,
+                            codec: Codec::Utf8,
+                            fallback: EncodingFallback::UnicodeBuffer,
+                        });
+                    }
+                    Err(error) => error.into_bytes(),
+                }
+            };
+            return Self::decode_snapshot(path, bytes, Some(label), None)
+                .map_err(|(error, _)| error);
+        }
+        Self::decode_snapshot(path, bytes, None, None).map_err(|(error, _)| error)
     }
     pub(super) fn validate_label(label: &str) -> Result<(), String> {
         Codec::for_label(label, Some(Codec::Utf16Le)).map(|_| ())
     }
-    pub fn decode(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
-        Self::decode_snapshot(path, bytes, None).map_err(|(error, _)| error)
-    }
 
-    // An importing XeTeX document may supply a codec for a file that cannot
-    // be decoded on its own. Preserve those bytes for every reader in the run.
+    /// Decode a file with the importing document's optional encoding.
+    ///
+    /// # Errors
+    /// Returns the original bytes with the error so another importer can try its own encoding.
     pub fn decode_snapshot(
         path: &Path,
         bytes: Vec<u8>,
         input_default: Option<&str>,
+        explicit: Option<&str>,
     ) -> Result<Self, (String, Vec<u8>)> {
-        let (codec, fallback) = match Self::select_codec(path, &bytes, input_default) {
+        let (codec, fallback) = match Self::select_codec(path, &bytes, input_default, explicit) {
             Ok(codec) => codec,
             Err(error) => return Err((error, bytes)),
         };
@@ -158,6 +173,7 @@ impl SourceFile {
         path: &Path,
         bytes: &[u8],
         input_default: Option<&str>,
+        explicit: Option<&str>,
     ) -> Result<(Codec, EncodingFallback), String> {
         if Self::pgf_image(path, bytes) {
             return Err("binary PGF image".into());
@@ -171,9 +187,16 @@ impl SourceFile {
         } else {
             None
         };
-        let header = bootstrap.map(|codec| codec.decode(bytes)).transpose()?;
-        let declared = declared_codec(header.as_deref().map_or(bytes, str::as_bytes), bootstrap)?;
-        let (codec, fallback) = if let Some(codec) = declared {
+        let declared = || {
+            let header = bootstrap.map(|codec| codec.decode(bytes)).transpose()?;
+            declared_codec(header.as_deref().map_or(bytes, str::as_bytes), bootstrap)
+        };
+        let (codec, fallback) = if let Some(label) = explicit {
+            (
+                Codec::for_label(label, bootstrap)?,
+                EncodingFallback::Explicit,
+            )
+        } else if let Some(codec) = declared()? {
             (codec, EncodingFallback::Utf8)
         } else if let Some(label) = input_default {
             let codec = Codec::for_label(label, bootstrap)?;
@@ -210,7 +233,10 @@ impl SourceFile {
         if bootstrap.is_some_and(|bom| bom != codec)
             || bytes.starts_with(b"\xef\xbb\xbf") && codec != Codec::Utf8
         {
-            return Err("encoding magic comment conflicts with the file BOM".into());
+            return Err(format!(
+                "{} encoding conflicts with the file BOM",
+                codec.name()
+            ));
         }
         Ok((codec, fallback))
     }
@@ -235,13 +261,13 @@ impl SourceFile {
             return Ok(Cow::Borrowed(text.as_bytes()));
         }
         let bom = matches!(self.codec, Codec::Utf16Le | Codec::Utf16Be).then_some(self.codec);
-        let declared = declared_codec(text.as_bytes(), bom)?;
-        let expected = declared.or_else(|| match self.fallback {
-            EncodingFallback::Utf8 | EncodingFallback::UnicodeBuffer => Some(Codec::Utf8),
-            EncodingFallback::TexDeclaration => tex_codec(text),
-            EncodingFallback::Default(codec) => Some(codec),
-        });
-        if expected.unwrap_or(Codec::Utf8) != self.codec {
+        if !matches!(self.fallback, EncodingFallback::Explicit)
+            && declared_codec(text.as_bytes(), bom)?.unwrap_or_else(|| match self.fallback {
+                EncodingFallback::TexDeclaration => tex_codec(text).unwrap_or(Codec::Utf8),
+                EncodingFallback::Default(codec) => codec,
+                _ => Codec::Utf8,
+            }) != self.codec
+        {
             return Err(
                 "formatting changed the encoding magic comment; original bytes retained".into(),
             );
@@ -283,8 +309,10 @@ impl SourceFile {
                     return start.unwrap_or(encoded)..encoded;
                 }
                 encoded += width;
-                if start.is_some() && at + ch.len_utf8() == end {
-                    return start.unwrap_or(encoded)..encoded;
+                if let Some(start) = start
+                    && at + ch.len_utf8() == end
+                {
+                    return start..encoded;
                 }
             }
             return start.unwrap_or(bytes.len())..bytes.len();
@@ -318,24 +346,29 @@ fn declared_codec(bytes: &[u8], bom: Option<Codec>) -> Result<Option<Codec>, Str
 /// Only literal, unconditional package loads in the opening preamble select
 /// a fallback. A quoted command in a macro, example or comment is inert.
 fn tex_codec(source: &str) -> Option<Codec> {
-    let (selected, cjk) = preamble_encodings(source)?;
-    if cjk && source.contains(r"\begin{CJK") {
+    let preamble = preamble_encodings(source)?;
+    if preamble.loads_cjk && source.contains(r"\begin{CJK") {
         return cjk_document_codec(source)
-            .filter(|codec| selected.is_none_or(|other| other == *codec));
+            .filter(|codec| preamble.codec.is_none_or(|other| other == *codec));
     }
-    selected
+    preamble.codec
 }
 
 /// inputenc remains active when TeX opens a child file. A CJK environment
 /// and an editor's file-local encoding have different lifetimes.
-pub(super) fn inputenc_at_loader(prefix: &str) -> Option<&'static str> {
+pub fn inputenc_at_loader(prefix: &str) -> Option<&'static str> {
     if !(prefix.contains("inputenc") || prefix.contains("{eskd")) {
         return None;
     }
-    preamble_encodings(prefix)?.0.map(Codec::name)
+    preamble_encodings(prefix)?.codec.map(Codec::name)
 }
 
-fn preamble_encodings(source: &str) -> Option<(Option<Codec>, bool)> {
+struct PreambleEncodings {
+    codec: Option<Codec>,
+    loads_cjk: bool,
+}
+
+fn preamble_encodings(source: &str) -> Option<PreambleEncodings> {
     static COMMENT: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"%[^\r\n]*(?:\r\n?|\n|\z)").expect("TeX comment"));
     static LOAD: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -423,7 +456,10 @@ fn preamble_encodings(source: &str) -> Option<(Option<Codec>, bool)> {
         }
         rest = &rest[load.get(0)?.end()..];
     }
-    Some((selected, cjk))
+    Some(PreambleEncodings {
+        codec: selected,
+        loads_cjk: cjk,
+    })
 }
 
 /// A CJK encoding is local to its environment. Use one file codec only when
@@ -473,10 +509,10 @@ impl Codec {
     fn for_label(label: &str, bom: Option<Self>) -> Result<Self, String> {
         let normalized = label.to_ascii_lowercase().replace(['-', '_', ' '], "");
         let codec = match normalized.as_str() {
-            "utf8" | "utf8x" => Self::Utf8,
+            "utf8" | "utf8x" | "utf8bom" => Self::Utf8,
             "latin1" | "isolatin1" | "iso88591" | "isoir100" => Self::Latin1,
             "viscii" | "csviscii" | "viscii1.11" => Self::Viscii,
-            "utf16" => bom.ok_or("UTF-16 requires a BOM and an encoding magic comment")?,
+            "utf16" => bom.ok_or("UTF-16 requires a BOM to determine byte order")?,
             "utf16le" => Self::Utf16Le,
             "utf16be" => Self::Utf16Be,
             _ => {
@@ -486,19 +522,26 @@ impl Codec {
                     "latin3" => "iso-8859-3",
                     "latin4" => "iso-8859-4",
                     "latin7" => "iso-8859-13",
-                    "applemac" => "macintosh",
                     "latin5" => "iso-8859-9",
                     "latin9" | "isolatin9" => "iso-8859-15",
                     "latin10" => "iso-8859-16",
-                    "macosroman" => "macintosh",
+                    "applemac" | "macosroman" | "macroman" => "macintosh",
                     "windowscyrillic" => "windows-1251",
                     "eucchina" => "gbk",
-                    "eucjapan" => "euc-jp",
-                    "euckorea" => "euc-kr",
+                    "eucjapan" | "eucjp" => "euc-jp",
+                    "euckorea" | "euckr" => "euc-kr",
+                    "shiftjis" => "shift_jis",
+                    "cp950" | "big5hkscs" => "big5",
+                    "koi8u" => "koi8-u",
                     "thaitis620" => "tis-620",
                     _ => label,
                 };
                 let encoding = Encoding::for_label(alias.as_bytes())
+                    .or_else(|| {
+                        normalized.strip_prefix("windows").and_then(|code| {
+                            Encoding::for_label(format!("windows-{code}").as_bytes())
+                        })
+                    })
                     .filter(|encoding| {
                         ![
                             encoding_rs::REPLACEMENT,
@@ -507,7 +550,7 @@ impl Codec {
                         ]
                         .contains(encoding)
                     })
-                    .ok_or_else(|| format!("unsupported encoding in magic comment: {label}"))?;
+                    .ok_or_else(|| format!("unsupported encoding: {label}"))?;
                 if encoding == encoding_rs::UTF_8 {
                     Self::Utf8
                 } else {
@@ -583,10 +626,8 @@ impl Codec {
                     if ch.is_ascii() && VISCII[ch as usize] == ch {
                         return Ok(ch as u8);
                     }
-                    VISCII
-                        .iter()
-                        .position(|&value| value == ch)
-                        .map(|byte| byte as u8)
+                    (0..=u8::MAX)
+                        .find(|&byte| VISCII[usize::from(byte)] == ch)
                         .ok_or_else(unrepresentable)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -614,16 +655,16 @@ impl Codec {
     }
 }
 
-fn magic_encodings(bytes: &[u8]) -> Result<Vec<String>, String> {
-    fn emacs_codec(label: &str) -> String {
-        let label = label.trim().to_ascii_lowercase();
-        ["-unix", "-dos", "-mac"]
-            .iter()
-            .find_map(|suffix| label.strip_suffix(suffix))
-            .unwrap_or(&label)
-            .to_owned()
-    }
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+fn emacs_codec(label: &str) -> String {
+    let label = label.trim().to_ascii_lowercase();
+    ["-unix", "-dos", "-mac"]
+        .iter()
+        .find_map(|suffix| label.strip_suffix(suffix))
+        .unwrap_or(&label)
+        .to_owned()
+}
+
+fn emacs_footer_encodings(bytes: &[u8]) -> Vec<String> {
     let mut labels = Vec::new();
     // Emacs recognizes a Local Variables block at the end of the file.
     // Every line must use the same comment prefix as the opening marker.
@@ -654,6 +695,12 @@ fn magic_encodings(bytes: &[u8]) -> Result<Vec<String>, String> {
             }
         }
     }
+    labels
+}
+
+fn magic_encodings(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut labels = emacs_footer_encodings(bytes);
     let line_ends = memchr::memchr2_iter(b'\r', b'\n', bytes)
         .filter(|&end| bytes[end] == b'\n' || bytes.get(end + 1) != Some(&b'\n'))
         .chain(std::iter::once(bytes.len()));
@@ -680,7 +727,7 @@ fn magic_encodings(bytes: &[u8]) -> Result<Vec<String>, String> {
             .unwrap_or(comment.len());
         let ascii_only = ascii_end == comment.len();
         let comment = std::str::from_utf8(&comment[..ascii_end])
-            .expect("ASCII header")
+            .expect("the prefix ends before the first non-ASCII byte")
             .trim();
         let lower = comment.to_ascii_lowercase();
         // Some TeX manuals mark the source codec inside a bordered comment.

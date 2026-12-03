@@ -8,7 +8,7 @@ use crate::config::CommandRule;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // paracol.sty:1989--1995,2089--2091: [left columns]*{total}[span].
         "paracol" => "omo",
@@ -21,15 +21,11 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
-pub(crate) fn invocation_signature(
-    source: &str,
-    cursor: usize,
-    name: &str,
-) -> Option<&'static str> {
+pub fn invocation_signature(source: &str, cursor: usize, name: &str) -> Option<&'static str> {
     if name != "paracol" {
         return None;
     }
@@ -127,7 +123,7 @@ command_signatures! {
     "restoregeometry" => "",
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let base = name.trim_end_matches('*');
     match base {
         // hyperref.sty:4816--4832: [label]{text} or {URL}{category}{name}{text}.
@@ -174,7 +170,7 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
 
 /// hyperref's hyper@normalise changes percent/hash/underscore before scanning
 /// the URL. Its printed text argument keeps ordinary TeX tokenization.
-pub(crate) fn context_invocation_ranges(
+pub fn context_invocation_ranges(
     source: &str,
     name: &str,
     cursor: usize,
@@ -229,11 +225,7 @@ fn url_text_invocation_ranges(
     Some(Ok(ranges))
 }
 
-pub(crate) fn command_data_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_data_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     url_text_invocation_ranges(source, name, cursor)?
         .ok()
         .map(|mut arguments| {

@@ -1,5 +1,6 @@
 //! Layout of literal records within standalone declarations.
 
+use crate::{CompiledConfig, trivia};
 use std::ops::Range;
 
 pub(super) fn glossary_data(
@@ -28,7 +29,7 @@ pub(super) fn format(
     base: &str,
     newline: &str,
     expand: bool,
-    config: &crate::CompiledConfig,
+    config: &CompiledConfig,
 ) -> Option<String> {
     let indent = &config.config.indent;
     let unit = indent.unit("mandatory-argument", "argument");
@@ -159,7 +160,7 @@ fn font_sizes(body: &str, columns: usize) -> Option<Vec<String>> {
     }) {
         return None;
     }
-    let mut pos = crate::trivia::skip(body, 0);
+    let mut pos = trivia::skip(body, 0);
     let mut records = Vec::new();
     let mut widest = 0;
     while pos < body.len() {
@@ -170,7 +171,7 @@ fn font_sizes(body: &str, columns: usize) -> Option<Vec<String>> {
                 return None;
             }
             sizes.push_str(&body[pos..=end]);
-            pos = crate::trivia::skip(body, end + 1);
+            pos = trivia::skip(body, end + 1);
         }
         if sizes.is_empty() {
             return None;
@@ -186,7 +187,7 @@ fn font_sizes(body: &str, columns: usize) -> Option<Vec<String>> {
         }
         widest = widest.max(sizes.len());
         records.push((sizes, font));
-        pos = crate::trivia::skip(body, end);
+        pos = trivia::skip(body, end);
     }
     Some(
         records

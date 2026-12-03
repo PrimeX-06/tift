@@ -14,6 +14,8 @@ impl ExportProjection {
         tokens: &'a [SourceToken],
         keep: usize,
     ) -> (&'a [SourceToken], usize) {
+        const BLOCK: usize = 64;
+
         let syntax = &config.syntax;
         let active = syntax.command_import_events.is_empty()
             && syntax.environment_alias_events.is_empty()
@@ -26,7 +28,6 @@ impl ExportProjection {
             self.tokens.clear();
             return (tokens, keep);
         }
-        const BLOCK: usize = 64;
         let restart = keep - keep % BLOCK;
         let start = tokens
             .get(restart)

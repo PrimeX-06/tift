@@ -1,10 +1,10 @@
-//! Literal raw-body grammar from PythonTeX, scontents, filecontentsdef and
+//! Literal raw-body grammar from `PythonTeX`, scontents, filecontentsdef and
 //! spverbatim.
 
 use crate::config::CommandRule;
 use std::collections::BTreeMap;
 
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     // pythontex.sty:1026,1098,1121,1256,1351--1356. These are the default
     // py/sympy/pylab families, including their independently named consoles.
     "pycode",
@@ -58,19 +58,19 @@ pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "lysavefrag",
 ];
 
-pub(crate) const INLINE_VERBATIM_COMMANDS: &[&str] = &["spverb"];
+pub const INLINE_VERBATIM_COMMANDS: &[&str] = &["spverb"];
 
-pub(crate) fn is_line_delimited_environment(name: &str) -> bool {
+pub fn is_line_delimited_environment(name: &str) -> bool {
     VERBATIM_ENVIRONMENTS.contains(&name) && (name.starts_with("py") || name.starts_with("sympy"))
 }
 
-pub(crate) fn ignores_end_line_tail(name: &str) -> bool {
+pub fn ignores_end_line_tail(name: &str) -> bool {
     // FCD@reserved@b warns about and discards the material following its
     // literal end marker, then dispatches the end at the active newline.
     name.starts_with("filecontents") && VERBATIM_ENVIRONMENTS.contains(&name)
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         "pythontexcustomcode" | "pygments" => "om",
         "filecontentsdef"
@@ -83,9 +83,9 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         | "filecontentsgdefmacro"
         | "filecontentshere"
         | "filecontentshere*"
-        | "filecontentsherestarred" => "m",
+        | "filecontentsherestarred"
+        | "lysavefrag" => "m",
         "scontents" | "lilypond" | "ly" => "o",
-        "lysavefrag" => "m",
         "verbatimsc" | "spverbatim" => "",
         _ if is_line_delimited_environment(name) => "oo",
         _ => return None,
@@ -95,7 +95,7 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
 /// End offset of a nested scontents body, including the final literal end.
 /// Backslashes and percent signs in the raw body have ordinary character
 /// catcodes, so each literal same-name begin/end contributes to nesting.
-pub(crate) fn nested_environment_end(source: &str, body_start: usize, name: &str) -> Option<usize> {
+pub fn nested_environment_end(source: &str, body_start: usize, name: &str) -> Option<usize> {
     let begin = format!("\\begin{{{name}}}");
     let end = format!("\\end{{{name}}}");
     let mut start = body_start;

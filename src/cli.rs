@@ -4,9 +4,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 use ignore::WalkBuilder;
-use rayon::prelude::*;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use similar::TextDiff;
 use tift::layout::StageTrace;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
@@ -27,11 +27,18 @@ mod project_init;
     after_help = "Examples:\n  tift main.tex chapters/\n  tift --check .\n  tift --diff \
         main.tex\n  tift - --stdin-filename main.tex < main.tex"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap parses independent command-line switches, including combinations such as --check --quiet."
+)]
 struct Args {
     #[command(subcommand)]
     command: Option<ProjectCommand>,
     /// Files or directories; use '-' for stdin. Defaults to the current directory.
     paths: Vec<PathBuf>,
+    /// Read and write selected inputs with this encoding, overriding project settings and magic comments.
+    #[arg(long, value_name = "LABEL", value_parser = parse_encoding, help_heading = "Input and output")]
+    encoding: Option<String>,
     /// Check formatting without writing files; exit 1 when changes are needed.
     #[arg(long, conflicts_with = "print", help_heading = "Input and output")]
     check: bool,
@@ -76,9 +83,6 @@ struct Args {
     /// Print changed text, source/output lines, structure and rules for each stage.
     #[arg(long, help_heading = "Performance and diagnostics")]
     trace_detail: bool,
-    /// Prepare only the context needed by one chapter; errors in later imports are outside this check.
-    #[arg(long, conflicts_with_all = ["changed_since", "show_config", "clear_cache"], help_heading = "Input and output")]
-    chapter_context: bool,
     /// Format selected source lines: e.g. 3,7-12,!9. Other lines retain their
     /// bytes.
     #[arg(
@@ -253,6 +257,11 @@ enum ProjectCommand {
     },
 }
 
+fn parse_encoding(value: &str) -> Result<String, String> {
+    source_encoding::SourceFile::validate_label(value)?;
+    Ok(value.to_owned())
+}
+
 fn parse_positive(value: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
@@ -282,29 +291,29 @@ fn parse_backup_count(value: &str) -> Result<usize, String> {
 }
 
 impl Args {
-    fn overrides(&self) -> toml::Value {
+    fn overrides(&self) -> Result<toml::Value, String> {
+        let integer = |option, value| {
+            i64::try_from(value)
+                .map(toml::Value::Integer)
+                .map_err(|_| format!("{option} exceeds the TOML integer limit"))
+        };
         let mut value = toml::Table::new();
+        let mut cache = toml::Table::new();
         if self.no_cache {
-            value.insert(
-                "cache".into(),
-                toml::Value::Table(toml::Table::from_iter([(
-                    "enabled".into(),
-                    toml::Value::Boolean(false),
-                )])),
-            );
+            cache.insert("enabled".into(), toml::Value::Boolean(false));
         }
         if let Some(directory) = &self.cache_dir {
-            let cache = value
-                .entry("cache")
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            cache.as_table_mut().expect("cache is a table").insert(
+            cache.insert(
                 "directory".into(),
                 toml::Value::String(directory.to_string_lossy().into_owned()),
             );
         }
+        if !cache.is_empty() {
+            value.insert("cache".into(), toml::Value::Table(cache));
+        }
         let mut indent = toml::Table::new();
         if let Some(width) = self.indent_width {
-            indent.insert("width".into(), toml::Value::Integer(width as i64));
+            indent.insert("width".into(), integer("--indent-width", width)?);
         }
         if self.tabs {
             indent.insert("style".into(), toml::Value::String("tabs".into()));
@@ -326,7 +335,7 @@ impl Args {
             wrap.insert("mode".into(), toml::Value::String("preserve".into()));
         }
         if let Some(width) = self.wrap_width {
-            wrap.insert("columns".into(), toml::Value::Integer(width as i64));
+            wrap.insert("columns".into(), integer("--wrap-width", width)?);
         }
         if !wrap.is_empty() {
             value.insert("wrap".into(), toml::Value::Table(wrap));
@@ -348,11 +357,11 @@ impl Args {
                 "files".into(),
                 toml::Value::Table(toml::Table::from_iter([(
                     "threads".into(),
-                    toml::Value::Integer(threads as i64),
+                    integer("--threads", threads)?,
                 )])),
             );
         }
-        toml::Value::Table(value)
+        Ok(toml::Value::Table(value))
     }
 }
 
@@ -370,6 +379,17 @@ struct Job {
 struct InputPath {
     path: PathBuf,
     identity: Option<PathBuf>,
+    kind: FileKind,
+}
+
+impl InputPath {
+    fn canonical_identity(&self) -> PathBuf {
+        let identity = self
+            .identity
+            .clone()
+            .or_else(|| fs::canonicalize(&self.path).ok());
+        config_io::absolute(identity.as_deref().unwrap_or(&self.path), Path::new(""))
+    }
 }
 
 struct ProjectFile {
@@ -395,12 +415,7 @@ impl ProjectFile {
         project: &project_context::ProjectSnapshot,
         preparation_started: Option<std::time::Instant>,
     ) -> Result<(project_context::ProjectDependency, Self), String> {
-        let identity = selected
-            .identity
-            .clone()
-            .or_else(|| fs::canonicalize(&selected.path).ok());
-        let identity =
-            config_io::absolute(identity.as_deref().unwrap_or(&selected.path), Path::new(""));
+        let identity = selected.canonical_identity();
         let (dependency, input) =
             recover_panic(|| project.select_file(&identity, &effective.config))
                 .map_err(|error| format!("{}: {error}", selected.path.display()))??;
@@ -428,10 +443,8 @@ struct Work {
     cache_status: persistent_cache::Status,
 }
 
-type FileWork = (
-    PathBuf,
-    Result<(Job, Work, Option<std::time::Duration>), String>,
-);
+type PreparedWork = (Job, Work, Option<std::time::Duration>);
+type FileWork = (PathBuf, Result<PreparedWork, String>);
 
 enum FileConfig<'a> {
     Graph(Result<&'a project_context::PreparedProject, &'a String>),
@@ -541,6 +554,13 @@ impl Work {
     }
 }
 
+/// Run the CLI with the process arguments and return its exit code.
+///
+/// Returns `0` on success, including normal formatting writes and help or version
+/// output. Returns `1` when `--check`, `--diff`, or `--fail-on-change` reports
+/// a formatting change. Argument, input, configuration, or processing errors
+/// return `2`, which takes precedence over changes in other files.
+#[must_use]
 pub fn run() -> i32 {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -563,13 +583,13 @@ thread_local! {
     static RECOVERING_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
+pub fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if !RECOVERING_PANIC
-                .try_with(|flag| flag.get())
+                .try_with(std::cell::Cell::get)
                 .unwrap_or(false)
             {
                 previous(info);
@@ -618,6 +638,8 @@ fn single_input_pool(
 }
 
 fn execute(args: &Args) -> Result<i32, String> {
+    use clap::CommandFactory;
+
     if let Some(ProjectCommand::Init { path, no_cache }) = &args.command {
         return project_init::run(path, *no_cache).map(|()| 0);
     }
@@ -665,18 +687,8 @@ fn execute(args: &Args) -> Result<i32, String> {
     if stdin_count == 0 && args.stdin_filename.is_some() {
         return Err("--stdin-filename requires stdin '-'".into());
     }
-    if args.chapter_context
-        && (args.paths.len() != 1
-            || if stdin_count == 1 {
-                args.stdin_filename.is_none()
-            } else {
-                !args.paths[0].is_file()
-            })
-    {
-        return Err("--chapter-context requires one file or stdin with --stdin-filename".into());
-    }
     let mut loader =
-        config_io::Loader::new(args.config.as_deref(), args.no_config, args.overrides())?;
+        config_io::Loader::new(args.config.as_deref(), args.no_config, args.overrides()?)?;
     if args.clear_cache {
         let effective = loader.for_path(Path::new("stdin.tex"))?;
         let directory = effective
@@ -710,11 +722,14 @@ fn execute(args: &Args) -> Result<i32, String> {
         }
         return stdin(args, &mut loader);
     }
+    execute_files(args, loader)
+}
+
+fn execute_files(args: &Args, mut loader: config_io::Loader) -> Result<i32, String> {
     let target = if let Some(path) = &args.output {
-        if args.paths.len() != 1 {
+        let [input] = args.paths.as_slice() else {
             return Err("--output requires exactly one input file".into());
-        }
-        let input = &args.paths[0];
+        };
         if fs::symlink_metadata(input).is_ok_and(|metadata| !metadata.is_file()) {
             return Err("--output requires a regular input file".into());
         }
@@ -731,11 +746,11 @@ fn execute(args: &Args) -> Result<i32, String> {
         None
     };
     if args.print {
-        if args.paths.len() != 1 {
+        let [input] = args.paths.as_slice() else {
             return Err("--print requires exactly one file".into());
-        }
-        let metadata = fs::symlink_metadata(&args.paths[0])
-            .map_err(|e| format!("{}: {e}", args.paths[0].display()))?;
+        };
+        let metadata =
+            fs::symlink_metadata(input).map_err(|e| format!("{}: {e}", input.display()))?;
         if !metadata.is_file() {
             return Err("--print requires a file, not a directory or symbolic link".into());
         }
@@ -746,7 +761,7 @@ fn execute(args: &Args) -> Result<i32, String> {
         args.paths.clone()
     };
     let preparation_started = (args.trace || args.trace_detail).then(std::time::Instant::now);
-    let changes = args
+    let git_selection = args
         .changed_since
         .as_ref()
         .map(|revision| git_changes::Changes::load(revision, &paths))
@@ -755,7 +770,7 @@ fn execute(args: &Args) -> Result<i32, String> {
     let mut selected = Vec::with_capacity(files.len());
     let mut preparation_errors = Vec::new();
     for mut input in files {
-        if let Some(changes) = &changes {
+        if let Some(changes) = &git_selection {
             let identity = match &mut input.identity {
                 Some(identity) => identity,
                 slot @ None => slot.insert(
@@ -789,11 +804,45 @@ fn execute(args: &Args) -> Result<i32, String> {
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
+    let mut results = format_selected(
+        args,
+        selected,
+        threads,
+        pool,
+        git_selection.as_ref(),
+        &mut preparation_errors,
+    )?;
+    results.extend(
+        preparation_errors
+            .into_iter()
+            .map(|(path, error)| (path, Err(error))),
+    );
+    report_files(args, target.as_ref(), results)
+}
+
+fn format_selected(
+    args: &Args,
+    selected: Vec<(InputPath, config_io::EffectiveConfig)>,
+    threads: Option<usize>,
+    pool: Option<rayon::ThreadPool>,
+    git_selection: Option<&git_changes::Changes>,
+    preparation_errors: &mut Vec<(PathBuf, String)>,
+) -> Result<Vec<FileWork>, String> {
     let mut cache = persistent_cache::PersistentCache::default();
-    let cache_enabled = !args.trace && !args.trace_detail;
-    let project =
-        project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail)
-            .with_chapter_context(args.chapter_context);
+    let explicit = args.encoding.as_ref().map(|label| {
+        let paths = selected
+            .iter()
+            .map(|(input, _)| input.canonical_identity())
+            .collect();
+        (label.clone(), paths)
+    });
+    let cache_enabled = !args.trace && !args.trace_detail && explicit.is_none();
+    let project = project_context::ProjectSnapshot::new(
+        cache_enabled,
+        args.trace || args.trace_detail,
+        explicit,
+    )
+    .with_chapter_context(matches!(args.paths.as_slice(), [path] if path.is_file()));
     let read = |(selected, effective): (InputPath, config_io::EffectiveConfig)| {
         let path = selected.path.clone();
         let started = (args.trace || args.trace_detail).then(std::time::Instant::now);
@@ -816,16 +865,9 @@ fn execute(args: &Args) -> Result<i32, String> {
     for file in files {
         match file {
             Ok((dependency, mut file)) => {
-                if cache_enabled
-                    && dependency != project_context::ProjectDependency::Chapter
-                    && file.effective.config.config.cache.enabled
-                {
+                if cache_enabled && file.effective.config.config.cache.enabled {
                     let path = &file.selected.path;
-                    file.slot = cache.slot(
-                        path,
-                        FileKind::from_path(path).expect("selected extension"),
-                        &file.effective.config,
-                    );
+                    file.slot = cache.slot(path, file.selected.kind, &file.effective.config);
                 }
                 let base = Arc::as_ptr(&file.effective.config) as usize;
                 groups
@@ -836,52 +878,97 @@ fn execute(args: &Args) -> Result<i32, String> {
             Err(error) => preparation_errors.push(error),
         }
     }
-    let process = |file: ProjectFile, config: FileConfig<'_>| {
-        let path = file.selected.path.clone();
-        let ranges = match (&changes, &file.selected.identity) {
-            (Some(changes), Some(canonical)) => {
-                recover_panic(|| changes.ranges(canonical, &file.input.text))
-                    .map_err(|error| format!("{}: {error}", path.display()))??
-            }
-            _ => args.lines.clone(),
+    let results = format_groups(args, groups, pool, git_selection, &project, &cache)?;
+    project.report();
+    drop(project);
+    cache.flush();
+    Ok(results)
+}
+
+fn process_file(
+    file: ProjectFile,
+    config: FileConfig<'_>,
+    args: &Args,
+    git_selection: Option<&git_changes::Changes>,
+    cache: &persistent_cache::PersistentCache,
+) -> Result<FileWork, String> {
+    let path = file.selected.path.clone();
+    let mut selecting_git_ranges = false;
+    let outcome = recover_panic(|| {
+        let ranges = if let (Some(changes), Some(canonical)) =
+            (git_selection, &file.selected.identity)
+        {
+            selecting_git_ranges = true;
+            let ranges = changes.ranges(canonical, &file.input.text, args.encoding.as_deref())?;
+            selecting_git_ranges = false;
+            ranges
+        } else {
+            args.lines.clone()
         };
-        let result = recover_panic(|| {
-            let kind = FileKind::from_path(&path).expect("selected file has a supported extension");
-            let (config, request, deferred_store) = match config {
-                FileConfig::Ready(config) => (config, None, file.slot),
-                FileConfig::Graph(graph) => {
-                    let prepared = graph
-                        .map_err(Clone::clone)?
-                        .for_source(&file.identity, &file.input.text)?;
-                    let request = file.slot.and_then(|slot| {
-                        cache.request(
-                            slot,
-                            &file.input.text,
-                            &prepared.config,
-                            prepared.input_graph,
-                        )
-                    });
-                    (prepared.config, request, None)
-                }
-            };
-            let job = Job {
-                path: file.selected.path,
-                ranges,
-                kind,
-                input: file.input,
-                config,
-                config_sources: file.effective.sources,
-                matched_overrides: file.effective.matched_overrides,
-                deferred_store,
-            };
-            let preparation = file.preparation_started.map(|start| start.elapsed());
-            let work = format_job(&job, args, request.as_ref())?;
-            Ok((job, work, preparation))
-        })
-        .map_err(|error| format!("{}: {error}", path.display()))
-        .and_then(|result| result);
-        Ok::<_, String>((path, result))
+        Ok::<_, String>(prepare_work(file, config, args, ranges, cache))
+    });
+    let result = match outcome {
+        Ok(result) => result?,
+        Err(error) => {
+            let error = format!("{}: {error}", path.display());
+            if selecting_git_ranges {
+                return Err(error);
+            }
+            Err(error)
+        }
     };
+    Ok((path, result))
+}
+
+fn prepare_work(
+    file: ProjectFile,
+    config: FileConfig<'_>,
+    args: &Args,
+    ranges: Option<tift::LineRanges>,
+    cache: &persistent_cache::PersistentCache,
+) -> Result<PreparedWork, String> {
+    let (config, request, deferred_store) = match config {
+        FileConfig::Ready(config) => (config, None, file.slot),
+        FileConfig::Graph(graph) => {
+            let prepared = graph
+                .map_err(Clone::clone)?
+                .for_source(&file.identity, &file.input.text)?;
+            let request = file.slot.and_then(|slot| {
+                cache.request(
+                    slot,
+                    &file.input.text,
+                    &prepared.config,
+                    prepared.input_graph,
+                )
+            });
+            (prepared.config, request, None)
+        }
+    };
+    let job = Job {
+        path: file.selected.path,
+        ranges,
+        kind: file.selected.kind,
+        input: file.input,
+        config,
+        config_sources: file.effective.sources,
+        matched_overrides: file.effective.matched_overrides,
+        deferred_store,
+    };
+    let preparation = file.preparation_started.map(|start| start.elapsed());
+    let work = format_job(&job, args, request.as_ref())?;
+    Ok((job, work, preparation))
+}
+
+fn format_groups(
+    args: &Args,
+    groups: HashMap<(project_context::ProjectDependency, usize), Vec<ProjectFile>>,
+    pool: Option<rayon::ThreadPool>,
+    git_selection: Option<&git_changes::Changes>,
+    project: &project_context::ProjectSnapshot,
+    cache: &persistent_cache::PersistentCache,
+) -> Result<Vec<FileWork>, String> {
+    let process =
+        |file, config: FileConfig<'_>| process_file(file, config, args, git_selection, cache);
     let build = |dependency: &project_context::ProjectDependency, files: &[ProjectFile]| {
         recover_panic(|| {
             project.build(
@@ -892,49 +979,48 @@ fn execute(args: &Args) -> Result<i32, String> {
         })
         .and_then(|result| result)
     };
-    let mut results: Vec<_> =
-        match pool {
-            Some(pool) => pool.install(|| {
-                groups
-                    .into_par_iter()
-                    .flat_map(|((dependency, _), files)| {
-                        if changes.is_none()
-                            && args.lines.is_none()
-                            && files.len() > 1
-                            && matches!(dependency, project_context::ProjectDependency::Root(_))
-                            && files.iter().any(ProjectFile::can_stream)
-                        {
-                            return rayon::iter::Either::Left(
-                                stream_group(&project, &dependency, files, &cache, args, &process)
-                                    .into_par_iter(),
-                            );
-                        }
-                        let prepared = Arc::new(build(&dependency, &files));
-                        rayon::iter::Either::Right(files.into_par_iter().map(move |file| {
-                            process(file, FileConfig::Graph((*prepared).as_ref()))
-                        }))
-                    })
-                    .collect::<Result<_, _>>()
-            }),
-            None => {
-                let mut results = Vec::new();
-                for ((dependency, _), files) in groups {
-                    let prepared = build(&dependency, &files);
-                    for file in files {
-                        results.push(process(file, FileConfig::Graph(prepared.as_ref()))?);
+    if let Some(pool) = pool {
+        pool.install(|| {
+            groups
+                .into_par_iter()
+                .flat_map(|((dependency, _), files)| {
+                    if git_selection.is_none()
+                        && args.lines.is_none()
+                        && files.len() > 1
+                        && matches!(dependency, project_context::ProjectDependency::Root(_))
+                        && files.iter().any(ProjectFile::can_stream)
+                    {
+                        return rayon::iter::Either::Left(
+                            stream_group(project, &dependency, files, cache, args, &process)
+                                .into_par_iter(),
+                        );
                     }
-                }
-                Ok(results)
+                    let prepared = Arc::new(build(&dependency, &files));
+                    rayon::iter::Either::Right(
+                        files.into_par_iter().map(move |file| {
+                            process(file, FileConfig::Graph((*prepared).as_ref()))
+                        }),
+                    )
+                })
+                .collect::<Result<_, _>>()
+        })
+    } else {
+        let mut results = Vec::new();
+        for ((dependency, _), files) in groups {
+            let prepared = build(&dependency, &files);
+            for file in files {
+                results.push(process(file, FileConfig::Graph(prepared.as_ref()))?);
             }
-        }?;
-    project.report();
-    drop(project);
-    cache.flush();
-    results.extend(
-        preparation_errors
-            .into_iter()
-            .map(|(path, error)| (path, Err(error))),
-    );
+        }
+        Ok(results)
+    }
+}
+
+fn report_files(
+    args: &Args,
+    target: Option<&TargetSnapshot>,
+    mut results: Vec<FileWork>,
+) -> Result<i32, String> {
     results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let checked = results.len();
     let mut changed = 0;
@@ -973,7 +1059,7 @@ fn execute(args: &Args) -> Result<i32, String> {
             continue;
         }
         let differs = work.differs;
-        if let Some(target) = &target {
+        if let Some(target) = target {
             let _lock = lock_output(&target.path)?;
             write_target(
                 target,
@@ -1012,24 +1098,22 @@ fn execute(args: &Args) -> Result<i32, String> {
     if !args.quiet && !args.print && cache_hits + cache_misses > 0 {
         eprintln!("Cache: {cache_hits} hit(s), {cache_misses} miss(es).");
     }
-    if !args.quiet && args.output.is_some() && !failed {
-        eprintln!(
-            "Formatted output: {}",
-            target.as_ref().expect("output target").path.display()
-        );
+    if !args.quiet
+        && !failed
+        && let Some(target) = target
+    {
+        eprintln!("Formatted output: {}", target.path.display());
     } else if !args.quiet && !args.print {
         if args.check || args.diff {
-            eprintln!("{} file(s) would change; {} checked.", changed, checked);
+            eprintln!("{changed} file(s) would change; {checked} checked.");
         } else {
-            eprintln!("{} file(s) changed; {} checked.", changed, checked);
+            eprintln!("{changed} file(s) changed; {checked} checked.");
         }
     }
     Ok(if failed {
         2
-    } else if (args.check || args.diff || args.fail_on_change) && changed > 0 {
-        1
     } else {
-        0
+        i32::from((args.check || args.diff || args.fail_on_change) && changed > 0)
     })
 }
 
@@ -1059,9 +1143,26 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
         .as_ref()
         .and_then(|_| effective.config.config.project.codec(&identity, None));
     let input = Arc::new(
-        source_encoding::SourceFile::buffer(path, bytes, label)
-            .map_err(|error| format!("stdin: {error}"))?,
+        source_encoding::SourceFile::buffer(
+            path,
+            bytes,
+            label,
+            args.encoding.as_deref(),
+            std::env::var("TIFT_EDITOR_ENCODING").ok().as_deref(),
+        )
+        .map_err(|error| format!("stdin: {error}"))?,
     );
+    format_stdin(args, path, kind, effective, &input, target.as_ref())
+}
+
+fn format_stdin(
+    args: &Args,
+    path: &Path,
+    kind: FileKind,
+    effective: config_io::EffectiveConfig,
+    input: &Arc<source_encoding::SourceFile>,
+    target: Option<&TargetSnapshot>,
+) -> Result<i32, String> {
     let source = input.text.as_str();
     let (mut formatted, trace, mut details) = if effective.excluded {
         (
@@ -1087,17 +1188,15 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
             project_context::ProjectInputs::scan(path, source, &effective.config)?
         };
         let cache_enabled = !args.trace && !args.trace_detail;
-        let project =
-            project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail)
-                .with_chapter_context(
-                    args.chapter_context
-                        || args.stdin_filename.is_some()
-                            && std::env::var_os("TIFT_CHAPTER_CONTEXT")
-                                .is_some_and(|value| value == "1"),
-                );
-        let prepared = project.prepare_buffer(path, &input, effective.config, inputs)?;
+        let project = project_context::ProjectSnapshot::new(
+            cache_enabled,
+            args.trace || args.trace_detail,
+            None,
+        )
+        .with_chapter_context(args.stdin_filename.is_some());
+        let prepared = project.prepare_buffer(path, input, effective.config, inputs)?;
         let mut cache = persistent_cache::PersistentCache::default();
-        let request = if cache_enabled && !project.has_prepared_chapter() {
+        let request = if cache_enabled {
             let cwd = std::env::current_dir().map_err(|e| format!("stdin: {e}"))?;
             cache
                 .slot(&config_io::absolute(path, &cwd), kind, &prepared.config)
@@ -1128,7 +1227,7 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     }
     if args.trace || args.trace_detail {
         trace_configuration(path, &effective.sources, effective.matched_overrides);
-        encoding_trace(path, &input);
+        encoding_trace(path, input);
         if effective.excluded {
             eprintln!("{}: trace: input excluded by configuration", path.display());
         }
@@ -1141,7 +1240,7 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     let changed = source != formatted.text;
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    if let Some(target) = &target {
+    if let Some(target) = target {
         let _lock = lock_output(&target.path)?;
         write_target(target, &encoded, None, None)?;
         if !args.quiet {
@@ -1155,13 +1254,9 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
             .map_err(|e| format!("stdout: {e}"))?;
     }
     output.flush().map_err(|e| format!("stdout: {e}"))?;
-    Ok(
-        if (args.check || args.diff || args.fail_on_change) && changed {
-            1
-        } else {
-            0
-        },
-    )
+    Ok(i32::from(
+        (args.check || args.diff || args.fail_on_change) && changed,
+    ))
 }
 
 fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
@@ -1169,7 +1264,7 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
     let mut files = Vec::with_capacity(paths.len());
     #[cfg(windows)]
     let mut identities = std::collections::HashSet::new();
-    let mut insert = |path: PathBuf| {
+    let mut insert = |path: PathBuf, kind: FileKind| {
         #[cfg(windows)]
         let identity = fs::canonicalize(&path).ok();
         #[cfg(not(windows))]
@@ -1178,7 +1273,11 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
         if !identities.insert(identity.as_ref().unwrap_or(&path).clone()) {
             return;
         }
-        files.push(InputPath { path, identity });
+        files.push(InputPath {
+            path,
+            identity,
+            kind,
+        });
     };
     for path in paths {
         let metadata =
@@ -1190,21 +1289,20 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
             ));
         }
         if metadata.is_file() {
-            if FileKind::from_path(path).is_none() {
-                return Err(format!("{}: unsupported file extension", path.display()));
-            }
-            insert(config_io::absolute(path, &cwd));
+            let kind = FileKind::from_path(path)
+                .ok_or_else(|| format!("{}: unsupported file extension", path.display()))?;
+            insert(config_io::absolute(path, &cwd), kind);
         } else if metadata.is_dir() {
             let mut walker = WalkBuilder::new(path);
             walker
                 .hidden(false)
                 .follow_links(false)
-                .sort_by_file_path(|a, b| a.cmp(b))
+                .sort_by_file_path(Ord::cmp)
                 .filter_entry(|entry| entry.file_name() != ".git");
             for entry in walker.build() {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if entry.file_type().is_some_and(|kind| kind.is_file())
-                    && FileKind::from_path(entry.path()).is_some()
+                    && let Some(kind) = FileKind::from_path(entry.path())
                 {
                     if entry
                         .path()
@@ -1219,7 +1317,7 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
                             continue;
                         }
                     }
-                    insert(config_io::absolute(entry.path(), &cwd));
+                    insert(config_io::absolute(entry.path(), &cwd), kind);
                 }
             }
         } else {
@@ -1656,7 +1754,7 @@ impl TargetSnapshot {
     }
 }
 
-pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+pub fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         left.as_os_str().to_string_lossy().to_lowercase()
@@ -1737,7 +1835,7 @@ fn commit_input(
     if backups.is_none() {
         let metadata = fs::symlink_metadata(path)
             .ok()
-            .filter(|meta| meta.is_file());
+            .filter(fs::Metadata::is_file);
         if let Some(metadata) = metadata
             && let Ok(current) = fs::read(path)
         {
@@ -1881,7 +1979,7 @@ fn atomic_write_checked(
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
         fs::canonicalize(parent)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .join(

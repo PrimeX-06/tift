@@ -5,7 +5,9 @@ use std::ops::Range;
 
 use super::authoring::Ifdraft;
 
-pub(crate) fn input_package_at(source: &str, end: usize) -> Option<(&'static str, usize)> {
+/// Recognizes a package filename after an input command and returns the
+/// package name and the byte offset immediately after the filename.
+pub fn input_package_at(source: &str, end: usize) -> Option<(&'static str, usize)> {
     let cursor = crate::trivia::skip(source, end);
     let input = source[cursor..]
         .split(|ch: char| ch.is_whitespace() || ch == '%')
@@ -13,11 +15,12 @@ pub(crate) fn input_package_at(source: &str, end: usize) -> Option<(&'static str
     crate::syntax::input_package(input).map(|package| (package, cursor + input.len()))
 }
 
+/// Records the package loads and enclosing environments visible at source offsets.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ContextIndex {
+pub struct ContextIndex {
     packages: HashMap<String, Vec<PackageState>>,
     package_filter: crate::name_filter::NameFilter,
-    environments: Vec<(usize, Option<String>)>,
+    environments: Vec<EnvironmentChange>,
     stack: Vec<String>,
     imports: HashMap<usize, BTreeMap<String, bool>>,
     todonotes_disabled: bool,
@@ -26,13 +29,20 @@ pub(crate) struct ContextIndex {
 }
 
 #[derive(Debug, Clone)]
+struct EnvironmentChange {
+    at: usize,
+    enclosing: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct PackageState {
     at: usize,
     definite: Option<usize>,
 }
 
+/// A view of the package index at a single command invocation.
 #[derive(Clone, Copy)]
-pub(crate) struct InvocationContext<'a> {
+pub struct InvocationContext<'a> {
     index: &'a ContextIndex,
     at: usize,
 }
@@ -64,27 +74,34 @@ impl InvocationContext<'_> {
     }
 
     pub(crate) fn environment(&self) -> Option<&str> {
-        if let Some((_, name)) = self
+        if let Some(change) = self
             .index
             .environments
             .last()
-            .filter(|(at, _)| *at <= self.at)
+            .filter(|change| change.at <= self.at)
         {
-            return name.as_deref();
+            return change.enclosing.as_deref();
         }
         let end = self
             .index
             .environments
-            .partition_point(|(at, _)| *at <= self.at);
+            .partition_point(|change| change.at <= self.at);
         end.checked_sub(1)
-            .and_then(|index| self.index.environments[index].1.as_deref())
+            .and_then(|index| self.index.environments[index].enclosing.as_deref())
     }
 }
 
 impl ContextIndex {
-    pub(crate) fn remove_inner_environments(&mut self, body: &std::ops::Range<usize>) {
+    fn record_environment(&mut self, at: usize) {
+        self.environments.push(EnvironmentChange {
+            at,
+            enclosing: self.stack.last().cloned(),
+        });
+    }
+
+    pub(crate) fn remove_inner_environments(&mut self, body: &Range<usize>) {
         self.environments
-            .retain(|(at, _)| *at <= body.start || *at >= body.end);
+            .retain(|change| change.at <= body.start || change.at >= body.end);
     }
 
     pub(crate) fn insert_inner_environments(
@@ -93,13 +110,13 @@ impl ContextIndex {
         local: &Self,
         parent: Option<&str>,
     ) {
-        let start = self.environments.partition_point(|(pos, _)| *pos <= at);
+        let start = self.environments.partition_point(|change| change.at <= at);
         self.environments.splice(
             start..start,
-            local
-                .environments
-                .iter()
-                .map(|(pos, name)| (at + pos, name.clone().or_else(|| parent.map(str::to_owned)))),
+            local.environments.iter().map(|change| EnvironmentChange {
+                at: at + change.at,
+                enclosing: change.enclosing.as_deref().or(parent).map(str::to_owned),
+            }),
         );
     }
 
@@ -110,8 +127,8 @@ impl ContextIndex {
                 event.definite = event.definite.map(|at| change.position(at));
             }
         }
-        for (at, _) in &mut self.environments {
-            *at = change.position(*at);
+        for environment in &mut self.environments {
+            environment.at = change.position(environment.at);
         }
         self.imports = self
             .imports
@@ -133,11 +150,12 @@ impl ContextIndex {
                     .and_then(|positions| positions.get(loader))
                     .map(|span| span.start)
                 {
-                    context
-                        .imports
-                        .entry(at)
-                        .or_default()
-                        .extend(event.packages.clone());
+                    context.imports.entry(at).or_default().extend(
+                        event
+                            .packages
+                            .iter()
+                            .map(|(name, &certain)| (name.clone(), certain)),
+                    );
                 }
             } else {
                 context.local_loader_seen |= !event.packages.is_empty();
@@ -177,7 +195,7 @@ impl ContextIndex {
         };
         events.push(PackageState { at, definite });
     }
-    pub(crate) fn at(&self, at: usize) -> InvocationContext<'_> {
+    pub(crate) const fn at(&self, at: usize) -> InvocationContext<'_> {
         InvocationContext { index: self, at }
     }
 
@@ -188,14 +206,14 @@ impl ContextIndex {
             .is_some_and(|environment| environment == name)
         {
             self.stack.pop();
-            self.environments.push((end, self.stack.last().cloned()));
+            self.record_environment(end);
         }
     }
 
     pub(crate) fn observe_environment(&mut self, name: &str, begin: bool, at: usize) {
         if begin {
             self.stack.push(name.into());
-            self.environments.push((at, self.stack.last().cloned()));
+            self.record_environment(at);
         } else {
             self.skip_environment(name, at);
         }
@@ -311,10 +329,10 @@ impl ContextIndex {
         {
             if begin {
                 self.stack.push(environment.into());
-                self.environments.push((finish, self.stack.last().cloned()));
+                self.record_environment(finish);
             } else if self.stack.last().is_some_and(|value| value == environment) {
                 self.stack.pop();
-                self.environments.push((start, self.stack.last().cloned()));
+                self.record_environment(start);
             }
         }
         None

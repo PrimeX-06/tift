@@ -17,7 +17,7 @@ const CALL_LIMIT: usize = 512;
 const DEPTH_LIMIT: usize = 16;
 
 #[derive(Clone, Debug)]
-pub(crate) struct NamedWrapper {
+pub struct NamedWrapper {
     arity: usize,
     literals: u16,
     uses_item: bool,

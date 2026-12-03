@@ -1,10 +1,12 @@
 //! Immutable source text and source coordinates shared by analysis layers.
 
+use std::cell::Cell;
 use std::ops::{Deref, Range};
 use std::sync::{Arc, OnceLock};
 
+/// Immutable UTF-8 source with shared, lazily computed line and translation indexes.
 #[derive(Debug, Clone)]
-pub(crate) struct SourceDocument {
+pub struct SourceDocument {
     text: Arc<str>,
     newlines: Arc<OnceLock<Vec<usize>>>,
     translated: Arc<OnceLock<Option<TranslatedSource>>>,
@@ -25,7 +27,7 @@ struct SourceMapSegment {
 
 /// One changed interval between byte-identical prefixes and suffixes.
 #[derive(Debug, Clone)]
-pub(crate) struct SourceChange {
+pub struct SourceChange {
     pub(crate) old: Range<usize>,
     pub(crate) new: Range<usize>,
 }
@@ -53,7 +55,7 @@ impl SourceChange {
     }
 
     /// Caller has established that no stored boundary lies inside this text edit.
-    pub(crate) fn position(&self, at: usize) -> usize {
+    pub(crate) const fn position(&self, at: usize) -> usize {
         if at < self.old.end {
             at
         } else {
@@ -61,12 +63,12 @@ impl SourceChange {
         }
     }
 
-    pub(crate) fn project(&self, range: &mut Range<usize>) {
+    pub(crate) const fn project(&self, range: &mut Range<usize>) {
         *range = self.position(range.start)..self.position(range.end);
     }
 }
 
-fn is_space(byte: u8) -> bool {
+const fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
@@ -77,7 +79,7 @@ fn space_end(text: &[u8], mut at: usize) -> usize {
     at
 }
 
-fn line_end(byte: Option<&u8>) -> bool {
+const fn line_end(byte: Option<&u8>) -> bool {
     matches!(byte, Some(b'\n' | b'\r'))
 }
 
@@ -89,11 +91,11 @@ fn line_end(byte: Option<&u8>) -> bool {
 /// separates the end and the start that met there). Such a boundary, or one
 /// strictly inside a changed run, marks the projection ambiguous.
 #[derive(Debug)]
-pub(crate) struct WhitespaceEdits {
+pub struct WhitespaceEdits {
     pub(crate) runs: Vec<(Range<usize>, Range<usize>)>,
     /// Whether the line role of each run's start and end differs.
     edges: Vec<(bool, bool)>,
-    ambiguous: std::cell::Cell<bool>,
+    ambiguous: Cell<bool>,
 }
 
 impl WhitespaceEdits {
@@ -147,11 +149,11 @@ impl WhitespaceEdits {
         (old.len() - i == new.len() - j).then_some(Self {
             runs,
             edges,
-            ambiguous: std::cell::Cell::new(false),
+            ambiguous: Cell::new(false),
         })
     }
 
-    pub(crate) fn ambiguous(&self) -> bool {
+    pub(crate) const fn ambiguous(&self) -> bool {
         self.ambiguous.get()
     }
 
@@ -462,7 +464,7 @@ fn character_translation_at(source: &str, start: usize) -> Option<(Range<usize>,
     Some((start..start + 3, translated))
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
+const fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),

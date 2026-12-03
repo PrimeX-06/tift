@@ -10,10 +10,16 @@ use crate::FormatError;
 type EditMapping = (Range<usize>, Range<usize>);
 type AppliedMappings = Result<(String, Vec<EditMapping>), FormatError>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    Start,
+    End,
+}
+
 /// Local layout rules register the source spans they inspect, including
 /// candidates that currently fit on a line and therefore produce no edit.
 #[derive(Default)]
-pub(crate) struct RuleEdits {
+pub struct RuleEdits {
     pub(crate) edits: EditPlan<'static>,
     pub(crate) reads: Vec<Range<usize>>,
 }
@@ -21,13 +27,13 @@ pub(crate) struct RuleEdits {
 /// Edits in this batch all address the same immutable snapshot. A later
 /// reader can share it while its inputs are independent of pending writes.
 #[derive(Default)]
-pub(crate) struct LayoutBatch {
+pub struct LayoutBatch {
     edits: EditPlan<'static>,
     requires_snapshot: bool,
 }
 
 impl LayoutBatch {
-    pub(crate) fn requires_snapshot(&self) -> bool {
+    pub(crate) const fn requires_snapshot(&self) -> bool {
         self.requires_snapshot
     }
 
@@ -75,7 +81,7 @@ impl LayoutBatch {
 /// Maps diagnostics back through consecutive edit plans, each relative to
 /// the previous output. A diagnostic within generated text covers its input.
 #[derive(Clone, Default)]
-pub(crate) struct EditHistory(Vec<Vec<EditMapping>>);
+pub struct EditHistory(Vec<Vec<EditMapping>>);
 
 impl EditHistory {
     pub(crate) fn append(&mut self, other: Self) {
@@ -90,34 +96,38 @@ impl EditHistory {
 
     pub(crate) fn original_range(&self, mut range: Range<usize>) -> Range<usize> {
         for edits in self.0.iter().rev() {
-            let map = |at: usize, start: bool| {
-                let i = edits.partition_point(|(_, out)| out.end < at || start && out.end == at);
-                match edits.get(i) {
+            let map = |at: usize, endpoint: Endpoint| {
+                let next_edit = edits.partition_point(|(_, out)| {
+                    out.end < at || endpoint == Endpoint::Start && out.end == at
+                });
+                match edits.get(next_edit) {
                     Some((input, out)) if at <= out.start => input.start - (out.start - at),
-                    Some((input, _)) if start => input.start,
+                    Some((input, _)) if endpoint == Endpoint::Start => input.start,
                     Some((input, _)) => input.end,
                     None => {
-                        let (input, out) = edits.last().expect("nonempty edit stage");
+                        let (input, out) = edits
+                            .last()
+                            .expect("only nonempty stages are recorded in the edit history");
                         input.end + (at - out.end)
                     }
                 }
             };
-            let start = map(range.start, true);
-            range = start..map(range.end, false).max(start);
+            let start = map(range.start, Endpoint::Start);
+            range = start..map(range.end, Endpoint::End).max(start);
         }
         range
     }
 }
 
 #[derive(Debug, Clone)]
-struct TextEdit<'a> {
+struct TextEdit<'replacement> {
     range: Range<usize>,
-    replacement: Cow<'a, str>,
+    replacement: Cow<'replacement, str>,
     origin: EditOrigin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditOrigin {
+pub enum EditOrigin {
     Layout,
     TableRow,
     TableRule,
@@ -129,7 +139,7 @@ pub(crate) enum EditOrigin {
 }
 
 impl EditOrigin {
-    pub(crate) fn priority(self) -> u8 {
+    pub(crate) const fn priority(self) -> u8 {
         match self {
             Self::Layout
             | Self::TableRow
@@ -144,16 +154,16 @@ impl EditOrigin {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct EditPlan<'a> {
-    edits: Vec<TextEdit<'a>>,
+pub struct EditPlan<'replacement> {
+    edits: Vec<TextEdit<'replacement>>,
 }
 
-impl<'a> EditPlan<'a> {
+impl<'replacement> EditPlan<'replacement> {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.edits.len()
     }
 
@@ -161,7 +171,7 @@ impl<'a> EditPlan<'a> {
         self.edits.truncate(len);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.edits.is_empty()
     }
 
@@ -194,7 +204,11 @@ impl<'a> EditPlan<'a> {
         Cow::Owned(text)
     }
 
-    pub(crate) fn replace(&mut self, range: Range<usize>, replacement: impl Into<Cow<'a, str>>) {
+    pub(crate) fn replace(
+        &mut self,
+        range: Range<usize>,
+        replacement: impl Into<Cow<'replacement, str>>,
+    ) {
         self.replace_from(EditOrigin::Layout, range, replacement);
     }
 
@@ -202,7 +216,7 @@ impl<'a> EditPlan<'a> {
         &mut self,
         origin: EditOrigin,
         range: Range<usize>,
-        replacement: impl Into<Cow<'a, str>>,
+        replacement: impl Into<Cow<'replacement, str>>,
     ) {
         self.edits.push(TextEdit {
             range,
@@ -212,7 +226,7 @@ impl<'a> EditPlan<'a> {
     }
 
     /// Higher-priority rules own their intervals. Equal-priority proposals
-    /// use source order with stable ties, as in apply_first_wins.
+    /// use source order with stable ties, as in `apply_first_wins`.
     pub(crate) fn resolve_priorities(mut self) -> Self {
         if self.edits.iter().all(|edit| edit.origin.priority() == 0) {
             return self.resolve_first_wins();

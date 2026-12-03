@@ -3,21 +3,29 @@
 //! Delimiters are located once per environment. TeX groups, comments, escaped
 //! characters, protected spans, and child environments are opaque to that scan.
 
+use crate::edit_plan::EditPlan;
+use crate::math_layout::MathWrap;
+use crate::parse_context::{ParseContext, ParsedText};
+use crate::source_analysis::SourceAnalysis;
+use crate::syntax::{BlockKind, Environment, SharedBlock, Token, TokenKind};
+use crate::{
+    CompiledConfig, FileKind, FormatError, layout, package_tables, packages, syntax, trivia, wrap,
+};
+use regex::Regex;
+use row_scanner::Row;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
-
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-use crate::{CompiledConfig, FormatError};
 
 #[path = "column_spec.rs"]
 mod column_spec;
 mod equation_labels;
+mod row_scanner;
 mod table_cells;
 pub(crate) use equation_labels::annotation_name;
 
@@ -31,12 +39,16 @@ pub(crate) fn aligns_annotations(config: &CompiledConfig, name: &str, header: &s
         && equation_labels::supports_header(name, header)
 }
 
+/// Controls when a literal table preamble is expanded across lines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColumnSpecLayout {
+    /// Leave line breaks in the column specification untouched.
     #[default]
     Preserve,
+    /// Expand a supported multi-column preamble when a line through it exceeds `wrap.columns`.
     Auto,
+    /// Put each column of a supported multi-column preamble on its own line, regardless of width.
     Expand,
 }
 
@@ -109,102 +121,154 @@ const DEFAULT_ENVIRONMENTS: &[&str] = &[
 
 const DEFAULT_ROW_BREAK: &str = r"\\\\\*?|\\tabularnewline\*?";
 
+/// Unit used for measuring cell contents and column padding.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Width {
+    /// Count extended grapheme clusters, so a wide glyph still counts as one.
     Graphemes,
+    /// Count Unicode display columns, so a wide glyph can occupy two columns.
     #[default]
     Display,
 }
 
+/// Placement of cell contents or delimiters within an aligned column.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Justification {
+    /// Put alignment padding after the text.
     #[default]
     Left,
+    /// Put alignment padding before the text.
     Right,
+    /// Split padding between both sides, putting any odd extra space after the text.
     Center,
     /// Read horizontal alignment from each literal table column specification.
     Columns,
 }
 
+/// Handling of rows with fewer columns than their section.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShortRows {
+    /// Align the cells present even when another row in the section has more columns.
     #[default]
     Align,
+    /// Leave a shorter row out of column padding while retaining edits to its children.
     Preserve,
 }
 
+/// Indentation of nested alignment environments relative to their opening line.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum NestedEnvironmentIndent {
+    /// Keep the indentation from the enclosing structure without adding a hanging offset.
     #[default]
     Structural,
+    /// Shift subsequent lines of a nested alignment when its opening follows text on the same line.
     Hanging,
 }
 
+/// Regular expression engine used to match custom delimiters and row breaks.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum RegexEngine {
+    /// Reject patterns that the `regex` engine cannot compile.
     Rust,
+    /// Try `regex` first, then try `fancy_regex` for patterns such as lookarounds.
     #[default]
     Enhanced,
 }
 
+/// Default row and column layout, with optional overrides for individual environments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent alignment switches are public configuration keys."
+)]
 pub struct AlignmentConfig {
+    /// Enable the alignment pass for configured blocks.
     pub enabled: bool,
+    /// Measure the final physical line of each cell in this unit when positioning delimiters.
     pub width: Width,
+    /// Environment names that receive the default alignment settings unless overridden in `rules`.
     pub environments: Vec<String>,
+    /// Regular expression identifying the boundary between columns.
     pub delimiter: String,
+    /// Regular expression identifying a row terminator.
     pub row_break: String,
+    /// Use this capture as the column separator; the default uses the whole match.
     pub delimiter_group: Option<usize>,
+    /// Use this capture as the row terminator; the default uses the whole match.
     pub row_break_group: Option<usize>,
+    /// Engine policy for delimiter, row-break and measurement-exclusion patterns.
     pub regex_engine: RegexEngine,
+    /// Positive backtracking limit for patterns that require the enhanced engine.
     pub backtrack_limit: usize,
+    /// Base number of spaces before a column delimiter, in addition to alignment padding.
     pub spaces_before: usize,
+    /// Base number of spaces after a column delimiter.
     pub spaces_after: usize,
+    /// Gap between the last cell and its row terminator, before any extra alignment padding.
     pub spaces_before_row_break: usize,
+    /// Pad eligible rows to line up their terminators, including custom row-break matches.
     #[serde(rename = "align-row-breaks")]
     pub align_double_backslash: bool,
+    /// Include the last eligible row when `align_double_backslash` aligns terminators.
     #[serde(rename = "align-last-row-break")]
     pub align_final_double_backslash: bool,
+    /// Keep same-line content with its row terminator and align the terminators even when
+    /// `align_double_backslash` is off.
     pub align_content_after_row_break: bool,
+    /// Spaces before nonempty same-line content when `align_content_after_row_break` is enabled.
     pub spaces_after_row_break: usize,
+    /// Incorporate the formatted bodies of nested alignment blocks into their parent.
     pub format_children: bool,
+    /// Honor literal `\multicolumn` spans; column-derived justification also recognizes these spans.
     pub multicolumn: bool,
+    /// Align numeric cells on their decimal marker in supported numeric column specifications.
     pub align_decimals: bool,
+    /// Align trailing equation annotations, such as `\label` and `\tag`, in supported displays.
     pub align_equation_labels: bool,
+    /// Measure sections independently across recognized boundaries such as `\midrule` or `\endhead`.
     pub align_by_section: bool,
+    /// Indentation policy for an alignment environment nested inside another enabled alignment.
     pub nested_environment_indent: NestedEnvironmentIndent,
     /// Expand multiple arrows attached to one tikz-cd node.
     pub tikzcd_arrows: bool,
     /// Fold wide table rows using `wrap.columns`.
     pub wrap_rows: bool,
+    /// Line-breaking policy for literal column specifications in supported table headers.
     pub column_spec: ColumnSpecLayout,
+    /// How to handle rows with fewer logical columns than the widest row in the section.
     pub short_rows: ShortRows,
+    /// Position cell contents within the measured width; `Columns` uses column specifications.
     pub justification: Justification,
+    /// Position delimiter text within the measured delimiter width. Only left, right and center are valid.
     pub delimiter_justification: Justification,
     /// Cells matching these regular expressions do not contribute to widths.
     pub dont_measure: Vec<String>,
+    /// Exclude all cells of a row from width measurement when a pattern matches its source text.
     pub dont_measure_rows: Vec<String>,
+    /// Exclude a cell from width measurement when its trimmed text equals a listed string.
     pub dont_measure_literals: Vec<String>,
+    /// Exclude widths tied for largest when measuring each column.
     pub dont_measure_largest: bool,
+    /// Overrides keyed by alignment name. A rule can also select a name absent from `environments`.
     pub rules: BTreeMap<String, AlignmentRule>,
 }
 
 impl Default for AlignmentConfig {
     fn default() -> Self {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         Self {
             enabled: true,
             width: Width::Display,
             environments: DEFAULT_ENVIRONMENTS
                 .iter()
                 .copied()
-                .chain(crate::packages::alignment_environments())
+                .chain(packages::alignment_environments())
                 .filter(|name| seen.insert(*name))
                 .map(String::from)
                 .collect(),
@@ -243,44 +307,77 @@ impl Default for AlignmentConfig {
 }
 
 /// Partial, per-environment overrides. An entry also enables a custom name.
+/// Unset fields inherit the settings for that name. A supplied list replaces the inherited list.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AlignmentRule {
+    /// Include or skip this named block when the global alignment pass is enabled.
     pub enabled: Option<bool>,
+    /// Unit for measuring this block's cells and delimiters.
     pub width: Option<Width>,
+    /// Regular expression matching column separators in this block.
     pub delimiter: Option<String>,
+    /// Regular expression matching row terminators in this block.
     pub row_break: Option<String>,
+    /// Capture to use as the column separator; group zero selects the whole match.
     pub delimiter_group: Option<usize>,
+    /// Capture to use as the row terminator; group zero selects the whole match.
     pub row_break_group: Option<usize>,
+    /// Engine policy for this block's separator and measurement-exclusion patterns.
     pub regex_engine: Option<RegexEngine>,
+    /// Positive backtracking limit for this block's enhanced regular expressions.
     pub backtrack_limit: Option<usize>,
+    /// Base spacing before a column delimiter in this block.
     pub spaces_before: Option<usize>,
+    /// Base spacing after a column delimiter in this block.
     pub spaces_after: Option<usize>,
+    /// Base spacing between a row's last cell and its terminator.
     pub spaces_before_row_break: Option<usize>,
+    /// Pad rows in this block so that their terminators line up.
     #[serde(rename = "align-row-breaks")]
     pub align_double_backslash: Option<bool>,
+    /// Include the block's last eligible row in ordinary terminator alignment.
     #[serde(rename = "align-last-row-break")]
     pub align_final_double_backslash: Option<bool>,
+    /// Align terminators and keep following same-line content attached to its row.
     pub align_content_after_row_break: Option<bool>,
+    /// Gap before same-line content when alignment after the terminator is enabled.
     pub spaces_after_row_break: Option<usize>,
+    /// Include edits to nested alignment blocks when rendering this block.
     pub format_children: Option<bool>,
+    /// Recognize literal `\multicolumn` spans even when justification is not `Columns`.
     pub multicolumn: Option<bool>,
+    /// Align decimal markers where this block's column specification supports them.
     pub align_decimals: Option<bool>,
+    /// Align trailing annotations when the named environment and its header support equation labels.
     pub align_equation_labels: Option<bool>,
+    /// Restart column-width measurement at recognized table section boundaries.
     pub align_by_section: Option<bool>,
+    /// Indentation policy when this environment is nested within another alignment.
     pub nested_environment_indent: Option<NestedEnvironmentIndent>,
+    /// Expand multiple arrows attached to one node in a `tikzcd` environment.
     pub tikzcd_arrows: Option<bool>,
+    /// Fold wide rows at `wrap.columns`; an explicit value also overrides automatic nested-table folding.
     pub wrap_rows: Option<bool>,
+    /// Control expansion of this environment's literal column preamble.
     pub column_spec: Option<ColumnSpecLayout>,
+    /// How to handle rows shorter than their section's logical column count.
     pub short_rows: Option<ShortRows>,
+    /// Horizontal placement of cell text within this block's columns.
     pub justification: Option<Justification>,
+    /// Horizontal placement of delimiters of different widths; `Columns` is invalid here.
     pub delimiter_justification: Option<Justification>,
+    /// Replace the cell-text patterns excluded from width measurement for this block.
     pub dont_measure: Option<Vec<String>>,
+    /// Replace the row-source patterns excluded from width measurement for this block.
     pub dont_measure_rows: Option<Vec<String>>,
+    /// Replace the exact cell texts excluded from width measurement for this block.
     pub dont_measure_literals: Option<Vec<String>>,
+    /// Ignore the largest measured single-cell width in each column, including ties.
     pub dont_measure_largest: Option<bool>,
 }
 
+/// Validated matchers shared by environments with the same default settings.
 #[derive(Debug)]
 pub struct CompiledAlignment {
     rules: BTreeMap<String, Arc<CompiledRule>>,
@@ -295,6 +392,11 @@ struct CompiledRule {
     dont_measure_rows: Vec<Matcher>,
 }
 
+/// Compile alignment settings for formatting.
+///
+/// # Errors
+///
+/// Returns an error when an alignment rule or its options are invalid.
 pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
     let mut rules = BTreeMap::new();
     let mut base = config.clone();
@@ -302,7 +404,7 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
     base.rules.clear();
     let default = Arc::new(compile_rule(base.clone(), "default")?);
     for name in &config.environments {
-        let package_default = crate::packages::tikz_diagrams::default_alignment_delimiter(name);
+        let package_default = packages::tikz_diagrams::default_alignment_delimiter(name);
         if config.delimiter == "&"
             && let Some(delimiter) = package_default
         {
@@ -554,8 +656,12 @@ struct Block {
 }
 
 /// Format selected alignment environments, retaining their original boundaries.
+///
+/// # Errors
+///
+/// Returns an error when parsing or layout planning fails.
 pub fn format_alignment(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {
-    let mut parsing = crate::parse_context::ParseContext::new(config);
+    let mut parsing = ParseContext::new(config);
     format_alignment_with_context(
         source,
         config,
@@ -567,9 +673,9 @@ pub fn format_alignment(source: &str, config: &CompiledConfig) -> Result<String,
 
 pub(crate) fn format_alignment_after_indent(
     source: &str,
-    kind: crate::FileKind,
+    kind: FileKind,
     config: &CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
 ) -> Result<String, FormatError> {
     let heads;
     let source = if config.config.alignment.enabled && source.contains(r"\tablehead") {
@@ -609,7 +715,7 @@ pub(crate) fn format_alignment_after_indent(
     }?;
     let formatted = hanging_nested_alignment_indentation(&formatted, config, parsing)?;
     if formatted.contains(r"\xymatrix") {
-        crate::packages::tikz_diagrams::format_xy_matrices(&formatted, config, parsing)
+        packages::tikz_diagrams::format_xy_matrices(&formatted, config, parsing)
     } else {
         Ok(formatted)
     }
@@ -618,12 +724,28 @@ pub(crate) fn format_alignment_after_indent(
 #[path = "packages/alignment/repeated_heads.rs"]
 mod repeated_heads;
 
+fn is_matrix_display(block: &SharedBlock) -> bool {
+    !block.end.is_empty()
+        && (block.kind == BlockKind::Special
+            && matches!(block.name.as_str(), "displayMath" | "displayMathTeX")
+            || block.kind == BlockKind::Environment
+                && matches!(
+                    block.name.trim_end_matches('*'),
+                    "equation"
+                        | "displaymath"
+                        | "align"
+                        | "alignat"
+                        | "gather"
+                        | "multline"
+                        | "flalign"
+                ))
+}
+
 fn command_matrices(
     source: &str,
     config: &CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
 ) -> Result<String, FormatError> {
-    use crate::syntax::{self, BlockKind, TokenKind};
     let parsed = parsing.snapshot(source, true, true)?;
     let analysis = parsed.analysis(&config.config);
     let displays = crate::code_layout::merged(
@@ -632,22 +754,7 @@ fn command_matrices(
             .as_deref()
             .expect("matrix blocks")
             .iter()
-            .filter(|block| {
-                !block.end.is_empty()
-                    && (block.kind == BlockKind::Special
-                        && matches!(block.name.as_str(), "displayMath" | "displayMathTeX")
-                        || block.kind == BlockKind::Environment
-                            && matches!(
-                                block.name.trim_end_matches('*'),
-                                "equation"
-                                    | "displaymath"
-                                    | "align"
-                                    | "alignat"
-                                    | "gather"
-                                    | "multline"
-                                    | "flalign"
-                            ))
-            })
+            .filter(|block| is_matrix_display(block))
             .map(|block| block.body.clone())
             .collect(),
     );
@@ -661,7 +768,7 @@ fn command_matrices(
     } else {
         "\n"
     };
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     for token in parsed.tokens.as_deref().expect("matrix tokens") {
         if !matches!(token.kind, TokenKind::Protected | TokenKind::Command) {
             continue;
@@ -682,7 +789,7 @@ fn command_matrices(
                 crate::package_commands::single_physics_matrix(source, end, token.span.end)
             }
             matrix_name
-                if crate::packages::math::tabstack_matrix(matrix_name)
+                if packages::math::tabstack_matrix(matrix_name)
                     && !custom_tabs
                     && token.kind == TokenKind::Protected
                     && analysis
@@ -690,7 +797,7 @@ fn command_matrices(
                         .invocation_context_at(at)
                         .has_package("tabstackengine") =>
             {
-                crate::layout::signature_argument_ranges(
+                layout::signature_argument_ranges(
                     source,
                     end..token.span.end,
                     b"om".iter().copied(),
@@ -718,7 +825,7 @@ fn command_matrices(
         {
             continue;
         }
-        if let Some(rendered) = crate::packages::tikz_diagrams::render_matrix(
+        if let Some(rendered) = packages::tikz_diagrams::render_matrix(
             source,
             at,
             matrix.clone(),
@@ -736,7 +843,7 @@ fn command_matrices(
 fn hanging_nested_alignment_indentation(
     source: &str,
     config: &CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
 ) -> Result<String, FormatError> {
     if !config.alignment.rules.values().any(|rule| {
         rule.settings.enabled
@@ -746,7 +853,7 @@ fn hanging_nested_alignment_indentation(
     }
     let parsed = parsing.snapshot(source, true, true)?;
     let environments = parsed.environment_ranges(&config.config)?;
-    let is_alignment = |environment: &crate::syntax::Environment| {
+    let is_alignment = |environment: &Environment| {
         config
             .alignment
             .rules
@@ -771,18 +878,18 @@ fn hanging_nested_alignment_indentation(
         }) {
             continue;
         }
-        let begin_line = crate::syntax::line_start(source, child.begin.start);
+        let begin_line = syntax::line_start(source, child.begin.start);
         let prefix = &source[begin_line..child.begin.start];
         if prefix.trim_matches([' ', '\t']).is_empty() {
             continue;
         }
-        let shift = crate::wrap::display_width(prefix, 0, config.config.indent.width)
+        let shift = wrap::display_width(prefix, 0, config.config.indent.width)
             .saturating_sub(1)
             .min(config.config.indent.maximum.unwrap_or(usize::MAX));
         if shift == 0 {
             continue;
         }
-        let end_line = crate::syntax::line_start(source, child.end.start);
+        let end_line = syntax::line_start(source, child.end.start);
         for (line_start, _) in parsed
             .document
             .lines()
@@ -816,7 +923,7 @@ fn hanging_nested_alignment_indentation(
             output.push_str(body);
         } else {
             let indent_width =
-                crate::wrap::display_width(&body[..indent_end], 0, config.config.indent.width);
+                wrap::display_width(&body[..indent_end], 0, config.config.indent.width);
             output.extend(std::iter::repeat_n(
                 ' ',
                 indent_width.saturating_add(*shift),
@@ -835,63 +942,147 @@ enum AlignmentInput {
     Aligned,
 }
 
+fn nest_alignment_blocks(blocks: &mut [Block]) -> Vec<usize> {
+    let mut roots = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for index in 0..blocks.len() {
+        while stack
+            .last()
+            .is_some_and(|&parent| blocks[parent].end <= blocks[index].begin)
+        {
+            stack.pop();
+        }
+        if let Some(&parent) = stack.last() {
+            if blocks[index].end <= blocks[parent].end {
+                blocks[parent].children.push(index);
+            } else {
+                roots.push(index);
+            }
+        } else {
+            roots.push(index);
+        }
+        stack.push(index);
+    }
+    roots
+}
+struct AlignmentSyntax {
+    matrix_command: bool,
+    structure_needed: bool,
+    has_code_after: bool,
+}
+impl AlignmentSyntax {
+    fn detect(source: &str, config: &CompiledConfig) -> Option<Self> {
+        if !config.config.alignment.enabled {
+            return None;
+        }
+        let advanced = !config.config.alignment.rules.is_empty();
+        let matrix_command = source.match_indices("\\matrix").any(|(start, _)| {
+            !syntax::is_escaped(source, start)
+                && syntax::command_at(source, start).is_some_and(|(name, _)| name == "matrix")
+        });
+        let tikz_matrix = source.contains("\\node") && source.contains("matrix");
+        let markup = source.contains("%*");
+        // Ordinary documents without an alignment block need no extra token pass.
+        if !advanced
+            && !matrix_command
+            && !tikz_matrix
+            && !markup
+            && config.config.syntax.environment_pattern.is_none()
+            && config.config.syntax.environment_aliases.is_empty()
+            && config.config.syntax.inferred_environment_aliases.is_empty()
+            && config.config.syntax.environment_alias_events.is_empty()
+            && !source.match_indices("\\begin").any(|(start, _)| {
+                syntax::command_at(source, start)
+                    .and_then(|(command, end)| syntax::env_after_command(source, command, end))
+                    .is_some_and(|(name, begin, _)| {
+                        begin
+                            && config
+                                .alignment
+                                .rules
+                                .get(name)
+                                .is_some_and(|rule| rule.settings.enabled)
+                    })
+            })
+        {
+            return None;
+        }
+        let has_code_after = source.contains(r"\CodeAfter");
+        let structure_needed =
+            advanced || matrix_command || tikz_matrix || source.contains('[') || has_code_after;
+        Some(Self {
+            matrix_command,
+            structure_needed,
+            has_code_after,
+        })
+    }
+}
+
+struct AlignmentTree<'tree> {
+    blocks: &'tree [Block],
+    roots: &'tree [usize],
+    ranges: &'tree [Range<usize>],
+    uncovered: &'tree [usize],
+    input: AlignmentInput,
+}
+
 fn format_alignment_with_context(
     source: &str,
     config: &CompiledConfig,
     input: AlignmentInput,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
     joined_cells: &mut bool,
 ) -> Result<String, FormatError> {
-    if !config.config.alignment.enabled {
+    let Some(syntax) = AlignmentSyntax::detect(source, config) else {
+        return Ok(source.into());
+    };
+    let parsed = parsing.snapshot(source, true, syntax.structure_needed)?;
+    let environments = parsed.environment_ranges(&config.config)?;
+    let doc =
+        AlignmentDocument::from_parsed(source, config, parsed, environments, syntax.has_code_after);
+    let (mut blocks, all_environment_ranges) = doc.blocks(parsed, environments, &syntax)?;
+    if blocks.is_empty() {
         return Ok(source.into());
     }
-    let advanced = !config.config.alignment.rules.is_empty();
-    let matrix_command = source.match_indices("\\matrix").any(|(start, _)| {
-        !crate::syntax::is_escaped(source, start)
-            && crate::syntax::command_at(source, start).is_some_and(|(name, _)| name == "matrix")
-    });
-    let tikz_matrix = source.contains("\\node") && source.contains("matrix");
-    let matrix_enabled = config
-        .alignment
-        .rules
-        .get("matrix")
-        .is_some_and(|rule| rule.settings.enabled);
-    let markup = source.contains("%*");
-    // Ordinary documents without an alignment block need no extra token pass.
-    if !advanced
-        && !matrix_command
-        && !tikz_matrix
-        && !markup
-        && config.config.syntax.environment_pattern.is_none()
-        && config.config.syntax.environment_aliases.is_empty()
-        && config.config.syntax.inferred_environment_aliases.is_empty()
-        && config.config.syntax.environment_alias_events.is_empty()
-        && !source.match_indices("\\begin").any(|(start, _)| {
-            crate::syntax::command_at(source, start)
-                .and_then(|(command, end)| crate::syntax::env_after_command(source, command, end))
-                .is_some_and(|(name, begin, _)| {
-                    begin
-                        && config
-                            .alignment
-                            .rules
-                            .get(name)
-                            .is_some_and(|rule| rule.settings.enabled)
-                })
-        })
-    {
-        return Ok(source.into());
+    let uncovered_environment = next_uncovered_ranges(&all_environment_ranges);
+    let roots = nest_alignment_blocks(&mut blocks);
+    let mut rendered = vec![String::new(); blocks.len()];
+    let tree = AlignmentTree {
+        blocks: &blocks,
+        roots: &roots,
+        ranges: &all_environment_ranges,
+        uncovered: &uncovered_environment,
+        input,
+    };
+    for index in (0..blocks.len()).rev() {
+        rendered[index] = doc.render(&tree, index, &rendered, joined_cells)?;
     }
-    let has_code_after = source.contains(r"\CodeAfter");
-    let structure_needed =
-        advanced || matrix_command || tikz_matrix || source.contains('[') || has_code_after;
-    let parsed = parsing.snapshot(source, true, structure_needed)?;
-    let protected = &parsed.protected;
-    let analysis = parsed.analysis(&config.config);
-    let mut data_ends = std::collections::HashMap::new();
+    let mut edits = EditPlan::new();
+    let mut cursor = 0;
+    for root in roots {
+        let body = blocks[root].body.clone();
+        if body.start < cursor {
+            continue;
+        }
+        cursor = body.end;
+        if source[body.clone()] != rendered[root] {
+            edits.replace(body, std::mem::take(&mut rendered[root]));
+        }
+    }
+    edits.apply_ordered(source)
+}
+
+fn data_ends(
+    source: &str,
+    parsed: &ParsedText,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis,
+    has_code_after: bool,
+) -> HashMap<usize, usize> {
+    let mut data_ends = HashMap::new();
     if has_code_after {
         let structure = parsed.blocks.as_deref().expect("parsed structure");
         for (marker, parent) in
-            crate::package_tables::code_after_markers(structure, &config.config, &analysis)
+            package_tables::code_after_markers(structure, &config.config, analysis)
         {
             let pos = structure[marker].begin.start;
             let line = source[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -905,116 +1096,171 @@ fn format_alignment_with_context(
                 .or_insert(end);
         }
     }
-    let cached_tokens = parsed.tokens.as_deref().expect("parsed tokens");
-    let declared_column_types = if config
-        .alignment
-        .rules
-        .values()
-        .any(|rule| rule.settings.justification == Justification::Columns)
-    {
-        column_spec::declared_types(source, cached_tokens, config)
-    } else {
-        column_spec::TypeHistory::default()
-    };
-    let environments = parsed.environment_ranges(&config.config)?;
-    let known_package_environment = crate::packages::is_alignment_environment;
-    let check_declarations = environments.iter().any(|environment| {
-        known_package_environment(&environment.name)
-            || equation_labels::environment(&environment.name)
-                && config
+    data_ends
+}
+
+impl<'document> AlignmentDocument<'document> {
+    fn from_parsed(
+        source: &'document str,
+        config: &'document CompiledConfig,
+        parsed: &'document ParsedText,
+        environments: &[Environment],
+        has_code_after: bool,
+    ) -> Self {
+        let protected = &parsed.protected;
+        let analysis = parsed.analysis(&config.config);
+        let cached_tokens = parsed.tokens.as_deref().expect("parsed tokens");
+        let declared_column_types = if config
+            .alignment
+            .rules
+            .values()
+            .any(|rule| rule.settings.justification == Justification::Columns)
+        {
+            column_spec::declared_types(source, cached_tokens, config)
+        } else {
+            column_spec::TypeHistory::default()
+        };
+        let known_package_environment = packages::is_alignment_environment;
+        let check_declarations = environments.iter().any(|environment| {
+            known_package_environment(&environment.name)
+                || equation_labels::environment(&environment.name)
+                    && config
+                        .alignment
+                        .rules
+                        .get(&environment.name)
+                        .is_some_and(|r| r.settings.align_equation_labels)
+        });
+        let declared_ray_commands = if environments
+            .iter()
+            .any(|environment| package_tables::is_tabularray(&environment.name))
+        {
+            analysis
+                .declared_commands()
+                .iter()
+                .any(|name| column_spec::TABULARRAY_STYLE_COMMANDS.contains(&name.as_str()))
+                || column_spec::TABULARRAY_STYLE_COMMANDS
+                    .iter()
+                    .any(|name| config.config.syntax.commands.contains_key(*name))
+        } else {
+            false
+        };
+        let data_ends = data_ends(source, parsed, config, &analysis, has_code_after);
+        Self {
+            source,
+            config,
+            analysis,
+            protected,
+            check_declarations,
+            declared_ray_commands,
+            declared_column_types,
+            data_ends,
+            fold_newline: OnceCell::new(),
+        }
+    }
+}
+
+struct AlignmentDocument<'document> {
+    source: &'document str,
+    config: &'document CompiledConfig,
+    analysis: SourceAnalysis<'document>,
+    protected: &'document [Range<usize>],
+    check_declarations: bool,
+    declared_ray_commands: bool,
+    declared_column_types: column_spec::TypeHistory,
+    data_ends: HashMap<usize, usize>,
+    fold_newline: OnceCell<&'static str>,
+}
+impl AlignmentDocument<'_> {
+    fn declared_default(&self, name: &str) -> bool {
+        self.check_declarations && self.analysis.declared_environments().contains(name)
+    }
+    fn newline(&self) -> &'static str {
+        self.fold_newline.get_or_init(|| {
+            if self.source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        })
+    }
+
+    fn environment_blocks(&self, environments: &[Environment]) -> Vec<Block> {
+        let Self {
+            source,
+            config,
+            protected,
+            analysis,
+            ..
+        } = self;
+        environments
+            .iter()
+            .filter(|environment| {
+                config
                     .alignment
                     .rules
                     .get(&environment.name)
-                    .is_some_and(|r| r.settings.align_equation_labels)
-    });
-    let declared_default =
-        |name: &str| check_declarations && analysis.declared_environments().contains(name);
-    let declared_ray_commands = if environments
-        .iter()
-        .any(|environment| crate::package_tables::is_tabularray(&environment.name))
-    {
-        analysis
-            .declared_commands()
-            .iter()
-            .any(|name| column_spec::TABULARRAY_STYLE_COMMANDS.contains(&name.as_str()))
-            || column_spec::TABULARRAY_STYLE_COMMANDS
-                .iter()
-                .any(|name| config.config.syntax.commands.contains_key(*name))
-    } else {
-        false
-    };
-    let mut all_environment_ranges = environments
-        .iter()
-        .map(|e| e.begin.start..e.end.end)
-        .collect::<Vec<_>>();
-    let mut blocks = environments
-        .iter()
-        .filter(|environment| {
-            config
-                .alignment
-                .rules
-                .get(&environment.name)
-                .is_some_and(|r| r.settings.enabled)
-                && !crate::syntax::is_protected(environment.begin.start, protected)
-                && (!known_package_environment(&environment.name)
-                    || !declared_default(&environment.name)
-                    || config
-                        .config
-                        .alignment
-                        .rules
-                        .contains_key(&environment.name))
-                && (environment.name != "deptext"
-                    || config.config.alignment.rules.contains_key("deptext")
-                    || config.config.alignment.delimiter != "&"
-                    || crate::packages::tikz_diagrams::default_separator_safe(
-                        &source[environment.body.start
-                            ..crate::layout::environment_header_end(
-                                source,
-                                environment.body.clone(),
-                                &environment.name,
-                                &config.config,
-                                &analysis,
-                            )],
-                    ))
-        })
-        .map(|environment| Block {
-            begin: environment.begin.start,
-            body: environment.body.clone(),
-            end: environment.end.end,
-            name: environment.name.clone(),
-            children: Vec::new(),
-            environment: true,
-            markup_indent: None,
-        })
-        .collect::<Vec<_>>();
-    if structure_needed {
-        use crate::syntax::BlockKind;
-        let tokens = cached_tokens;
-        let structural = parsed.blocks.as_deref().expect("parsed structure");
-        // A bracket argument belongs to its command. Parent alignments must
-        // not see its column/row tokens; nested environments still receive
-        // their own alignment blocks and format independently.
-        for block in structural.iter().filter(|block| {
-            block.kind == BlockKind::OptionalArgument
-                && block.parent.is_some_and(|parent| {
-                    matches!(
-                        structural[parent].kind,
-                        BlockKind::Command | BlockKind::Heading
-                    )
-                })
-        }) {
-            all_environment_ranges.push(block.begin.start..block.end.end);
-        }
+                    .is_some_and(|r| r.settings.enabled)
+                    && !syntax::is_protected(environment.begin.start, protected)
+                    && (!packages::is_alignment_environment(&environment.name)
+                        || !self.declared_default(&environment.name)
+                        || config
+                            .config
+                            .alignment
+                            .rules
+                            .contains_key(&environment.name))
+                    && (environment.name != "deptext"
+                        || config.config.alignment.rules.contains_key("deptext")
+                        || config.config.alignment.delimiter != "&"
+                        || packages::tikz_diagrams::default_separator_safe(
+                            &source[environment.body.start
+                                ..layout::environment_header_end(
+                                    source,
+                                    environment.body.clone(),
+                                    &environment.name,
+                                    &config.config,
+                                    analysis,
+                                )],
+                        ))
+            })
+            .map(|environment| Block {
+                begin: environment.begin.start,
+                body: environment.body.clone(),
+                end: environment.end.end,
+                name: environment.name.clone(),
+                children: Vec::new(),
+                environment: true,
+                markup_indent: None,
+            })
+            .collect()
+    }
+
+    fn collect_matrices(
+        &self,
+        tokens: &[Token],
+        structural: &[SharedBlock],
+        matrix_command: bool,
+        blocks: &mut Vec<Block>,
+        all_environment_ranges: &mut Vec<Range<usize>>,
+    ) {
+        let Self {
+            config,
+            source,
+            analysis,
+            ..
+        } = self;
+        let matrix_enabled = config
+            .alignment
+            .rules
+            .get("matrix")
+            .is_some_and(|rule| rule.settings.enabled);
         let explicit_matrix = config.config.alignment.rules.contains_key("matrix");
         let matrix_redefined = !explicit_matrix
             && matrix_command
             && (config.config.syntax.commands.contains_key("matrix")
                 || analysis.declared_commands().contains("matrix"));
         if matrix_command && !matrix_redefined {
-            for token in tokens.iter() {
-                if token.kind != crate::syntax::TokenKind::Command
-                    || &source[token.span.clone()] != "\\matrix"
-                {
+            for token in tokens {
+                if token.kind != TokenKind::Command || &source[token.span.clone()] != "\\matrix" {
                     continue;
                 }
                 let Some((body, end)) = matrix_command_body(source, token.span.end) else {
@@ -1052,11 +1298,22 @@ fn format_alignment_with_context(
                 });
             }
         }
-        let mut seen_blocks: std::collections::HashSet<_> = blocks
+    }
+
+    fn collect_configured_blocks(
+        &self,
+        structural: &[SharedBlock],
+        blocks: &mut Vec<Block>,
+        all_environment_ranges: &mut Vec<Range<usize>>,
+    ) {
+        let Self {
+            config, protected, ..
+        } = self;
+        let mut seen_blocks: HashSet<_> = blocks
             .iter()
             .map(|block| (block.name.clone(), block.body.start, block.body.end))
             .collect();
-        for block in structural.iter().filter(|_| advanced) {
+        for block in structural {
             if matches!(
                 block.kind,
                 BlockKind::MandatoryArgument | BlockKind::OptionalArgument
@@ -1081,7 +1338,7 @@ fn format_alignment_with_context(
             });
             if !allowed
                 || block.body.is_empty()
-                || crate::syntax::is_protected(block.begin.start, protected)
+                || syntax::is_protected(block.begin.start, protected)
             {
                 continue;
             }
@@ -1119,80 +1376,73 @@ fn format_alignment_with_context(
             });
         }
     }
-    if markup {
-        for block in markup_blocks(source, config, protected)? {
-            all_environment_ranges.push(block.begin..block.end);
-            blocks.push(block);
-        }
-    }
-    all_environment_ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
-    blocks.sort_by_key(|b| (b.begin, std::cmp::Reverse(b.end)));
-    if blocks.is_empty() {
-        return Ok(source.into());
-    }
-    let uncovered_environment = next_uncovered_ranges(&all_environment_ranges);
-    let mut roots = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for index in 0..blocks.len() {
-        while stack
-            .last()
-            .is_some_and(|&parent| blocks[parent].end <= blocks[index].begin)
-        {
-            stack.pop();
-        }
-        if let Some(&parent) = stack.last() {
-            if blocks[index].end <= blocks[parent].end {
-                blocks[parent].children.push(index);
-            } else {
-                roots.push(index);
-            }
-        } else {
-            roots.push(index);
-        }
-        stack.push(index);
-    }
-    let mut rendered = vec![String::new(); blocks.len()];
-    let fold_newline = std::cell::OnceCell::new();
-    for index in (0..blocks.len()).rev() {
-        let block = &blocks[index];
-        let declared_column_types = declared_column_types.at(block.begin);
-        let rule = &config.alignment.rules[&block.name];
-        let children = if rule.settings.format_children {
-            block
-                .children
-                .iter()
-                .map(|&child| (blocks[child].body.clone(), rendered[child].as_str()))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let content_start = if block.environment {
-            crate::layout::environment_header_end(
-                source,
-                block.body.clone(),
-                &block.name,
-                &config.config,
-                &analysis,
-            )
-        } else {
-            block.body.start
-        };
-        if crate::packages::equation_floats::ieee_box(&block.name)
-            && (source.contains(r"\IEEEeqnarraydefcol")
-                || !column_spec::equation_header_argument(&source[block.body.start..content_start])
-                    .is_some_and(|cols| {
-                        !cols.is_empty() && cols.bytes().all(|byte| b"lcrLCR".contains(&byte))
-                    }))
-        {
-            rendered[index] = edited_source(source, block.body.clone(), &children).into_owned();
-            continue;
-        }
-        let opaque = alignment_opaque_ranges(
-            content_start..block.body.end,
-            &all_environment_ranges,
-            &uncovered_environment,
+
+    fn blocks(
+        &self,
+        parsed: &ParsedText,
+        environments: &[Environment],
+        syntax: &AlignmentSyntax,
+    ) -> Result<(Vec<Block>, Vec<Range<usize>>), FormatError> {
+        let Self {
+            source,
+            config,
             protected,
-        );
+            ..
+        } = self;
+        let mut all_environment_ranges = environments
+            .iter()
+            .map(|e| e.begin.start..e.end.end)
+            .collect::<Vec<_>>();
+        let mut blocks = self.environment_blocks(environments);
+        if syntax.structure_needed {
+            let structural = parsed.blocks.as_deref().expect("parsed structure");
+            // A bracket argument belongs to its command. Parent alignments must
+            // not see its column/row tokens; nested environments still receive
+            // their own alignment blocks and format independently.
+            for block in structural.iter().filter(|block| {
+                block.kind == BlockKind::OptionalArgument
+                    && block.parent.is_some_and(|parent| {
+                        matches!(
+                            structural[parent].kind,
+                            BlockKind::Command | BlockKind::Heading
+                        )
+                    })
+            }) {
+                all_environment_ranges.push(block.begin.start..block.end.end);
+            }
+            self.collect_matrices(
+                parsed.tokens.as_deref().expect("parsed tokens"),
+                structural,
+                syntax.matrix_command,
+                &mut blocks,
+                &mut all_environment_ranges,
+            );
+            if !config.config.alignment.rules.is_empty() {
+                self.collect_configured_blocks(
+                    structural,
+                    &mut blocks,
+                    &mut all_environment_ranges,
+                );
+            }
+        }
+        if source.contains("%*") {
+            for block in markup_blocks(source, config, protected)? {
+                all_environment_ranges.push(block.begin..block.end);
+                blocks.push(block);
+            }
+        }
+        all_environment_ranges.sort_by_key(|r| (r.start, Reverse(r.end)));
+        blocks.sort_by_key(|b| (b.begin, Reverse(b.end)));
+        Ok((blocks, all_environment_ranges))
+    }
+
+    fn diagram_rule(
+        &self,
+        block: &Block,
+        rule: &CompiledRule,
+        content_start: usize,
+    ) -> Result<Option<CompiledRule>, FormatError> {
+        let Self { source, config, .. } = self;
         let diagram_separator = (block.name == "tikzcd"
             && rule.settings.delimiter == "&"
             && config
@@ -1204,7 +1454,7 @@ fn format_alignment_with_context(
         .then(|| {
             let header = source[block.body.start..content_start].trim();
             let options = header.strip_prefix('[')?.strip_suffix(']')?;
-            crate::packages::keys::definition_entries(options)
+            packages::keys::definition_entries(options)
                 .into_iter()
                 .filter_map(|range| options[range].trim_end_matches(',').split_once('='))
                 .filter(|(_, value)| !value.contains('%'))
@@ -1219,22 +1469,30 @@ fn format_alignment_with_context(
                 })
         })
         .flatten()
-        .filter(|value| {
-            crate::syntax::command_at(value, 0).is_some_and(|(_, end)| end == value.len())
-        });
-        let diagram_rule = if let Some(separator) = diagram_separator {
+        .filter(|value| syntax::command_at(value, 0).is_some_and(|(_, end)| end == value.len()));
+        Ok(if let Some(separator) = diagram_separator {
             let mut settings = rule.settings.clone();
             settings.delimiter = regex::escape(separator);
             Some(compile_rule(settings, "tikzcd").map_err(FormatError::Syntax)?)
         } else {
             None
-        };
-        let rule = diagram_rule.as_ref().unwrap_or(rule);
-        let math_cells = (block.environment
+        })
+    }
+
+    fn math_cells<'a>(
+        &'a self,
+        block: &Block,
+        rule: &CompiledRule,
+        opaque: &'a [Range<usize>],
+    ) -> Option<MathCells<'a>> {
+        let Self {
+            config, analysis, ..
+        } = self;
+        (block.environment
             && matches!(block.name.as_str(), "align" | "align*")
             && config.config.math.enabled
-            && config.config.math.wrap == crate::math_layout::MathWrap::Break
-            && !declared_default(&block.name)
+            && config.config.math.wrap == MathWrap::Break
+            && !self.declared_default(&block.name)
             && !config
                 .config
                 .syntax
@@ -1244,24 +1502,34 @@ fn format_alignment_with_context(
             && rule.settings.row_break == DEFAULT_ROW_BREAK)
             .then(|| MathCells {
                 config,
-                opaque: &opaque,
+                opaque,
                 declared: analysis.declared_commands(),
                 columns: config.config.wrap.columns,
-                newline: fold_newline.get_or_init(|| {
-                    if source.contains("\r\n") {
-                        "\r\n"
-                    } else {
-                        "\n"
-                    }
-                }),
-            });
-        let label_layout = (rule.settings.align_equation_labels
+                newline: self.newline(),
+            })
+    }
+
+    fn label_layout<'a>(
+        &self,
+        block: &Block,
+        rule: &CompiledRule,
+        content_start: usize,
+        opaque: &'a [Range<usize>],
+        math_cells: Option<&MathCells>,
+    ) -> Option<equation_labels::Layout<'a>> {
+        let Self {
+            source,
+            config,
+            analysis,
+            ..
+        } = self;
+        (rule.settings.align_equation_labels
             && block.environment
             && equation_labels::supports_header(
                 &block.name,
                 &source[block.body.start..content_start],
             )
-            && !declared_default(&block.name)
+            && !self.declared_default(&block.name)
             && !config
                 .config
                 .syntax
@@ -1273,91 +1541,96 @@ fn format_alignment_with_context(
                 math_cells
                     .as_ref()
                     .map_or(config.config.wrap.columns, |math| math.columns),
-                &opaque,
+                opaque,
                 |name| {
                     config.config.syntax.commands.contains_key(name)
                         || analysis.declared_commands().contains(name)
                 },
             )
         })
-        .flatten();
-        let labels_only = (equation_labels::ADDITIONAL_ENVIRONMENTS.contains(&block.name.as_str())
-            || matches!(block.name.as_str(), "multline" | "multline*"))
-            && !config.config.alignment.environments.contains(&block.name)
-            && !config.config.alignment.rules.contains_key(&block.name);
-        if labels_only && label_layout.is_none() {
-            let mut joins = Vec::new();
-            if !analysis.declared_environments().contains(&block.name)
-                && !config
-                    .config
-                    .syntax
-                    .environment_arguments
-                    .contains_key(&block.name)
-                && source[content_start..block.body.end].contains(r"\\")
-            {
-                let rows = split_rows(
-                    source,
-                    content_start..block.body.end,
-                    rule,
-                    &opaque,
-                    &block.name,
-                    false,
-                    true,
-                )?;
-                if rows.iter().any(|row| !row.tail.is_empty()) {
-                    for row in rows.into_iter().filter(|row| !row.standalone) {
-                        for cell in row.cells {
-                            let raw = &source[cell.clone()];
-                            let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
-                            if !trimmed.contains('\n')
-                                || crate::syntax::overlaps(&cell, &opaque)
-                                || contains_comment(source, cell.clone(), &opaque)
-                            {
-                                continue;
-                            }
-                            let start = cell.start + raw.len()
-                                - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-                            if let Cow::Owned(joined) =
-                                join_cell_lines(Cow::Borrowed(trimmed), true)
-                            {
-                                joins.push((start..start + trimmed.len(), joined));
-                                *joined_cells = true;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut edits = children;
-            edits.extend(
-                joins
-                    .iter()
-                    .map(|(range, text)| (range.clone(), text.as_str())),
-            );
-            edits.sort_unstable_by_key(|(range, _)| range.start);
-            rendered[index] = apply_edits(source, block.body.clone(), &edits);
-            continue;
-        }
-        let columns = if rule.settings.justification == Justification::Columns
-            && block.environment
-            && !declared_default(&block.name)
+        .flatten()
+    }
+
+    fn join_label_rows(
+        &self,
+        block: &Block,
+        rule: &CompiledRule,
+        content_start: usize,
+        opaque: &[Range<usize>],
+        children: Vec<(Range<usize>, &str)>,
+        joined_cells: &mut bool,
+    ) -> Result<String, FormatError> {
+        let Self {
+            source,
+            config,
+            analysis,
+            ..
+        } = self;
+        let mut joins = Vec::new();
+        if !analysis.declared_environments().contains(&block.name)
             && !config
                 .config
                 .syntax
                 .environment_arguments
                 .contains_key(&block.name)
-            && (!crate::package_tables::is_tabularray(&block.name) || !declared_ray_commands)
+            && source[content_start..block.body.end].contains(r"\\")
         {
-            column_spec::for_environment(
+            let rows = row_scanner::split_rows(
+                source,
+                content_start..block.body.end,
+                rule,
+                opaque,
                 &block.name,
-                &source[block.body.start..content_start],
-                declared_column_types,
-            )
-        } else {
-            None
-        };
+                false,
+                true,
+            )?;
+            if rows.iter().any(|row| !row.tail.is_empty()) {
+                for row in rows.into_iter().filter(|row| !row.standalone) {
+                    for cell in row.cells {
+                        let raw = &source[cell.clone()];
+                        let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
+                        if !trimmed.contains('\n')
+                            || syntax::overlaps(&cell, opaque)
+                            || contains_comment(source, cell.clone(), opaque)
+                        {
+                            continue;
+                        }
+                        let start = cell.start + raw.len()
+                            - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
+                        if let Cow::Owned(joined) = join_cell_lines(Cow::Borrowed(trimmed), true) {
+                            joins.push((start..start + trimmed.len(), joined));
+                            *joined_cells = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut edits = children;
+        edits.extend(
+            joins
+                .iter()
+                .map(|(range, text)| (range.clone(), text.as_str())),
+        );
+        edits.sort_unstable_by_key(|(range, _)| range.start);
+        Ok(apply_edits(source, block.body.clone(), &edits))
+    }
+
+    fn row_fold(
+        &self,
+        block: &Block,
+        rule: &CompiledRule,
+        blocks: &[Block],
+        math_cells: Option<&MathCells>,
+    ) -> Option<RowFold> {
+        let Self {
+            source,
+            config,
+            analysis,
+            ..
+        } = self;
         let diagram_arrows = block.name == "tikzcd"
             && rule.settings.tikzcd_arrows
-            && !declared_default(&block.name)
+            && !self.declared_default(&block.name)
             && !config
                 .config
                 .syntax
@@ -1368,7 +1641,7 @@ fn format_alignment_with_context(
                 .any(|n| config.config.syntax.commands.contains_key(*n));
         let nested_table = block.environment
             && rule.settings.format_children
-            && crate::package_tables::is_table(&block.name)
+            && package_tables::is_table(&block.name)
             && block
                 .children
                 .iter()
@@ -1385,8 +1658,8 @@ fn format_alignment_with_context(
             .then_some(config.config.wrap.columns)
             .filter(|_| {
                 block.environment
-                    && !declared_default(&block.name)
-                    && (crate::package_tables::is_table(&block.name)
+                    && !self.declared_default(&block.name)
+                    && (package_tables::is_table(&block.name)
                         || (block.name.contains("NiceArray")
                             && crate::package_environments::column_spec_slot(&block.name)
                                 .is_some())
@@ -1395,30 +1668,39 @@ fn format_alignment_with_context(
                         || row_wrap_override == Some(true))
             })
             .or_else(|| diagram_arrows.then_some(usize::MAX));
-        let fold = row_limit
+        row_limit
             .or_else(|| math_cells.as_ref().map(|math| math.columns))
             .map(|limit| RowFold {
                 natural_terminator: nested_table
                     && row_wrap_override.is_none()
                     && !config.config.alignment.wrap_rows,
-                table_math: nested_table
+                table_math: if nested_table
                     && config.config.math.enabled
-                    && config.config.math.wrap == crate::math_layout::MathWrap::Break,
-                compact_matrix: !declared_default("matrix")
-                    && !analysis.declared_commands().contains("parbox")
-                    && !config.config.syntax.commands.contains_key("parbox")
-                    && !config
-                        .config
-                        .syntax
-                        .environment_arguments
-                        .contains_key("matrix")
-                    && !config.config.alignment.rules.contains_key("matrix")
-                    && config
-                        .config
-                        .alignment
-                        .environments
-                        .iter()
-                        .any(|env| env == "matrix"),
+                    && config.config.math.wrap == MathWrap::Break
+                {
+                    if !self.declared_default("matrix")
+                        && !analysis.declared_commands().contains("parbox")
+                        && !config.config.syntax.commands.contains_key("parbox")
+                        && !config
+                            .config
+                            .syntax
+                            .environment_arguments
+                            .contains_key("matrix")
+                        && !config.config.alignment.rules.contains_key("matrix")
+                        && config
+                            .config
+                            .alignment
+                            .environments
+                            .iter()
+                            .any(|env| env == "matrix")
+                    {
+                        TableMath::CompactMatrices
+                    } else {
+                        TableMath::Ordinary
+                    }
+                } else {
+                    TableMath::Disabled
+                },
                 fold_at_width: row_limit.is_some(),
                 diagram_arrows,
                 limit,
@@ -1430,37 +1712,181 @@ fn format_alignment_with_context(
                     .take_while(|c| matches!(c, ' ' | '\t'))
                     .collect(),
                 unit: config.config.indent.unit("environment", &block.name),
-                newline: fold_newline.get_or_init(|| {
-                    if source.contains("\r\n") {
-                        "\r\n"
-                    } else {
-                        "\n"
-                    }
-                }),
-            });
+                newline: self.newline(),
+            })
+    }
+
+    fn columns(
+        &self,
+        block: &Block,
+        rule: &CompiledRule,
+        content_start: usize,
+        declared_column_types: &column_spec::DeclaredTypes,
+    ) -> Option<column_spec::TableSpec> {
+        let Self {
+            source,
+            config,
+            declared_ray_commands,
+            ..
+        } = self;
+        if rule.settings.justification == Justification::Columns
+            && block.environment
+            && !self.declared_default(&block.name)
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key(&block.name)
+            && (!package_tables::is_tabularray(&block.name) || !*declared_ray_commands)
+        {
+            column_spec::for_environment(
+                &block.name,
+                &source[block.body.start..content_start],
+                declared_column_types,
+            )
+        } else {
+            None
+        }
+    }
+    fn finish_body(
+        &self,
+        block: &Block,
+        content_start: usize,
+        data_end: usize,
+        children: &[(Range<usize>, &str)],
+        mut formatted: String,
+    ) -> Result<String, FormatError> {
+        let Self { source, config, .. } = self;
+        if data_end < block.body.end {
+            formatted.push_str(&edited_source(source, data_end..block.body.end, children));
+        }
+        let formatted = if let Some(indent) = &block.markup_indent {
+            indent_markup_body(&formatted, indent, config)?
+        } else {
+            formatted
+        };
+        let body = if block.body.start == content_start {
+            formatted
+        } else {
+            let mut body =
+                String::with_capacity(content_start - block.body.start + formatted.len());
+            body.push_str(&source[block.body.start..content_start]);
+            body.push_str(&formatted);
+            body
+        };
+        Ok(body)
+    }
+    fn content_start(&self, block: &Block) -> usize {
+        let Self {
+            source,
+            config,
+            analysis,
+            ..
+        } = self;
+        if block.environment {
+            layout::environment_header_end(
+                source,
+                block.body.clone(),
+                &block.name,
+                &config.config,
+                analysis,
+            )
+        } else {
+            block.body.start
+        }
+    }
+    fn supports_intertext(&self, block: &Block) -> bool {
+        block.environment
+            && !self.declared_default(&block.name)
+            && matches!(
+                block.name.trim_end_matches('*'),
+                "align" | "alignat" | "flalign" | "xalignat"
+            )
+            && !self.analysis.declared_commands().contains("intertext")
+            && !self.analysis.declared_commands().contains("shortintertext")
+    }
+    fn render(
+        &self,
+        tree: &AlignmentTree,
+        index: usize,
+        rendered: &[String],
+        joined_cells: &mut bool,
+    ) -> Result<String, FormatError> {
+        let Self {
+            source,
+            config,
+            protected,
+            declared_column_types,
+            data_ends,
+            ..
+        } = self;
+        let AlignmentTree {
+            blocks,
+            ranges,
+            uncovered,
+            input,
+            roots,
+        } = *tree;
+        let block = &blocks[index];
+        let declared_column_types = declared_column_types.at(block.begin);
+        let rule = &config.alignment.rules[&block.name];
+        let children = if rule.settings.format_children {
+            block
+                .children
+                .iter()
+                .map(|&child| (blocks[child].body.clone(), rendered[child].as_str()))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let content_start = self.content_start(block);
+        if packages::equation_floats::ieee_box(&block.name)
+            && (source.contains(r"\IEEEeqnarraydefcol")
+                || !column_spec::equation_header_argument(&source[block.body.start..content_start])
+                    .is_some_and(|cols| {
+                        !cols.is_empty() && cols.bytes().all(|byte| b"lcrLCR".contains(&byte))
+                    }))
+        {
+            return Ok(edited_source(source, block.body.clone(), &children).into_owned());
+        }
+        let opaque =
+            alignment_opaque_ranges(content_start..block.body.end, ranges, uncovered, protected);
+        let diagram_rule = self.diagram_rule(block, rule, content_start)?;
+        let rule = diagram_rule.as_ref().unwrap_or(rule);
+        let math_cells = self.math_cells(block, rule, &opaque);
+        let label_layout =
+            self.label_layout(block, rule, content_start, &opaque, math_cells.as_ref());
+        let labels_only = (equation_labels::ADDITIONAL_ENVIRONMENTS.contains(&block.name.as_str())
+            || matches!(block.name.as_str(), "multline" | "multline*"))
+            && !config.config.alignment.environments.contains(&block.name)
+            && !config.config.alignment.rules.contains_key(&block.name);
+        if labels_only && label_layout.is_none() {
+            return self.join_label_rows(
+                block,
+                rule,
+                content_start,
+                &opaque,
+                children,
+                joined_cells,
+            );
+        }
+        let columns = self.columns(block, rule, content_start, declared_column_types);
+        let fold = self.row_fold(block, rule, blocks, math_cells.as_ref());
         let data_end = data_ends
             .get(&block.begin)
             .copied()
             .unwrap_or(block.body.end)
             .clamp(content_start, block.body.end);
-        let rows = split_rows(
+        let rows = row_scanner::split_rows(
             source,
             content_start..data_end,
             rule,
             &opaque,
             &block.name,
             fold.is_some(),
-            label_layout.is_some()
-                || block.environment
-                    && !declared_default(&block.name)
-                    && matches!(
-                        block.name.trim_end_matches('*'),
-                        "align" | "alignat" | "flalign" | "xalignat"
-                    )
-                    && !analysis.declared_commands().contains("intertext")
-                    && !analysis.declared_commands().contains("shortintertext"),
+            label_layout.is_some() || self.supports_intertext(block),
         )?;
-        let mut formatted = format_rows(
+        let formatted = format_rows(
             source,
             rows,
             rule,
@@ -1480,38 +1906,8 @@ fn format_alignment_with_context(
                 protected,
             },
         )?;
-        if data_end < block.body.end {
-            formatted.push_str(&edited_source(source, data_end..block.body.end, &children));
-        }
-        let formatted = if let Some(indent) = &block.markup_indent {
-            indent_markup_body(&formatted, indent, config)?
-        } else {
-            formatted
-        };
-        let body = if block.body.start == content_start {
-            formatted
-        } else {
-            let mut body =
-                String::with_capacity(content_start - block.body.start + formatted.len());
-            body.push_str(&source[block.body.start..content_start]);
-            body.push_str(&formatted);
-            body
-        };
-        rendered[index] = body;
+        self.finish_body(block, content_start, data_end, &children, formatted)
     }
-    let mut edits = crate::edit_plan::EditPlan::new();
-    let mut cursor = 0;
-    for root in roots {
-        let body = blocks[root].body.clone();
-        if body.start < cursor {
-            continue;
-        }
-        cursor = body.end;
-        if source[body.clone()] != rendered[root] {
-            edits.replace(body, std::mem::take(&mut rendered[root]));
-        }
-    }
-    edits.apply_ordered(source)
 }
 
 // Ranges are ordered by start, with the longest first for equal starts. The
@@ -1589,12 +1985,12 @@ fn alignment_opaque_ranges(
 // Only the final brace body is aligned; option values remain opaque.
 fn matrix_command_body(source: &str, mut cursor: usize) -> Option<(Range<usize>, usize)> {
     loop {
-        cursor = crate::trivia::skip(source, cursor);
+        cursor = trivia::skip(source, cursor);
         match source.as_bytes().get(cursor)? {
-            b'[' => cursor = crate::syntax::balanced_end(source, cursor, b'[', b']')?,
-            b'(' => cursor = crate::syntax::balanced_end(source, cursor, b'(', b')')?,
+            b'[' => cursor = syntax::balanced_end(source, cursor, b'[', b']')?,
+            b'(' => cursor = syntax::balanced_end(source, cursor, b'(', b')')?,
             b'{' => {
-                let end = crate::syntax::balanced_end(source, cursor, b'{', b'}')?;
+                let end = syntax::balanced_end(source, cursor, b'{', b'}')?;
                 return Some((cursor + 1..end - 1, end));
             }
             b'a' if source[cursor..].starts_with("at")
@@ -1625,29 +2021,43 @@ static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static markup pattern")
 });
 
+struct MarkupOpening<'source> {
+    name: &'source str,
+    marker: Range<usize>,
+    indent: String,
+}
+
 fn markup_blocks(
     source: &str,
     config: &CompiledConfig,
     protected: &[Range<usize>],
 ) -> Result<Vec<Block>, FormatError> {
-    let mut stack: Vec<(&str, usize, usize, String)> = Vec::new();
+    let mut stack: Vec<MarkupOpening<'_>> = Vec::new();
     let mut blocks = Vec::new();
     for captures in MARKUP.captures_iter(source) {
-        let marker = captures.get(0).unwrap();
-        if crate::syntax::is_protected(marker.start(), protected) {
+        let marker = captures
+            .get(0)
+            .expect("a markup match has a whole-match span");
+        if syntax::is_protected(marker.start(), protected) {
             continue;
         }
-        let name = captures.get(2).unwrap().as_str();
-        if captures.get(1).unwrap().as_str() == "begin" {
-            let line = &source[marker.range()];
+        let (line, [boundary, name]) = captures.extract();
+        if boundary == "begin" {
             let leading = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-            let base = stack.last().map_or(leading, |parent| parent.3.as_str());
+            let base = stack
+                .last()
+                .map_or(leading, |parent| parent.indent.as_str());
             let indent = format!("{base}{}", config.config.indent.unit("environment", name));
-            stack.push((name, marker.start(), marker.end(), indent));
-        } else if let Some((opening, begin, body_start, indent)) = stack.pop() {
-            if opening != name {
+            stack.push(MarkupOpening {
+                name,
+                marker: marker.range(),
+                indent,
+            });
+        } else if let Some(opening) = stack.pop() {
+            if opening.name != name {
                 return Err(FormatError::Syntax(format!(
-                    "mismatched alignment markup {opening:?} and {name:?}"
+                    "mismatched alignment markup {:?} and {name:?}",
+                    opening.name
                 )));
             }
             if config
@@ -1657,13 +2067,13 @@ fn markup_blocks(
                 .is_some_and(|r| r.settings.enabled)
             {
                 blocks.push(Block {
-                    begin,
-                    body: body_start..marker.start(),
+                    begin: opening.marker.start,
+                    body: opening.marker.end..marker.start(),
                     end: marker.end(),
                     name: name.into(),
                     children: Vec::new(),
                     environment: false,
-                    markup_indent: Some(indent),
+                    markup_indent: Some(opening.indent),
                 });
             }
         } else if config
@@ -1677,15 +2087,16 @@ fn markup_blocks(
             )));
         }
     }
-    if let Some((name, _, _, _)) = stack.iter().find(|(name, _, _, _)| {
+    if let Some(opening) = stack.iter().find(|opening| {
         config
             .alignment
             .rules
-            .get(*name)
+            .get(opening.name)
             .is_some_and(|r| r.settings.enabled)
     }) {
         return Err(FormatError::Syntax(format!(
-            "unclosed alignment markup {name:?}"
+            "unclosed alignment markup {:?}",
+            opening.name
         )));
     }
     Ok(blocks)
@@ -1696,18 +2107,20 @@ fn indent_markup_body(
     indent: &str,
     config: &CompiledConfig,
 ) -> Result<String, FormatError> {
-    let protected = crate::syntax::protected_ranges(source, &config.config)?;
+    let protected = syntax::protected_ranges(source, &config.config)?;
     // Child markup bodies already received their absolute indentation in the
     // bottom-up alignment pass. Parent passes adjust the marker lines only.
     let mut children = Vec::new();
     let mut stack: Vec<(&str, usize)> = Vec::new();
     for captures in MARKUP.captures_iter(source) {
-        let marker = captures.get(0).unwrap();
-        if crate::syntax::is_protected(marker.start(), &protected) {
+        let marker = captures
+            .get(0)
+            .expect("a markup match has a whole-match span");
+        if syntax::is_protected(marker.start(), &protected) {
             continue;
         }
-        let name = captures.get(2).unwrap().as_str();
-        if captures.get(1).unwrap().as_str() == "begin" {
+        let (_, [boundary, name]) = captures.extract();
+        if boundary == "begin" {
             stack.push((name, marker.end()));
         } else if let Some((opening, start)) = stack.pop()
             && opening == name
@@ -1720,7 +2133,7 @@ fn indent_markup_body(
             children.push(start..marker.start());
         }
     }
-    children.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    children.sort_by_key(|r| (r.start, Reverse(r.end)));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(children.len());
     for range in children {
         if let Some(previous) = merged.last_mut().filter(|r| r.end >= range.start) {
@@ -1734,23 +2147,21 @@ fn indent_markup_body(
     let mut base = usize::MAX;
     for line in source.split_inclusive('\n') {
         if !line.trim().is_empty()
-            && !crate::syntax::is_protected(offset, &protected)
-            && !crate::syntax::is_protected(offset, &children)
+            && !syntax::is_protected(offset, &protected)
+            && !syntax::is_protected(offset, &children)
         {
             base = base.min(line.len() - line.trim_start_matches([' ', '\t']).len());
         }
         offset += line.len();
     }
     let base = if base == usize::MAX { 0 } else { base };
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     offset = 0;
     for line in source.split_inclusive('\n') {
-        if line.trim().is_empty()
-            || crate::syntax::is_protected(offset, &protected)
-            || crate::syntax::is_protected(offset, &children)
+        if !line.trim().is_empty()
+            && !syntax::is_protected(offset, &protected)
+            && !syntax::is_protected(offset, &children)
         {
-            offset += line.len();
-        } else {
             let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
             let mut replacement = indent.to_owned();
             if !line[leading..].starts_with("%*") {
@@ -1759,8 +2170,8 @@ fn indent_markup_body(
             if replacement != line[..leading] {
                 edits.replace(offset..offset + leading, replacement);
             }
-            offset += line.len();
         }
+        offset += line.len();
     }
     edits.apply_ordered(source)
 }
@@ -1803,328 +2214,6 @@ fn line_end(source: &str, cursor: usize, end: usize) -> usize {
         .map_or(end, |n| cursor + n + 1)
 }
 
-#[derive(Debug)]
-struct Row {
-    cells: Vec<Range<usize>>,
-    delimiters: Vec<Range<usize>>,
-    tail: Range<usize>,
-    full: Range<usize>,
-    terminator_length: usize,
-    standalone: bool,
-}
-
-fn split_rows(
-    source: &str,
-    range: Range<usize>,
-    rule: &CompiledRule,
-    opaque: &[Range<usize>],
-    environment: &str,
-    fold_rows: bool,
-    equation_labels: bool,
-) -> Result<Vec<Row>, FormatError> {
-    let mut candidates = Vec::new();
-    let mut delimiter_matches = rule
-        .delimiter
-        .find_iter(&source[range.clone()], rule.settings.delimiter_group);
-    let mut row_matches = rule
-        .row_break
-        .find_iter(&source[range.clone()], rule.settings.row_break_group);
-    let mut delimiter_match = delimiter_matches.next().transpose()?;
-    let mut row_match = row_matches.next().transpose()?;
-    loop {
-        let row_break = match (&delimiter_match, &row_match) {
-            (Some(delimiter), Some(row)) => row.start <= delimiter.start,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (None, None) => break,
-        };
-        let matched = if row_break {
-            let matched = row_match.take().unwrap();
-            row_match = row_matches.next().transpose()?;
-            matched
-        } else {
-            let matched = delimiter_match.take().unwrap();
-            delimiter_match = delimiter_matches.next().transpose()?;
-            matched
-        };
-        if matched.is_empty() {
-            return Err(FormatError::Syntax(
-                "alignment delimiter matched an empty string".into(),
-            ));
-        }
-        let start = range.start + matched.start;
-        if row_break
-            && rule.settings.row_break == DEFAULT_ROW_BREAK
-            && source[start..].starts_with("\\tabularnewline")
-            && crate::syntax::command_at(source, start)
-                .is_none_or(|(name, _)| name.trim_end_matches('*') != "tabularnewline")
-        {
-            continue;
-        }
-        candidates.push((start, range.start + matched.end, row_break));
-    }
-    let mut opaque_index = opaque.partition_point(|r| r.end <= range.start);
-    let mut candidate_index = 0;
-    let mut rows = Vec::new();
-    let mut cells = Vec::new();
-    let mut delimiters = Vec::new();
-    let mut row_start = range.start;
-    let mut cell_start = range.start;
-    let mut cursor = range.start;
-    let mut next_syntax = range.start;
-    let mut depth = 0usize;
-    let bytes = source.as_bytes();
-    while cursor < range.end {
-        while opaque.get(opaque_index).is_some_and(|r| r.end <= cursor) {
-            opaque_index += 1;
-        }
-        if let Some(protected) = opaque
-            .get(opaque_index)
-            .filter(|r| r.start <= cursor && cursor < r.end)
-        {
-            // A standalone child block belongs between alignment rows. Keep it
-            // separate from the next first cell so its indentation and markup
-            // never contribute to that cell's measured width.
-            let standalone_end =
-                if source.as_bytes().get(protected.end.wrapping_sub(1)) == Some(&b'\n') {
-                    Some(protected.end)
-                } else {
-                    let mut after = protected.end;
-                    while after < range.end && matches!(bytes[after], b' ' | b'\t' | b'\r') {
-                        after += 1;
-                    }
-                    (bytes.get(after) == Some(&b'\n')).then_some(after + 1)
-                };
-            if depth == 0
-                && cells.is_empty()
-                && source[row_start..protected.start].trim().is_empty()
-                && let Some(end) = standalone_end
-                && !(fold_rows && delimiters_follow(source, end, range.end, &candidates))
-            {
-                rows.push(Row {
-                    cells: std::iter::once(row_start..end).collect(),
-                    delimiters: Vec::new(),
-                    tail: end..end,
-                    full: row_start..end,
-                    terminator_length: 0,
-                    standalone: true,
-                });
-                row_start = end;
-                cell_start = end;
-                cursor = end;
-                continue;
-            }
-            cursor = protected.end;
-            continue;
-        }
-        if bytes[cursor] == b'%' {
-            cursor = line_end(source, cursor, range.end);
-            continue;
-        }
-        if equation_labels
-            && depth == 0
-            && bytes[cursor] == b'\\'
-            && let Some(end) = equation_labels::intertext_end(source, cursor, range.end)
-            && let Some(newline) = source[cell_start..cursor].rfind('\n')
-            && let boundary = cell_start + newline + 1
-            && source[boundary..cursor].trim().is_empty()
-            && !source[row_start..boundary].trim().is_empty()
-        {
-            cells.push(cell_start..boundary);
-            rows.push(Row {
-                cells: std::mem::take(&mut cells),
-                delimiters: std::mem::take(&mut delimiters),
-                tail: boundary..boundary,
-                full: row_start..boundary,
-                terminator_length: 0,
-                standalone: false,
-            });
-            rows.push(Row {
-                cells: std::iter::once(boundary..end).collect(),
-                delimiters: Vec::new(),
-                tail: end..end,
-                full: boundary..end,
-                terminator_length: 0,
-                standalone: true,
-            });
-            row_start = end;
-            cell_start = end;
-            cursor = end;
-            continue;
-        }
-        if depth == 0
-            && cells.is_empty()
-            && bytes[cursor] == b'\\'
-            && let Some(end) =
-                standalone_rule_end(source, cursor, range.end, environment).or_else(|| {
-                    equation_labels
-                        .then(|| equation_labels::intertext_end(source, cursor, range.end))
-                        .flatten()
-                })
-            && (source[row_start..cursor].trim().is_empty()
-                || (rule.settings.align_by_section
-                    || crate::package_tables::is_table(environment)
-                        && source[cursor..].starts_with(r"\cmidrule"))
-                    && crate::trivia::skip_until(source, row_start, cursor) == cursor)
-        {
-            rows.push(Row {
-                cells: std::iter::once(row_start..end).collect(),
-                delimiters: Vec::new(),
-                tail: end..end,
-                full: row_start..end,
-                terminator_length: 0,
-                standalone: true,
-            });
-            row_start = end;
-            cell_start = end;
-            cursor = end;
-            continue;
-        }
-        if environment == "tikzcd"
-            && depth == 0
-            && bytes[cursor] == b'\\'
-            && let Some(newline) = source[cell_start..cursor].rfind('\n')
-            && source[cell_start + newline + 1..cursor].trim().is_empty()
-            && trailing_diagram_arrows(source, cursor, range.end, rule.settings.tikzcd_arrows)
-        {
-            let end = cell_start + newline + 1;
-            cells.push(cell_start..end);
-            rows.push(Row {
-                cells,
-                delimiters,
-                tail: range.end..range.end,
-                full: row_start..end,
-                terminator_length: 0,
-                standalone: false,
-            });
-            rows.push(Row {
-                cells: std::iter::once(end..range.end).collect(),
-                delimiters: Vec::new(),
-                tail: range.end..range.end,
-                full: end..range.end,
-                terminator_length: 0,
-                standalone: true,
-            });
-            return Ok(rows);
-        }
-        while candidates
-            .get(candidate_index)
-            .is_some_and(|c| c.0 < cursor)
-        {
-            candidate_index += 1;
-        }
-        if depth == 0
-            && let Some(&(_, end, row_break)) =
-                candidates.get(candidate_index).filter(|c| c.0 == cursor)
-        {
-            cells.push(cell_start..cursor);
-            if row_break {
-                let (terminator_end, mut tail_end) = row_suffix_end(source, end, range.end);
-                if rule.settings.align_content_after_row_break {
-                    let physical_end = line_end(source, terminator_end, range.end);
-                    if !source[terminator_end..physical_end]
-                        .trim_matches([' ', '\t', '\r', '\n'])
-                        .is_empty()
-                    {
-                        tail_end = physical_end;
-                    }
-                }
-                rows.push(Row {
-                    cells: std::mem::take(&mut cells),
-                    delimiters: std::mem::take(&mut delimiters),
-                    tail: cursor..tail_end,
-                    full: row_start..tail_end,
-                    terminator_length: terminator_end - cursor,
-                    standalone: false,
-                });
-                row_start = tail_end;
-                cell_start = tail_end;
-                cursor = tail_end;
-            } else {
-                delimiters.push(cursor..end);
-                cell_start = end;
-                cursor = end;
-            }
-            continue;
-        }
-        match bytes[cursor] {
-            b'\\' => {
-                cursor += 1;
-                if cursor < range.end {
-                    if bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'@' {
-                        while cursor < range.end
-                            && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'@')
-                        {
-                            cursor += 1;
-                        }
-                    } else {
-                        cursor += source[cursor..].chars().next().unwrap().len_utf8();
-                    }
-                }
-            }
-            b'{' => {
-                depth += 1;
-                cursor += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                cursor += 1;
-            }
-            _ => {
-                cursor += source[cursor..].chars().next().unwrap().len_utf8();
-                // Ordinary cell bytes do not change nesting. Stop at the next
-                // delimiter candidate, protected span, or TeX syntax byte.
-                while candidates
-                    .get(candidate_index)
-                    .is_some_and(|candidate| candidate.0 < cursor)
-                {
-                    candidate_index += 1;
-                }
-                let stop = candidates
-                    .get(candidate_index)
-                    .map_or(range.end, |candidate| candidate.0)
-                    .min(
-                        opaque
-                            .get(opaque_index)
-                            .map_or(range.end, |opaque| opaque.start),
-                    );
-                // Keep the first search result across closing braces so a
-                // run of `}` does not rescan the rest of the cell each time.
-                if next_syntax < cursor {
-                    next_syntax = memchr::memchr3(b'\\', b'%', b'{', &bytes[cursor..stop])
-                        .map_or(stop, |at| cursor + at);
-                }
-                let stop = stop.min(next_syntax);
-                cursor = memchr::memchr(b'}', &bytes[cursor..stop]).map_or(stop, |at| cursor + at);
-            }
-        }
-    }
-    if cell_start < range.end || !cells.is_empty() {
-        cells.push(cell_start..range.end);
-        rows.push(Row {
-            cells,
-            delimiters,
-            tail: range.end..range.end,
-            full: row_start..range.end,
-            terminator_length: 0,
-            standalone: false,
-        });
-    }
-    Ok(rows)
-}
-
-fn delimiters_follow(
-    source: &str,
-    start: usize,
-    end: usize,
-    candidates: &[(usize, usize, bool)],
-) -> bool {
-    let next = crate::trivia::skip_until(source, start, end);
-    candidates
-        .get(candidates.partition_point(|c| c.0 < next))
-        .is_some_and(|c| c.0 == next && !c.2)
-}
-
 /// A run of arrows belongs to a node when every remaining outer token is
 /// part of an arrow invocation. Braced labels can themselves contain commands.
 fn diagram_arrows(cell: &str, base: &str, index: usize, layout: &RowFold) -> Option<String> {
@@ -2136,10 +2225,10 @@ fn diagram_arrows(cell: &str, base: &str, index: usize, layout: &RowFold) -> Opt
     while cursor < cell.len() {
         match cell.as_bytes()[cursor] {
             b'{' if arrows.is_empty() => {
-                cursor = crate::syntax::balanced_end(cell, cursor, b'{', b'}')?
+                cursor = syntax::balanced_end(cell, cursor, b'{', b'}')?;
             }
             b'\\' => {
-                let (name, end) = crate::syntax::command_at(cell, cursor)?;
+                let (name, end) = syntax::command_at(cell, cursor)?;
                 if !matches!(name, "ar" | "arrow") {
                     if !arrows.is_empty() || matches!(name, "verb" | "verb*" | "begin") {
                         return None;
@@ -2148,12 +2237,12 @@ fn diagram_arrows(cell: &str, base: &str, index: usize, layout: &RowFold) -> Opt
                     continue;
                 }
                 let start = cursor;
-                cursor = crate::trivia::skip(cell, end);
+                cursor = trivia::skip(cell, end);
                 let args = cursor;
                 // New brackets and legacy [options]{direction}[options]{label}.
                 while let Some(open @ (b'[' | b'{')) = cell.as_bytes().get(cursor).copied() {
                     let open_at = cursor;
-                    cursor = crate::syntax::balanced_end(
+                    cursor = syntax::balanced_end(
                         cell,
                         cursor,
                         open,
@@ -2162,7 +2251,7 @@ fn diagram_arrows(cell: &str, base: &str, index: usize, layout: &RowFold) -> Opt
                     if open == b'[' && explicit_arrow_source(&cell[open_at + 1..cursor - 1]) {
                         return None;
                     }
-                    let next = crate::trivia::skip(cell, cursor);
+                    let next = trivia::skip(cell, cursor);
                     if !matches!(cell.as_bytes().get(next), Some(b'[' | b'{')) {
                         break;
                     }
@@ -2199,7 +2288,7 @@ fn diagram_arrows(cell: &str, base: &str, index: usize, layout: &RowFold) -> Opt
 }
 
 fn explicit_arrow_source(options: &str) -> bool {
-    crate::packages::keys::definition_entries(options)
+    packages::keys::definition_entries(options)
         .iter()
         .any(|range| {
             options[range.clone()]
@@ -2208,102 +2297,10 @@ fn explicit_arrow_source(options: &str) -> bool {
         })
 }
 
-fn trailing_diagram_arrows(
-    source: &str,
-    mut cursor: usize,
-    end: usize,
-    explicit_only: bool,
-) -> bool {
-    while let Some((name, after)) = crate::syntax::command_at(source, cursor) {
-        if !matches!(name, "arrow" | "ar") {
-            return false;
-        }
-        let arguments =
-            crate::layout::signature_argument_ranges(source, after..end, b"o".iter().copied());
-        let Some(argument) = arguments.last() else {
-            return false;
-        };
-        if explicit_only && !explicit_arrow_source(&source[argument.start + 1..argument.end - 1]) {
-            return false;
-        }
-        let next = crate::trivia::skip_until(source, argument.end, end);
-        if next == end {
-            return true;
-        }
-        if !source[argument.end..next].contains('\n') {
-            return false;
-        }
-        cursor = next;
-    }
-    false
-}
-
-/// Standalone table rules sit between logical rows. Their source stays outside
-/// the following first cell, including rule parameters and any trailing
-/// comment.
-fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str) -> Option<usize> {
-    if matches!(
-        environment,
-        "longtable" | "xltabular" | "tabularx" | "longtabu"
-    ) && let Some((name, after)) = crate::syntax::command_at(source, start)
-        && let Some(shape) = match name.trim_end_matches('*') {
-            "caption" | "captionabove" | "captionbelow" => Some("om"),
-            "bicaption" => crate::packages::equation_floats::command_signature(source, name, after),
-            _ => None,
-        }
-        && let Some(caption_end) =
-            crate::syntax::arguments::signature_end(&source[..end], after, shape)
-    {
-        let label = crate::trivia::skip_until(source, caption_end, end);
-        let after = if let Some(("label", after)) = crate::syntax::command_at(source, label) {
-            crate::layout::signature_argument_ranges(source, after..end, b"m".iter().copied())
-                .last()
-                .map_or(caption_end, |argument| argument.end)
-        } else {
-            caption_end
-        };
-        let row_break = crate::trivia::skip_until(source, after, end);
-        if let Some((r"\" | "tabularnewline", after)) = crate::syntax::command_at(source, row_break)
-        {
-            return Some(row_suffix_end(source, after, end).1);
-        }
-    }
-    let mut cursor = crate::table_rules::rule_end(source, start, end, environment)?;
-    while cursor < end {
-        match source.as_bytes()[cursor] {
-            b' ' | b'\t' | b'\r' => cursor += 1,
-            b'\n' => return Some(cursor + 1),
-            b'%' => return Some(line_end(source, cursor, end)),
-            b'\\' => {
-                cursor = crate::table_rules::rule_end(source, cursor, end, environment)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(end)
-}
-
-fn row_suffix_end(source: &str, cursor: usize, end: usize) -> (usize, usize) {
-    let bytes = source.as_bytes();
-    // The row regex may have already consumed the star. Only a raw double
-    // backslash can still accept one; a second star belongs to the next row.
-    let allow_star =
-        source[..cursor].ends_with("\\\\") || source[..cursor].ends_with("\\tabularnewline");
-    let mut cursor = crate::layout::row_terminator_end(source, cursor, end, allow_star);
-    let after_option = cursor;
-    while cursor < end && matches!(bytes[cursor], b' ' | b'\t') {
-        cursor += 1;
-    }
-    if bytes.get(cursor) == Some(&b'%') {
-        return (after_option, line_end(source, cursor, end));
-    }
-    (after_option, after_option)
-}
-
-struct MeasuredCell<'a> {
+struct MeasuredCell<'source> {
     table_math: bool,
     source: Range<usize>,
-    text: Cow<'a, str>,
+    text: Cow<'source, str>,
     span: usize,
     width: usize,
     measure: bool,
@@ -2311,41 +2308,52 @@ struct MeasuredCell<'a> {
     justification: Option<Justification>,
 }
 
-struct MeasuredRow<'a> {
-    equation_label: Option<&'a str>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowRole {
+    Structural,
+    PreservedData,
+    AlignedData,
+}
+
+struct MeasuredRow<'source> {
+    equation_label: Option<&'source str>,
     folded: bool,
     ends_section: bool,
     original: Range<usize>,
-    prefix: Cow<'a, str>,
+    prefix: Cow<'source, str>,
     starts_physical_line: bool,
-    suffix: &'a str,
-    has_row_break: bool,
+    suffix: &'source str,
     terminator_length: usize,
-    cells: Vec<MeasuredCell<'a>>,
-    delimiters: Vec<&'a str>,
+    cells: Vec<MeasuredCell<'source>>,
+    delimiters: Vec<&'source str>,
     columns: usize,
-    eligible: bool,
-    data_row: bool,
+    role: RowRole,
 }
 
-struct RowLayoutContext<'a> {
+struct RowLayoutContext<'layout> {
     nested_alignment: bool,
-    math_cells: Option<&'a MathCells<'a>>,
-    joined_cells: &'a mut bool,
-    label_layout: Option<equation_labels::Layout<'a>>,
-    protected: &'a [Range<usize>],
-    fold: Option<&'a RowFold>,
+    math_cells: Option<&'layout MathCells<'layout>>,
+    joined_cells: &'layout mut bool,
+    label_layout: Option<equation_labels::Layout<'layout>>,
+    protected: &'layout [Range<usize>],
+    fold: Option<&'layout RowFold>,
     input: AlignmentInput,
     tab_width: usize,
-    column_spec: Option<&'a column_spec::TableSpec>,
-    column_environment: Option<&'a str>,
-    declared_column_types: &'a column_spec::DeclaredTypes,
+    column_spec: Option<&'layout column_spec::TableSpec>,
+    column_environment: Option<&'layout str>,
+    declared_column_types: &'layout column_spec::DeclaredTypes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMath {
+    Disabled,
+    Ordinary,
+    CompactMatrices,
 }
 
 struct RowFold {
-    compact_matrix: bool,
     natural_terminator: bool,
-    table_math: bool,
+    table_math: TableMath,
     fold_at_width: bool,
     diagram_arrows: bool,
     limit: usize,
@@ -2354,12 +2362,12 @@ struct RowFold {
     newline: &'static str,
 }
 
-struct MathCells<'a> {
-    config: &'a CompiledConfig,
-    opaque: &'a [Range<usize>],
-    declared: &'a std::collections::HashSet<String>,
+struct MathCells<'layout> {
+    config: &'layout CompiledConfig,
+    opaque: &'layout [Range<usize>],
+    declared: &'layout HashSet<String>,
     columns: usize,
-    newline: &'a str,
+    newline: &'layout str,
 }
 
 impl MathCells<'_> {
@@ -2372,14 +2380,14 @@ impl MathCells<'_> {
         limit: usize,
     ) {
         let line = output.rsplit('\n').next().unwrap_or("");
-        let column = crate::wrap::display_width(line, 0, self.config.config.indent.width);
+        let column = wrap::display_width(line, 0, self.config.config.indent.width);
         let columns = self.columns.min(limit);
         if column + cell.width + tail <= columns
             || cell.text.is_empty()
             || cell.text.contains(['\n', '%', '#', '$'])
-            || crate::syntax::overlaps(&cell.source, self.opaque)
+            || syntax::overlaps(&cell.source, self.opaque)
             || cell.text.match_indices('\\').any(|(at, _)| {
-                crate::syntax::command_at(&cell.text, at).is_some_and(|(name, _)| {
+                syntax::command_at(&cell.text, at).is_some_and(|(name, _)| {
                     self.declared.contains(name)
                         || self.config.config.syntax.commands.contains_key(name)
                 })
@@ -2435,6 +2443,47 @@ impl MathCells<'_> {
     }
 }
 
+fn data_cells<'a>(
+    rows: &'a [MeasuredRow<'_>],
+) -> impl Iterator<Item = (usize, usize, Range<usize>)> + 'a {
+    let mut row_number = 0;
+    rows.iter()
+        .filter(|row| row.data_row())
+        .flat_map(move |row| {
+            row_number += 1;
+            let mut column_number = 0;
+            row.cells.iter().map(move |cell| {
+                column_number += cell.span;
+                (row_number, column_number, cell.source.clone())
+            })
+        })
+}
+fn merge_spanned_cells(
+    row: &mut MeasuredRow,
+    index: usize,
+    span: usize,
+    settings: &AlignmentConfig,
+) -> bool {
+    if span > row.cells.len() - index
+        || row.cells[index + 1..index + span]
+            .iter()
+            .any(|cell| !cell.text.is_empty())
+    {
+        return false;
+    }
+    let mut text = row.cells[index].text.to_string();
+    for offset in 0..span - 1 {
+        text.extend(std::iter::repeat_n(' ', settings.spaces_before));
+        text.push_str(row.delimiters[index + offset]);
+        text.extend(std::iter::repeat_n(' ', settings.spaces_after));
+    }
+    row.cells[index].width = measure_width(&text, settings.width);
+    row.cells[index].text = Cow::Owned(text);
+    row.cells[index].span = span;
+    row.cells.drain(index + 1..index + span);
+    row.delimiters.drain(index..index + span - 1);
+    true
+}
 fn apply_column_spec(
     source: &str,
     opaque: &[Range<usize>],
@@ -2442,26 +2491,18 @@ fn apply_column_spec(
     spec: &column_spec::TableSpec,
     settings: &AlignmentConfig,
 ) {
-    let row_count = rows.iter().filter(|row| row.data_row).count();
+    let row_count = rows.iter().filter(|row| row.data_row()).count();
     let column_count = rows
         .iter()
-        .filter(|row| row.data_row)
+        .filter(|row| row.data_row())
         .map(|row| row.columns)
         .max()
         .unwrap_or(0)
         .max(spec.column_count());
     let mut omitted: Vec<(usize, usize, usize, usize)> = Vec::new();
     let body_styles = if spec.is_tabularray() {
-        let mut row_number = 0;
-        let cells = rows.iter().filter(|row| row.data_row).flat_map(|row| {
-            row_number += 1;
-            let mut column_number = 0;
-            row.cells.iter().map(move |cell| {
-                column_number += cell.span;
-                (row_number, column_number, cell.source.clone())
-            })
-        });
-        let Ok(styles) = spec.body_styles(source, opaque, cells) else {
+        let cells = data_cells(rows);
+        let Ok(styles) = column_spec::TableSpec::body_styles(source, opaque, cells) else {
             return;
         };
         Some(styles)
@@ -2470,18 +2511,18 @@ fn apply_column_spec(
     };
     let mut logical_row = 0;
     for row in rows {
-        if !row.data_row {
+        if !row.data_row() {
             continue;
         }
         logical_row += 1;
-        if !row.eligible {
+        if !row.eligible() {
             continue;
         }
         if body_styles
             .as_ref()
             .is_some_and(|styles| !styles.row_supported(logical_row))
         {
-            row.eligible = false;
+            row.preserve();
             continue;
         }
         // Obsolete multicolumn calls in tabularray do not share SetCell's
@@ -2533,26 +2574,10 @@ fn apply_column_spec(
             } else {
                 row.cells[index].span
             };
-            if spec.is_tabularray() && span > 1 {
-                if span > row.cells.len() - index
-                    || row.cells[index + 1..index + span]
-                        .iter()
-                        .any(|cell| !cell.text.is_empty())
-                {
-                    row.eligible = false;
-                    break;
-                }
-                let mut text = row.cells[index].text.to_string();
-                for offset in 0..span - 1 {
-                    text.extend(std::iter::repeat_n(' ', settings.spaces_before));
-                    text.push_str(row.delimiters[index + offset]);
-                    text.extend(std::iter::repeat_n(' ', settings.spaces_after));
-                }
-                row.cells[index].width = measure_width(&text, settings.width);
-                row.cells[index].text = Cow::Owned(text);
-                row.cells[index].span = span;
-                row.cells.drain(index + 1..index + span);
-                row.delimiters.drain(index..index + span - 1);
+            if spec.is_tabularray() && span > 1 && !merge_spanned_cells(row, index, span, settings)
+            {
+                row.preserve();
+                break;
             }
             if spec.is_tabularray() && (span > 1 || style.rowspan.unwrap_or(1) > 1) {
                 omitted.push((
@@ -2570,6 +2595,252 @@ fn apply_column_spec(
     }
 }
 
+fn contains_line_scoped_reader(
+    source: &str,
+    content_range: Range<usize>,
+    protected: &[Range<usize>],
+) -> bool {
+    let first_reader = protected.partition_point(|r| r.end <= content_range.start);
+    protected[first_reader..]
+        .iter()
+        .take_while(|r| r.start < content_range.end)
+        .any(|r| {
+            let literal = &source[r.clone()];
+            literal.contains("^^")
+                || literal.chars().next().is_some_and(|c| {
+                    !c.is_alphanumeric()
+                        && !c.is_whitespace()
+                        && !matches!(c, '\\' | '{' | '[' | '%')
+                        && literal.len() > c.len_utf8()
+                        && literal.ends_with(c)
+                })
+        })
+        && source[content_range]
+            .trim_end_matches(['\r', '\n', ' ', '\t'])
+            .contains('\n')
+}
+fn measure_cell<'a>(
+    text: Cow<'a, str>,
+    body_source: Range<usize>,
+    rule: &CompiledRule,
+    context: &CellMeasurement<'_>,
+    measure_row: bool,
+) -> Result<MeasuredCell<'a>, FormatError> {
+    let settings = &rule.settings;
+    let CellMeasurement {
+        declared_column_types,
+        column_environment,
+        fold,
+        protected,
+    } = *context;
+    let override_column = (settings.justification == Justification::Columns)
+        .then(|| column_spec::multicolumn(&text, declared_column_types, column_environment))
+        .flatten();
+    let span = if let Some((span, _)) = override_column {
+        span
+    } else if settings.multicolumn || settings.justification == Justification::Columns {
+        multicolumn_span(&text).unwrap_or(1)
+    } else {
+        1
+    };
+    let width = measure_width(&text, settings.width);
+    let measure = measure_row
+        && !settings
+            .dont_measure_literals
+            .iter()
+            .any(|literal| literal == text.as_ref())
+        && !any_match(&rule.dont_measure, &text)?;
+    Ok::<_, FormatError>(MeasuredCell {
+        table_math: fold.is_some_and(|layout| layout.table_math != TableMath::Disabled)
+            && !syntax::overlaps(&body_source, protected),
+        decimal_at: None,
+        source: body_source,
+        text,
+        span,
+        width,
+        measure,
+        justification: override_column.map(|(_, align)| align),
+    })
+}
+fn trimmed_cell_text<'a>(
+    source: &'a str,
+    body_source: Range<usize>,
+    children: &[(Range<usize>, &str)],
+) -> Cow<'a, str> {
+    let text = edited_source(source, body_source, children);
+    let left = text.len() - text.trim_start_matches([' ', '\t', '\r', '\n']).len();
+    let end = trim_cell_end(&text).len();
+    match text {
+        Cow::Borrowed(value) => Cow::Borrowed(&value[left.min(end)..end]),
+        Cow::Owned(mut value) => {
+            value.truncate(end);
+            if left > 0 {
+                value.drain(..left.min(end));
+            }
+            Cow::Owned(value)
+        }
+    }
+}
+struct CellMeasurement<'layout> {
+    declared_column_types: &'layout column_spec::DeclaredTypes,
+    column_environment: Option<&'layout str>,
+    fold: Option<&'layout RowFold>,
+    protected: &'layout [Range<usize>],
+}
+struct RowMeasurement<'source, 'layout> {
+    source: &'source str,
+    rule: &'layout CompiledRule,
+    children: &'layout [(Range<usize>, &'layout str)],
+    opaque: &'layout [Range<usize>],
+    cell: CellMeasurement<'layout>,
+    join_continuations: bool,
+    labels: bool,
+}
+impl<'source> RowMeasurement<'source, '_> {
+    fn cell_text(
+        &self,
+        body_source: &Range<usize>,
+        join: bool,
+        joined_cells: &mut bool,
+    ) -> Cow<'source, str> {
+        let text = trimmed_cell_text(self.source, body_source.clone(), self.children);
+        if join && text.contains('\n') && !syntax::overlaps(body_source, self.opaque) {
+            let joined = join_cell_lines(
+                text,
+                self.cell
+                    .column_environment
+                    .is_some_and(|name| equation_labels::environment(name) || name == "empheq"),
+            );
+            *joined_cells |= !joined.contains('\n');
+            joined
+        } else {
+            text
+        }
+    }
+    fn suffix(
+        &self,
+        row: &Row,
+        final_suffix_start: Option<usize>,
+        cells: &[MeasuredCell],
+    ) -> &'source str {
+        let source = self.source;
+        if !row.tail.is_empty() {
+            return &source[row.tail.clone()];
+        }
+        let suffix = row.cells.last().map_or("", |range| {
+            &source[final_suffix_start.unwrap_or(range.end)..range.end]
+        });
+        // An empty final cell already receives the configured space
+        // after its delimiter. Retain its closing line boundary once.
+        if cells.last().is_some_and(|cell| cell.text.is_empty()) {
+            suffix.trim_start_matches([' ', '\t'])
+        } else {
+            suffix
+        }
+    }
+    fn measure(
+        &self,
+        row: Row,
+        joined_cells: &mut bool,
+    ) -> Result<MeasuredRow<'source>, FormatError> {
+        let Self {
+            source,
+            rule,
+            children: _,
+            opaque,
+            cell: ref context,
+            join_continuations,
+            labels,
+        } = *self;
+        let settings = &rule.settings;
+        let column_environment = context.column_environment;
+        let protected = context.protected;
+        let measure_row = !any_match(&rule.dont_measure_rows, &source[row.full.clone()])?;
+        let first = row.cells.first().map_or("", |r| &source[r.clone()]);
+        let prefix_len = row.cells.first().map_or(0, |range| {
+            alignment_trivia_end(source, range.clone(), opaque) - range.start
+        });
+        let prefix = &first[..prefix_len];
+        // A standalone rule or child block may already own the preceding
+        // newline, leaving the next physical row with only horizontal indent.
+        let starts_physical_line = prefix.contains('\n')
+            || row.full.start == 0
+            || source.as_bytes().get(row.full.start - 1) == Some(&b'\n');
+        let final_suffix_start = row
+            .cells
+            .last()
+            .filter(|_| row.tail.is_empty())
+            .map(|range| final_cell_suffix_start(source, range.clone(), opaque));
+        let body_range = |index: usize, range: &Range<usize>| {
+            let start = range.start + if index == 0 { prefix_len } else { 0 };
+            let end = if index + 1 == row.cells.len() {
+                final_suffix_start.unwrap_or(range.end)
+            } else {
+                range.end
+            };
+            start.min(end)..end
+        };
+        let unsafe_comment = row
+            .cells
+            .iter()
+            .enumerate()
+            .any(|(index, cell)| contains_comment(source, body_range(index, cell), opaque));
+        let cells = row
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, range)| {
+                let body_source = body_range(i, range);
+                let text = self.cell_text(
+                    &body_source,
+                    join_continuations && !row.standalone && !unsafe_comment,
+                    joined_cells,
+                );
+                measure_cell(text, body_source, rule, context, measure_row)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let columns = cells.iter().map(|c| c.span).sum();
+        let has_row_break = !row.tail.is_empty();
+        let suffix = self.suffix(&row, final_suffix_start, &cells);
+        let data_row = !row.standalone
+            && (has_row_break
+                || !row.delimiters.is_empty()
+                || cells.iter().any(|cell| !cell.text.is_empty()));
+        // Joining physical lines can change line-scoped readers such as
+        // ltxdoc short verbatim and TeX character translations. Keep such
+        // a row in place when either boundary would move across a line.
+        let reader_spans_lines = contains_line_scoped_reader(
+            source,
+            row.full.start + prefix_len..row.tail.start.min(row.full.end),
+            protected,
+        );
+        let eligible = data_row && !unsafe_comment && !reader_spans_lines;
+        Ok::<_, FormatError>(MeasuredRow {
+            equation_label: None,
+            folded: false,
+            ends_section: labels && row.standalone
+                || settings.align_by_section
+                    && row.standalone
+                    && column_environment
+                        .is_some_and(|env| section_boundary(source, row.full.clone(), opaque, env)),
+            original: row.full,
+            prefix: prefix.into(),
+            starts_physical_line,
+            suffix,
+            terminator_length: row.terminator_length,
+            cells,
+            delimiters: row.delimiters.iter().map(|r| &source[r.clone()]).collect(),
+            columns,
+            role: if eligible {
+                RowRole::AlignedData
+            } else if data_row {
+                RowRole::PreservedData
+            } else {
+                RowRole::Structural
+            },
+        })
+    }
+}
 fn format_rows(
     source: &str,
     rows: Vec<Row>,
@@ -2594,179 +2865,24 @@ fn format_rows(
     let settings = &rule.settings;
     let join_continuations = column_environment.is_some()
         && (math_cells.is_some() || rows.iter().any(|row| !row.tail.is_empty()));
+    let context = CellMeasurement {
+        declared_column_types,
+        column_environment,
+        fold,
+        protected,
+    };
+    let measurement = RowMeasurement {
+        source,
+        rule,
+        children,
+        opaque,
+        cell: context,
+        labels: label_layout.is_some(),
+        join_continuations,
+    };
     let mut measured = rows
         .into_iter()
-        .map(|row| {
-            let measure_row = !any_match(&rule.dont_measure_rows, &source[row.full.clone()])?;
-            let first = row.cells.first().map_or("", |r| &source[r.clone()]);
-            let prefix_len = row.cells.first().map_or(0, |range| {
-                alignment_trivia_end(source, range.clone(), opaque) - range.start
-            });
-            let prefix = &first[..prefix_len];
-            // A standalone rule or child block may already own the preceding
-            // newline, leaving the next physical row with only horizontal indent.
-            let starts_physical_line = prefix.contains('\n')
-                || row.full.start == 0
-                || source.as_bytes().get(row.full.start - 1) == Some(&b'\n');
-            let final_suffix_start = row
-                .cells
-                .last()
-                .filter(|_| row.tail.is_empty())
-                .map(|range| final_cell_suffix_start(source, range.clone(), opaque));
-            let unsafe_comment = row.cells.iter().enumerate().any(|(i, cell)| {
-                let start = cell.start + if i == 0 { prefix_len } else { 0 };
-                let end = if i + 1 == row.cells.len() {
-                    final_suffix_start.unwrap_or(cell.end)
-                } else {
-                    cell.end
-                };
-                contains_comment(source, start.min(end)..end, opaque)
-            });
-            let cells = row
-                .cells
-                .iter()
-                .enumerate()
-                .map(|(i, range)| {
-                    let start = range.start + if i == 0 { prefix_len } else { 0 };
-                    let end = if i + 1 == row.cells.len() {
-                        final_suffix_start.unwrap_or(range.end)
-                    } else {
-                        range.end
-                    };
-                    let body_source = start.min(end)..end;
-                    let text = edited_source(source, body_source.clone(), children);
-                    let left = text.len() - text.trim_start_matches([' ', '\t', '\r', '\n']).len();
-                    let end = trim_cell_end(&text).len();
-                    let text = match text {
-                        Cow::Borrowed(value) => Cow::Borrowed(&value[left.min(end)..end]),
-                        Cow::Owned(mut value) => {
-                            value.truncate(end);
-                            if left > 0 {
-                                value.drain(..left.min(end));
-                            }
-                            Cow::Owned(value)
-                        }
-                    };
-                    let text = if join_continuations
-                        && !row.standalone
-                        && !unsafe_comment
-                        && text.contains('\n')
-                        && !crate::syntax::overlaps(&body_source, opaque)
-                    {
-                        let joined = join_cell_lines(
-                            text,
-                            column_environment.is_some_and(|name| {
-                                equation_labels::environment(name) || name == "empheq"
-                            }),
-                        );
-                        *joined_cells |= !joined.contains('\n');
-                        joined
-                    } else {
-                        text
-                    };
-                    let override_column = (settings.justification == Justification::Columns)
-                        .then(|| {
-                            column_spec::multicolumn(
-                                &text,
-                                declared_column_types,
-                                column_environment,
-                            )
-                        })
-                        .flatten();
-                    let span = if let Some((span, _)) = override_column {
-                        span
-                    } else if settings.multicolumn
-                        || settings.justification == Justification::Columns
-                    {
-                        multicolumn_span(&text).unwrap_or(1)
-                    } else {
-                        1
-                    };
-                    let width = measure_width(&text, settings.width);
-                    let measure = measure_row
-                        && !settings
-                            .dont_measure_literals
-                            .iter()
-                            .any(|literal| literal == text.as_ref())
-                        && !any_match(&rule.dont_measure, &text)?;
-                    Ok::<_, FormatError>(MeasuredCell {
-                        table_math: fold.is_some_and(|layout| layout.table_math)
-                            && !crate::syntax::overlaps(&body_source, protected),
-                        decimal_at: None,
-                        source: body_source,
-                        text,
-                        span,
-                        width,
-                        measure,
-                        justification: override_column.map(|(_, align)| align),
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let columns = cells.iter().map(|c| c.span).sum();
-            let has_row_break = !row.tail.is_empty();
-            let suffix = if has_row_break {
-                &source[row.tail.clone()]
-            } else {
-                let suffix = row.cells.last().map_or("", |range| {
-                    &source[final_suffix_start.unwrap_or(range.end)..range.end]
-                });
-                // An empty final cell already receives the configured space
-                // after its delimiter. Retain its closing line boundary once.
-                if cells.last().is_some_and(|cell| cell.text.is_empty()) {
-                    suffix.trim_start_matches([' ', '\t'])
-                } else {
-                    suffix
-                }
-            };
-            let data_row = !row.standalone
-                && (has_row_break
-                    || !row.delimiters.is_empty()
-                    || cells.iter().any(|cell| !cell.text.is_empty()));
-            // Joining physical lines can change line-scoped readers such as
-            // ltxdoc short verbatim and TeX character translations. Keep such
-            // a row in place when either boundary would move across a line.
-            let content = row.full.start + prefix_len..row.tail.start.min(row.full.end);
-            let first_reader = protected.partition_point(|r| r.end <= content.start);
-            let reader_spans_lines = protected[first_reader..]
-                .iter()
-                .take_while(|r| r.start < content.end)
-                .any(|r| {
-                    let literal = &source[r.clone()];
-                    literal.contains("^^")
-                        || literal.chars().next().is_some_and(|c| {
-                            !c.is_alphanumeric()
-                                && !c.is_whitespace()
-                                && !matches!(c, '\\' | '{' | '[' | '%')
-                                && literal.len() > c.len_utf8()
-                                && literal.ends_with(c)
-                        })
-                })
-                && source[content.clone()]
-                    .trim_end_matches(['\r', '\n', ' ', '\t'])
-                    .contains('\n');
-            let eligible = data_row && !unsafe_comment && !reader_spans_lines;
-            Ok::<_, FormatError>(MeasuredRow {
-                equation_label: None,
-                folded: false,
-                ends_section: label_layout.is_some() && row.standalone
-                    || settings.align_by_section
-                        && row.standalone
-                        && column_environment.is_some_and(|env| {
-                            section_boundary(source, row.full.clone(), opaque, env)
-                        }),
-                original: row.full,
-                prefix: prefix.into(),
-                starts_physical_line,
-                suffix,
-                has_row_break,
-                terminator_length: row.terminator_length,
-                cells,
-                delimiters: row.delimiters.iter().map(|r| &source[r.clone()]).collect(),
-                columns,
-                eligible,
-                data_row,
-            })
-        })
+        .map(|row| measurement.measure(row, joined_cells))
         .collect::<Result<Vec<_>, _>>()?;
     if settings.justification == Justification::Columns
         && let Some(spec) = column_spec
@@ -2776,11 +2892,11 @@ fn format_rows(
     if let Some(layout) = fold.filter(|f| f.diagram_arrows) {
         for row in measured
             .iter_mut()
-            .filter(|r| r.eligible && r.starts_physical_line)
+            .filter(|r| r.eligible() && r.starts_physical_line)
         {
             let base = &row.prefix[row.prefix.trim_end_matches([' ', '\t']).len()..];
             for (index, cell) in row.cells.iter_mut().enumerate() {
-                if !crate::syntax::overlaps(&cell.source, protected)
+                if !syntax::overlaps(&cell.source, protected)
                     && let Some(text) = diagram_arrows(&cell.text, base, index, layout)
                 {
                     cell.text = text.into();
@@ -2791,35 +2907,33 @@ fn format_rows(
     }
     let last_data = measured
         .iter()
-        .rfind(|row| row.eligible)
+        .rfind(|row| row.eligible())
         .map(|row| row.original.start);
     let mut output = String::with_capacity(measured.iter().map(|r| r.original.len()).sum());
+    let writer = SectionWriter {
+        source,
+        settings,
+        children,
+        input,
+        nested_alignment,
+        tab_width,
+        fold,
+        label_layout,
+        math_cells,
+    };
     for section in measured.split_inclusive_mut(|row| row.ends_section) {
-        write_section(
-            source,
-            section,
-            settings,
-            children,
-            input,
-            nested_alignment,
-            tab_width,
-            last_data,
-            fold,
-            label_layout,
-            math_cells,
-            &mut output,
-        );
+        writer.write(section, last_data, &mut output);
     }
     Ok(output)
 }
 
 fn section_boundary(source: &str, range: Range<usize>, opaque: &[Range<usize>], env: &str) -> bool {
-    let mut at = crate::trivia::skip_until(source, range.start, range.end);
-    while at < range.end && !crate::syntax::is_protected(at, opaque) {
+    let mut at = trivia::skip_until(source, range.start, range.end);
+    while at < range.end && !syntax::is_protected(at, opaque) {
         let Some(end) = crate::table_rules::rule_end(source, at, range.end, env) else {
             break;
         };
-        if crate::syntax::command_at(source, at).is_some_and(|(name, _)| {
+        if syntax::command_at(source, at).is_some_and(|(name, _)| {
             matches!(
                 name,
                 "midrule" | "endfirsthead" | "endhead" | "endfoot" | "endlastfoot"
@@ -2827,232 +2941,17 @@ fn section_boundary(source: &str, range: Range<usize>, opaque: &[Range<usize>], 
         }) {
             return true;
         }
-        at = crate::trivia::skip_until(source, end, range.end);
+        at = trivia::skip_until(source, end, range.end);
     }
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_section<'a>(
-    source: &'a str,
-    measured: &mut [MeasuredRow<'a>],
+fn measure_columns(
+    measured: &[MeasuredRow],
     settings: &AlignmentConfig,
-    children: &[(Range<usize>, &str)],
-    input: AlignmentInput,
-    nested_alignment: bool,
-    tab_width: usize,
-    last_data: Option<usize>,
-    fold: Option<&RowFold>,
-    label_layout: Option<equation_labels::Layout<'_>>,
-    math_cells: Option<&MathCells<'_>>,
-    output: &mut String,
-) {
-    let columns = measured
-        .iter()
-        .filter(|r| r.eligible)
-        .map(|r| r.columns)
-        .max()
-        .unwrap_or(0);
-    if columns == 0 {
-        for row in measured {
-            output.push_str(&apply_edits(source, row.original.clone(), children));
-        }
-        return;
-    }
-    let contains_last_row = measured
-        .last()
-        .is_some_and(|row| last_data.is_some_and(|pos| pos < row.original.end));
-    if settings.short_rows == ShortRows::Preserve {
-        for row in measured.iter_mut() {
-            if row.columns < columns {
-                row.eligible = false;
-            }
-        }
-    }
-    if let Some(fold) = fold
-        && measured
-            .iter()
-            .any(|r| r.eligible && !r.starts_physical_line)
-    {
-        let indent = format!("{}{}", fold.environment_indent, fold.unit);
-        let width = trailing_indent_width(&indent, tab_width);
-        if measured.iter().any(|row| {
-            row.eligible
-                && !row.starts_physical_line
-                && row.natural_width(settings, width) > fold.limit
-        }) {
-            for row in measured.iter_mut().filter(|row| {
-                row.eligible && !row.starts_physical_line && row.prefix.trim().is_empty()
-            }) {
-                row.prefix = format!("{}{indent}", fold.newline).into();
-                row.starts_physical_line = true;
-            }
-        }
-    }
-    let justification = |_column: usize, cell: &MeasuredCell<'_>| {
-        if settings.justification == Justification::Columns {
-            cell.justification.unwrap_or(Justification::Left)
-        } else {
-            settings.justification
-        }
-    };
-    let last_data = contains_last_row
-        .then(|| measured.iter().rfind(|row| row.eligible))
-        .flatten()
-        .map(|row| row.original.start);
-    let first_column_has_leading_padding = measured
-        .iter()
-        .filter(|row| row.eligible)
-        .filter_map(|row| row.cells.first())
-        .any(|cell| {
-            matches!(
-                justification(0, cell),
-                Justification::Right | Justification::Center
-            )
-        });
-    // Leading whitespace in an empty first cell includes alignment padding.
-    // Same-line logical rows have no indentation prefix. Physical rows recover
-    // their indentation from a row whose first cell contains actual content.
-    let content_indent = measured
-        .iter()
-        .filter(|row| {
-            row.eligible
-                && row.starts_physical_line
-                && row.cells.first().is_some_and(|cell| !cell.text.is_empty())
-        })
-        .map(|row| trailing_indent_width(&row.prefix, tab_width))
-        .min();
-    // A first row beside the opening token establishes a hanging column for
-    // subsequent physical rows. Other same-line logical rows keep their layout.
-    let hanging_indent = measured
-        .iter()
-        .find(|row| row.eligible)
-        .filter(|row| {
-            !row.starts_physical_line
-                && row.cells.first().is_some_and(|cell| {
-                    !cell.text.contains('\n')
-                        && (!cell.text.is_empty() || !row.delimiters.is_empty())
-                })
-                && measured
-                    .iter()
-                    .any(|row| row.eligible && row.starts_physical_line)
-        })
-        .map(|row| {
-            let prefix = if first_column_has_leading_padding
-                || row.cells.first().is_some_and(|cell| cell.text.is_empty())
-            {
-                0
-            } else {
-                row.prefix.len()
-            };
-            let end = row.original.start + prefix;
-            let line = source[..end].rsplit('\n').next().unwrap_or("");
-            measure_width(&line.replace('\t', &" ".repeat(tab_width)), settings.width)
-        });
-    let base_indent = hanging_indent.or(content_indent).or_else(|| {
-        if input == AlignmentInput::Aligned
-            && math_cells.is_some()
-            && let Some(fold) = fold
-        {
-            let structural = trailing_indent_width(&fold.environment_indent, tab_width)
-                + trailing_indent_width(&fold.unit, tab_width);
-            if measured
-                .iter()
-                .filter(|row| row.eligible && row.starts_physical_line)
-                .all(|row| {
-                    let actual = trailing_indent_width(&row.prefix, tab_width);
-                    (structural..=structural + settings.spaces_before).contains(&actual)
-                })
-            {
-                return Some(structural);
-            }
-        }
-        if input == AlignmentInput::Indented {
-            measured
-                .iter()
-                .filter(|row| row.eligible && row.starts_physical_line)
-                .map(|row| trailing_indent_width(&row.prefix, tab_width))
-                .min()
-        } else {
-            None
-        }
-    });
-    for row in measured
-        .iter_mut()
-        .filter(|row| row.eligible && row.cells.first().is_some_and(|cell| cell.text.is_empty()))
-    {
-        if row.starts_physical_line {
-            if let Some(base) = base_indent {
-                set_trailing_indent(&mut row.prefix, base, tab_width);
-            }
-        } else {
-            let end = row.prefix.trim_end_matches([' ', '\t']).len();
-            if end < row.prefix.len() {
-                row.prefix.to_mut().truncate(end);
-            }
-        }
-    }
-    if let Some(base) = hanging_indent {
-        for row in measured
-            .iter_mut()
-            .filter(|row| row.eligible && row.starts_physical_line)
-        {
-            set_trailing_indent(&mut row.prefix, base, tab_width);
-        }
-    }
-    // Right padding in the first column shares the physical indentation prefix.
-    // Recover the common base indentation so reformatting does not accumulate it.
-    if first_column_has_leading_padding {
-        let base = measured
-            .iter()
-            .filter(|r| r.eligible && r.starts_physical_line)
-            .map(|r| trailing_indent_width(&r.prefix, tab_width))
-            .min()
-            .unwrap_or(0);
-        for row in measured.iter_mut().filter(|r| r.eligible) {
-            if row.starts_physical_line {
-                set_trailing_indent(&mut row.prefix, base, tab_width);
-            } else {
-                let end = row.prefix.trim_end_matches([' ', '\t']).len();
-                // Whitespace separates a bracketed first cell from a tight
-                // trailing header option. Keep that token boundary while
-                // discarding any padding left by a previous alignment pass.
-                let separator = row.prefix.len() > end
-                    && row
-                        .cells
-                        .first()
-                        .is_some_and(|cell| cell.text.starts_with('['));
-                if end < row.prefix.len() {
-                    row.prefix.to_mut().truncate(end);
-                }
-                if separator {
-                    row.prefix.to_mut().push(' ');
-                }
-            }
-        }
-    }
-    if let Some(fold) = fold {
-        for row in measured
-            .iter_mut()
-            .filter(|row| row.eligible && row.starts_physical_line)
-        {
-            let indent = trailing_indent_width(&row.prefix, tab_width);
-            row.folded |= fold.fold_at_width && row.natural_width(settings, indent) > fold.limit;
-        }
-    }
-    let mut labels =
-        label_layout.and_then(|layout| layout.extract(measured, source, settings.width));
-    let ordinary = |row: &&MeasuredRow<'_>| row.eligible && !row.folded;
-    let columns = if fold.is_some() {
-        measured
-            .iter()
-            .filter(ordinary)
-            .map(|row| row.columns)
-            .max()
-            .unwrap_or(0)
-    } else {
-        columns
-    };
+    columns: usize,
+) -> ColumnWidths {
+    let ordinary = |row: &&MeasuredRow<'_>| row.eligible() && !row.folded;
     let mut widths = vec![0usize; columns];
     let delimiter_width = measured
         .iter()
@@ -3122,17 +3021,125 @@ fn write_section<'a>(
             column += span;
         }
     }
-    let compact_empty = math_cells.is_some_and(|math| {
-        widths.iter().skip(1).any(|&width| width == 0)
-            && measured.iter().filter(ordinary).any(|row| {
-                trailing_indent_width(&row.prefix, tab_width)
-                    + widths.iter().take(row.columns).sum::<usize>()
-                    + gap * row.delimiters.len()
-                    + row.tail_width(settings)
-                    > math.columns
-            })
-    });
-    let delimiter_spaces = |column: usize, row: &MeasuredRow<'_>| {
+    ColumnWidths {
+        widths,
+        decimal_widths,
+        gap,
+        delimiter_width,
+    }
+}
+struct ColumnWidths {
+    widths: Vec<usize>,
+    decimal_widths: Vec<(usize, usize)>,
+    gap: usize,
+    delimiter_width: usize,
+}
+struct SectionWriter<'source, 'layout> {
+    source: &'source str,
+    settings: &'layout AlignmentConfig,
+    children: &'layout [(Range<usize>, &'layout str)],
+    input: AlignmentInput,
+    nested_alignment: bool,
+    tab_width: usize,
+    fold: Option<&'layout RowFold>,
+    label_layout: Option<equation_labels::Layout<'layout>>,
+    math_cells: Option<&'layout MathCells<'layout>>,
+}
+
+struct SectionIndent {
+    base: Option<usize>,
+    hanging: Option<usize>,
+    leading_padding: bool,
+}
+impl SectionIndent {
+    fn apply(&self, measured: &mut [MeasuredRow], tab_width: usize) {
+        let Self {
+            base: base_indent,
+            hanging: hanging_indent,
+            leading_padding: first_column_has_leading_padding,
+        } = *self;
+        for row in measured.iter_mut().filter(|row| {
+            row.eligible() && row.cells.first().is_some_and(|cell| cell.text.is_empty())
+        }) {
+            if row.starts_physical_line {
+                if let Some(base) = base_indent {
+                    set_trailing_indent(&mut row.prefix, base, tab_width);
+                }
+            } else {
+                let end = row.prefix.trim_end_matches([' ', '\t']).len();
+                if end < row.prefix.len() {
+                    row.prefix.to_mut().truncate(end);
+                }
+            }
+        }
+        if let Some(base) = hanging_indent {
+            for row in measured
+                .iter_mut()
+                .filter(|row| row.eligible() && row.starts_physical_line)
+            {
+                set_trailing_indent(&mut row.prefix, base, tab_width);
+            }
+        }
+        // Right padding in the first column shares the physical indentation prefix.
+        // Recover the common base indentation so reformatting does not accumulate it.
+        if first_column_has_leading_padding {
+            let base = measured
+                .iter()
+                .filter(|r| r.eligible() && r.starts_physical_line)
+                .map(|r| trailing_indent_width(&r.prefix, tab_width))
+                .min()
+                .unwrap_or(0);
+            for row in measured.iter_mut().filter(|r| r.eligible()) {
+                if row.starts_physical_line {
+                    set_trailing_indent(&mut row.prefix, base, tab_width);
+                } else {
+                    let end = row.prefix.trim_end_matches([' ', '\t']).len();
+                    // Whitespace separates a bracketed first cell from a tight
+                    // trailing header option. Keep that token boundary while
+                    // discarding any padding left by a previous alignment pass.
+                    let separator = row.prefix.len() > end
+                        && row
+                            .cells
+                            .first()
+                            .is_some_and(|cell| cell.text.starts_with('['));
+                    if end < row.prefix.len() {
+                        row.prefix.to_mut().truncate(end);
+                    }
+                    if separator {
+                        row.prefix.to_mut().push(' ');
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cell_justification(settings: &AlignmentConfig, cell: &MeasuredCell) -> Justification {
+    if settings.justification == Justification::Columns {
+        cell.justification.unwrap_or(Justification::Left)
+    } else {
+        settings.justification
+    }
+}
+
+struct SectionGrid {
+    sizes: ColumnWidths,
+    columns: usize,
+    indent: SectionIndent,
+    last_data: Option<usize>,
+    compact_empty: bool,
+    break_target: Option<usize>,
+}
+
+impl SectionGrid {
+    fn delimiter_spaces(
+        &self,
+        column: usize,
+        row: &MeasuredRow,
+        settings: &AlignmentConfig,
+    ) -> (usize, usize) {
+        let compact_empty = self.compact_empty;
+        let widths = &self.sizes.widths;
         let empty = |index: usize| {
             compact_empty
                 && index > 0
@@ -3154,166 +3161,412 @@ fn write_section<'a>(
                 settings.spaces_after
             },
         )
-    };
-    let aligns_break = |row: &MeasuredRow<'_>| {
-        row.has_row_break
+    }
+
+    fn aligns_break(&self, row: &MeasuredRow, settings: &AlignmentConfig) -> bool {
+        row.has_row_break()
             && (settings.align_content_after_row_break
                 || settings.align_double_backslash
-                    && (Some(row.original.start) != last_data
+                    && (Some(row.original.start) != self.last_data
                         || settings.align_final_double_backslash))
-    };
-    let break_target = fold.and_then(|_| {
-        measured
+    }
+
+    fn delimiter_overflows(
+        &self,
+        row: &MeasuredRow,
+        math: &MathCells,
+        settings: &AlignmentConfig,
+        indent: usize,
+    ) -> bool {
+        let widths = &self.sizes.widths;
+        let delimiter_width = self.sizes.delimiter_width;
+        let mut end = indent;
+        row.cells
             .iter()
-            .filter(ordinary)
-            .find(|row| aligns_break(row) && row.starts_physical_line)
-            .map(|row| {
-                trailing_indent_width(&row.prefix, tab_width)
-                    + widths.iter().sum::<usize>()
-                    + gap * columns.saturating_sub(1)
-                    + settings.spaces_before_row_break
+            .zip(&row.delimiters)
+            .enumerate()
+            .any(|(index, (cell, _))| {
+                let (before, after) = self.delimiter_spaces(index, row, settings);
+                end += cell.width.max(widths.get(index).copied().unwrap_or(0))
+                    + before
+                    + delimiter_width
+                    + after;
+                end > math.columns
             })
-    });
-    for row in measured.iter() {
-        if !row.eligible {
-            output.push_str(&apply_edits(source, row.original.clone(), children));
-            continue;
+    }
+}
+
+impl<'source> SectionWriter<'source, '_> {
+    fn prepare_rows(&self, measured: &mut [MeasuredRow], columns: usize) {
+        let Self {
+            settings,
+            fold,
+            tab_width,
+            ..
+        } = *self;
+        if settings.short_rows == ShortRows::Preserve {
+            for row in measured.iter_mut() {
+                if row.columns < columns {
+                    row.preserve();
+                }
+            }
         }
-        output.push_str(&row.prefix);
+        if let Some(fold) = fold
+            && measured
+                .iter()
+                .any(|r| r.eligible() && !r.starts_physical_line)
+        {
+            let indent = format!("{}{}", fold.environment_indent, fold.unit);
+            let width = trailing_indent_width(&indent, tab_width);
+            if measured.iter().any(|row| {
+                row.eligible()
+                    && !row.starts_physical_line
+                    && row.natural_width(settings, width) > fold.limit
+            }) {
+                for row in measured.iter_mut().filter(|row| {
+                    row.eligible() && !row.starts_physical_line && row.prefix.trim().is_empty()
+                }) {
+                    row.prefix = format!("{}{indent}", fold.newline).into();
+                    row.starts_physical_line = true;
+                }
+            }
+        }
+    }
+
+    fn indentation(&self, measured: &[MeasuredRow]) -> SectionIndent {
+        let Self {
+            settings,
+            source,
+            input,
+            math_cells,
+            fold,
+            tab_width,
+            ..
+        } = *self;
+        let first_column_has_leading_padding = measured
+            .iter()
+            .filter(|row| row.eligible())
+            .filter_map(|row| row.cells.first())
+            .any(|cell| {
+                matches!(
+                    cell_justification(settings, cell),
+                    Justification::Right | Justification::Center
+                )
+            });
+        // Leading whitespace in an empty first cell includes alignment padding.
+        // Same-line logical rows have no indentation prefix. Physical rows recover
+        // their indentation from a row whose first cell contains actual content.
+        let content_indent = measured
+            .iter()
+            .filter(|row| {
+                row.eligible()
+                    && row.starts_physical_line
+                    && row.cells.first().is_some_and(|cell| !cell.text.is_empty())
+            })
+            .map(|row| trailing_indent_width(&row.prefix, tab_width))
+            .min();
+        // A first row beside the opening token establishes a hanging column for
+        // subsequent physical rows. Other same-line logical rows keep their layout.
+        let hanging_indent = measured
+            .iter()
+            .find(|row| row.eligible())
+            .filter(|row| {
+                !row.starts_physical_line
+                    && row.cells.first().is_some_and(|cell| {
+                        !cell.text.contains('\n')
+                            && (!cell.text.is_empty() || !row.delimiters.is_empty())
+                    })
+                    && measured
+                        .iter()
+                        .any(|row| row.eligible() && row.starts_physical_line)
+            })
+            .map(|row| {
+                let prefix = if first_column_has_leading_padding
+                    || row.cells.first().is_some_and(|cell| cell.text.is_empty())
+                {
+                    0
+                } else {
+                    row.prefix.len()
+                };
+                let end = row.original.start + prefix;
+                let line = source[..end].rsplit('\n').next().unwrap_or("");
+                measure_width(&line.replace('\t', &" ".repeat(tab_width)), settings.width)
+            });
+        let base_indent = hanging_indent.or(content_indent).or_else(|| {
+            if input == AlignmentInput::Aligned
+                && math_cells.is_some()
+                && let Some(fold) = fold
+            {
+                let structural = trailing_indent_width(&fold.environment_indent, tab_width)
+                    + trailing_indent_width(&fold.unit, tab_width);
+                if measured
+                    .iter()
+                    .filter(|row| row.eligible() && row.starts_physical_line)
+                    .all(|row| {
+                        let actual = trailing_indent_width(&row.prefix, tab_width);
+                        (structural..=structural + settings.spaces_before).contains(&actual)
+                    })
+                {
+                    return Some(structural);
+                }
+            }
+            if input == AlignmentInput::Indented {
+                measured
+                    .iter()
+                    .filter(|row| row.eligible() && row.starts_physical_line)
+                    .map(|row| trailing_indent_width(&row.prefix, tab_width))
+                    .min()
+            } else {
+                None
+            }
+        });
+        SectionIndent {
+            base: base_indent,
+            hanging: hanging_indent,
+            leading_padding: first_column_has_leading_padding,
+        }
+    }
+
+    fn grid(
+        &self,
+        measured: &[MeasuredRow],
+        columns: usize,
+        indent: SectionIndent,
+        last_data: Option<usize>,
+    ) -> SectionGrid {
+        let Self {
+            settings,
+            fold,
+            tab_width,
+            math_cells,
+            ..
+        } = *self;
+        let ordinary = |row: &&MeasuredRow<'_>| row.eligible() && !row.folded;
+        let columns = if fold.is_some() {
+            measured
+                .iter()
+                .filter(ordinary)
+                .map(|row| row.columns)
+                .max()
+                .unwrap_or(0)
+        } else {
+            columns
+        };
+        let sizes = measure_columns(measured, settings, columns);
+        let widths = &sizes.widths;
+        let gap = sizes.gap;
+        let compact_empty = math_cells.is_some_and(|math| {
+            widths.iter().skip(1).any(|&width| width == 0)
+                && measured.iter().filter(ordinary).any(|row| {
+                    trailing_indent_width(&row.prefix, tab_width)
+                        + widths.iter().take(row.columns).sum::<usize>()
+                        + gap * row.delimiters.len()
+                        + row.tail_width(settings)
+                        > math.columns
+                })
+        });
+        let mut grid = SectionGrid {
+            sizes,
+            columns,
+            indent,
+            last_data,
+            compact_empty,
+            break_target: None,
+        };
+        grid.break_target = fold.and_then(|_| {
+            measured
+                .iter()
+                .filter(ordinary)
+                .find(|row| grid.aligns_break(row, settings) && row.starts_physical_line)
+                .map(|row| {
+                    trailing_indent_width(&row.prefix, tab_width)
+                        + grid.sizes.widths.iter().sum::<usize>()
+                        + gap * columns.saturating_sub(1)
+                        + settings.spaces_before_row_break
+                })
+        });
+        grid
+    }
+
+    fn write_cells(
+        &self,
+        row: &MeasuredRow,
+        grid: &SectionGrid,
+        has_labels: bool,
+        output: &mut String,
+    ) -> Option<usize> {
+        let Self {
+            settings,
+            tab_width,
+            math_cells,
+            ..
+        } = *self;
+        let ColumnWidths {
+            widths,
+            decimal_widths,
+            gap,
+            ..
+        } = &grid.sizes;
+        let gap = *gap;
+        let base_indent = grid.indent.base;
         let math = math_cells.filter(|_| row.starts_physical_line && !row.delimiters.is_empty());
         let indent = trailing_indent_width(&row.prefix, tab_width);
+        let align_row_break = grid.aligns_break(row, settings);
         let tail = row.tail_width(settings);
+        let mut formula_end = None;
         let label_width = row
             .equation_label
             .map_or(0, |label| 1 + measure_width(label, settings.width));
-        let align_row_break = aligns_break(row);
-        let mut formula_end = None;
-        let delimiter_overflows = math.is_some_and(|math| {
-            let mut end = indent;
-            row.cells
-                .iter()
-                .zip(&row.delimiters)
-                .enumerate()
-                .any(|(index, (cell, _))| {
-                    let (before, after) = delimiter_spaces(index, row);
-                    end += cell.width.max(widths.get(index).copied().unwrap_or(0))
-                        + before
-                        + delimiter_width
-                        + after;
-                    end > math.columns
-                })
-        });
-        if let Some(fold) =
-            fold.filter(|_| row.folded || delimiter_overflows && row.equation_label.is_none())
-        {
-            fold.write(
-                row,
-                settings,
-                tab_width,
-                break_target.filter(|_| align_row_break),
-                math,
-                output,
-            );
-        } else {
-            let mut column = 0;
-            for (i, cell) in row.cells.iter().enumerate() {
-                let span = cell.span;
-                // Without a nonempty physical first cell, its indentation cannot
-                // be separated from existing column padding. Keep that prefix and
-                // avoid generating more first-column padding on each pass.
-                let preserve_empty_prefix = i == 0
-                    && row.starts_physical_line
-                    && cell.text.is_empty()
-                    && base_indent.is_none();
-                let target = widths[column..column + span].iter().sum::<usize>() + gap * (span - 1);
-                let cell_justification = justification(column, cell);
-                let pad_cell = !preserve_empty_prefix
-                    && (i < row.delimiters.len()
-                        || align_row_break
-                        || settings.justification == Justification::Columns
-                            && cell_justification != Justification::Left);
-                let pad = target.saturating_sub(cell.width);
-                let (before_pad, after_pad) = if let Some(left) = cell.decimal_at {
+        let mut column = 0;
+        for (i, cell) in row.cells.iter().enumerate() {
+            let span = cell.span;
+            // Without a nonempty physical first cell, its indentation cannot
+            // be separated from existing column padding. Keep that prefix and
+            // avoid generating more first-column padding on each pass.
+            let preserve_empty_prefix =
+                i == 0 && row.starts_physical_line && cell.text.is_empty() && base_indent.is_none();
+            let target = widths[column..column + span].iter().sum::<usize>() + gap * (span - 1);
+            let cell_justification = cell_justification(settings, cell);
+            let pad_cell = !preserve_empty_prefix
+                && (i < row.delimiters.len()
+                    || align_row_break
+                    || settings.justification == Justification::Columns
+                        && cell_justification != Justification::Left);
+            let pad = target.saturating_sub(cell.width);
+            let (before_pad, after_pad) = cell.decimal_at.map_or_else(
+                || match cell_justification {
+                    Justification::Right => (pad, 0),
+                    Justification::Center => (pad / 2, pad - pad / 2),
+                    _ => (0, pad),
+                },
+                |left| {
                     let before = decimal_widths[column].0.saturating_sub(left).min(pad);
                     (before, pad - before)
-                } else {
-                    match cell_justification {
-                        Justification::Right => (pad, 0),
-                        Justification::Center => (pad / 2, pad - pad / 2),
-                        _ => (0, pad),
-                    }
-                };
-                if pad_cell {
-                    output.extend(std::iter::repeat_n(' ', before_pad));
-                }
-                if let Some(math) = math {
-                    let reserved = if i + 1 == row.cells.len() {
-                        tail + label_width
-                    } else {
-                        gap
-                    };
-                    math.write(cell, output, reserved, indent, usize::MAX);
-                } else {
-                    output.push_str(&cell.text);
-                }
-                if labels.is_some() && i + 1 == row.cells.len() {
-                    formula_end = Some(output.len());
-                }
-                // A final cell without an aligned row terminator has no following
-                // delimiter to position. Preserve its existing suffix without
-                // adding center padding that would grow again on the next pass.
-                if pad_cell && (i < row.delimiters.len() || align_row_break) {
-                    output.extend(std::iter::repeat_n(' ', after_pad));
-                }
-                if let Some(delimiter) = row.delimiters.get(i) {
-                    let (before, after) = delimiter_spaces(i, row);
-                    let before = if input != AlignmentInput::Original
-                        && base_indent.is_some()
-                        && nested_alignment
-                        && hanging_indent.is_none()
-                        && i == 0
-                        && cell.text.is_empty()
-                        && widths[column] == 0
-                    {
-                        0
-                    } else if preserve_empty_prefix {
-                        before.saturating_sub(trailing_indent_width(&row.prefix, tab_width))
-                    } else {
-                        before
-                    };
-                    output.extend(std::iter::repeat_n(' ', before));
-                    let delimiter_pad =
-                        delimiter_width.saturating_sub(measure_width(delimiter, settings.width));
-                    let (before_pad, after_pad) = match settings.delimiter_justification {
-                        Justification::Right => (delimiter_pad, 0),
-                        Justification::Center => {
-                            (delimiter_pad / 2, delimiter_pad - delimiter_pad / 2)
-                        }
-                        _ => (0, delimiter_pad),
-                    };
-                    output.extend(std::iter::repeat_n(' ', before_pad));
-                    output.push_str(delimiter);
-                    output.extend(std::iter::repeat_n(' ', after_pad));
-                    output.extend(std::iter::repeat_n(' ', after));
-                } else if row.has_row_break {
-                    if align_row_break && row.columns < columns {
-                        let missing_width = widths[row.columns..].iter().sum::<usize>()
-                            + gap * (columns - row.columns);
-                        output.extend(std::iter::repeat_n(' ', missing_width));
-                    }
-                    output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
-                }
-                column += span;
+                },
+            );
+            if pad_cell {
+                output.extend(std::iter::repeat_n(' ', before_pad));
             }
+            if let Some(math) = math {
+                let reserved = if i + 1 == row.cells.len() {
+                    tail + label_width
+                } else {
+                    gap
+                };
+                math.write(cell, output, reserved, indent, usize::MAX);
+            } else {
+                output.push_str(&cell.text);
+            }
+            if has_labels && i + 1 == row.cells.len() {
+                formula_end = Some(output.len());
+            }
+            // A final cell without an aligned row terminator has no following
+            // delimiter to position. Preserve its existing suffix without
+            // adding center padding that would grow again on the next pass.
+            if pad_cell && (i < row.delimiters.len() || align_row_break) {
+                output.extend(std::iter::repeat_n(' ', after_pad));
+            }
+            self.write_delimiter(row, i, column, grid, preserve_empty_prefix, output);
+            column += span;
         }
+        formula_end
+    }
+
+    fn write_delimiter(
+        &self,
+        row: &MeasuredRow,
+        i: usize,
+        column: usize,
+        grid: &SectionGrid,
+        preserve_empty_prefix: bool,
+        output: &mut String,
+    ) {
+        let Self {
+            settings,
+            input,
+            tab_width,
+            nested_alignment,
+            ..
+        } = *self;
+        let SectionGrid {
+            columns,
+            indent:
+                SectionIndent {
+                    base: base_indent,
+                    hanging: hanging_indent,
+                    ..
+                },
+            ..
+        } = *grid;
+        let ColumnWidths {
+            widths,
+            delimiter_width,
+            gap,
+            ..
+        } = &grid.sizes;
+        let cell = &row.cells[i];
+        if let Some(delimiter) = row.delimiters.get(i) {
+            let (before, after) = grid.delimiter_spaces(i, row, settings);
+            let before = if input != AlignmentInput::Original
+                && base_indent.is_some()
+                && nested_alignment
+                && hanging_indent.is_none()
+                && i == 0
+                && cell.text.is_empty()
+                && widths[column] == 0
+            {
+                0
+            } else if preserve_empty_prefix {
+                before.saturating_sub(trailing_indent_width(&row.prefix, tab_width))
+            } else {
+                before
+            };
+            output.extend(std::iter::repeat_n(' ', before));
+            let delimiter_pad =
+                delimiter_width.saturating_sub(measure_width(delimiter, settings.width));
+            let (before_pad, after_pad) = match settings.delimiter_justification {
+                Justification::Right => (delimiter_pad, 0),
+                Justification::Center => (delimiter_pad / 2, delimiter_pad - delimiter_pad / 2),
+                _ => (0, delimiter_pad),
+            };
+            output.extend(std::iter::repeat_n(' ', before_pad));
+            output.push_str(delimiter);
+            output.extend(std::iter::repeat_n(' ', after_pad));
+            output.extend(std::iter::repeat_n(' ', after));
+        } else if row.has_row_break() {
+            if grid.aligns_break(row, settings) && row.columns < columns {
+                let missing_width =
+                    widths[row.columns..].iter().sum::<usize>() + gap * (columns - row.columns);
+                output.extend(std::iter::repeat_n(' ', missing_width));
+            }
+            output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
+        }
+    }
+
+    fn finish_row(
+        &self,
+        row: &MeasuredRow<'source>,
+        math: Option<&MathCells>,
+        formula_end: Option<usize>,
+        labels: Option<&mut equation_labels::Labels<'source>>,
+        align_row_break: bool,
+        output: &mut String,
+    ) {
+        let Self {
+            settings,
+            tab_width,
+            fold,
+            ..
+        } = *self;
+        let tail = row.tail_width(settings);
         if let Some(math) = math
-            && row.has_row_break
+            && row.has_row_break()
         {
             let line = output.rsplit('\n').next().unwrap_or("");
             let max = math
                 .columns
                 .min(fold.map_or(usize::MAX, |layout| layout.limit));
-            if crate::wrap::display_width(line, 0, tab_width)
+            if wrap::display_width(line, 0, tab_width)
                 + tail.saturating_sub(settings.spaces_before_row_break)
                 > max
             {
@@ -3322,10 +3575,10 @@ fn write_section<'a>(
                 output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
             }
         }
-        if let (Some(labels), Some(end)) = (&mut labels, formula_end) {
+        if let (Some(labels), Some(end)) = (labels, formula_end) {
             labels.record(output, end, row, align_row_break, settings, tab_width);
         }
-        if settings.align_content_after_row_break && row.has_row_break {
+        if settings.align_content_after_row_break && row.has_row_break() {
             let (terminator, tail) = row.suffix.split_at(row.terminator_length);
             output.push_str(terminator);
             let content = tail.trim_start_matches([' ', '\t']);
@@ -3339,14 +3592,117 @@ fn write_section<'a>(
             output.push_str(row.suffix);
         }
     }
-    if let Some(labels) = labels {
-        labels.write(output, settings, math_cells.map(|math| math.newline));
+
+    fn write(
+        &self,
+        measured: &mut [MeasuredRow<'source>],
+        last_data: Option<usize>,
+        output: &mut String,
+    ) {
+        let Self {
+            source,
+            settings,
+            children,
+            fold,
+            math_cells,
+            tab_width,
+            label_layout,
+            ..
+        } = *self;
+        let columns = measured
+            .iter()
+            .filter(|r| r.eligible())
+            .map(|r| r.columns)
+            .max()
+            .unwrap_or(0);
+        if columns == 0 {
+            for row in measured {
+                output.push_str(&apply_edits(source, row.original.clone(), children));
+            }
+            return;
+        }
+        let contains_last_row = measured
+            .last()
+            .is_some_and(|row| last_data.is_some_and(|pos| pos < row.original.end));
+        self.prepare_rows(measured, columns);
+        let last_data = contains_last_row
+            .then(|| measured.iter().rfind(|row| row.eligible()))
+            .flatten()
+            .map(|row| row.original.start);
+        let indent = self.indentation(measured);
+        indent.apply(measured, tab_width);
+        if let Some(fold) = fold {
+            for row in measured
+                .iter_mut()
+                .filter(|row| row.eligible() && row.starts_physical_line)
+            {
+                let indent = trailing_indent_width(&row.prefix, tab_width);
+                row.folded |=
+                    fold.fold_at_width && row.natural_width(settings, indent) > fold.limit;
+            }
+        }
+        let mut labels =
+            label_layout.and_then(|layout| layout.extract(measured, source, settings.width));
+        let grid = self.grid(measured, columns, indent, last_data);
+        for row in measured.iter() {
+            if !row.eligible() {
+                output.push_str(&apply_edits(source, row.original.clone(), children));
+                continue;
+            }
+            output.push_str(&row.prefix);
+            let math =
+                math_cells.filter(|_| row.starts_physical_line && !row.delimiters.is_empty());
+            let indent = trailing_indent_width(&row.prefix, tab_width);
+            let align_row_break = grid.aligns_break(row, settings);
+            let delimiter_overflows =
+                math.is_some_and(|math| grid.delimiter_overflows(row, math, settings, indent));
+            let formula_end = if let Some(fold) =
+                fold.filter(|_| row.folded || delimiter_overflows && row.equation_label.is_none())
+            {
+                fold.write(
+                    row,
+                    settings,
+                    tab_width,
+                    grid.break_target.filter(|_| align_row_break),
+                    math,
+                    output,
+                );
+                None
+            } else {
+                self.write_cells(row, &grid, labels.is_some(), output)
+            };
+            self.finish_row(
+                row,
+                math,
+                formula_end,
+                labels.as_mut(),
+                align_row_break,
+                output,
+            );
+        }
+        if let Some(labels) = labels {
+            labels.write(output, settings, math_cells.map(|math| math.newline));
+        }
     }
 }
 
 impl MeasuredRow<'_> {
+    const fn has_row_break(&self) -> bool {
+        self.terminator_length != 0
+    }
+    fn eligible(&self) -> bool {
+        self.role == RowRole::AlignedData
+    }
+    fn data_row(&self) -> bool {
+        self.role != RowRole::Structural
+    }
+    fn preserve(&mut self) {
+        if self.eligible() {
+            self.role = RowRole::PreservedData;
+        }
+    }
     fn tail_width(&self, settings: &AlignmentConfig) -> usize {
-        if self.has_row_break {
+        if self.has_row_break() {
             settings.spaces_before_row_break
                 + measure_width(self.suffix.lines().next().unwrap_or(""), settings.width)
         } else {
@@ -3373,7 +3729,7 @@ impl MeasuredRow<'_> {
                     + settings.spaces_after;
             }
         }
-        if self.has_row_break {
+        if self.has_row_break() {
             col += settings.spaces_before_row_break
                 + measure_width(&self.suffix[..self.terminator_length], settings.width);
         }
@@ -3434,7 +3790,7 @@ impl RowFold {
                 }
             }
         }
-        if row.has_row_break {
+        if row.has_row_break() {
             let line = output.rsplit('\n').next().unwrap_or("");
             let current = measure_width(line, settings.width)
                 + line.bytes().filter(|&b| b == b'\t').count() * tab_width.saturating_sub(1);
@@ -3478,6 +3834,7 @@ fn decimal_anchor(text: &str, marker: &[char]) -> Option<usize> {
 }
 
 pub(crate) fn measure_width(cell: &str, width: Width) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
     // A delimiter follows the final physical line of a multiline cell.
     let final_line = cell
         .rsplit('\n')
@@ -3541,7 +3898,7 @@ fn set_trailing_indent(prefix: &mut Cow<'_, str>, target: usize, tab_width: usiz
 fn contains_comment(text: &str, range: Range<usize>, opaque: &[Range<usize>]) -> bool {
     memchr::memchr_iter(b'%', &text.as_bytes()[range.clone()]).any(|relative| {
         let offset = range.start + relative;
-        !crate::syntax::is_protected(offset, opaque) && !crate::syntax::is_escaped(text, offset)
+        !syntax::is_protected(offset, opaque) && !syntax::is_escaped(text, offset)
     })
 }
 
@@ -3556,8 +3913,8 @@ fn alignment_trivia_end(text: &str, range: Range<usize>, opaque: &[Range<usize>]
         }
         if cursor >= range.end
             || text.as_bytes()[cursor] != b'%'
-            || crate::syntax::is_protected(cursor, opaque)
-            || crate::syntax::is_escaped(text, cursor)
+            || syntax::is_protected(cursor, opaque)
+            || syntax::is_escaped(text, cursor)
         {
             return cursor;
         }
@@ -3583,8 +3940,8 @@ fn final_cell_suffix_start(text: &str, range: Range<usize>, opaque: &[Range<usiz
         };
         if text.as_bytes()[percent] != b'%'
             || !text[content_end..end].contains('\n')
-            || crate::syntax::is_protected(percent, opaque)
-            || crate::syntax::is_escaped(text, percent)
+            || syntax::is_protected(percent, opaque)
+            || syntax::is_escaped(text, percent)
         {
             return content_end;
         }

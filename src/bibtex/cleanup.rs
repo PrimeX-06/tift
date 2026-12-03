@@ -1,22 +1,22 @@
 //! Optional bibliography data edits over the shared BibTeX value parser.
 
-use super::{
-    braced_value_end, entry_type, find_comment_end, find_entry_end, line_end, normalization,
-    protected_ranges, quoted_value_end, skip_whitespace,
-};
+use super::normalization::{self, EntryBody, Field};
+use super::{BibtexConfig, layout};
 use crate::{Diagnostic, FormatError, Severity};
-use normalization::{Field, Fields};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::BuildHasher;
 use std::ops::Range;
 
 /// Data cleanup is opt-in at both the group and individual operation levels.
 /// Existing citation keys, macro expressions and conflicting data survive.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each flag opts into a distinct serialized cleanup operation."
+)]
 pub struct CleanupConfig {
     /// Master switch. Every cleanup operation remains opt-in when this is false.
     pub enabled: bool,
@@ -44,7 +44,8 @@ impl CleanupConfig {
     /// Return whether at least one cleanup operation can inspect or edit data.
     /// Keeping this gate next to the fields prevents callers from maintaining
     /// a second list when new cleanup operations are added.
-    pub fn is_active(&self) -> bool {
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
         self.enabled
             && (self.months
                 || self.sentence_case_titles
@@ -65,12 +66,12 @@ pub(super) fn validate(config: &CleanupConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) struct Entry<'a> {
+pub(super) struct Entry<'source> {
     pub(super) span: Range<usize>,
-    kind: &'a str,
-    key: Cow<'a, str>,
-    fields: Vec<Field<'a>>,
-    trailing: Vec<&'a str>,
+    kind: &'source str,
+    key: Cow<'source, str>,
+    fields: Vec<Field<'source>>,
+    trailing: Vec<&'source str>,
     body: Range<usize>,
     run: usize,
     changed: bool,
@@ -87,12 +88,12 @@ impl Entry<'_> {
         base: &str,
         indent: &str,
         newline: &str,
-        config: &super::BibtexConfig,
+        config: &BibtexConfig,
         columns: usize,
         origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
     ) -> String {
         let original_body = (!self.changed).then_some(self.body);
-        let mut fields = Fields {
+        let mut fields = EntryBody {
             key: self.key,
             fields: self.fields,
             trailing: self.trailing,
@@ -113,8 +114,8 @@ impl Entry<'_> {
     }
 }
 
-pub(super) struct Prepared<'a> {
-    pub(super) entries: Vec<Entry<'a>>,
+pub(super) struct Prepared<'source> {
+    pub(super) entries: Vec<Entry<'source>>,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) protected: Vec<Range<usize>>,
 }
@@ -125,8 +126,8 @@ fn literal(value: &str) -> Option<(&str, char, char)> {
     let value = value.trim();
     let opening = *value.as_bytes().first()?;
     let end = match opening {
-        b'{' => braced_value_end(value, 0, value.len()).ok()?,
-        b'"' => quoted_value_end(value, 0, value.len()).ok()?,
+        b'{' => layout::braced_value_end(value, 0, value.len()).ok()?,
+        b'"' => layout::quoted_value_end(value, 0, value.len()).ok()?,
         _ => return None,
     };
     (end == value.len()).then(|| {
@@ -142,7 +143,7 @@ fn entries(
     source: &str,
     generate_keys: bool,
 ) -> Result<(Vec<Entry<'_>>, Vec<Range<usize>>), FormatError> {
-    let protected = protected_ranges(source)?;
+    let protected = layout::protected_ranges(source);
     let mut output = Vec::new();
     let mut cursor = 0;
     let mut run = 0;
@@ -155,7 +156,7 @@ fn entries(
             continue;
         }
         if source.as_bytes()[cursor] == b'%' {
-            cursor = line_end(source, cursor, source.len());
+            cursor = layout::line_end(source, cursor, source.len());
             continue;
         }
         if source.as_bytes()[cursor] != b'@' {
@@ -164,21 +165,21 @@ fn entries(
             continue;
         }
         let start = cursor;
-        let Some((kind, type_end)) = entry_type(source, cursor) else {
+        let Some((kind, type_end)) = layout::entry_type(source, cursor) else {
             cursor += 1;
             continue;
         };
         cursor = type_end;
-        let open = skip_whitespace(source, cursor, source.len());
+        let open = layout::skip_whitespace(source, cursor, source.len());
         if !matches!(source.as_bytes().get(open), Some(b'{' | b'(')) {
-            cursor = line_end(source, cursor, source.len());
+            cursor = layout::line_end(source, cursor, source.len());
             run += 1;
             continue;
         }
         let close = if kind.eq_ignore_ascii_case("comment") {
-            find_comment_end(source, open)?
+            layout::find_comment_end(source, open)?
         } else {
-            find_entry_end(source, open)?
+            layout::find_entry_end(source, open)?
         };
         cursor = close + 1;
         if matches!(
@@ -271,12 +272,18 @@ pub(super) fn prepare<'a>(
         clean_fields(entry, config, &mut diagnostics);
         if config.generate_missing_keys && entry.key.is_empty() {
             let stem = key_stem(entry);
-            let mut key = stem.clone();
-            let suffix = next_suffix.entry(stem.clone()).or_insert(2usize);
-            while used_keys.contains(&key) {
-                key = format!("{stem}{suffix}");
-                *suffix += 1;
-            }
+            let key = if used_keys.contains(&stem) {
+                let suffix = next_suffix.entry(stem.clone()).or_insert(2usize);
+                loop {
+                    let candidate = format!("{stem}{suffix}");
+                    *suffix += 1;
+                    if !used_keys.contains(&candidate) {
+                        break candidate;
+                    }
+                }
+            } else {
+                stem
+            };
             used_keys.insert(key.clone());
             entry.key = Cow::Owned(key);
             entry.changed = true;
@@ -326,6 +333,8 @@ fn text_field(name: &str) -> bool {
 }
 
 fn clean_fields(entry: &mut Entry<'_>, config: &CleanupConfig, diagnostics: &mut Vec<Diagnostic>) {
+    use std::hash::BuildHasher;
+
     if !config.remove_empty_fields && !config.remove_duplicate_fields {
         return;
     }
@@ -374,9 +383,9 @@ fn clean_fields(entry: &mut Entry<'_>, config: &CleanupConfig, diagnostics: &mut
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct EntrySignature<'a> {
+struct EntrySignature<'entry> {
     kind: String,
-    fields: Vec<(String, &'a str)>,
+    fields: Vec<(String, &'entry str)>,
 }
 
 fn signature<'a>(entry: &'a Entry<'_>) -> (EntrySignature<'a>, Vec<usize>) {
@@ -474,13 +483,14 @@ fn clean_value<'a>(
     let Some((inner, opening, closing)) = piece else {
         return Cow::Borrowed(value);
     };
-    let mut text = Cow::Borrowed(inner);
-    if config.normalize_urls
+    let mut text = if config.normalize_urls
         && matches!(name, "url" | "doi")
         && let Some(cleaned) = clean_url(inner, name == "doi")
     {
-        text = cleaned;
-    }
+        cleaned
+    } else {
+        Cow::Borrowed(inner)
+    };
     if config.sentence_case_titles
         && matches!(name, "title" | "booktitle" | "journaltitle")
         && let Cow::Owned(cleaned) = sentence_case(&text)
@@ -550,6 +560,28 @@ fn sentence_case(text: &str) -> Cow<'_, str> {
     if text.contains('$') || text.contains("\\(") || text.contains("\\[") {
         return Cow::Borrowed(text);
     }
+    let Some(letters) = uppercase_title_letters(text) else {
+        return Cow::Borrowed(text);
+    };
+    let initials = title_initials(text);
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    // The first unprotected letter starts the sentence; protected acronyms survive.
+    let remaining_letters = letters.into_iter().skip(1);
+    for (at, character) in remaining_letters {
+        let index = initials.partition_point(|range| range.end <= at);
+        if initials.get(index).is_some_and(|range| range.start <= at) {
+            continue;
+        }
+        output.push_str(&text[cursor..at]);
+        output.extend(character.to_lowercase());
+        cursor = at + character.len_utf8();
+    }
+    output.push_str(&text[cursor..]);
+    Cow::Owned(output)
+}
+
+fn uppercase_title_letters(text: &str) -> Option<Vec<(usize, char)>> {
     let mut depth = 0usize;
     let mut command = false;
     let mut escaped = false;
@@ -568,142 +600,125 @@ fn sentence_case(text: &str) -> Cow<'_, str> {
             '\\' => escaped = true,
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && (character.is_uppercase() || character.is_lowercase()) => {
-                if character.is_lowercase() {
-                    return Cow::Borrowed(text);
-                }
-                letters.push((at, character))
-            }
+            _ if depth == 0 && character.is_lowercase() => return None,
+            _ if depth == 0 && character.is_uppercase() => letters.push((at, character)),
             _ => (),
         }
     }
-    if letters.len() < 2
-        || letters
-            .iter()
-            .any(|(_, character)| character.is_lowercase())
-    {
-        return Cow::Borrowed(text);
-    }
+    (letters.len() >= 2).then_some(letters)
+}
+
+fn title_initials(text: &str) -> Vec<Range<usize>> {
     // Short uppercase words are ambiguous initials in an all-uppercase title.
     // Retain them unless they are ordinary connecting words. Digit-bearing
     // terms retain their spelling as well (UTF8, H2O, 3D).
     let mut initials = Vec::new();
     let mut word = None;
-    for (at, character) in text
+    let characters = text
         .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
-    {
+        .chain(std::iter::once((text.len(), ' ')));
+    for (at, character) in characters {
         if character.is_alphanumeric() {
             word.get_or_insert(at);
         } else if let Some(start) = word.take() {
             let token = &text[start..at];
-            let common = matches!(
-                token,
-                "A" | "AN"
-                    | "AND"
-                    | "AS"
-                    | "AT"
-                    | "BE"
-                    | "BY"
-                    | "FOR"
-                    | "FROM"
-                    | "IF"
-                    | "IN"
-                    | "INTO"
-                    | "IS"
-                    | "IT"
-                    | "ITS"
-                    | "NO"
-                    | "NOR"
-                    | "NOT"
-                    | "OF"
-                    | "ON"
-                    | "OR"
-                    | "OUT"
-                    | "OVER"
-                    | "PER"
-                    | "SO"
-                    | "THAN"
-                    | "THAT"
-                    | "THE"
-                    | "THIS"
-                    | "TO"
-                    | "UP"
-                    | "VIA"
-                    | "VS"
-                    | "WAS"
-                    | "WE"
-                    | "WERE"
-                    | "WITH"
-                    | "ALL"
-                    | "ANY"
-                    | "CAN"
-                    | "DID"
-                    | "DO"
-                    | "GET"
-                    | "HAD"
-                    | "HAS"
-                    | "HER"
-                    | "HIM"
-                    | "HIS"
-                    | "HOW"
-                    | "LET"
-                    | "MAY"
-                    | "NEW"
-                    | "NOW"
-                    | "OFF"
-                    | "OLD"
-                    | "ONE"
-                    | "OUR"
-                    | "OWN"
-                    | "SEE"
-                    | "SET"
-                    | "TOO"
-                    | "TWO"
-                    | "USE"
-                    | "WAY"
-                    | "WHO"
-                    | "WHY"
-                    | "YET"
-                    | "YOU"
-            );
-            if token.chars().any(|character| character.is_ascii_digit())
-                || (2..=3).contains(&token.chars().count()) && !common
-                || matches!(
-                    token,
-                    "ASCII"
-                        | "HTML"
-                        | "HTTP"
-                        | "HTTPS"
-                        | "IEEE"
-                        | "ISBN"
-                        | "ISSN"
-                        | "JSON"
-                        | "NASA"
-                        | "NATO"
-                        | "OECD"
-                        | "UNESCO"
-                        | "UNICEF"
-                )
-            {
+            if preserves_title_word(token) {
                 initials.push(start..at);
             }
         }
     }
-    let mut output = String::with_capacity(text.len());
-    let mut cursor = 0;
-    // The first unprotected letter starts the sentence; protected acronyms survive.
-    for &(at, character) in letters.iter().skip(1) {
-        let index = initials.partition_point(|range| range.end <= at);
-        if initials.get(index).is_some_and(|range| range.start <= at) {
-            continue;
-        }
-        output.push_str(&text[cursor..at]);
-        output.extend(character.to_lowercase());
-        cursor = at + character.len_utf8();
-    }
-    output.push_str(&text[cursor..]);
-    Cow::Owned(output)
+    initials
+}
+
+fn preserves_title_word(token: &str) -> bool {
+    let common = matches!(
+        token,
+        "A" | "AN"
+            | "AND"
+            | "AS"
+            | "AT"
+            | "BE"
+            | "BY"
+            | "FOR"
+            | "FROM"
+            | "IF"
+            | "IN"
+            | "INTO"
+            | "IS"
+            | "IT"
+            | "ITS"
+            | "NO"
+            | "NOR"
+            | "NOT"
+            | "OF"
+            | "ON"
+            | "OR"
+            | "OUT"
+            | "OVER"
+            | "PER"
+            | "SO"
+            | "THAN"
+            | "THAT"
+            | "THE"
+            | "THIS"
+            | "TO"
+            | "UP"
+            | "VIA"
+            | "VS"
+            | "WAS"
+            | "WE"
+            | "WERE"
+            | "WITH"
+            | "ALL"
+            | "ANY"
+            | "CAN"
+            | "DID"
+            | "DO"
+            | "GET"
+            | "HAD"
+            | "HAS"
+            | "HER"
+            | "HIM"
+            | "HIS"
+            | "HOW"
+            | "LET"
+            | "MAY"
+            | "NEW"
+            | "NOW"
+            | "OFF"
+            | "OLD"
+            | "ONE"
+            | "OUR"
+            | "OWN"
+            | "SEE"
+            | "SET"
+            | "TOO"
+            | "TWO"
+            | "USE"
+            | "WAY"
+            | "WHO"
+            | "WHY"
+            | "YET"
+            | "YOU"
+    );
+    token.chars().any(|character| character.is_ascii_digit())
+        || (2..=3).contains(&token.chars().count()) && !common
+        || matches!(
+            token,
+            "ASCII"
+                | "HTML"
+                | "HTTP"
+                | "HTTPS"
+                | "IEEE"
+                | "ISBN"
+                | "ISSN"
+                | "JSON"
+                | "NASA"
+                | "NATO"
+                | "OECD"
+                | "UNESCO"
+                | "UNICEF"
+        )
 }
 
 fn doi_path(text: &str) -> Option<&str> {
@@ -725,7 +740,7 @@ fn clean_url(text: &str, doi: bool) -> Option<Cow<'_, str>> {
     if let Some(inner) = text
         .strip_prefix("\\url{")
         .and_then(|inner| inner.strip_suffix('}'))
-        && braced_value_end(text, 4, text.len()).ok() == Some(text.len())
+        && layout::braced_value_end(text, 4, text.len()).ok() == Some(text.len())
     {
         text = inner.trim();
     }
@@ -736,15 +751,13 @@ fn clean_url(text: &str, doi: bool) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(text));
     }
     let mut output = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
+    let mut characters = text.chars();
     while let Some(character) = characters.next() {
-        if character == '\\' && characters.peek().is_some_and(|next| "%&#_".contains(*next)) {
-            output.push(characters.next().unwrap());
-        } else if character == '\\' {
-            return None;
+        output.push(if character == '\\' {
+            characters.next().filter(|next| "%&#_".contains(*next))?
         } else {
-            output.push(character);
-        }
+            character
+        });
     }
     Some(Cow::Owned(output))
 }
@@ -761,8 +774,7 @@ fn escape_special(text: &str) -> Cow<'_, str> {
     }
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
-    while cursor < text.len() {
-        let character = text[cursor..].chars().next().unwrap();
+    while let Some(character) = text[cursor..].chars().next() {
         match character {
             '\\' => {
                 let start = cursor;
@@ -788,11 +800,11 @@ fn escape_special(text: &str) -> Cow<'_, str> {
                         }
                         // Command operands can contain URLs or other raw syntax.
                         loop {
-                            let argument = skip_whitespace(text, cursor, text.len());
+                            let argument = layout::skip_whitespace(text, cursor, text.len());
                             if text.as_bytes().get(argument) != Some(&b'{') {
                                 break;
                             }
-                            let Some(end) = braced_value_end(text, argument, text.len()).ok()
+                            let Ok(end) = layout::braced_value_end(text, argument, text.len())
                             else {
                                 break;
                             };
@@ -848,7 +860,7 @@ pub(super) fn name_separators(text: &str) -> Vec<usize> {
                         .next()
                         .is_some_and(char::is_whitespace) =>
             {
-                starts.push(at)
+                starts.push(at);
             }
             _ => (),
         }
@@ -897,12 +909,7 @@ fn key_stem(entry: &Entry<'_>) -> String {
         .filter(|character| character.is_alphanumeric())
         .take(48)
         .collect();
-    stem.extend(
-        field("year")
-            .chars()
-            .filter(|character| character.is_ascii_digit())
-            .take(4),
-    );
+    stem.extend(field("year").chars().filter(char::is_ascii_digit).take(4));
     stem.extend(
         field("title")
             .split_whitespace()

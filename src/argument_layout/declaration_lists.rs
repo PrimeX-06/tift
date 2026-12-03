@@ -1,4 +1,7 @@
-use super::{ForeachListMode, column};
+//! Locate standalone declarations and reflow their literal list arguments.
+
+use super::ForeachListMode;
+use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FormatError, syntax};
 use std::ops::Range;
@@ -25,7 +28,7 @@ pub(super) fn format(
     let analysis = parsed.analysis(&config.config);
     let declared = analysis.declared_commands();
     let options = &config.config.arguments;
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     let mut consumed = 0;
     for token in parsed.tokens.as_deref().expect("parsed tokens") {
         if token.kind != syntax::TokenKind::Command || token.span.start < consumed {
@@ -36,15 +39,8 @@ pub(super) fn format(
             "longnewglossaryentry*" => "longnewglossaryentry",
             _ => raw_name,
         };
-        let signature: &[u8] = match name {
-            "newglossaryentry" | "provideglossaryentry" => b"mm",
-            "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
-            "hyphenation" => b"m",
-            "DeclareFontShape" => b"mmmmmm",
-            "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
-            "lstset" if options.listings_literate => b"m",
-            "lstdefinestyle" if options.listings_literate => b"omom",
-            _ => continue,
+        let Some(signature) = declaration_signature(name, options) else {
+            continue;
         };
         if declared.contains(name)
             || config.config.syntax.commands.contains_key(name)
@@ -118,75 +114,112 @@ pub(super) fn format(
             continue;
         }
         consumed = group.end;
-        let ending = source[token.span.start..]
-            .split_once('\n')
-            .map_or_else(|| source.contains("\r\n"), |(line, _)| line.ends_with('\r'));
-        let newline = if ending { "\r\n" } else { "\n" };
-        if glossary || matches!(name, "hyphenation" | "DeclareFontShape") {
-            if groups.len() == signature.len()
-                && groups.iter().all(|g| source.as_bytes()[g.start] == b'{')
-            {
-                let target = if glossary {
-                    &groups[1]
-                } else if name == "DeclareFontShape" {
-                    &groups[4]
-                } else {
-                    group
-                };
-                let width = config.config.wrap.columns;
-                let expand = options.mode == "expand"
-                    || source[target.clone()].contains('\n')
-                    || source[token.span.start - base.len()..target.end]
-                        .lines()
-                        .any(|line| column(line, config.config.indent.width) > width);
-                let body = target.start + 1..target.end - 1;
-                if let Some(text) = super::declaration_records::format(
-                    name,
-                    &source[target.clone()],
-                    base,
-                    newline,
-                    expand,
-                    config,
-                ) {
-                    edits.replace(body, text);
-                }
-            }
-            continue;
-        }
-        let body = group.start + 1..group.end - 1;
-        let unit = config.config.indent.unit("mandatory-argument", "argument");
-        if name == "graphicspath" {
-            if let Some(rendered) = graphics_paths(
-                &source[body.clone()],
-                base,
-                &unit,
-                newline,
-                options.graphics_paths,
-                column(
-                    &source[token.span.start - base.len()..group.end],
-                    config.config.indent.width,
-                ),
-                config.config.wrap.columns,
-            ) {
-                edits.replace(body, rendered);
-            }
-        } else {
-            for entry in crate::packages::keys::definition_entries(&source[body.clone()]) {
-                listings_entry(
-                    source,
-                    body.start + entry.start..body.start + entry.end,
-                    body.end,
-                    base,
-                    &unit,
-                    newline,
-                    &mut edits,
-                );
-            }
-        }
+        render_declaration(
+            source,
+            config,
+            name,
+            token.span.start - base.len()..token.span.start,
+            &groups,
+            signature.len(),
+            &mut edits,
+        );
     }
     edits.apply_first_wins(source)
 }
 
+fn declaration_signature(
+    name: &str,
+    options: &super::ArgumentLayoutConfig,
+) -> Option<&'static [u8]> {
+    Some(match name {
+        "newglossaryentry" | "provideglossaryentry" => b"mm",
+        "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
+        "hyphenation" => b"m",
+        "DeclareFontShape" => b"mmmmmm",
+        "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
+        "lstset" if options.listings_literate => b"m",
+        "lstdefinestyle" if options.listings_literate => b"omom",
+        _ => return None,
+    })
+}
+fn render_declaration(
+    source: &str,
+    config: &CompiledConfig,
+    name: &str,
+    prefix: Range<usize>,
+    groups: &[Range<usize>],
+    arity: usize,
+    edits: &mut EditPlan,
+) {
+    let start = prefix.end;
+    let base = &source[prefix];
+    let options = &config.config.arguments;
+    let group = groups.last().expect("parsed declaration argument");
+    let glossary = name.ends_with("glossaryentry");
+    let ending = source[start..]
+        .split_once('\n')
+        .map_or_else(|| source.contains("\r\n"), |(line, _)| line.ends_with('\r'));
+    let newline = if ending { "\r\n" } else { "\n" };
+    if glossary || matches!(name, "hyphenation" | "DeclareFontShape") {
+        if groups.len() == arity && groups.iter().all(|g| source.as_bytes()[g.start] == b'{') {
+            let target = if glossary {
+                &groups[1]
+            } else if name == "DeclareFontShape" {
+                &groups[4]
+            } else {
+                group
+            };
+            let width = config.config.wrap.columns;
+            let expand = options.mode == "expand"
+                || source[target.clone()].contains('\n')
+                || source[start - base.len()..target.end]
+                    .lines()
+                    .any(|line| super::column(line, config.config.indent.width) > width);
+            let body = target.start + 1..target.end - 1;
+            if let Some(text) = super::declaration_records::format(
+                name,
+                &source[target.clone()],
+                base,
+                newline,
+                expand,
+                config,
+            ) {
+                edits.replace(body, text);
+            }
+        }
+        return;
+    }
+    let body = group.start + 1..group.end - 1;
+    let unit = config.config.indent.unit("mandatory-argument", "argument");
+    if name == "graphicspath" {
+        if let Some(rendered) = graphics_paths(
+            &source[body.clone()],
+            base,
+            &unit,
+            newline,
+            options.graphics_paths,
+            super::column(
+                &source[start - base.len()..group.end],
+                config.config.indent.width,
+            ),
+            config.config.wrap.columns,
+        ) {
+            edits.replace(body, rendered);
+        }
+    } else {
+        for entry in crate::packages::keys::definition_entries(&source[body.clone()]) {
+            listings_entry(
+                source,
+                body.start + entry.start..body.start + entry.end,
+                body.end,
+                base,
+                &unit,
+                newline,
+                edits,
+            );
+        }
+    }
+}
 fn listings_entry(
     source: &str,
     entry: Range<usize>,
@@ -194,7 +227,7 @@ fn listings_entry(
     base: &str,
     unit: &str,
     newline: &str,
-    edits: &mut crate::edit_plan::EditPlan<'_>,
+    edits: &mut EditPlan<'_>,
 ) {
     let at = entry.start;
     let entry = &source[entry];

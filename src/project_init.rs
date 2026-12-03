@@ -1,7 +1,7 @@
-use super::{FileKind, atomic_write, collect_files, config_io, project_context};
+use super::{FileKind, config_io, project_context};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use toml_edit::{Array, Document};
@@ -40,61 +40,14 @@ pub(super) fn run(directory: &Path, no_cache: bool) -> Result<(), String> {
         toml::Value::Table(toml::Table::new()),
     )?;
     let base = loader.for_path(&root.join("main.tex"))?.config;
-    let snapshot = project_context::ProjectSnapshot::new(!no_cache, false);
+    let snapshot = project_context::ProjectSnapshot::new(!no_cache, false, None);
     let mut states = BTreeMap::new();
     let mut figures = Vec::new();
     let specified = base.config.project.mains.as_ref();
     let mains = if let Some(mains) = specified {
         mains.clone()
     } else {
-        let mut candidates = Vec::new();
-        for input in collect_files(std::slice::from_ref(&root))? {
-            if FileKind::from_path(&input.path) != Some(FileKind::Tex) {
-                continue;
-            }
-            let options = loader.for_path(&input.path)?;
-            if !options.excluded {
-                match snapshot
-                    .document_class(&input.path, &options.config)
-                    .map_err(|error| format!("{}: {error}", input.path.display()))?
-                {
-                    Some(project_context::DocumentClass::Standalone) => figures.push(input.path),
-                    Some(project_context::DocumentClass::Other) => candidates.push(input.path),
-                    None => (),
-                }
-            }
-        }
-        if candidates.is_empty() && figures.len() == 1 {
-            candidates.append(&mut figures);
-        }
-        candidates.sort_by_key(|path| (path != &root.join("main.tex"), path.clone()));
-        let mut nested = HashSet::new();
-        for main in &candidates {
-            let options = loader.for_path(main)?.config;
-            let state = snapshot.inspect_main(main, &options)?;
-            nested.extend(
-                candidates
-                    .iter()
-                    .filter(|other| *other != main && state.0.contains(*other))
-                    .cloned(),
-            );
-            states.insert(main.clone(), state);
-        }
-        let mains: Vec<_> = candidates
-            .iter()
-            .filter(|main| !nested.contains(*main))
-            .cloned()
-            .collect();
-        if let Some(unowned) = candidates
-            .iter()
-            .find(|candidate| !mains.iter().any(|main| states[main].0.contains(*candidate)))
-        {
-            return Err(format!(
-                "cyclic document roots at {}; set project.mains explicitly",
-                unowned.display()
-            ));
-        }
-        mains
+        discover_mains(&root, &mut loader, &snapshot, &mut figures, &mut states)?
     };
     if specified.is_none() && !mains.is_empty() {
         let text = append_mains(original.as_deref().unwrap_or_default(), &mains, &root)?;
@@ -106,23 +59,7 @@ pub(super) fn run(directory: &Path, no_cache: bool) -> Result<(), String> {
             "# tift configuration. Unspecified settings use built-in defaults.\n",
         )?;
     }
-    if !figures.is_empty() {
-        eprintln!(
-            "{} standalone document(s) omitted from automatic mains; list any independent figure \
-                roots explicitly in project.mains.",
-            figures.len()
-        );
-    }
-    if mains.is_empty() && figures.is_empty() {
-        eprintln!(
-            "No project roots: {}.",
-            if specified.is_some() {
-                "project.mains is empty"
-            } else {
-                "no independent TeX document with a document class found"
-            }
-        );
-    }
+    report_roots(&mains, &figures, specified.is_some());
     for main in &mains {
         if no_cache {
             eprintln!("{}: cache disabled", main.display());
@@ -135,8 +72,8 @@ pub(super) fn run(directory: &Path, no_cache: bool) -> Result<(), String> {
         eprintln!(
             "{}: {} member(s), cache {}",
             main.display(),
-            state.0.len(),
-            state.1
+            state.members.len(),
+            state.cache_status
         );
     }
     eprintln!(
@@ -148,7 +85,87 @@ pub(super) fn run(directory: &Path, no_cache: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn discover_mains(
+    root: &Path,
+    loader: &mut config_io::Loader,
+    snapshot: &project_context::ProjectSnapshot,
+    figures: &mut Vec<PathBuf>,
+    states: &mut BTreeMap<PathBuf, project_context::MainInspection>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut candidates = Vec::new();
+    for input in super::collect_files(&[root.to_owned()])? {
+        if input.kind != FileKind::Tex {
+            continue;
+        }
+        let options = loader.for_path(&input.path)?;
+        if !options.excluded {
+            match snapshot
+                .document_class(&input.path, &options.config)
+                .map_err(|error| format!("{}: {error}", input.path.display()))?
+            {
+                Some(project_context::DocumentClass::Standalone) => figures.push(input.path),
+                Some(project_context::DocumentClass::Other) => candidates.push(input.path),
+                None => (),
+            }
+        }
+    }
+    if candidates.is_empty() && figures.len() == 1 {
+        candidates.append(figures);
+    }
+    candidates.sort_by_key(|path| (path != &root.join("main.tex"), path.clone()));
+    let mut nested = HashSet::new();
+    for main in &candidates {
+        let options = loader.for_path(main)?.config;
+        let state = snapshot.inspect_main(main, &options)?;
+        nested.extend(
+            candidates
+                .iter()
+                .filter(|other| *other != main && state.members.contains(*other))
+                .cloned(),
+        );
+        states.insert(main.clone(), state);
+    }
+    let mains: Vec<_> = candidates
+        .iter()
+        .filter(|main| !nested.contains(*main))
+        .cloned()
+        .collect();
+    if let Some(unowned) = candidates.iter().find(|candidate| {
+        !mains
+            .iter()
+            .any(|main| states[main].members.contains(*candidate))
+    }) {
+        return Err(format!(
+            "cyclic document roots at {}; set project.mains explicitly",
+            unowned.display()
+        ));
+    }
+    Ok(mains)
+}
+
+fn report_roots(mains: &[PathBuf], figures: &[PathBuf], specified: bool) {
+    if !figures.is_empty() {
+        eprintln!(
+            "{} standalone document(s) omitted from automatic mains; list any independent figure \
+                roots explicitly in project.mains.",
+            figures.len()
+        );
+    }
+    if mains.is_empty() && figures.is_empty() {
+        eprintln!(
+            "No project roots: {}.",
+            if specified {
+                "project.mains is empty"
+            } else {
+                "no independent TeX document with a document class found"
+            }
+        );
+    }
+}
+
 fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, String> {
+    use std::fmt::Write;
+
     let document = Document::parse(source).map_err(|error| error.to_string())?;
     let mut paths = Array::new();
     for path in mains {
@@ -174,7 +191,7 @@ fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, 
         text.insert_str(start, &format!("{assignment}{separator}"));
     } else if table
         .and_then(|item| item.as_table())
-        .is_some_and(|table| table.is_dotted())
+        .is_some_and(toml_edit::Table::is_dotted)
     {
         let start = source
             .strip_prefix('\u{feff}')
@@ -183,12 +200,12 @@ fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, 
     } else if let Some(header) = table
         .and_then(|item| item.as_table())
         .filter(|table| !table.is_implicit())
-        .and_then(|table| table.span())
+        .and_then(toml_edit::Table::span)
     {
         if let Some(end) = source[header.start..].find('\n') {
             text.insert_str(header.start + end + 1, &format!("{assignment}{newline}"));
         } else {
-            text.push_str(&format!("{newline}{assignment}{newline}"));
+            let _ = write!(text, "{newline}{assignment}{newline}");
         }
     } else {
         if !source.is_empty() && !source.ends_with('\n') {
@@ -197,7 +214,7 @@ fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, 
         if !source.is_empty() {
             text.push_str(newline);
         }
-        text.push_str(&format!("[project]{newline}{assignment}{newline}"));
+        let _ = write!(text, "[project]{newline}{assignment}{newline}");
     }
     let _: toml::Table =
         toml::from_str(&text).map_err(|error| format!("cannot insert project.mains: {error}"))?;
@@ -205,11 +222,15 @@ fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, 
 }
 
 fn persist(path: &Path, original: Option<&str>, text: &str) -> Result<(), String> {
+    use std::io::Write;
+
     if let Some(original) = original {
-        return atomic_write(path, original.as_bytes(), text.as_bytes());
+        return super::atomic_write(path, original.as_bytes(), text.as_bytes());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
-        .map_err(|error| error.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{}: missing project directory", path.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     temp.write_all(text.as_bytes())
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|error| error.to_string())?;

@@ -51,7 +51,7 @@ fn coordinate_end(source: &str, cursor: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     match name.trim_end_matches('*') {
         "tikzmark" => {
             let end = header_end(source, cursor, "dom")?;
@@ -70,7 +70,7 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
     }
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "tikzmark"
@@ -115,7 +115,7 @@ fn header_end(source: &str, cursor: usize, signature: &str) -> Option<usize> {
     Some(end)
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     if name.trim_end_matches('*') == "tikzmark" {
         let end = header_end(source, cursor, "dom")?;
         return Some(coordinate_end(source, end).unwrap_or(end));

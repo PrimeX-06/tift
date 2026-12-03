@@ -1,25 +1,36 @@
 //! Conservative layouts for literal bracket trees.
 
-use crate::{CompiledConfig, FormatError, syntax};
-use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use unicode_width::UnicodeWidthStr;
 
+use serde::{Deserialize, Serialize};
+
+use crate::edit_plan::RuleEdits;
+use crate::{CompiledConfig, FormatError, syntax};
+
+/// Controls when bracket trees are expanded. `Auto` expands trees that exceed the wrap width.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TreeMode {
+    /// Leave bracket trees in their existing layout.
     #[default]
     Preserve,
+    /// Expand a bracket tree only if a source line through its root exceeds the wrap width.
     Auto,
+    /// Expand every supported bracket tree regardless of its current width.
     Expand,
 }
 
+/// Selects bracket-tree layout and independently enables directory-tree formatting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TreeConfig {
+    /// Expansion policy shared by enabled forest and qtree bracket trees.
     pub mode: TreeMode,
+    /// Apply the bracket-tree policy to literal roots in `forest` environments.
     pub forest: bool,
+    /// Apply the bracket-tree policy to literal `\Tree` command arguments.
     pub qtree: bool,
+    /// Format `\dirtree` entries independently of the bracket-tree expansion mode.
     pub dirtree: bool,
 }
 
@@ -38,20 +49,22 @@ pub(crate) fn tree_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+) -> Result<RuleEdits, FormatError> {
+    use unicode_width::UnicodeWidthStr;
+
     let settings = &config.config.trees;
     let bracket_trees = settings.mode != TreeMode::Preserve;
     let forest = bracket_trees && settings.forest && source.contains("forest");
     let qtree = bracket_trees && settings.qtree && source.contains("\\Tree");
     let directory = settings.dirtree && source.contains(r"\dirtree");
     if !(forest || qtree || directory) {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let tokens = parsed.tokens.as_deref().expect("tree tokens");
     let analysis = parsed.analysis(&config.config);
     let mut roots = Vec::new();
-    let mut plan = crate::edit_plan::RuleEdits::default();
+    let mut plan = RuleEdits::default();
     if forest
         && !analysis.declared_environments().contains("forest")
         && !config
@@ -85,70 +98,21 @@ pub(crate) fn tree_edits(
         && !analysis.declared_commands().contains("Tree")
         && !config.config.syntax.commands.contains_key("Tree")
     {
-        for token in tokens {
-            if token.kind != syntax::TokenKind::Command
-                || syntax::is_protected(token.span.start, &parsed.protected)
-            {
-                continue;
-            }
-            if let Some(("Tree", end)) = analysis
-                .model()
-                .control_at(token.span.start)
-                .or_else(|| syntax::command_at(source, token.span.start))
-            {
-                let start = crate::trivia::skip(source, end);
-                let Some(end) = syntax::balanced_end(source, start, b'[', b']') else {
-                    continue;
-                };
-                let line = source[..token.span.start]
-                    .rfind('\n')
-                    .map_or(0, |at| at + 1);
-                plan.reads.push(line..end);
-                if let Some(literal) = crate::packages::tikz_diagrams::literal_data_range(
-                    source,
-                    token.span.end,
-                    "Tree",
-                    false,
-                ) && literal.end >= end
-                    && !parsed
-                        .protected
-                        .iter()
-                        .any(|range| range.start < end && start < range.end && *range != literal)
-                {
-                    roots.push((start..end, true));
-                }
-            }
-        }
+        roots.extend(
+            tokens
+                .iter()
+                .filter_map(|token| {
+                    qtree_root(source, token, &analysis, &parsed.protected, &mut plan.reads)
+                })
+                .map(|root| (root, true)),
+        );
     }
     roots.sort_by_key(|(range, _)| range.start);
     if directory
         && !config.config.syntax.commands.contains_key("dirtree")
         && !analysis.declared_commands().contains("dirtree")
     {
-        for token in tokens {
-            if token.kind == syntax::TokenKind::Command
-                && &source[token.span.clone()] == r"\dirtree"
-            {
-                let line = source[..token.span.start]
-                    .rfind('\n')
-                    .map_or(0, |at| at + 1);
-                let open = crate::trivia::skip(source, token.span.end);
-                let Some(end) = syntax::balanced_end(source, open, b'{', b'}') else {
-                    continue;
-                };
-                let tail = source[end..].find('\n').map_or(source.len(), |at| end + at);
-                plan.reads.push(line..tail);
-                if let Some((span, text)) = directory_tree(
-                    source,
-                    token.span.start,
-                    open..end,
-                    &parsed.protected,
-                    config,
-                ) {
-                    plan.edits.replace(span, text);
-                }
-            }
-        }
+        collect_directory_edits(source, tokens, &parsed.protected, config, &mut plan);
     }
     let mut last_end = 0;
     for (root, qtree) in roots {
@@ -158,10 +122,6 @@ pub(crate) fn tree_edits(
         last_end = root.end;
         let line = source[..root.start].rfind('\n').map_or(0, |at| at + 1);
         let prefix = &source[line..root.start];
-        let indent: String = prefix
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .collect();
         let width = config.config.wrap.columns;
         if settings.mode == TreeMode::Auto
             && !source[line..root.end]
@@ -170,11 +130,72 @@ pub(crate) fn tree_edits(
         {
             continue;
         }
-        if let Some(text) = render(source, root.clone(), qtree, &indent, config) {
+        let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
+        if let Some(text) = render(source, root.clone(), qtree, indent, config) {
             plan.edits.replace(root, text);
         }
     }
     Ok(plan)
+}
+
+fn qtree_root(
+    source: &str,
+    token: &syntax::Token,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    protected: &[Range<usize>],
+    reads: &mut Vec<Range<usize>>,
+) -> Option<Range<usize>> {
+    if token.kind != syntax::TokenKind::Command || syntax::is_protected(token.span.start, protected)
+    {
+        return None;
+    }
+    let ("Tree", end) = analysis
+        .model()
+        .control_at(token.span.start)
+        .or_else(|| syntax::command_at(source, token.span.start))?
+    else {
+        return None;
+    };
+    let start = crate::trivia::skip(source, end);
+    let end = syntax::balanced_end(source, start, b'[', b']')?;
+    let line = source[..token.span.start]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    reads.push(line..end);
+    let literal =
+        crate::packages::tikz_diagrams::literal_data_range(source, token.span.end, "Tree", false)?;
+    (literal.end >= end
+        && !protected
+            .iter()
+            .any(|range| range.start < end && start < range.end && *range != literal))
+    .then_some(start..end)
+}
+
+fn collect_directory_edits(
+    source: &str,
+    tokens: &[syntax::Token],
+    protected: &[Range<usize>],
+    config: &CompiledConfig,
+    plan: &mut RuleEdits,
+) {
+    for token in tokens {
+        if token.kind == syntax::TokenKind::Command && &source[token.span.clone()] == r"\dirtree" {
+            let line = source[..token.span.start]
+                .rfind('\n')
+                .map_or(0, |at| at + 1);
+            let open = crate::trivia::skip(source, token.span.end);
+            let Some(end) = syntax::balanced_end(source, open, b'{', b'}') else {
+                continue;
+            };
+            let tail = source[end..].find('\n').map_or(source.len(), |at| end + at);
+            plan.reads.push(line..tail);
+            if let Some((span, text)) =
+                directory_tree(source, token.span.start, open..end, protected, config)
+            {
+                plan.edits.replace(span, text);
+            }
+        }
+    }
 }
 
 fn directory_tree(
@@ -232,12 +253,10 @@ fn directory_tree(
             return None;
         }
         previous = depth;
-        let levels = if let Some(max) = config.config.indent.maximum {
+        let levels = config.config.indent.maximum.map_or(depth, |max| {
             let width = |s| crate::wrap::display_width(s, 0, config.config.indent.width.max(1));
             depth.min(max.saturating_sub(width(base)) / width(&unit).max(1))
-        } else {
-            depth
-        };
+        });
         let leading = line.len() - text.len();
         let mut indentation = base.to_owned();
         indentation.push_str(&unit.repeat(levels));
@@ -277,7 +296,7 @@ fn literal_directory_name(name: &str) -> bool {
             {
                 return false;
             }
-            _ => pos += label[pos..].chars().next().unwrap().len_utf8(),
+            _ => pos = label.ceil_char_boundary(pos + 1),
         }
     }
     true
@@ -391,22 +410,7 @@ pub(crate) fn forest_groups<'s>(
     }
 }
 
-fn render(
-    source: &str,
-    root: Range<usize>,
-    qtree: bool,
-    prefix: &str,
-    config: &CompiledConfig,
-) -> Option<String> {
-    let unit = config
-        .config
-        .indent
-        .unit("environment", if qtree { "Tree" } else { "forest" });
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+fn tree_boundaries(source: &str, root: &Range<usize>) -> Option<Vec<(usize, usize)>> {
     let mut stack = Vec::<bool>::new();
     let mut boundaries = Vec::new();
     let mut at = root.start;
@@ -479,9 +483,26 @@ fn render(
             _ => at += source[at..].chars().next()?.len_utf8(),
         }
     }
-    if !stack.is_empty() {
-        return None;
-    }
+    stack.is_empty().then_some(boundaries)
+}
+
+fn render(
+    source: &str,
+    root: Range<usize>,
+    qtree: bool,
+    prefix: &str,
+    config: &CompiledConfig,
+) -> Option<String> {
+    let boundaries = tree_boundaries(source, &root)?;
+    let unit = config
+        .config
+        .indent
+        .unit("environment", if qtree { "Tree" } else { "forest" });
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut edits = Vec::new();
     for (position, depth) in boundaries {
         let mut start = position;

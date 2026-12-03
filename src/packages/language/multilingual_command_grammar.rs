@@ -4,11 +4,11 @@
 //! foreign-language text stays available to ordinary source formatting.
 
 use crate::config::CommandRule;
-use crate::syntax::arguments::signature_end;
+use crate::syntax::arguments;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         "IPA" => "",
         "otherlanguage" | "otherlanguage*" => "om",
@@ -53,7 +53,7 @@ crate::packages::argument_tables::argument_commands! {
 
 }
 
-pub(crate) fn environment_for_command(name: &str) -> Option<&str> {
+pub fn environment_for_command(name: &str) -> Option<&str> {
     if header_signature(name).is_some() {
         Some(name)
     } else {
@@ -66,18 +66,18 @@ fn starred(source: &str, name: &str, cursor: usize) -> bool {
     name.ends_with('*') || source.as_bytes().get(crate::trivia::skip(source, cursor)) == Some(&b'*')
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     if name.trim_end_matches('*') == "foreignlanguage" && starred(source, name, cursor) {
         return Some(if name.ends_with('*') { "mm" } else { "mmm" });
     }
     specification(name).map(|(shape, _)| shape)
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     specification(name).is_some_and(|(_, prefix)| !prefix.is_empty())
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let (_, mut prefix) = specification(name)?;
     if prefix.is_empty() {
         return None;
@@ -85,15 +85,11 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
     if name.trim_end_matches('*') == "foreignlanguage" && starred(source, name, cursor) {
         prefix = if name.ends_with('*') { "m" } else { "mm" };
     }
-    signature_end(source, cursor, command_signature(source, name, cursor)?)?;
-    signature_end(source, cursor, prefix).filter(|finish| *finish > cursor)
+    arguments::signature_end(source, cursor, command_signature(source, name, cursor)?)?;
+    arguments::signature_end(source, cursor, prefix).filter(|finish| *finish > cursor)
 }
 
-pub(crate) fn command_data_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_data_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     command_signature(source, name, cursor)?;
     Some(
         command_header_end(source, name, cursor)
@@ -102,11 +98,7 @@ pub(crate) fn command_data_ranges(
     )
 }
 
-pub(crate) fn command_branch_ranges(
-    source: &str,
-    name: &str,
-    cursor: usize,
-) -> Option<Vec<Range<usize>>> {
+pub fn command_branch_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     let prefix = match name {
         "IfTranslation" => "mm",
         "ifcurrentlanguage" | "ifcurrentbaselanguage" | "ifcurrentlang" | "ifcurrentbaselang" => {
@@ -114,11 +106,11 @@ pub(crate) fn command_branch_ranges(
         }
         _ => return None,
     };
-    let mut cursor = signature_end(source, cursor, prefix)?;
+    let mut cursor = arguments::signature_end(source, cursor, prefix)?;
     let mut result = Vec::new();
     for _ in 0..2 {
         let start = crate::trivia::skip(source, cursor);
-        cursor = signature_end(source, cursor, "m")?;
+        cursor = arguments::signature_end(source, cursor, "m")?;
         result.push(if source.as_bytes()[start] == b'{' {
             start + 1..cursor - 1
         } else {

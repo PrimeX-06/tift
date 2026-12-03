@@ -1,31 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.5
 
-- Lay out long or multiline `\ctexset` settings one top-level key per line. Recognize optional legacy CJK encoding mappings, xeCJK font-feature and spacing aliases, and ctex numeral assignments with braced or bare targets.
-- Align literal, multirow `\tablehead` headers immediately before `supertabular` tables with standard columns. Keep row spacing and horizontal rules in place.
-
-- Start a source line at explicit Gantt chart rows and between manual PGFPlots legend pairs. Separate adjacent float boxes, dependency edges, network objects, and overlay placements without adding inter-object space.
-- Separate `clrscode3e` pseudocode lines and simple `chemfig` reaction steps while keeping labels and reaction products with their statements.
-
-- Align mathematical columns in IEEE boxed equation arrays and multiline or displayed `physics` and `tabstackengine` matrices, including the parenthesis, brace, bracket, and vertical-bar wrappers. Keep compact inline matrices on one line.
-- Format `\tabbedVectorstack` like its `\Matrixstack` alias.
-- Separate proof statements in `ebproof` and `bussproofs` trees, including explicitly enabled `bussproofs` abbreviations, and top-level `\and` separators in `mathpartir` rule displays.
-- Keep short `\substack` and `\crampedsubstack` calls compact; split multiline or over-width stacks at their existing condition separators.
-
-- Keep top-level `\intertext` and `\shortintertext` on their own lines in alignments and gathers, including between equations without an explicit row break.
-- Separate algorithm statements in `algorithm2e`, `algpseudocode`, and classic `algorithmic`; align simple Xy-pic matrix rows and columns.
-- A standalone `% tift: skip` before an environment protects the complete environment. Directory formatting includes textual `.pgf` sources and skips binary PGF images.
-
-- Format locally defined `\mint` and `\mintinline` macros according to their definitions while preserving minted code.
-
-- Use `--chapter-context` on a single chapter to stop project preparation once its formatting context is known. Later chapters are outside this check; project-wide checks keep their full coverage.
-
-- Preserve the strings measured and compared by `xstring`, including math delimiters and spaces. Recognize the positioning arguments of `pbox` and `eqparbox` and the lower labels of `stackrel` and `stackbin`.
-- Preserve the formula text that `axessibility` embeds for screen readers. Keep the command following `\nobibliography*` available for formatting.
-- Preserve literal PostScript tags in `\psfrag` while formatting their LaTeX replacements. Recognize DOI identifiers and the optional numbering format of `\counterwithin` and `\counterwithout`.
-- Preserve `amscd` diagram arrows inside display math and recognize the argument boundaries of ORCID links, `epsfig` graphics, `float` placement commands, and `slashed` notation.
-- Format link text in `\hyperimage` while preserving percent-encoded URLs. Recognize graphics box transforms, equation numbering and tag-format options, and natbib citation notes. Keep bracketed text following `\cellcolor` in the table cell.
+- Use `tift --encoding GBK paper.tex` to read and write a file in the specified encoding, overriding project settings and encoding comments.
+- Single-chapter formatting and checks stop reading imports when the chapter's context is complete. Directory and multi-file runs share the full project traversal.
+- Improve alignment and line breaks in equation arrays, matrices, proof trees, pseudocode, table headers, TikZ figures and CJK settings.
+- Protect an entire environment with `% tift: skip`. Preserve literal strings, diagram arrows and accessibility text, and honor local redefinitions of minted commands.
+- Directory runs include textual `.pgf` files. CLI downloads now contain a single executable in a ZIP (Windows) or tar.gz archive (Linux and macOS).
 
 ## 0.2.4
 

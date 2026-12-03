@@ -1,11 +1,7 @@
 //! Normalization and ordering reuse the value lexer to preserve expression
 //! syntax.
 
-use super::{
-    BibtexConfig, braced_value_end, entry_indent, entry_type, find_comment_end, find_entry_end,
-    line_end, protected_ranges, quoted_value_end, read_expression, skip_trivia, skip_whitespace,
-    syntax_error, valid_citation_key, value_token_end, write_comments,
-};
+use super::{BibtexConfig, cleanup, layout};
 use crate::{Diagnostic, FormatError, Severity};
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -141,34 +137,34 @@ pub(super) fn validate(config: &BibtexConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) struct Field<'a> {
-    pub(super) name: &'a str,
-    pub(super) value: Cow<'a, str>,
+pub(super) struct Field<'source> {
+    pub(super) name: &'source str,
+    pub(super) value: Cow<'source, str>,
     pub(super) span: Range<usize>,
-    pub(super) before: Vec<&'a str>,
-    pub(super) after: Vec<&'a str>,
+    pub(super) before: Vec<&'source str>,
+    pub(super) after: Vec<&'source str>,
 }
 
-pub(super) struct Fields<'a> {
-    pub(super) key: Cow<'a, str>,
-    pub(super) fields: Vec<Field<'a>>,
-    pub(super) trailing: Vec<&'a str>,
+pub(super) struct EntryBody<'source> {
+    pub(super) key: Cow<'source, str>,
+    pub(super) fields: Vec<Field<'source>>,
+    pub(super) trailing: Vec<&'source str>,
 }
 
 pub(super) fn parse_fields(
     source: &str,
     start: usize,
     end: usize,
-) -> Result<Fields<'_>, FormatError> {
-    let (mut cursor, mut before) = skip_trivia(source, start, end);
+) -> Result<EntryBody<'_>, FormatError> {
+    let (mut cursor, mut before) = layout::skip_trivia(source, start, end);
     let comma = source[cursor..end].find(',').map(|offset| cursor + offset);
     let key_end = comma.unwrap_or(end);
     let key = source[cursor..key_end].trim();
-    if !valid_citation_key(key, source.as_bytes()[start - 1] == b'{') {
-        return Err(syntax_error(cursor, "invalid citation key"));
+    if !layout::valid_citation_key(key, source.as_bytes()[start - 1] == b'{') {
+        return Err(layout::syntax_error(cursor, "invalid citation key"));
     }
     let Some(comma) = comma else {
-        return Ok(Fields {
+        return Ok(EntryBody {
             key: Cow::Borrowed(key),
             fields: Vec::new(),
             trailing: before,
@@ -177,45 +173,39 @@ pub(super) fn parse_fields(
     cursor = comma + 1;
     let mut fields = Vec::new();
     loop {
-        let (next, comments) = skip_trivia(source, cursor, end);
+        let (next, comments) = layout::skip_trivia(source, cursor, end);
         cursor = next;
         before.extend(comments);
         if cursor == end {
-            return Ok(Fields {
+            return Ok(EntryBody {
                 key: Cow::Borrowed(key),
                 fields,
                 trailing: before,
             });
         }
         let name_start = cursor;
-        while cursor < end
-            && !source.as_bytes()[cursor].is_ascii_whitespace()
-            && !matches!(
-                source.as_bytes()[cursor],
-                b'=' | b',' | b'{' | b'}' | b'"' | b'%' | b'(' | b')' | b'#'
-            )
-        {
-            cursor += source[cursor..].chars().next().unwrap().len_utf8();
-        }
-        let name = &source[name_start..cursor];
-        if name.is_empty() {
-            return Err(syntax_error(name_start, "invalid field name"));
-        }
-        let (next, comments) = skip_trivia(source, cursor, end);
+        let (name, name_end) = layout::read_field_name(source, cursor, end)?;
+        let (next, comments) = layout::skip_trivia(source, name_end, end);
         cursor = next;
         before.extend(comments);
         if source.as_bytes().get(cursor) != Some(&b'=') {
-            return Err(syntax_error(name_start, "expected field assignment"));
+            return Err(layout::syntax_error(
+                name_start,
+                "expected field assignment",
+            ));
         }
-        let (next, comments) = skip_trivia(source, cursor + 1, end);
+        let (next, comments) = layout::skip_trivia(source, cursor + 1, end);
         cursor = next;
         before.extend(comments);
-        let (value, next) = read_expression(source, cursor, end)?;
-        let (next, mut after) = skip_trivia(source, next, end);
+        let (value, next) = layout::read_expression(source, cursor, end)?;
+        let (next, mut after) = layout::skip_trivia(source, next, end);
         cursor = next;
         if cursor < end {
             if source.as_bytes()[cursor] != b',' {
-                return Err(syntax_error(cursor, "expected comma between fields"));
+                return Err(layout::syntax_error(
+                    cursor,
+                    "expected comma between fields",
+                ));
             }
             cursor += 1;
             // A comment immediately following the comma binds to this field.
@@ -224,17 +214,17 @@ pub(super) fn parse_fields(
                 cursor += 1;
             }
             if source.as_bytes().get(cursor) == Some(&b'%') {
-                let finish = line_end(source, cursor, end);
+                let finish = layout::line_end(source, cursor, end);
                 after.push(source[cursor..finish].trim_end_matches(['\r', '\n']));
                 cursor = finish;
                 loop {
-                    let next = skip_whitespace(source, cursor, end);
+                    let next = layout::skip_whitespace(source, cursor, end);
                     if source[cursor..next].matches('\n').count() > 0
                         || source.as_bytes().get(next) != Some(&b'%')
                     {
                         break;
                     }
-                    let finish = line_end(source, next, end);
+                    let finish = layout::line_end(source, next, end);
                     after.push(source[next..finish].trim_end_matches(['\r', '\n']));
                     cursor = finish;
                 }
@@ -289,7 +279,7 @@ pub(super) fn write_value(output: &mut String, value: &str, field: &str, config:
     let preserve_spaces = config.wrap_values
         && value.contains('#')
         && !value.is_empty()
-        && value_token_end(value, 0, value.len()).is_ok_and(|end| end < value.len());
+        && layout::value_token_end(value, 0, value.len()).is_ok_and(|end| end < value.len());
     if (mode == "preserve" && (preserve_spaces || !value.contains("  "))) || is_atomic_field(field)
     {
         output.push_str(value);
@@ -308,7 +298,7 @@ pub(super) fn write_value(output: &mut String, value: &str, field: &str, config:
             continue;
         }
         // Cleanup can supply its own value. Leave an unrecognized remainder intact.
-        let Ok(end) = value_token_end(value, cursor, value.len()) else {
+        let Ok(end) = layout::value_token_end(value, cursor, value.len()) else {
             break;
         };
         if matches!(opening, b'{' | b'"') {
@@ -364,7 +354,7 @@ fn write_literal(output: &mut String, literal: &str) {
                     continue;
                 }
                 if !crate::syntax::is_escaped(line, at) {
-                    output.push_str(&literal[copied..offset + at + 1]);
+                    output.push_str(&literal[copied..=offset + at]);
                     copied = offset + start + spaces.end;
                 }
             }
@@ -457,7 +447,7 @@ fn wrap_plain_literal(
         || value.contains("://")
         || value.to_ascii_lowercase().contains("www.")
         || !matches!(value.as_bytes().first(), Some(b'{' | b'"'))
-        || value_token_end(value, 0, value.len()).ok() != Some(value.len())
+        || layout::value_token_end(value, 0, value.len()).ok() != Some(value.len())
     {
         return;
     }
@@ -533,7 +523,7 @@ fn wrap_related(
     let value = &output[start..];
     if !value.starts_with(['{', '"'])
         || (!value.contains('\n') && UnicodeWidthStr::width(field) < columns)
-        || value_token_end(value, 0, value.len()).ok() != Some(value.len())
+        || layout::value_token_end(value, 0, value.len()).ok() != Some(value.len())
     {
         return;
     }
@@ -545,7 +535,7 @@ fn wrap_related(
         .split(',')
         .map(|key| key.trim_matches(|c: char| c.is_ascii_whitespace()));
     if !keys.clone().all(|key| {
-        !key.is_empty() && valid_citation_key(key, true) && !key.contains(['%', '#', '\\'])
+        !key.is_empty() && layout::valid_citation_key(key, true) && !key.contains(['%', '#', '\\'])
     }) {
         return;
     }
@@ -577,7 +567,7 @@ fn wrap_literal_list(
     let value = &output[start..];
     if !value.starts_with(['{', '"'])
         || value.contains('%')
-        || value_token_end(value, 0, value.len()).ok() != Some(value.len())
+        || layout::value_token_end(value, 0, value.len()).ok() != Some(value.len())
     {
         return;
     }
@@ -614,7 +604,7 @@ fn wrap_literal_list(
         }
         ends
     } else {
-        super::cleanup::name_separators(inner)
+        cleanup::name_separators(inner)
             .into_iter()
             .filter(|&at| !crate::syntax::is_escaped(value, at))
             .map(|at| at + "and".len())
@@ -679,18 +669,18 @@ pub(super) fn wrap_concat(
     let mut gaps = Vec::new();
     let mut cursor = 0;
     while cursor < value.len() {
-        let Ok(end) = value_token_end(value, cursor, value.len()) else {
+        let Ok(end) = layout::value_token_end(value, cursor, value.len()) else {
             return;
         };
         if end == value.len() {
             break;
         }
-        let operator = skip_whitespace(value, end, value.len());
+        let operator = layout::skip_whitespace(value, end, value.len());
         if value.as_bytes().get(operator) != Some(&b'#') {
             // Preserve comments between operands and their operators.
             return;
         }
-        cursor = skip_whitespace(value, operator + 1, value.len());
+        cursor = layout::skip_whitespace(value, operator + 1, value.len());
         gaps.push(end..cursor);
     }
     if gaps.is_empty() {
@@ -741,7 +731,7 @@ pub(super) fn format_fields(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn format_parsed_fields(
     source: &str,
-    entry: &mut Fields<'_>,
+    entry: &mut EntryBody<'_>,
     original_body: Option<Range<usize>>,
     opening: &str,
     closing: &str,
@@ -763,7 +753,7 @@ pub(super) fn format_parsed_fields(
             } else {
                 output.push(',');
                 output.push_str(newline);
-                write_comments(&mut output, &entry.trailing, indent, newline);
+                layout::write_comments(&mut output, &entry.trailing, indent, newline);
                 output.push_str(base);
             }
         }
@@ -783,7 +773,7 @@ pub(super) fn format_parsed_fields(
         0
     };
     for field in &entry.fields {
-        write_comments(&mut output, &field.before, indent, newline);
+        layout::write_comments(&mut output, &field.before, indent, newline);
         output.push_str(indent);
         let name = config.name(field.name);
         output.push_str(&name);
@@ -819,10 +809,10 @@ pub(super) fn format_parsed_fields(
         }
         output.push_str(newline);
         if field.after.len() > 1 {
-            write_comments(&mut output, &field.after[1..], indent, newline);
+            layout::write_comments(&mut output, &field.after[1..], indent, newline);
         }
     }
-    write_comments(&mut output, &entry.trailing, indent, newline);
+    layout::write_comments(&mut output, &entry.trailing, indent, newline);
     output.push_str(base);
     output.push_str(closing);
     output
@@ -846,16 +836,16 @@ fn resolve_value(
     let mut result = String::new();
     let mut cursor = value.start;
     while cursor < value.end {
-        cursor = skip_trivia(source, cursor, value.end).0;
+        cursor = layout::skip_trivia(source, cursor, value.end).0;
         if cursor == value.end {
             break;
         }
         match source.as_bytes()[cursor] {
             b'{' | b'"' => {
                 let end = if source.as_bytes()[cursor] == b'{' {
-                    braced_value_end(source, cursor, value.end)
+                    layout::braced_value_end(source, cursor, value.end)
                 } else {
-                    quoted_value_end(source, cursor, value.end)
+                    layout::quoted_value_end(source, cursor, value.end)
                 };
                 let Ok(end) = end else {
                     return None;
@@ -872,7 +862,7 @@ fn resolve_value(
                     && !source.as_bytes()[cursor].is_ascii_whitespace()
                     && !matches!(source.as_bytes()[cursor], b'#' | b'%')
                 {
-                    cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                    cursor = source.ceil_char_boundary(cursor + 1);
                 }
                 if start == cursor {
                     cursor += 1;
@@ -901,7 +891,7 @@ fn read_string_definitions(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), FormatError> {
     while cursor < end {
-        cursor = skip_trivia(source, cursor, end).0;
+        cursor = layout::skip_trivia(source, cursor, end).0;
         if cursor == end {
             break;
         }
@@ -910,21 +900,21 @@ fn read_string_definitions(
             && !source.as_bytes()[cursor].is_ascii_whitespace()
             && source.as_bytes()[cursor] != b'='
         {
-            cursor += source[cursor..].chars().next().unwrap().len_utf8();
+            cursor = source.ceil_char_boundary(cursor + 1);
         }
         let name = source[start..cursor].to_ascii_lowercase();
-        cursor = skip_trivia(source, cursor, end).0;
+        cursor = layout::skip_trivia(source, cursor, end).0;
         if source.as_bytes().get(cursor) != Some(&b'=') {
-            return Err(syntax_error(cursor, "expected string assignment"));
+            return Err(layout::syntax_error(cursor, "expected string assignment"));
         }
-        cursor = skip_trivia(source, cursor + 1, end).0;
-        let (value, next) = read_expression(source, cursor, end)?;
+        cursor = layout::skip_trivia(source, cursor + 1, end).0;
+        let (value, next) = layout::read_expression(source, cursor, end)?;
         let resolved = resolve_value(source, value.clone(), macros, remaining);
         if resolved.is_none() {
             expansion_warning(diagnostics, value, &name);
         }
         macros.insert(name, resolved);
-        cursor = skip_trivia(source, next, end).0;
+        cursor = layout::skip_trivia(source, next, end).0;
         if source.as_bytes().get(cursor) == Some(&b',') {
             cursor += 1;
         }
@@ -932,17 +922,7 @@ fn read_string_definitions(
     Ok(())
 }
 
-pub(super) fn sort_entries(
-    source: &str,
-    config: &BibtexConfig,
-) -> Result<(String, Vec<Diagnostic>), FormatError> {
-    let protected = protected_ranges(source)?;
-    let mut entries = Vec::new();
-    let mut macros = HashMap::new();
-    // Bound all materialized sort values together by the input size. Source
-    // order and raw expressions remain available when expansion cannot finish.
-    let mut remaining = source.len().saturating_mul(4);
-    let mut diagnostics = Vec::new();
+fn sort_field_names(config: &BibtexConfig) -> HashSet<String> {
     let mut needed: HashSet<_> = config
         .sort_by
         .iter()
@@ -957,6 +937,21 @@ pub(super) fn sort_entries(
     if needed.contains("year") {
         needed.insert("date".into());
     }
+    needed
+}
+
+pub(super) fn sort_entries(
+    source: &str,
+    config: &BibtexConfig,
+) -> Result<(String, Vec<Diagnostic>), FormatError> {
+    let protected = layout::protected_ranges(source);
+    let mut entries = Vec::new();
+    let mut macros = HashMap::new();
+    // Bound all materialized sort values together by the input size. Source
+    // order and raw expressions remain available when expansion cannot finish.
+    let mut remaining = source.len().saturating_mul(4);
+    let mut diagnostics = Vec::new();
+    let needed = sort_field_names(config);
     let mut cursor = 0;
     while cursor < source.len() {
         let index = protected.partition_point(|range| range.end <= cursor);
@@ -965,7 +960,7 @@ pub(super) fn sort_entries(
             continue;
         }
         if source.as_bytes()[cursor] == b'%' {
-            cursor = line_end(source, cursor, source.len());
+            cursor = layout::line_end(source, cursor, source.len());
             continue;
         }
         if source.as_bytes()[cursor] != b'@' {
@@ -974,21 +969,21 @@ pub(super) fn sort_entries(
             continue;
         }
         let start = cursor;
-        let Some((kind, type_end)) = entry_type(source, cursor) else {
+        let Some((kind, type_end)) = layout::entry_type(source, cursor) else {
             cursor += 1;
             continue;
         };
         let kind = kind.to_ascii_lowercase();
         cursor = type_end;
-        let open = skip_whitespace(source, cursor, source.len());
+        let open = layout::skip_whitespace(source, cursor, source.len());
         if !matches!(source.as_bytes().get(open), Some(b'{' | b'(')) {
-            cursor = line_end(source, cursor, source.len());
+            cursor = layout::line_end(source, cursor, source.len());
             continue;
         }
         let close = if kind == "comment" {
-            find_comment_end(source, open)?
+            layout::find_comment_end(source, open)?
         } else {
-            find_entry_end(source, open)?
+            layout::find_entry_end(source, open)?
         };
         cursor = close + 1;
         if kind == "string" {
@@ -1028,28 +1023,36 @@ pub(super) fn sort_entries(
         }
         // A standalone source comment immediately above a record, or a note
         // beside its closing delimiter, stays with that record during sorting.
-        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
-        let attached_comment = config.separate_entries
-            && (line_start > 0
-                && !crate::syntax::is_protected(line_start - 1, &protected)
-                && source[..line_start]
-                    .lines()
-                    .next_back()
-                    .is_some_and(|line| line.trim_start().starts_with('%'))
-                || source[cursor..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with('%'));
+        let attached_comment =
+            config.separate_entries && has_attached_comment(source, start..cursor, &protected);
         entries.push(Entry {
             range: start..cursor,
             key: fields.key.into(),
             kind,
             values,
-            indent: entry_indent(source, start),
+            indent: layout::entry_indent(source, start),
             resolvable: resolvable && !attached_comment,
         });
     }
+    Ok((render_sorted_runs(source, &entries, config), diagnostics))
+}
+
+fn has_attached_comment(source: &str, entry: Range<usize>, protected: &[Range<usize>]) -> bool {
+    let line_start = layout::physical_line_start(source, entry.start);
+    line_start > 0
+        && !crate::syntax::is_protected(line_start - 1, protected)
+        && source[..line_start]
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.trim_start().starts_with('%'))
+        || source[entry.end..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with('%')
+}
+
+fn render_sorted_runs(source: &str, entries: &[Entry], config: &BibtexConfig) -> String {
     let mut counts = HashMap::new();
-    for entry in &entries {
+    for entry in entries {
         *counts.entry(entry.key.as_str()).or_insert(0usize) += 1;
     }
     let mut output = String::with_capacity(source.len());
@@ -1082,7 +1085,7 @@ pub(super) fn sort_entries(
         begin = end;
     }
     output.push_str(&source[copied..]);
-    Ok((output, diagnostics))
+    output
 }
 
 fn expansion_warning(diagnostics: &mut Vec<Diagnostic>, span: Range<usize>, name: &str) {
@@ -1126,7 +1129,7 @@ fn top_level_split<'a>(text: &'a str, delimiter: &str) -> Vec<&'a str> {
             b'\\' => {
                 cursor += 1;
                 if cursor < text.len() {
-                    cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                    cursor = text.ceil_char_boundary(cursor + 1);
                 }
             }
             b'{' => {
@@ -1146,7 +1149,7 @@ fn top_level_split<'a>(text: &'a str, delimiter: &str) -> Vec<&'a str> {
                 cursor += delimiter.len();
                 start = cursor;
             }
-            _ => cursor += text[cursor..].chars().next().unwrap().len_utf8(),
+            _ => cursor = text.ceil_char_boundary(cursor + 1),
         }
     }
     result.push(&text[start..]);
@@ -1160,7 +1163,8 @@ fn author_key(value: &str) -> String {
         .map(|author| {
             let author = author.trim();
             if author.starts_with('{')
-                && braced_value_end(author, 0, author.len()).is_ok_and(|end| end == author.len())
+                && layout::braced_value_end(author, 0, author.len())
+                    .is_ok_and(|end| end == author.len())
             {
                 return plain(author);
             }
@@ -1238,58 +1242,68 @@ fn sort_value(entry: &Entry, criterion: &str, case_sensitive: bool) -> String {
     }
 }
 
-fn compare_value(left: &str, right: &str, numeric: bool, descending: bool) -> Ordering {
-    match (left.is_empty(), right.is_empty()) {
-        (true, false) => return Ordering::Greater,
-        (false, true) => return Ordering::Less,
-        _ => (),
-    }
-    let order = if numeric {
-        match (left.parse::<i64>(), right.parse::<i64>()) {
-            (Ok(left), Ok(right)) => left.cmp(&right),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            _ => left.cmp(right),
+struct SortCriterion {
+    name: String,
+    numeric: bool,
+    descending: bool,
+}
+
+impl SortCriterion {
+    fn parse(setting: &str) -> Self {
+        let name = setting
+            .strip_prefix(['-', '+'])
+            .unwrap_or(setting)
+            .to_ascii_lowercase();
+        Self {
+            numeric: matches!(name.as_str(), "year" | "volume" | "number"),
+            descending: setting.starts_with('-'),
+            name,
         }
-    } else {
-        left.cmp(right)
-    };
-    if descending { order.reverse() } else { order }
+    }
+
+    fn compare(&self, left: &str, right: &str) -> Ordering {
+        match (left.is_empty(), right.is_empty()) {
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            _ => (),
+        }
+        let order = if self.numeric {
+            match (left.parse::<i64>(), right.parse::<i64>()) {
+                (Ok(left), Ok(right)) => left.cmp(&right),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => left.cmp(right),
+            }
+        } else {
+            left.cmp(right)
+        };
+        if self.descending {
+            order.reverse()
+        } else {
+            order
+        }
+    }
 }
 
 fn ordered_run(entries: &[Entry], config: &BibtexConfig) -> Vec<usize> {
-    let criteria: Vec<_> = config
+    let criteria: Vec<SortCriterion> = config
         .sort_by
         .iter()
-        .map(|criterion| {
-            let descending = criterion.starts_with('-');
-            (
-                criterion
-                    .strip_prefix(['-', '+'])
-                    .unwrap_or(criterion)
-                    .to_ascii_lowercase(),
-                descending,
-            )
-        })
+        .map(|setting| SortCriterion::parse(setting))
         .collect();
-    let values: Vec<Vec<_>> = entries
+    let values: Vec<Vec<String>> = entries
         .iter()
         .map(|entry| {
             criteria
                 .iter()
-                .map(|(name, _)| sort_value(entry, name, config.case_sensitive))
+                .map(|criterion| sort_value(entry, &criterion.name, config.case_sensitive))
                 .collect()
         })
         .collect();
     let mut priority: Vec<_> = (0..entries.len()).collect();
     priority.sort_by(|&left, &right| {
-        for (index, (criterion, descending)) in criteria.iter().enumerate() {
-            let order = compare_value(
-                &values[left][index],
-                &values[right][index],
-                matches!(criterion.as_str(), "year" | "volume" | "number"),
-                *descending,
-            );
+        for (index, criterion) in criteria.iter().enumerate() {
+            let order = criterion.compare(&values[left][index], &values[right][index]);
             if order != Ordering::Equal {
                 return order;
             }

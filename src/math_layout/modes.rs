@@ -1,17 +1,28 @@
 //! Mathematical regions and argument domains from tift's structural scanner.
 
+use super::InsertionSide;
+use crate::block_storage::SharedBlock;
+use crate::packages::math;
+use crate::parse_context::ParseContext;
+use crate::source_analysis::SourceAnalysis;
+use crate::source_model::{RuleOrigin, SourceModel};
+use crate::syntax::{self, BlockKind, TokenKind};
+use crate::{CompiledConfig, FormatError};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use crate::packages::math;
-use crate::syntax::{self, BlockKind, TokenKind};
-use crate::{CompiledConfig, FormatError};
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DisplayOpening {
+    pub(super) start: usize,
+    pub(super) name: &'static str,
+}
 
 #[derive(Debug, Clone)]
-pub(crate) struct MathRegion {
+pub struct MathRegion {
     pub body: Range<usize>,
-    pub display: Option<(usize, String)>,
+    pub(super) display: Option<DisplayOpening>,
     pub environment: Option<Range<usize>>,
     pub text_cases: bool,
     pub align_annotations: bool,
@@ -23,7 +34,7 @@ struct MathInvocation {
 }
 
 #[derive(Default)]
-pub(crate) struct MathModes {
+pub struct MathModes {
     pub regions: Vec<MathRegion>,
     pub declared: HashSet<String>,
     source_overrides: HashSet<usize>,
@@ -36,8 +47,8 @@ impl MathModes {
     pub(super) fn remap(&mut self, positions: &super::PositionMap) -> Option<()> {
         for region in &mut self.regions {
             positions.remap_range(&mut region.body)?;
-            if let Some((at, _)) = &mut region.display {
-                *at = positions.position(*at, true)?;
+            if let Some(opening) = &mut region.display {
+                opening.start = positions.position(opening.start, InsertionSide::After)?;
             }
             if let Some(range) = &mut region.environment {
                 positions.remap_range(range)?;
@@ -46,42 +57,40 @@ impl MathModes {
         self.environments = self
             .environments
             .drain()
-            .map(|(at, index)| Some((positions.position(at, true)?, index)))
+            .map(|(at, index)| Some((positions.position(at, InsertionSide::After)?, index)))
             .collect::<Option<_>>()?;
         self.literal_environments = self
             .literal_environments
             .drain()
             .map(|(at, mut range)| {
                 positions.remap_range(&mut range)?;
-                Some((positions.position(at, true)?, range))
+                Some((positions.position(at, InsertionSide::After)?, range))
             })
             .collect::<Option<_>>()?;
         self.source_overrides = self
             .source_overrides
             .iter()
-            .map(|&at| positions.position(at, true))
+            .map(|&at| positions.position(at, InsertionSide::After))
             .collect::<Option<_>>()?;
-        self.invocations = self
-            .invocations
-            .drain()
-            .map(|(at, mut invocation)| {
-                for argument in &mut invocation.arguments {
-                    positions.remap_range(&mut argument.range)?;
-                    positions.remap_range(&mut argument.body)?;
-                }
-                Some((positions.position(at, true)?, invocation))
-            })
-            .collect::<Option<_>>()?;
+        let mut invocations = HashMap::with_capacity(self.invocations.len());
+        for (start, mut invocation) in self.invocations.drain() {
+            for argument in &mut invocation.arguments {
+                positions.remap_range(&mut argument.range)?;
+                positions.remap_range(&mut argument.body)?;
+            }
+            invocations.insert(positions.position(start, InsertionSide::After)?, invocation);
+        }
+        self.invocations = invocations;
         Some(())
     }
 
-    pub(super) fn environment_at(&self, at: usize, limit: usize) -> Option<&MathRegion> {
+    pub(super) fn environment_at(&self, at: usize, limit: usize) -> Option<(&MathRegion, usize)> {
         let region = &self.regions[*self.environments.get(&at)?];
         region
             .environment
             .as_ref()
             .filter(|range| range.end <= limit)
-            .map(|_| region)
+            .map(|range| (region, range.end))
     }
 
     pub(super) fn literal_environment_end(&self, at: usize, limit: usize) -> Option<usize> {
@@ -130,7 +139,7 @@ impl MathModes {
         source: &str,
         config: &CompiledConfig,
         protected: &[Range<usize>],
-        parsing: &mut crate::parse_context::ParseContext<'_>,
+        parsing: &mut ParseContext<'_>,
     ) -> Result<Self, FormatError> {
         let same_protection = parsing.snapshot(source, false, false)?.protected == protected;
         let parsed = parsing.snapshot(source, same_protection, same_protection)?;
@@ -139,16 +148,12 @@ impl MathModes {
                 .metadata
                 .exposed_model(source, &config.config, protected)
         });
-        let analysis = if let Some(model) = &exposed_model {
-            crate::source_analysis::SourceAnalysis::for_model(
-                source,
-                &config.config,
-                model.protected_ranges(),
-                model,
-            )
-        } else {
-            parsed.analysis(&config.config)
-        };
+        let analysis = exposed_model.as_ref().map_or_else(
+            || parsed.analysis(&config.config),
+            |model| {
+                SourceAnalysis::for_model(source, &config.config, model.protected_ranges(), model)
+            },
+        );
         let adjusted;
         let (tokens, blocks) = if same_protection {
             (
@@ -162,11 +167,16 @@ impl MathModes {
             adjusted = syntax::shared_blocks_with_analysis(source, config, ranges, &analysis)?;
             (adjusted.0.as_slice(), adjusted.1.as_slice())
         };
-        let declared = analysis.declared_commands().clone();
-        let mut regions = Vec::new();
-        let mut invocations = HashMap::new();
-        let mut source_overrides = HashSet::new();
-        let mut literal_environments = HashMap::new();
+        let mut result = Self {
+            declared: analysis.declared_commands().clone(),
+            ..Self::default()
+        };
+        result.collect_blocks(source, config, blocks);
+        result.collect_invocations(source, config, analysis.model(), tokens);
+        result.index_environments();
+        Ok(result)
+    }
+    fn collect_blocks(&mut self, source: &str, config: &CompiledConfig, blocks: &[SharedBlock]) {
         for block in blocks {
             // Tabular cells start in text mode even inside a display. Their
             // explicit inner math shifts are independent regions below.
@@ -182,7 +192,8 @@ impl MathModes {
                         .environment_arguments
                         .contains_key(&*block.name))
             {
-                literal_environments.insert(block.begin.start, block.begin.start..block.end.end);
+                self.literal_environments
+                    .insert(block.begin.start, block.begin.start..block.end.end);
                 continue;
             }
             let special = block.kind == BlockKind::Special
@@ -207,8 +218,7 @@ impl MathModes {
                     let signature = crate::additional_package_syntax::header_signature(&block.name)
                         .or_else(|| math::header_signature(&block.name))
                         .or_else(|| match block.name.trim_end_matches('*') {
-                            "array" | "subarray" => Some("om"),
-                            "alignedat" => Some("om"),
+                            "array" | "subarray" | "alignedat" => Some("om"),
                             "alignat" => Some("m"),
                             "aligned" | "gathered" => Some("o"),
                             _ => None,
@@ -220,30 +230,23 @@ impl MathModes {
                             signature.bytes(),
                         );
                         if let Some(last) = arguments.last() {
-                            body.start = last.end
+                            body.start = last.end;
                         }
                     }
                 }
-                let display = if environment {
-                    matches!(
-                        block.name.as_str(),
-                        "equation" | "equation*" | "displaymath"
-                    )
-                    .then(|| (block.begin.start, block.name.to_string()))
-                } else {
-                    (block.name != "inlineMath").then(|| {
-                        (
-                            block.begin.start,
-                            if block.name == "displayMathTeX" {
-                                "$$"
-                            } else {
-                                "displayMath"
-                            }
-                            .into(),
-                        )
-                    })
-                };
-                regions.push(MathRegion {
+                let display = match (block.kind, block.name.as_str()) {
+                    (BlockKind::Environment, "equation") => Some("equation"),
+                    (BlockKind::Environment, "equation*") => Some("equation*"),
+                    (BlockKind::Environment, "displaymath") => Some("displaymath"),
+                    (BlockKind::Special, "displayMathTeX") => Some("$$"),
+                    (BlockKind::Special, "displayMath") => Some("displayMath"),
+                    _ => None,
+                }
+                .map(|name| DisplayOpening {
+                    start: block.begin.start,
+                    name,
+                });
+                self.regions.push(MathRegion {
                     align_annotations: environment
                         && crate::alignment::aligns_annotations(
                             config,
@@ -257,7 +260,14 @@ impl MathModes {
                 });
             }
         }
-        let model = analysis.model();
+    }
+    fn collect_invocations(
+        &mut self,
+        source: &str,
+        config: &CompiledConfig,
+        model: &SourceModel,
+        tokens: &[syntax::Token],
+    ) {
         for token in tokens {
             if token.kind != TokenKind::Command {
                 continue;
@@ -272,11 +282,11 @@ impl MathModes {
             let inferred_signature = model.inferred_math_signature_at(token.span.start);
             let source_override = model
                 .invocation_rule(token.span.start)
-                .is_some_and(|rule| rule.origin != crate::source_model::RuleOrigin::Builtin);
+                .is_some_and(|rule| rule.origin != RuleOrigin::Builtin);
             if config.config.syntax.commands.contains_key(name)
                 || source_override && inferred_signature.is_none()
             {
-                source_overrides.insert(token.span.start);
+                self.source_overrides.insert(token.span.start);
                 continue;
             }
             let signature = inferred_signature.or_else(|| {
@@ -290,24 +300,26 @@ impl MathModes {
                 continue;
             };
             let end = invocation_cursor(source, end, signature);
-            let invocation_arguments =
-                if let Some(slots) = model.invocation_argument_ranges_at(token.span.start) {
-                    slots
-                        .iter()
-                        .filter_map(|slot| {
-                            Some(MathArgument {
-                                range: slot.range.clone(),
-                                body: slot.body.clone(),
-                                domain: *signature.domains.as_bytes().get(slot.slot)?,
+            let invocation_arguments = model
+                .invocation_argument_ranges_at(token.span.start)
+                .map_or_else(
+                    || argument_ranges(source, end, source.len(), signature),
+                    |slots| {
+                        slots
+                            .iter()
+                            .filter_map(|slot| {
+                                Some(MathArgument {
+                                    range: slot.range.clone(),
+                                    body: slot.body.clone(),
+                                    domain: *signature.domains.as_bytes().get(slot.slot)?,
+                                })
                             })
-                        })
-                        .collect()
-                } else {
-                    argument_ranges(source, end, source.len(), signature)
-                };
+                            .collect()
+                    },
+                );
             for argument in &invocation_arguments {
                 if argument.domain == b'M' {
-                    regions.push(MathRegion {
+                    self.regions.push(MathRegion {
                         body: argument.body.clone(),
                         display: None,
                         environment: None,
@@ -316,7 +328,7 @@ impl MathModes {
                     });
                 }
             }
-            invocations.insert(
+            self.invocations.insert(
                 token.span.start,
                 MathInvocation {
                     signature,
@@ -324,26 +336,20 @@ impl MathModes {
                 },
             );
         }
-        regions.sort_by_key(|region| (region.body.start, std::cmp::Reverse(region.body.end)));
-        regions.dedup_by(|left, right| left.body == right.body);
-        let mut environments = HashMap::new();
-        for (index, region) in regions.iter().enumerate() {
+    }
+    fn index_environments(&mut self) {
+        self.regions
+            .sort_by_key(|region| (region.body.start, Reverse(region.body.end)));
+        self.regions.dedup_by(|left, right| left.body == right.body);
+        for (index, region) in self.regions.iter().enumerate() {
             if let Some(range) = &region.environment {
-                environments.entry(range.start).or_insert(index);
+                self.environments.entry(range.start).or_insert(index);
             }
         }
-        Ok(Self {
-            regions,
-            declared,
-            invocations,
-            source_overrides,
-            environments,
-            literal_environments,
-        })
     }
 }
 
-pub(crate) fn is_math_environment(name: &str) -> bool {
+pub fn is_math_environment(name: &str) -> bool {
     math::is_math_environment(name)
         || matches!(name, "empheq" | "numcases" | "subnumcases")
         || crate::config::matrix_environment(name)
@@ -369,7 +375,7 @@ pub(crate) fn is_math_environment(name: &str) -> bool {
         )
 }
 
-pub(crate) fn command_signature(name: &str) -> Option<math::Signature> {
+pub fn command_signature(name: &str) -> Option<math::Signature> {
     if let Some(signature) = math::command(name) {
         return Some(signature);
     }
@@ -387,29 +393,28 @@ pub(crate) fn command_signature(name: &str) -> Option<math::Signature> {
         | "overrightarrow" | "overleftarrow" | "overleftrightarrow" | "underrightarrow"
         | "underleftarrow" | "vphantom" | "hphantom" | "phantom" | "smash" => ("m", "I"),
         "text" | "textrm" | "textsf" | "texttt" | "textnormal" | "textbf" | "textit" | "textmd"
-        | "textup" | "textsl" | "emph" | "mbox" | "hbox" | "operatorname" => ("m", "U"),
+        | "textup" | "textsl" | "emph" | "mbox" | "hbox" | "operatorname" | "label" | "tag"
+        | "ref" | "eqref" | "hspace" | "vspace" | "kern" | "mkern" => ("m", "U"),
         "qopname" => ("mmm", "UUU"),
         "sideset" => ("mmm", "MMM"),
-        "label" | "tag" | "ref" | "eqref" => ("m", "U"),
-        "hspace" | "vspace" | "kern" | "mkern" => ("m", "U"),
         _ => return None,
     };
     Some(math::Signature { shape, domains })
 }
 
 #[derive(Clone)]
-pub(crate) struct MathArgument {
+pub struct MathArgument {
     pub range: Range<usize>,
     pub body: Range<usize>,
     pub domain: u8,
 }
 
-pub(crate) fn invocation_cursor(source: &str, end: usize, signature: math::Signature) -> usize {
+pub fn invocation_cursor(source: &str, end: usize, signature: math::Signature) -> usize {
     syntax::arguments::invocation_cursor(source, end, signature.shape)
 }
 
 /// Locate all argument kinds through the shared signature parser.
-pub(crate) fn argument_ranges(
+pub fn argument_ranges(
     source: &str,
     cursor: usize,
     limit: usize,

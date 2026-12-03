@@ -17,7 +17,7 @@ const MAX_STEPS: usize = 16_384;
 enum Token {
     Text(String),
     Macro(String),
-    CsName(Vec<Token>),
+    CsName(Vec<Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +64,7 @@ pub struct LiteralExpansionIndex {
 
 impl LiteralExpansionIndex {
     /// Build once for an immutable source and its validated protection ranges.
+    #[must_use]
     pub fn build(source: &str, config: &Config, protected: &[Range<usize>]) -> Self {
         let mut index = Self {
             scopes: vec![HashMap::new()],
@@ -107,18 +108,19 @@ impl LiteralExpansionIndex {
                 .filter(|range| range.start <= pos)
             {
                 if range.start == pos
-                    && syntax::command_at(source, pos).is_some_and(|(name, _)| {
-                        matches!(
-                            name,
-                            "catcode" | "catcodetable" | "ExplSyntaxOn" | "ExplSyntaxOff"
-                        )
-                    })
+                    && syntax::command_at(source, pos)
+                        .is_some_and(|(name, _)| changes_catcodes(name))
                 {
                     self.disabled_at = Some(base_offset + pos);
                     self.continuation_safe = false;
                     return false;
                 }
                 pos = range.end.min(source.len());
+                if !source.is_char_boundary(pos) {
+                    self.disabled_at = Some(base_offset + range.start);
+                    self.continuation_safe = false;
+                    return false;
+                }
                 continue;
             }
             if source.as_bytes()[pos] == b'%' {
@@ -126,262 +128,13 @@ impl LiteralExpansionIndex {
                 continue;
             }
             if let Some((command, end)) = syntax::command_at(source, pos) {
-                let name = command.trim_end_matches('*');
-                let at = base_offset + pos;
-                let overridden = self.current.contains_key(name);
-                if matches!(
-                    name,
-                    "catcode" | "catcodetable" | "ExplSyntaxOn" | "ExplSyntaxOff"
-                ) {
-                    self.disabled_at = Some(at);
+                let Some(next) = self.scan_command(source, config, base_offset, pos, command, end)
+                else {
+                    self.disabled_at = Some(base_offset + pos);
                     self.continuation_safe = false;
                     return false;
-                }
-                if name == "global" && !overridden {
-                    self.global_assignment = true;
-                    pos = end;
-                    continue;
-                }
-                if matches!(name, "long" | "outer" | "protected") && !overridden {
-                    pos = end;
-                    continue;
-                }
-                if definition_command(name) && !overridden {
-                    let Some(definition) = definition(source, name, end) else {
-                        self.disabled_at = Some(at);
-                        self.continuation_safe = false;
-                        return false;
-                    };
-                    let global = self.global_assignment || matches!(name, "gdef" | "xdef");
-                    let existing = self.current.contains_key(&definition.name)
-                        || builtin_name(&definition.name, config);
-                    let install = match name {
-                        "providecommand"
-                        | "ProvideDocumentCommand"
-                        | "newcommand"
-                        | "NewDocumentCommand" => !existing,
-                        _ => true,
-                    };
-                    if install {
-                        let text = &source[definition.body.clone()];
-                        let mut replacement = if definition.zero_arguments {
-                            tokenize(text).map_or_else(
-                                || Replacement::Unknown {
-                                    effectful: text.contains('\\'),
-                                },
-                                |tokens| Replacement::Tokens(tokens.into()),
-                            )
-                        } else {
-                            definition.arguments.map_or(
-                                Replacement::Unknown { effectful: true },
-                                |arguments| Replacement::Parameterized {
-                                    arguments,
-                                    optional: definition.optional,
-                                    effectful: text.contains(['\\', '#']),
-                                },
-                            )
-                        };
-                        if self.conditions > 0 {
-                            replacement = Replacement::Unknown { effectful: true };
-                        } else if matches!(name, "edef" | "xdef") {
-                            replacement = match self.expand(text, at) {
-                                Some(value) => Replacement::Tokens(vec![Token::Text(value)].into()),
-                                None => Replacement::Unknown {
-                                    effectful: text.contains('\\'),
-                                },
-                            };
-                        }
-                        self.assign(
-                            &definition.name,
-                            replacement,
-                            global,
-                            base_offset + definition.end,
-                        );
-                    }
-                    self.global_assignment = false;
-                    pos = definition.end;
-                    continue;
-                }
-                if (name == "let" || name == "futurelet") && !overridden {
-                    let target_start = trivia_end(source, end);
-                    if let Some((target, target_end)) = control_token(source, target_start) {
-                        let mut rhs = trivia_end(source, target_end);
-                        if source.as_bytes().get(rhs) == Some(&b'=') {
-                            rhs = trivia_end(source, rhs + 1);
-                        }
-                        let (replacement, finish) = if name == "futurelet" {
-                            (Replacement::Unknown { effectful: true }, target_end)
-                        } else if let Some((alias, finish)) = control_token(source, rhs) {
-                            let replacement = self
-                                .binding(&alias, at)
-                                .map_or(Replacement::Unknown { effectful: false }, |binding| {
-                                    binding.replacement.clone()
-                                });
-                            (replacement, finish)
-                        } else if let Some(character) = source[rhs..].chars().next() {
-                            (
-                                if literal_character(character) {
-                                    Replacement::Tokens(
-                                        vec![Token::Text(character.to_string())].into(),
-                                    )
-                                } else {
-                                    Replacement::Unknown { effectful: false }
-                                },
-                                rhs + character.len_utf8(),
-                            )
-                        } else {
-                            self.disabled_at = Some(at);
-                            self.continuation_safe = false;
-                            return false;
-                        };
-                        self.assign(
-                            &target,
-                            if self.conditions == 0 {
-                                replacement
-                            } else {
-                                Replacement::Unknown { effectful: true }
-                            },
-                            self.global_assignment,
-                            base_offset + finish,
-                        );
-                        self.global_assignment = false;
-                        pos = finish;
-                        continue;
-                    }
-                }
-                self.global_assignment = false;
-                if let Some(finish) = (!overridden)
-                    .then(|| syntax::primitive_data_end(source, command, end))
-                    .flatten()
-                {
-                    pos = finish;
-                    continue;
-                }
-                if name == "newif" && !overridden {
-                    let target = trivia_end(source, end);
-                    if let Some((condition, finish)) = control_token(source, target) {
-                        self.custom_conditions.insert(condition.clone());
-                        self.assign(
-                            &condition,
-                            Replacement::Unknown { effectful: false },
-                            false,
-                            base_offset + finish,
-                        );
-                        pos = finish;
-                        continue;
-                    }
-                }
-                if (name == "csname" || name == "ifcsname")
-                    && !overridden
-                    && let Some((tokens, finish)) = csname_tokens(source, end, 0)
-                {
-                    let Some(value) = self.expand_tokens(&tokens, at) else {
-                        self.barriers.push(at);
-                        if name == "ifcsname" {
-                            self.conditions += 1;
-                        }
-                        pos = finish;
-                        continue;
-                    };
-                    let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-                    if name == "csname" {
-                        self.constructed
-                            .insert(at, (value.clone(), base_offset + finish));
-                        self.condition_command(&value, config);
-                        if definition_command(&value)
-                            || matches!(
-                                value.as_str(),
-                                "let"
-                                    | "futurelet"
-                                    | "input"
-                                    | "include"
-                                    | "usepackage"
-                                    | "RequirePackage"
-                                    | "documentclass"
-                                    | "LoadClass"
-                            )
-                        {
-                            self.barriers.push(at);
-                        }
-                        if !self.current.contains_key(&value) && !builtin_name(&value, config) {
-                            self.assign(
-                                &value,
-                                Replacement::Unknown { effectful: false },
-                                false,
-                                base_offset + finish,
-                            );
-                        }
-                    } else {
-                        self.conditions += 1;
-                    }
-                    pos = finish;
-                    continue;
-                }
-                if let Some((_, begin, finish)) =
-                    (!overridden).then(|| environment(source, pos)).flatten()
-                {
-                    if begin {
-                        self.scopes.push(HashMap::new());
-                    } else {
-                        self.pop_scope(base_offset + finish);
-                    }
-                    pos = finish;
-                    continue;
-                }
-                if matches!(name, "begingroup" | "bgroup") && !overridden {
-                    self.scopes.push(HashMap::new());
-                } else if matches!(name, "endgroup" | "egroup") && !overridden {
-                    self.pop_scope(base_offset + end);
-                }
-                self.condition_command(name, config);
-                if matches!(
-                    name,
-                    "expandafter"
-                        | "csdef"
-                        | "csgdef"
-                        | "csedef"
-                        | "csxdef"
-                        | "cslet"
-                        | "undef"
-                        | "csundef"
-                ) {
-                    self.barriers.push(at);
-                } else if let Some(binding) = self.binding(name, at) {
-                    if let Replacement::Parameterized {
-                        arguments,
-                        optional,
-                        effectful,
-                    } = binding.replacement
-                    {
-                        let mut finish = end;
-                        let mut count = arguments;
-                        if optional {
-                            finish = trivia_end(source, finish);
-                            if source.as_bytes().get(finish) == Some(&b'[') {
-                                finish = syntax::balanced_end(source, finish, b'[', b']')
-                                    .unwrap_or(source.len());
-                            }
-                            count = count.saturating_sub(1);
-                        }
-                        for _ in 0..count {
-                            finish = argument_end(source, finish).unwrap_or(source.len());
-                        }
-                        if effectful {
-                            self.barriers.push(at);
-                        }
-                        pos = finish;
-                        continue;
-                    }
-                    let effectful = matches!(
-                        binding.replacement,
-                        Replacement::Unknown { effectful: true }
-                    ) || matches!(binding.replacement, Replacement::Tokens(_))
-                        && self.expand(&format!("\\{name}"), at).is_none();
-                    if effectful {
-                        self.barriers.push(at);
-                    }
-                }
-                pos = condition_operand_end(source, name, end).unwrap_or(end);
+                };
+                pos = next;
                 continue;
             }
             match source.as_bytes()[pos] {
@@ -389,17 +142,288 @@ impl LiteralExpansionIndex {
                 b'}' => self.pop_scope(base_offset + pos + 1),
                 _ => (),
             }
-            pos += source[pos..]
-                .chars()
-                .next()
-                .expect("source character")
-                .len_utf8();
+            pos = source.ceil_char_boundary(pos + 1);
         }
         self.continuation_safe = source.is_empty() || source.ends_with('\n');
         self.continuation_safe
     }
 
+    fn scan_command(
+        &mut self,
+        source: &str,
+        config: &Config,
+        base_offset: usize,
+        pos: usize,
+        command: &str,
+        end: usize,
+    ) -> Option<usize> {
+        let name = command.trim_end_matches('*');
+        let at = base_offset + pos;
+        let overridden = self.current.contains_key(name);
+        if changes_catcodes(name) {
+            return None;
+        }
+        if name == "global" && !overridden {
+            self.global_assignment = true;
+            return Some(end);
+        }
+        if matches!(name, "long" | "outer" | "protected") && !overridden {
+            return Some(end);
+        }
+        if definition_command(name) && !overridden {
+            let definition = definition(source, name, end)?;
+            self.record_definition(source, config, name, &definition, at, base_offset);
+            self.global_assignment = false;
+            return Some(definition.end);
+        }
+        if matches!(name, "let" | "futurelet")
+            && !overridden
+            && let Some((target, target_end)) = control_token(source, trivia_end(source, end))
+        {
+            let (replacement, finish) = self.alias_value(source, name, target_end, at)?;
+            self.assign(
+                target,
+                if self.conditions == 0 {
+                    replacement
+                } else {
+                    Replacement::Unknown { effectful: true }
+                },
+                self.global_assignment,
+                base_offset + finish,
+            );
+            self.global_assignment = false;
+            return Some(finish);
+        }
+        self.global_assignment = false;
+        if !overridden {
+            if let Some(finish) = syntax::primitive_data_end(source, command, end) {
+                return Some(finish);
+            }
+            if name == "newif"
+                && let Some((condition, finish)) = control_token(source, trivia_end(source, end))
+            {
+                self.custom_conditions.insert(condition.to_owned());
+                self.assign(
+                    condition,
+                    Replacement::Unknown { effectful: false },
+                    false,
+                    base_offset + finish,
+                );
+                return Some(finish);
+            }
+            if matches!(name, "csname" | "ifcsname")
+                && let Some((tokens, finish)) = csname_tokens(source, end, 0)
+            {
+                self.record_csname(name, &tokens, at, base_offset + finish, config);
+                return Some(finish);
+            }
+            if let Some((_, begin, finish)) = environment(source, pos) {
+                if begin {
+                    self.scopes.push(HashMap::new());
+                } else {
+                    self.pop_scope(base_offset + finish);
+                }
+                return Some(finish);
+            }
+            match name {
+                "begingroup" | "bgroup" => self.scopes.push(HashMap::new()),
+                "endgroup" | "egroup" => self.pop_scope(base_offset + end),
+                _ => (),
+            }
+        }
+        self.condition_command(name, config);
+        Some(self.invocation_end(source, name, at, end))
+    }
+
+    fn record_definition(
+        &mut self,
+        source: &str,
+        config: &Config,
+        name: &str,
+        definition: &Definition<'_>,
+        at: usize,
+        base_offset: usize,
+    ) {
+        let global = self.global_assignment || matches!(name, "gdef" | "xdef");
+        let existing =
+            self.current.contains_key(definition.name) || builtin_name(definition.name, config);
+        let install = match name {
+            "providecommand" | "ProvideDocumentCommand" | "newcommand" | "NewDocumentCommand" => {
+                !existing
+            }
+            _ => true,
+        };
+        if install {
+            let text = &source[definition.body.clone()];
+            let mut replacement = if definition.zero_arguments {
+                tokenize(text).map_or_else(
+                    || Replacement::Unknown {
+                        effectful: text.contains('\\'),
+                    },
+                    |tokens| Replacement::Tokens(tokens.into()),
+                )
+            } else {
+                definition
+                    .arguments
+                    .map_or(Replacement::Unknown { effectful: true }, |arguments| {
+                        Replacement::Parameterized {
+                            arguments,
+                            optional: definition.optional,
+                            effectful: text.contains(['\\', '#']),
+                        }
+                    })
+            };
+            if self.conditions > 0 {
+                replacement = Replacement::Unknown { effectful: true };
+            } else if matches!(name, "edef" | "xdef") {
+                replacement = self.expand(text, at).map_or_else(
+                    || Replacement::Unknown {
+                        effectful: text.contains('\\'),
+                    },
+                    |value| Replacement::Tokens(vec![Token::Text(value)].into()),
+                );
+            }
+            self.assign(
+                definition.name,
+                replacement,
+                global,
+                base_offset + definition.end,
+            );
+        }
+    }
+
+    fn alias_value(
+        &self,
+        source: &str,
+        name: &str,
+        target_end: usize,
+        at: usize,
+    ) -> Option<(Replacement, usize)> {
+        let mut rhs = trivia_end(source, target_end);
+        if source.as_bytes().get(rhs) == Some(&b'=') {
+            rhs = trivia_end(source, rhs + 1);
+        }
+        if name == "futurelet" {
+            return Some((Replacement::Unknown { effectful: true }, target_end));
+        }
+        if let Some((alias, finish)) = control_token(source, rhs) {
+            let replacement = self
+                .binding(alias, at)
+                .map_or(Replacement::Unknown { effectful: false }, |binding| {
+                    binding.replacement.clone()
+                });
+            return Some((replacement, finish));
+        }
+        let character = source[rhs..].chars().next()?;
+        Some((
+            if literal_character(character) {
+                Replacement::Tokens(vec![Token::Text(character.to_string())].into())
+            } else {
+                Replacement::Unknown { effectful: false }
+            },
+            rhs + character.len_utf8(),
+        ))
+    }
+
+    fn record_csname(
+        &mut self,
+        name: &str,
+        tokens: &[Token],
+        at: usize,
+        finish: usize,
+        config: &Config,
+    ) {
+        let Some(mut value) = self.expand_tokens(tokens, at) else {
+            self.barriers.push(at);
+            if name == "ifcsname" {
+                self.conditions += 1;
+            }
+            return;
+        };
+        value.retain(|character| !character.is_whitespace());
+        if name == "csname" {
+            self.condition_command(&value, config);
+            if definition_command(&value)
+                || matches!(
+                    value.as_str(),
+                    "let"
+                        | "futurelet"
+                        | "input"
+                        | "include"
+                        | "usepackage"
+                        | "RequirePackage"
+                        | "documentclass"
+                        | "LoadClass"
+                )
+            {
+                self.barriers.push(at);
+            }
+            if !self.current.contains_key(&value) && !builtin_name(&value, config) {
+                self.assign(
+                    &value,
+                    Replacement::Unknown { effectful: false },
+                    false,
+                    finish,
+                );
+            }
+            self.constructed.insert(at, (value, finish));
+        } else {
+            self.conditions += 1;
+        }
+    }
+
+    fn invocation_end(&mut self, source: &str, name: &str, at: usize, end: usize) -> usize {
+        if matches!(
+            name,
+            "expandafter"
+                | "csdef"
+                | "csgdef"
+                | "csedef"
+                | "csxdef"
+                | "cslet"
+                | "undef"
+                | "csundef"
+        ) {
+            self.barriers.push(at);
+        } else if let Some(binding) = self.binding(name, at) {
+            if let Replacement::Parameterized {
+                arguments,
+                optional,
+                effectful,
+            } = binding.replacement
+            {
+                let mut finish = end;
+                let mut count = arguments;
+                if optional {
+                    finish = trivia_end(source, finish);
+                    if source.as_bytes().get(finish) == Some(&b'[') {
+                        finish = syntax::balanced_end(source, finish, b'[', b']')
+                            .unwrap_or(source.len());
+                    }
+                    count = count.saturating_sub(1);
+                }
+                for _ in 0..count {
+                    finish = argument_end(source, finish).unwrap_or(source.len());
+                }
+                if effectful {
+                    self.barriers.push(at);
+                }
+                return finish;
+            }
+            let effectful = matches!(
+                binding.replacement,
+                Replacement::Unknown { effectful: true }
+            ) || matches!(binding.replacement, Replacement::Tokens(_))
+                && self.expand(&format!("\\{name}"), at).is_none();
+            if effectful {
+                self.barriers.push(at);
+            }
+        }
+        condition_operand_end(source, name, end).unwrap_or(end)
+    }
+
     /// Resolve an expression using bindings visible immediately before `at`.
+    #[must_use]
     pub fn expand(&self, expression: &str, at: usize) -> Option<String> {
         if at > self.source_len || self.disabled_at.is_some_and(|start| start <= at) {
             return None;
@@ -408,11 +432,13 @@ impl LiteralExpansionIndex {
     }
 
     /// Resolved csname controls and their original source end offsets.
-    pub fn constructed_commands(&self) -> &HashMap<usize, (String, usize)> {
+    #[must_use]
+    pub const fn constructed_commands(&self) -> &HashMap<usize, (String, usize)> {
         &self.constructed
     }
 
     /// Consume the index when only its resolved control names are needed.
+    #[must_use]
     pub fn into_constructed_commands(self) -> HashMap<usize, (String, usize)> {
         self.constructed
     }
@@ -448,7 +474,7 @@ impl LiteralExpansionIndex {
                 Token::CsName(parts) => {
                     let mut name = String::new();
                     self.write_tokens(parts, at, &mut name, stack, steps)?;
-                    let name: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+                    name.retain(|character| !character.is_whitespace());
                     self.write_macro(&name, at, output, stack, steps)?;
                 }
             }
@@ -490,12 +516,11 @@ impl LiteralExpansionIndex {
                 scope.remove(name);
             }
         } else {
-            let previous = self.current.get(name).cloned();
             self.scopes
                 .last_mut()
                 .expect("root scope")
                 .entry(name.into())
-                .or_insert(previous);
+                .or_insert_with(|| self.current.get(name).cloned());
         }
         let binding = Binding {
             replacement,
@@ -548,13 +573,20 @@ impl LiteralExpansionIndex {
     }
 }
 
-struct Definition {
-    name: String,
+struct Definition<'s> {
+    name: &'s str,
     body: Range<usize>,
     end: usize,
     zero_arguments: bool,
     arguments: Option<usize>,
     optional: bool,
+}
+
+fn changes_catcodes(name: &str) -> bool {
+    matches!(
+        name,
+        "catcode" | "catcodetable" | "ExplSyntaxOn" | "ExplSyntaxOff"
+    )
 }
 
 fn definition_command(name: &str) -> bool {
@@ -576,7 +608,7 @@ fn definition_command(name: &str) -> bool {
     )
 }
 
-fn definition(source: &str, command: &str, end: usize) -> Option<Definition> {
+fn definition<'s>(source: &'s str, command: &str, end: usize) -> Option<Definition<'s>> {
     let primitive = matches!(command, "def" | "gdef" | "edef" | "xdef");
     let mut cursor = trivia_end(source, end);
     let (name, target_end) = if !primitive && source.as_bytes().get(cursor) == Some(&b'{') {
@@ -604,7 +636,7 @@ fn definition(source: &str, command: &str, end: usize) -> Option<Definition> {
                     if at % 2 == 0 {
                         byte == b'#'
                     } else {
-                        byte == b'1' + (at / 2) as u8
+                        usize::from(byte) == usize::from(b'1') + at / 2
                     }
                 }))
             .then_some(count)
@@ -699,7 +731,7 @@ fn tokens_until(
                 tokens.push(Token::CsName(parts));
                 pos = finish;
             } else {
-                tokens.push(Token::Macro(name.clone()));
+                tokens.push(Token::Macro(name.to_owned()));
                 pos = end;
                 if name
                     .chars()
@@ -759,7 +791,7 @@ fn literal_character(character: char) -> bool {
     !"\\{}#$&^~".contains(character) && (!character.is_control() || character.is_ascii_whitespace())
 }
 
-fn control_token(source: &str, pos: usize) -> Option<(String, usize)> {
+fn control_token(source: &str, pos: usize) -> Option<(&str, usize)> {
     if source.as_bytes().get(pos) != Some(&b'\\') {
         return None;
     }
@@ -774,7 +806,7 @@ fn control_token(source: &str, pos: usize) -> Option<(String, usize)> {
             }
         }
     }
-    Some((source[pos + 1..end].into(), end))
+    Some((&source[pos + 1..end], end))
 }
 
 fn comment_end(source: &str, pos: usize) -> usize {

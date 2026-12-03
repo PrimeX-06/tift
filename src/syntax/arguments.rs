@@ -1,16 +1,17 @@
 //! Shared argument boundaries for built-in compact and xparse signatures.
 
-use super::{balanced_end, command_at, xparse};
+use crate::syntax::{self, xparse};
 use std::ops::Range;
 
 /// A literal pgffor loop binds each slash-separated control sequence until the
 /// end of its braced body. Unknown list/body syntax supplies no inferred scope.
-pub(crate) struct ForeachBinding<'a> {
+pub struct ForeachBinding<'a> {
     pub names: Vec<&'a str>,
     pub end: usize,
 }
 
-pub(crate) fn foreach_binding(
+/// Reads the bound control sequences and the end of a literal braced loop body.
+pub fn foreach_binding(
     source: &str,
     end: usize,
     group_end: impl FnOnce(usize) -> Option<usize>,
@@ -18,7 +19,7 @@ pub(crate) fn foreach_binding(
     let mut cursor = crate::trivia::skip(source, end);
     let mut names = Vec::new();
     loop {
-        let (name, finish) = command_at(source, cursor)?;
+        let (name, finish) = syntax::command_at(source, cursor)?;
         if name.ends_with('*') || name.is_empty() {
             return None;
         }
@@ -30,7 +31,7 @@ pub(crate) fn foreach_binding(
         cursor = crate::trivia::skip(source, cursor + 1);
     }
     if source.as_bytes().get(cursor) == Some(&b'[') {
-        cursor = crate::trivia::skip(source, balanced_end(source, cursor, b'[', b']')?);
+        cursor = crate::trivia::skip(source, syntax::balanced_end(source, cursor, b'[', b']')?);
     }
     if !source[cursor..].starts_with("in")
         || source
@@ -41,7 +42,7 @@ pub(crate) fn foreach_binding(
         return None;
     }
     cursor = crate::trivia::skip(source, cursor + 2);
-    cursor = crate::trivia::skip(source, balanced_end(source, cursor, b'{', b'}')?);
+    cursor = crate::trivia::skip(source, syntax::balanced_end(source, cursor, b'{', b'}')?);
     if source.as_bytes().get(cursor) != Some(&b'{') {
         return None;
     }
@@ -80,7 +81,7 @@ struct BoundSignature {
 }
 
 impl SignatureBindings {
-    pub(super) fn enter(&mut self) {
+    pub(super) const fn enter(&mut self) {
         self.depth += 1;
     }
 
@@ -289,7 +290,7 @@ impl SignatureBindings {
                 DelimitedReader::PercentGroupForward(target) => {
                     at = super::skip_trivia(source, at);
                     if source.as_bytes().get(at) == Some(&b'[') {
-                        at = balanced_end(source, at, b'[', b']')?;
+                        at = syntax::balanced_end(source, at, b'[', b']')?;
                     }
                     name = target;
                     raw = true;
@@ -328,7 +329,10 @@ impl SignatureBindings {
                     }
                     at = super::skip_trivia(source, at);
                     if *optional && source.as_bytes().get(at) == Some(&b'[') {
-                        at = super::skip_trivia(source, balanced_end(source, at, b'[', b']')?);
+                        at = super::skip_trivia(
+                            source,
+                            syntax::balanced_end(source, at, b'[', b']')?,
+                        );
                     }
                     let delimiter = *source.as_bytes().get(at)?;
                     if !delimiter.is_ascii_punctuation() || b"\\{}%#".contains(&delimiter) {
@@ -353,13 +357,13 @@ impl SignatureBindings {
 
     pub(super) fn assign_inline_code(
         &mut self,
-        name: String,
+        name: &str,
         kind: crate::code_package_syntax::GeneratedInlineKind,
         global: bool,
     ) {
-        self.assign(false, name.clone(), None, None, global);
+        self.assign(false, name.to_owned(), None, None, global);
         self.values[0]
-            .get_mut(&name)
+            .get_mut(name)
             .and_then(|values| values.last_mut())
             .expect("fresh inline declaration")
             .inline_code = Some(kind);
@@ -403,7 +407,7 @@ impl SignatureBindings {
                 if self.scopes.last().is_none_or(|scope| scope.depth != depth) {
                     self.scopes.push(SignatureScope {
                         depth,
-                        names: Default::default(),
+                        names: std::collections::HashSet::new(),
                     });
                 }
                 self.scopes
@@ -435,45 +439,50 @@ enum DelimitedReader {
 }
 
 impl DelimitedReader {
-    fn from_body(body: &str, shape: &str) -> Option<Self> {
+    fn percent_group_forward(body: &str) -> Option<Self> {
         // An optional setup argument selects local printing options. Require
         // both branches to consist solely of definitions before the common
         // catcode assignment and tail call.
-        if shape == "o" && body.contains(r"\catcode") {
-            let mut rest = body
-                .trim()
-                .strip_prefix(r"\begingroup")?
-                .trim_start()
-                .strip_prefix(r"\ifx\relax#1\relax")?;
-            for terminator in [r"\else", r"\fi"] {
-                rest = rest.trim_start();
-                while let Some(("def", end)) = command_at(rest, 0) {
-                    let (_, after) = command_at(rest, super::skip_trivia(rest, end))?;
-                    let finish = balanced_end(rest, super::skip_trivia(rest, after), b'{', b'}')?;
-                    rest = rest[finish..].trim_start();
-                }
-                rest = rest.strip_prefix(terminator)?;
+        let mut rest = body
+            .trim()
+            .strip_prefix(r"\begingroup")?
+            .trim_start()
+            .strip_prefix(r"\ifx\relax#1\relax")?;
+        for terminator in [r"\else", r"\fi"] {
+            rest = rest.trim_start();
+            while let Some(("def", end)) = syntax::command_at(rest, 0) {
+                let (_, after) = syntax::command_at(rest, super::skip_trivia(rest, end))?;
+                let finish =
+                    syntax::balanced_end(rest, super::skip_trivia(rest, after), b'{', b'}')?;
+                rest = rest[finish..].trim_start();
             }
-            let ("catcode", end) = command_at(rest, super::skip_trivia(rest, 0))? else {
-                return None;
-            };
-            let (37, 12, end) = super::literal_catcode_assignment(rest, end, false)? else {
-                return None;
-            };
-            let (target, end) = command_at(rest, super::skip_trivia(rest, end))?;
-            return (super::skip_trivia(rest, end) == rest.len())
-                .then(|| Self::PercentGroupForward(target.to_owned()));
+            rest = rest.strip_prefix(terminator)?;
+        }
+        let ("catcode", end) = syntax::command_at(rest, super::skip_trivia(rest, 0))? else {
+            return None;
+        };
+        let (37, 12, end) = super::literal_catcode_assignment(rest, end, false)? else {
+            return None;
+        };
+        let (target, end) = syntax::command_at(rest, super::skip_trivia(rest, end))?;
+        (super::skip_trivia(rest, end) == rest.len())
+            .then(|| Self::PercentGroupForward(target.to_owned()))
+    }
+
+    fn from_body(body: &str, shape: &str) -> Option<Self> {
+        if shape == "o" && body.contains(r"\catcode") {
+            return Self::percent_group_forward(body);
         }
         if shape == "om" && body.contains(r"\tokencycle") {
             let mut at = super::skip_trivia(body, 0);
-            if let Some(("ttfamily", end)) = command_at(body, at) {
+            if let Some(("ttfamily", end)) = syntax::command_at(body, at) {
                 at = super::skip_trivia(body, end);
             }
-            let ("tokencycle", mut at) = command_at(body, at)? else {
+            let ("tokencycle", mut at) = syntax::command_at(body, at)? else {
                 return None;
             };
             for _ in 0..4 {
-                at = balanced_end(body, super::skip_trivia(body, at), b'{', b'}')?;
+                at = syntax::balanced_end(body, super::skip_trivia(body, at), b'{', b'}')?;
             }
             return (body[super::skip_trivia(body, at)..].trim_end()
                 == r"#2\endtokencycle\endgroup")
@@ -481,7 +490,7 @@ impl DelimitedReader {
         }
         if shape.is_empty() {
             let body = body.trim_start();
-            if let Some(("verb" | "verb*", end)) = command_at(body, 0) {
+            if let Some(("verb" | "verb*", end)) = syntax::command_at(body, 0) {
                 let mut rest = body[end..].chars();
                 if let Some(delimiter) = rest.next()
                     && delimiter.is_ascii_punctuation()
@@ -510,11 +519,11 @@ impl DelimitedReader {
                 break;
             }
             if body.as_bytes()[at] == b'{' {
-                at = balanced_end(body, at, b'{', b'}')?;
+                at = syntax::balanced_end(body, at, b'{', b'}')?;
                 tail = None;
                 continue;
             }
-            let Some((name, end)) = command_at(body, at) else {
+            let Some((name, end)) = syntax::command_at(body, at) else {
                 at += body[at..].chars().next()?.len_utf8();
                 tail = None;
                 continue;
@@ -524,11 +533,13 @@ impl DelimitedReader {
             }
             if let Some(params) = params
                 && name == "def"
-                && let Some((reader, after)) = command_at(body, super::skip_trivia(body, end))
+                && let Some((reader, after)) =
+                    syntax::command_at(body, super::skip_trivia(body, end))
                 && body[after..].starts_with(params)
-                && let Some(group_end) = balanced_end(body, after + params.len(), b'{', b'}')
+                && let Some(group_end) =
+                    syntax::balanced_end(body, after + params.len(), b'{', b'}')
                 && let Some((invoked, finish)) =
-                    command_at(body, super::skip_trivia(body, group_end))
+                    syntax::command_at(body, super::skip_trivia(body, group_end))
                 && invoked == reader
                 && super::skip_trivia(body, finish) == body.len()
             {
@@ -548,8 +559,8 @@ impl DelimitedReader {
         }
         if last == "string" {
             let first = super::skip_trivia(body, 0);
-            let (op, end) = command_at(body, first)?;
-            let (target, end) = command_at(body, super::skip_trivia(body, end))?;
+            let (op, end) = syntax::command_at(body, first)?;
+            let (target, end) = syntax::command_at(body, super::skip_trivia(body, end))?;
             return (op == "expandafter" && super::skip_trivia(body, end) == start).then(|| {
                 Self::Forward {
                     target: target.to_owned(),
@@ -566,7 +577,7 @@ impl DelimitedReader {
 
 /// Accept only an uninterrupted sequence of undelimited TeX parameters.
 /// Literal suffixes and spaces after a parameter are delimiters.
-pub(crate) fn undelimited_signature(parameter_text: &str) -> Option<String> {
+pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
     let text = parameter_text.trim_start();
     if text.len() > 18 || !text.len().is_multiple_of(2) {
         return None;
@@ -575,8 +586,8 @@ pub(crate) fn undelimited_signature(parameter_text: &str) -> Option<String> {
         .as_chunks::<2>()
         .0
         .iter()
-        .enumerate()
-        .all(|(index, chunk)| *chunk == [b'#', b'1' + index as u8])
+        .zip(b'1'..=b'9')
+        .all(|(chunk, digit)| *chunk == [b'#', digit])
         .then(|| "m".repeat(text.len() / 2))
 }
 
@@ -584,7 +595,7 @@ pub(crate) fn undelimited_signature(parameter_text: &str) -> Option<String> {
 /// A one-token prefix can open the first slot; following slots end at their
 /// declared token sequence. Catcode-dependent and whitespace delimiters stay
 /// unknown so the reader cannot change their meaning.
-pub(crate) fn parameter_signature(parameter_text: &str) -> Option<String> {
+pub fn parameter_signature(parameter_text: &str) -> Option<String> {
     let uncommented;
     let parameter_text = if parameter_text.contains('%') {
         let mut output = String::new();
@@ -594,7 +605,7 @@ pub(crate) fn parameter_signature(parameter_text: &str) -> Option<String> {
                 cursor += parameter_text[cursor..]
                     .find('\n')
                     .map_or(parameter_text.len() - cursor, |at| at + 1);
-            } else if let Some((_, end)) = command_at(parameter_text, cursor) {
+            } else if let Some((_, end)) = syntax::command_at(parameter_text, cursor) {
                 output.push_str(&parameter_text[cursor..end]);
                 cursor = end;
             } else {
@@ -616,8 +627,8 @@ pub(crate) fn parameter_signature(parameter_text: &str) -> Option<String> {
     if parameters.is_empty() || parameters.len() > 9 {
         return None;
     }
-    for (index, &at) in parameters.iter().enumerate() {
-        if text.as_bytes().get(at + 1) != Some(&(b'1' + index as u8)) {
+    for (&at, digit) in parameters.iter().zip(b'1'..=b'9') {
+        if text.as_bytes().get(at + 1) != Some(&digit) {
             return None;
         }
     }
@@ -630,7 +641,7 @@ pub(crate) fn parameter_signature(parameter_text: &str) -> Option<String> {
     let prefix = &text[..parameters[0]];
     if !prefix.is_empty()
         && (!literal(prefix)
-            || command_at(prefix, 0).map_or_else(
+            || syntax::command_at(prefix, 0).map_or_else(
                 || prefix.chars().count() != 1,
                 |(_, end)| end != prefix.len(),
             ))
@@ -642,18 +653,24 @@ pub(crate) fn parameter_signature(parameter_text: &str) -> Option<String> {
         let delimiter = &text[at + 2..parameters.get(index + 1).copied().unwrap_or(text.len())];
         if index == 0 && !prefix.is_empty() {
             if !literal(delimiter)
-                || command_at(delimiter, 0).map_or_else(
+                || syntax::command_at(delimiter, 0).map_or_else(
                     || delimiter.chars().count() != 1,
                     |(_, end)| end != delimiter.len(),
                 )
             {
                 return None;
             }
-            signature.push_str(&format!("r{prefix} {delimiter} "));
+            signature.push('r');
+            signature.push_str(prefix);
+            signature.push(' ');
+            signature.push_str(delimiter);
+            signature.push(' ');
         } else if delimiter.is_empty() {
             signature.push_str("m ");
         } else if literal(delimiter) {
-            signature.push_str(&format!("u{{{delimiter}}} "));
+            signature.push_str("u{");
+            signature.push_str(delimiter);
+            signature.push_str("} ");
         } else {
             return None;
         }
@@ -674,7 +691,8 @@ pub(super) fn configured_signature(rule: &crate::config::CommandRule) -> Option<
     ))
 }
 
-pub(crate) fn invocation_cursor(source: &str, end: usize, shape: &str) -> usize {
+/// Finds the first argument byte, accounting for a star included in the command token.
+pub fn invocation_cursor(source: &str, end: usize, shape: &str) -> usize {
     if source.as_bytes().get(end.wrapping_sub(1)) != Some(&b'*') {
         return end;
     }
@@ -684,7 +702,7 @@ pub(crate) fn invocation_cursor(source: &str, end: usize, shape: &str) -> usize 
 
 /// Data domains use logical argument slots, including absent optionals and
 /// individual embellishments. All providers share the xparse boundary parser.
-pub(crate) fn domain_ranges(
+pub fn domain_ranges(
     source: &str,
     cursor: usize,
     shape: &str,
@@ -702,7 +720,8 @@ pub(crate) fn domain_ranges(
     Some(ranges)
 }
 
-pub(crate) fn signature_end(source: &str, cursor: usize, signature: &str) -> Option<usize> {
+/// Returns the exclusive end after consuming the operands specified by the signature.
+pub fn signature_end(source: &str, cursor: usize, signature: &str) -> Option<usize> {
     if xparse::extended(signature) {
         return xparse::Signature::parse(signature)?.end(source, cursor..source.len());
     }
@@ -710,11 +729,11 @@ pub(crate) fn signature_end(source: &str, cursor: usize, signature: &str) -> Opt
     for slot in signature.bytes() {
         let start = crate::trivia::skip(source, end);
         end = match (slot, source.as_bytes().get(start)) {
-            (b'o' | b'O', Some(b'[')) => balanced_end(source, start, b'[', b']')?,
-            (b'p', Some(b'(')) => balanced_end(source, start, b'(', b')')?,
+            (b'o' | b'O', Some(b'[')) => syntax::balanced_end(source, start, b'[', b']')?,
+            (b'p', Some(b'(')) => syntax::balanced_end(source, start, b'(', b')')?,
             (b'o' | b'O' | b'p', _) => continue,
-            (b'm', Some(b'{')) => balanced_end(source, start, b'{', b'}')?,
-            (b'm', Some(b'\\')) => command_at(source, start)
+            (b'm', Some(b'{')) => syntax::balanced_end(source, start, b'{', b'}')?,
+            (b'm', Some(b'\\')) => syntax::command_at(source, start)
                 .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*')))?,
             (b'm', Some(b'}')) => return None,
             (b'm', Some(_)) => start + source[start..].chars().next()?.len_utf8(),
@@ -727,7 +746,7 @@ pub(crate) fn signature_end(source: &str, cursor: usize, signature: &str) -> Opt
 /// Diagnose an argument whose opening delimiter is present but never closes.
 /// Absent optional arguments and missing token operands remain distinct from
 /// this certain lexical failure.
-pub(crate) fn unclosed_argument(
+pub fn unclosed_argument(
     source: &str,
     mut cursor: usize,
     signature: &str,
@@ -757,7 +776,7 @@ pub(crate) fn unclosed_argument(
                 // \@item[#1] takes the first closing bracket outside a TeX group.
                 xparse::until_end(source, start + 1, source.len(), "]")
             } else {
-                balanced_end(source, start, open, close)
+                syntax::balanced_end(source, start, open, close)
                     .or_else(|| (open == b'{').then(|| protected_group_end(start)).flatten())
             };
             let Some(end) = end else {
@@ -766,7 +785,7 @@ pub(crate) fn unclosed_argument(
             cursor = end;
         } else if slot == b'm' {
             cursor = if source.as_bytes().get(start) == Some(&b'\\') {
-                let (name, end) = command_at(source, start)?;
+                let (name, end) = syntax::command_at(source, start)?;
                 end - usize::from(name.len() > 1 && name.ends_with('*'))
             } else {
                 start + source.get(start..)?.chars().next()?.len_utf8()

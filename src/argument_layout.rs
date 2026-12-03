@@ -1,32 +1,50 @@
 //! Width-selected layouts for explicitly selected command argument groups.
 
+use crate::edit_plan::EditPlan;
+use crate::lexical_index::{SourceToken, SourceTokenKind};
+use crate::parse_context::ParseContext;
+use crate::source_analysis::SourceAnalysis;
+use crate::source_model::RuleOrigin;
+use crate::{CompiledConfig, FileKind, FormatError, packages, syntax, trivia};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+use unicode_width::UnicodeWidthStr;
+
 pub(crate) mod consecutive;
 mod declaration_lists;
 mod declaration_records;
 
-use std::collections::BTreeMap;
-use std::ops::Range;
-
-use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
-
-use crate::{CompiledConfig, FormatError, syntax};
-
+/// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Splitting, alignment and listings support are independent public configuration keys."
+)]
 pub struct ArgumentLayoutConfig {
+    /// `preserve`, `auto` (width-sensitive), or `expand`.
     pub mode: String,
+    /// Selectors may name a command or use `begin{name}` for an environment header.
     pub commands: Vec<String>,
+    /// Start a new entry after each top-level comma when expanding the selected argument.
     pub split_commas: bool,
+    /// In expanded entries, break after the first top-level `=` if the entry is too wide
+    /// or the mode is `expand`.
     pub split_equals: bool,
     /// Vertically align assignment operators in multiline key-value lists.
     pub align_equals: bool,
+    /// Align the argument boundaries of adjacent calls with matching signatures.
     pub align_consecutive: bool,
     /// Layout of literal pgffor data lists; separate from command options.
     pub foreach_lists: ForeachListMode,
+    /// Layout of literal path groups in a standalone `\graphicspath` declaration.
     pub graphics_paths: ForeachListMode,
+    /// Reflow literal `literate` mappings in `\lstset` and `\lstdefinestyle` declarations.
     pub listings_literate: bool,
+    /// Select commands and override their argument settings. An exact starred name takes
+    /// precedence over its unstarred rule.
     pub rules: BTreeMap<String, ArgumentLayoutRule>,
 }
 
@@ -76,29 +94,44 @@ impl Default for ArgumentLayoutConfig {
     }
 }
 
+/// Controls when literal list entries are expanded onto separate lines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ForeachListMode {
+    /// Leave list line breaks unchanged by the dedicated list formatter.
     #[default]
     Preserve,
+    /// Expand an over-width list. Graphics paths also expand when already multiline or when
+    /// at least four literal paths are present.
     Auto,
+    /// Expand eligible lists regardless of width. Compact `\foreach` ranges remain intact.
     Expand,
 }
 
+/// Selects an argument and overrides the default layout for one command.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutRule {
+    /// Inherit the global layout mode when omitted.
     pub mode: Option<String>,
     /// Zero-based mandatory brace argument selected for this command.
     pub argument: usize,
     /// Select a zero-based optional bracket argument instead of `argument`.
     /// A known signature or explicit optional-argument syntax is required.
     pub optional_argument: Option<usize>,
+    /// Override whether top-level commas separate lines when this argument is expanded.
     pub split_commas: Option<bool>,
+    /// Override whether a wide or forcibly expanded assignment may break after its first `=`.
     pub split_equals: Option<bool>,
+    /// Override whether eligible keys on separate lines are padded to align their `=` signs.
     pub align_equals: Option<bool>,
 }
 
+/// Validate argument-layout settings.
+///
+/// # Errors
+///
+/// Returns an error for unknown modes, empty command names or argument indices above 255.
 pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
     let mode = |value: &str| {
         matches!(value, "auto" | "preserve" | "expand")
@@ -123,8 +156,8 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
     Ok(())
 }
 
-struct Settings<'a> {
-    mode: &'a str,
+struct Settings<'config> {
+    mode: &'config str,
     width: Option<usize>,
     argument: usize,
     optional_argument: Option<usize>,
@@ -192,7 +225,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
             ),
             optional_argument: rule
                 .and_then(|r| r.optional_argument)
-                .or(default_optional.then_some(0))
+                .or_else(|| default_optional.then_some(0))
                 .or_else(|| {
                     (unstarred == "begin{tcolorbox}")
                         .then_some(0)
@@ -272,7 +305,7 @@ fn argument_group(
 ) -> Option<Range<usize>> {
     let mut argument = 0;
     loop {
-        cursor = crate::trivia::skip(source, cursor);
+        cursor = trivia::skip(source, cursor);
         if protected_at(cursor, protected).is_some() {
             return None;
         }
@@ -297,7 +330,7 @@ fn optional_group(
     cursor: usize,
     index: usize,
     config: &CompiledConfig,
-    declared: &std::collections::HashSet<String>,
+    declared: &HashSet<String>,
     protected: &[Range<usize>],
 ) -> Option<(Range<usize>, usize)> {
     let base = name.trim_end_matches('*');
@@ -327,14 +360,15 @@ fn optional_group(
     {
         let groups = signature_groups(source, cursor, "om", protected)?;
         let first = groups.first()?;
+        let resume = groups.last()?.end;
         return (index == 0 && source.as_bytes()[first.start] == b'[')
-            .then(|| (first.clone(), groups.last().unwrap().end));
+            .then(|| (first.clone(), resume));
     }
     if let Some(rule) = config.config.syntax.commands.get(base) {
         if !rule.optional_arguments || rule.verbatim || rule.preserve_body {
             return None;
         }
-    } else if let Some(signature) = crate::packages::command_signature(source, name, cursor) {
+    } else if let Some(signature) = packages::command_signature(source, name, cursor) {
         let ranges = signature_groups(source, cursor, signature, protected)?;
         let selected = ranges
             .iter()
@@ -351,7 +385,7 @@ fn optional_group(
     }
     let mut cursor = cursor;
     for optional in 0..=index {
-        cursor = crate::trivia::skip(source, cursor);
+        cursor = trivia::skip(source, cursor);
         if protected_at(cursor, protected).is_some() || source.as_bytes().get(cursor) != Some(&b'[')
         {
             return None;
@@ -367,12 +401,12 @@ fn optional_group(
             let mut finish = end;
             // Explicit generic syntax describes leading optional arguments
             // followed by a fixed number of mandatory argument tokens.
-            while source.as_bytes().get(crate::trivia::skip(source, finish)) == Some(&b'[') {
-                finish = group_end(source, crate::trivia::skip(source, finish), protected)?;
+            while source.as_bytes().get(trivia::skip(source, finish)) == Some(&b'[') {
+                finish = group_end(source, trivia::skip(source, finish), protected)?;
             }
             if let Some(count) = rule.and_then(|rule| rule.arguments) {
                 for _ in 0..count {
-                    finish = mandatory_end(source, crate::trivia::skip(source, finish), protected)?;
+                    finish = mandatory_end(source, trivia::skip(source, finish), protected)?;
                 }
             }
             return Some((cursor..end, finish));
@@ -400,13 +434,12 @@ fn signature_groups(
 ) -> Option<Vec<Range<usize>>> {
     let mut ranges = Vec::new();
     for slot in signature.bytes() {
-        let start = crate::trivia::skip(source, cursor);
+        let start = trivia::skip(source, cursor);
         if protected_at(start, protected).is_some_and(|range| range.start < start) {
             return None;
         }
         let end = match slot {
             b's' if source.as_bytes().get(start) == Some(&b'*') => start + 1,
-            b's' => continue,
             b'o' if source.as_bytes().get(start) == Some(&b'[') => {
                 group_end(source, start, protected)?
             }
@@ -416,7 +449,7 @@ fn signature_groups(
             b'p' if source.as_bytes().get(start) == Some(&b'(') => {
                 group_end(source, start, protected)?
             }
-            b'o' | b'd' | b'p' => continue,
+            b's' | b'o' | b'd' | b'p' => continue,
             b'm' => mandatory_end(source, start, protected)?,
             _ => return None,
         };
@@ -430,8 +463,8 @@ pub(crate) fn literal_argument_ranges(
     source: &str,
     config: &CompiledConfig,
     protected: &[Range<usize>],
-    declared: &std::collections::HashSet<String>,
-    tokens: &[crate::lexical_index::SourceToken],
+    declared: &HashSet<String>,
+    tokens: &[SourceToken],
 ) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for token in tokens {
@@ -468,23 +501,6 @@ pub(crate) fn literal_argument_ranges(
         }
     }
     ranges
-}
-
-fn merge_ranges(ranges: &mut Vec<Range<usize>>, additions: Vec<Range<usize>>) {
-    ranges.extend(additions);
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        if let Some(previous) = merged
-            .last_mut()
-            .filter(|previous| previous.end >= range.start)
-        {
-            previous.end = previous.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    *ranges = merged;
 }
 
 fn math_end(source: &str, start: usize, limit: usize, protected: &[Range<usize>]) -> Option<usize> {
@@ -536,6 +552,27 @@ fn punctuation(
     scan_punctuation(source, body, protected, false)
 }
 
+fn empty_comment_end(source: &str, cursor: usize, end: usize, limit: usize) -> Option<usize> {
+    // Empty comments suppress the newline and the following
+    // indentation. Preserve comments containing actual text.
+    if !source[cursor + 1..end]
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .is_empty()
+    {
+        return None;
+    }
+    let mut removed_end = end;
+    while removed_end < limit && matches!(source.as_bytes()[removed_end], b' ' | b'\t') {
+        removed_end += 1;
+    }
+    if source.as_bytes().get(removed_end) == Some(&b'\n')
+        || source[removed_end..limit].starts_with("\r\n")
+    {
+        return None;
+    }
+    Some(removed_end)
+}
+
 fn scan_punctuation(
     source: &str,
     body: Range<usize>,
@@ -561,25 +598,7 @@ fn scan_punctuation(
                     cursor = end;
                     continue;
                 }
-                // Empty comments suppress the newline and the following
-                // indentation. Preserve comments containing actual text.
-                if !source[cursor + 1..end]
-                    .trim_matches([' ', '\t', '\r', '\n'])
-                    .is_empty()
-                {
-                    return None;
-                }
-                let mut removed_end = end;
-                while removed_end < body.end
-                    && matches!(source.as_bytes()[removed_end], b' ' | b'\t')
-                {
-                    removed_end += 1;
-                }
-                if source.as_bytes().get(removed_end) == Some(&b'\n')
-                    || source[removed_end..body.end].starts_with("\r\n")
-                {
-                    return None;
-                }
+                let removed_end = empty_comment_end(source, cursor, end, body.end)?;
                 // Removing a comment between a control word and a letter
                 // would merge them into a different command token.
                 if comment_run.end != cursor {
@@ -627,7 +646,7 @@ fn scan_punctuation(
                 }
             }
             b'{' | b'[' => {
-                cursor = group_end(source, cursor, protected).filter(|end| *end <= body.end)?
+                cursor = group_end(source, cursor, protected).filter(|end| *end <= body.end)?;
             }
             b'$' => cursor = math_end(source, cursor, body.end, protected)?,
             b'\\' => {
@@ -652,6 +671,7 @@ fn scan_punctuation(
 }
 
 fn column(text: &str, tab_width: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
     if text.bytes().all(|byte| (32..127).contains(&byte)) {
         return text.len();
     }
@@ -688,9 +708,9 @@ fn boundary(output: &mut String, had_space: bool, newline: &str, indent: &str) {
     output.push_str(indent);
 }
 
-struct Replacement<'a> {
+struct Replacement<'rendered> {
     group: Range<usize>,
-    text: &'a str,
+    text: &'rendered str,
 }
 
 /// Copy an original span with its already-rendered direct children. Every
@@ -724,14 +744,14 @@ fn format_ctex_keys(
     newline: &str,
 ) -> Option<String> {
     let body = &source[group.start + 1..group.end - 1];
-    let entries = crate::packages::keys::definition_entries(body);
+    let entries = packages::keys::definition_entries(body);
     let before = source[..group.start].rsplit('\n').next()?;
     let base = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
     let unit = config.config.indent.unit("mandatory-argument", "argument");
     let mut output = String::from("{");
     let mut keys = 0;
     for entry in entries {
-        let start = crate::trivia::skip_until(body, entry.start, entry.end);
+        let start = trivia::skip_until(body, entry.start, entry.end);
         let leading = &body[entry.start..start];
         if leading.contains('%') {
             output.push_str(&leading[..=leading.rfind('\n')?]);
@@ -856,11 +876,11 @@ fn align_group_equals(
         }
     }
     entries.push(start..body.end);
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     let mut assignments = Vec::new();
     let tab = config.config.indent.width;
     for entry in entries {
-        let key_start = crate::trivia::skip(source, entry.start);
+        let key_start = trivia::skip(source, entry.start);
         let first = parsed
             .points
             .partition_point(|&(position, _)| position < key_start);
@@ -879,7 +899,7 @@ fn align_group_equals(
             continue;
         }
         let key_end = key_start + key.len();
-        let value_start = crate::trivia::skip(source, equal + 1);
+        let value_start = trivia::skip(source, equal + 1);
         if let Some(depth) = pgf_style_depth
             && ["/.style", "/.append style", "/.prefix style"]
                 .iter()
@@ -887,7 +907,7 @@ fn align_group_equals(
             && source.as_bytes().get(value_start) == Some(&b'{')
             && let Some(end) = group_end(source, value_start, &protected)
             && end <= entry.end
-            && crate::trivia::skip(source, end) >= entry.end
+            && trivia::skip(source, end) >= entry.end
             && let Some(value) =
                 align_group_equals(&source[value_start..end], config, width, Some(depth + 1))
             && value != source[value_start..end]
@@ -917,14 +937,47 @@ fn align_group_equals(
                     .bytes()
                     .take_while(|byte| matches!(byte, b' ' | b'\t'))
                     .count();
-            assignments.push((key_end, equal, after, column(key, tab)));
+            assignments.push(Assignment {
+                key_end,
+                equal,
+                after,
+                key_width: column(key, tab),
+            });
         }
     }
-    if assignments.len() >= 2 {
-        let target = assignments.iter().map(|entry| entry.3).max().unwrap();
+    apply_assignment_padding(source, assignments, tab, width, &mut edits);
+    if edits.is_empty() {
+        return None;
+    }
+    edits.apply_first_wins(source).ok()
+}
+
+struct Assignment {
+    key_end: usize,
+    equal: usize,
+    after: usize,
+    key_width: usize,
+}
+
+fn apply_assignment_padding(
+    source: &str,
+    assignments: Vec<Assignment>,
+    tab: usize,
+    width: Option<usize>,
+    edits: &mut EditPlan,
+) {
+    if assignments.len() >= 2
+        && let Some(target) = assignments.iter().map(|entry| entry.key_width).max()
+    {
         let mut padding = Vec::new();
         let mut fits = target <= 4096;
-        for (key_end, equal, after, key_width) in assignments {
+        for Assignment {
+            key_end,
+            equal,
+            after,
+            key_width,
+        } in assignments
+        {
             let before = " ".repeat(target.saturating_sub(key_width).min(4096) + 1);
             let after_value = if source
                 .as_bytes()
@@ -956,12 +1009,61 @@ fn align_group_equals(
             }
         }
     }
-    if edits.is_empty() {
-        return None;
-    }
-    edits.apply_first_wins(source).ok()
+}
+struct NormalizedGroup<'replacement> {
+    source: String,
+    group: Range<usize>,
+    protected: Vec<Range<usize>>,
+    children: Vec<Replacement<'replacement>>,
 }
 
+fn normalize_commented_group<'a>(
+    source: &str,
+    group: &Range<usize>,
+    removed: &[Range<usize>],
+    protected: &[Range<usize>],
+    children: &[Replacement<'a>],
+) -> NormalizedGroup<'a> {
+    let prefix_start = source[..group.start].rfind('\n').map_or(0, |pos| pos + 1);
+    let suffix_end = source[group.end..]
+        .find('\n')
+        .map_or(source.len(), |pos| group.end + pos);
+    let mut normalized = String::new();
+    let mut copied = prefix_start;
+    let mut removed_lengths = Vec::with_capacity(removed.len() + 1);
+    let mut removed_bytes = 0;
+    removed_lengths.push(removed_bytes);
+    for removed in removed {
+        normalized.push_str(&source[copied..removed.start]);
+        copied = removed.end;
+        removed_bytes += removed.len();
+        removed_lengths.push(removed_bytes);
+    }
+    normalized.push_str(&source[copied..suffix_end]);
+    let remap = |offset: usize| {
+        let removed = removed.partition_point(|removed| removed.end <= offset);
+        offset - prefix_start - removed_lengths[removed]
+    };
+    let local_protected: Vec<_> = protected
+        .iter()
+        .filter(|range| range.start >= group.start && range.end <= group.end)
+        .map(|range| remap(range.start)..remap(range.end))
+        .collect();
+    let local_children: Vec<_> = children
+        .iter()
+        .map(|child| Replacement {
+            group: remap(child.group.start)..remap(child.group.end),
+            text: child.text,
+        })
+        .collect();
+    let local_group = remap(group.start)..remap(group.end);
+    NormalizedGroup {
+        source: normalized,
+        group: local_group,
+        protected: local_protected,
+        children: local_children,
+    }
+}
 fn expand_group(
     source: &str,
     group: Range<usize>,
@@ -976,46 +1078,16 @@ fn expand_group(
     if !parsed.empty_comments.is_empty() {
         // Work on this source line and group only. This also lets a narrower
         // width relayout an argument formatted during a previous pass.
-        let prefix_start = source[..group.start].rfind('\n').map_or(0, |pos| pos + 1);
-        let suffix_end = source[group.end..]
-            .find('\n')
-            .map_or(source.len(), |pos| group.end + pos);
-        let mut normalized = String::new();
-        let mut copied = prefix_start;
-        let mut removed_lengths = Vec::with_capacity(parsed.empty_comments.len() + 1);
-        removed_lengths.push(0usize);
-        for removed in &parsed.empty_comments {
-            normalized.push_str(&source[copied..removed.start]);
-            copied = removed.end;
-            removed_lengths.push(removed_lengths.last().copied().unwrap() + removed.len());
-        }
-        normalized.push_str(&source[copied..suffix_end]);
-        let remap = |offset: usize| {
-            let removed = parsed
-                .empty_comments
-                .partition_point(|removed| removed.end <= offset);
-            offset - prefix_start - removed_lengths[removed]
-        };
-        let local_protected: Vec<_> = protected
-            .iter()
-            .filter(|range| range.start >= group.start && range.end <= group.end)
-            .map(|range| remap(range.start)..remap(range.end))
-            .collect();
-        let local_children: Vec<_> = children
-            .iter()
-            .map(|child| Replacement {
-                group: remap(child.group.start)..remap(child.group.end),
-                text: child.text,
-            })
-            .collect();
+        let normalized =
+            normalize_commented_group(source, &group, &parsed.empty_comments, protected, children);
         return expand_group(
-            &normalized,
-            remap(group.start)..remap(group.end),
+            &normalized.source,
+            normalized.group,
             settings,
             config,
-            &local_protected,
+            &normalized.protected,
             newline,
-            &local_children,
+            &normalized.children,
         );
     }
     let points = parsed.points;
@@ -1119,14 +1191,19 @@ fn width_layout_is_active(config: &CompiledConfig) -> bool {
             .any(|name| settings(name, config).is_some())
 }
 
+/// Format configured command arguments in `source`.
+///
+/// # Errors
+///
+/// Returns an error when parsing or argument-layout planning fails.
 pub fn format_arguments(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {
-    format_arguments_for_kind(source, config, crate::FileKind::Tex)
+    format_arguments_for_kind(source, config, FileKind::Tex)
 }
 
-struct Candidate<'a> {
+struct Candidate<'config> {
     group: Range<usize>,
     ctex_keys: bool,
-    settings: Settings<'a>,
+    settings: Settings<'config>,
     children: Vec<usize>,
     resume: usize,
 }
@@ -1134,21 +1211,16 @@ struct Candidate<'a> {
 pub(crate) fn format_arguments_for_kind(
     source: &str,
     config: &CompiledConfig,
-    kind: crate::FileKind,
+    kind: FileKind,
 ) -> Result<String, FormatError> {
-    format_arguments_with_context(
-        source,
-        config,
-        kind,
-        &mut crate::parse_context::ParseContext::new(config),
-    )
+    format_arguments_with_context(source, config, kind, &mut ParseContext::new(config))
 }
 
 pub(crate) fn format_arguments_with_context(
     source: &str,
     config: &CompiledConfig,
-    kind: crate::FileKind,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    kind: FileKind,
+    parsing: &mut ParseContext<'_>,
 ) -> Result<String, FormatError> {
     let normalized;
     let source = if load_arguments_present(source, config) {
@@ -1169,7 +1241,7 @@ pub(crate) fn format_arguments_with_context(
     }
     // Raw command candidates are a superset of executable invocations. A name
     // inside a comment or literal may request extra work, but cannot hide one.
-    let selected: std::collections::HashSet<&str> = config
+    let selected: HashSet<&str> = config
         .config
         .arguments
         .commands
@@ -1178,8 +1250,6 @@ pub(crate) fn format_arguments_with_context(
         .map(String::as_str)
         .chain(std::iter::once("includegraphics"))
         .collect();
-    let selected_name =
-        |name: &str| selected.contains(name) || selected.contains(name.trim_end_matches('*'));
     let mut initials = [false; 256];
     let mut empty_prefix = false;
     for name in &selected {
@@ -1207,23 +1277,235 @@ pub(crate) fn format_arguments_with_context(
     let lexical_tokens = analysis.model().tokens();
     let mut protected = parsed.protected.clone();
     let literal = literal_argument_ranges(source, config, &protected, declared, lexical_tokens);
-    merge_ranges(&mut protected, literal);
-    let mut candidates: Vec<Candidate<'_>> = Vec::new();
-    let mut roots = Vec::new();
-    let mut parents: Vec<usize> = Vec::new();
+    protected.extend(literal);
+    crate::ranges::merge_ranges(&mut protected);
+    let (candidates, roots) = scan_candidates(source, config, &analysis, &protected, &selected);
+    let (output, changed_groups) =
+        render_candidate_tree(source, config, &protected, &candidates, roots)?;
+    if changed_groups.is_empty() {
+        Ok(output)
+    } else {
+        crate::layout::indent_after_arguments(&output, config, kind, parsing, &changed_groups)
+    }
+}
+
+fn environment_selector<'a>(
+    source: &str,
+    name: &'a str,
+    command_end: usize,
+    analysis: &SourceAnalysis,
+    config: &CompiledConfig,
+) -> (&'a str, usize) {
+    if name == "begin"
+        && let Some((env, true, end)) = syntax::env_after_command(source, name, command_end)
+    {
+        let selector = match env {
+            "tblr" => "begin{tblr}",
+            "longtblr" => "begin{longtblr}",
+            "talltblr" => "begin{talltblr}",
+            "tcolorbox" => "begin{tcolorbox}",
+            _ => "",
+        };
+        if !selector.is_empty()
+            && !analysis.declared_environments().contains(env)
+            && !config.config.syntax.environment_arguments.contains_key(env)
+        {
+            (selector, end)
+        } else {
+            (name, command_end)
+        }
+    } else {
+        (name, command_end)
+    }
+}
+
+fn selected_argument(
+    source: &str,
+    name: &str,
+    command_end: usize,
+    settings: &Settings,
+    config: &CompiledConfig,
+    declared: &HashSet<String>,
+    protected: &[Range<usize>],
+) -> Option<(Range<usize>, usize)> {
+    let base = name.trim_end_matches('*');
+    if matches!(
+        base,
+        "usetikzlibrary"
+            | "usepgflibrary"
+            | "usepgfplotslibrary"
+            | "documentclass"
+            | "usepackage"
+            | "setlist"
+            | "lstset"
+            | "pgfkeys"
+            | "pgfplotsset"
+            | "tikzset"
+    ) && declared.contains(base)
+        && !config.config.arguments.rules.contains_key(name)
+    {
+        return None;
+    }
+    let syntax_rule = config.config.syntax.commands.get(base).or_else(|| {
+        crate::package_commands::builtin_command_rule(base).filter(|_| !declared.contains(base))
+    });
+    if settings.optional_argument.is_none()
+        && syntax_rule
+            .and_then(|rule| rule.arguments)
+            .is_some_and(|count| settings.argument >= count)
+    {
+        return None;
+    }
+    let optional = syntax_rule.is_none_or(|rule| rule.optional_arguments);
+    let ctex_keys = name == "ctexset";
+    if ctex_keys {
+        let start = trivia::skip(source, command_end);
+        protected_at(start, protected)
+            .filter(|span| {
+                settings.argument == 0
+                    && settings.optional_argument.is_none()
+                    && !config.config.syntax.commands.contains_key(name)
+                    && span.start == command_end
+                    && source.as_bytes().get(start) == Some(&b'{')
+                    && syntax::balanced_end(source, start, b'{', b'}') == Some(span.end)
+            })
+            .map(|span| (start..span.end, span.end))
+    } else if let Some(env) = base
+        .strip_prefix("begin{")
+        .and_then(|s| s.strip_suffix('}'))
+        && settings.argument == 0
+        && settings.optional_argument.is_none()
+    {
+        syntax::column_specification(source, env, command_end)
+            .filter(|group| protected_at(group.start, protected) == Some(group))
+            .map(|group| {
+                let end = group.end;
+                (group, end)
+            })
+    } else if library_loader(base)
+        && !config.config.arguments.rules.contains_key(name)
+        && !config.config.syntax.commands.contains_key(name)
+    {
+        let start = trivia::skip(source, command_end);
+        matches!(source.as_bytes().get(start), Some(b'{' | b'['))
+            .then(|| group_end(source, start, protected))
+            .flatten()
+            .filter(|_| protected_at(start, protected).is_none())
+            .map(|end| (start..end, end))
+    } else if base == "setlist"
+        && settings.optional_argument.is_none()
+        && settings.argument == 0
+        && !config.config.syntax.commands.contains_key(base)
+    {
+        signature_groups(source, command_end, "oom", protected).and_then(|groups| {
+            let group = groups.last()?;
+            (source.as_bytes()[group.start] == b'{'
+                && protected_at(group.start, protected).is_none())
+            .then(|| (group.clone(), group.end))
+        })
+    } else if let Some(index) = settings.optional_argument {
+        optional_group(
+            source,
+            name,
+            command_end,
+            index,
+            config,
+            declared,
+            protected,
+        )
+    } else {
+        argument_group(source, command_end, settings.argument, optional, protected).map(|group| {
+            let resume = group.end;
+            (group, resume)
+        })
+    }
+}
+
+fn skip_text_math(
+    source: &str,
+    cursor: usize,
+    text_end: usize,
+    protected: &[Range<usize>],
+) -> usize {
+    let Some(relative) = source[cursor..text_end].find('$') else {
+        return text_end;
+    };
+    let math_start = cursor + relative;
+    math_end(source, math_start, source.len(), protected).unwrap_or(math_start + 1)
+}
+
+#[derive(Default)]
+struct CandidateTree<'config> {
+    candidates: Vec<Candidate<'config>>,
+    parents: Vec<usize>,
+    roots: Vec<usize>,
+}
+impl<'config> CandidateTree<'config> {
+    fn resume_after_groups(&mut self, mut cursor: usize) -> Option<usize> {
+        let depth = self.parents.len();
+        while let Some(parent) = self
+            .parents
+            .pop_if(|parent| cursor >= self.candidates[*parent].group.end - 1)
+        {
+            cursor = cursor.max(self.candidates[parent].resume);
+        }
+        (depth != self.parents.len()).then_some(cursor)
+    }
+    fn insert(&mut self, candidate: Candidate<'config>) -> Option<usize> {
+        let resume = candidate.resume;
+        if self
+            .parents
+            .last()
+            .is_some_and(|&parent| resume > self.candidates[parent].group.end - 1)
+        {
+            return None;
+        }
+        // The tree is traversed iteratively. Extremely deep
+        // selected invocations retain their deeper body instead
+        // of building unbounded intermediate formatted strings.
+        if self.parents.len() >= 128 {
+            return Some(candidate.group.end);
+        }
+        let index = self.candidates.len();
+        if let Some(&parent) = self.parents.last() {
+            self.candidates[parent].children.push(index);
+        } else {
+            self.roots.push(index);
+        }
+        let cursor = candidate.group.start + 1;
+        self.candidates.push(candidate);
+        self.parents.push(index);
+        Some(cursor)
+    }
+}
+fn has_literate_setting(source: &str, group: &Range<usize>) -> bool {
+    let body = &source[group.start + 1..group.end - 1];
+    body.contains("literate")
+        && packages::keys::definition_entries(body)
+            .iter()
+            .any(|entry| {
+                body[entry.clone()]
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "literate")
+            })
+}
+fn scan_candidates<'a>(
+    source: &str,
+    config: &'a CompiledConfig,
+    analysis: &SourceAnalysis,
+    protected: &[Range<usize>],
+    selected: &HashSet<&str>,
+) -> (Vec<Candidate<'a>>, Vec<usize>) {
+    let declared = analysis.declared_commands();
+    let lexical_tokens = analysis.model().tokens();
+    let selected_name =
+        |name: &str| selected.contains(name) || selected.contains(name.trim_end_matches('*'));
+    let mut tree = CandidateTree::default();
     let mut cursor = 0;
     let mut token_index = 0;
     while token_index < lexical_tokens.len() {
-        let mut skipped_arguments = false;
-        while parents
-            .last()
-            .is_some_and(|&i| cursor >= candidates[i].group.end - 1)
-        {
-            let parent = parents.pop().expect("enclosing argument");
-            cursor = cursor.max(candidates[parent].resume);
-            skipped_arguments = true;
-        }
-        if skipped_arguments {
+        if let Some(next) = tree.resume_after_groups(cursor) {
+            cursor = next;
             token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
             if token_index >= lexical_tokens.len() {
                 break;
@@ -1231,227 +1513,92 @@ pub(crate) fn format_arguments_with_context(
         }
         let token = &lexical_tokens[token_index];
         cursor = cursor.max(token.span.start);
-        if let Some(range) = protected_at(cursor, &protected) {
+        if let Some(range) = protected_at(cursor, protected) {
             cursor = range.end;
             token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
             continue;
         }
-        if token.kind == crate::lexical_index::SourceTokenKind::Opaque
-            || token.kind == crate::lexical_index::SourceTokenKind::Comment
-        {
+        if token.kind == SourceTokenKind::Opaque || token.kind == SourceTokenKind::Comment {
             cursor = token.span.end;
             token_index += 1;
             continue;
         }
-        if token.kind == crate::lexical_index::SourceTokenKind::Text {
-            let text_end = token.span.end;
-            if let Some(relative) = source[cursor..text_end].find('$') {
-                let math_start = cursor + relative;
-                if let Some(end) = math_end(source, math_start, source.len(), &protected) {
-                    cursor = end;
+        if token.kind == SourceTokenKind::Text {
+            cursor = skip_text_math(source, cursor, token.span.end, protected);
+            match cursor.cmp(&token.span.end) {
+                Ordering::Less => {}
+                Ordering::Equal => token_index += 1,
+                Ordering::Greater => {
                     token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
-                } else {
-                    cursor = math_start + 1;
                 }
-            } else {
-                cursor = text_end;
-                token_index += 1;
             }
             continue;
         }
-        if token.kind == crate::lexical_index::SourceTokenKind::Control
+        if token.kind == SourceTokenKind::Control
             && let Some((name, command_end)) = token.control(source)
         {
             if matches!(name, "(" | "[")
-                && let Some(math_end) = math_end(source, cursor, source.len(), &protected)
+                && let Some(math_end) = math_end(source, cursor, source.len(), protected)
             {
                 cursor = math_end;
                 token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
                 continue;
             }
-            let (name, command_end) = if name == "begin"
-                && let Some((env, true, end)) = syntax::env_after_command(source, name, command_end)
-            {
-                let selector = match env {
-                    "tblr" => "begin{tblr}",
-                    "longtblr" => "begin{longtblr}",
-                    "talltblr" => "begin{talltblr}",
-                    "tcolorbox" => "begin{tcolorbox}",
-                    _ => "",
-                };
-                if !selector.is_empty()
-                    && !analysis.declared_environments().contains(env)
-                    && !config.config.syntax.environment_arguments.contains_key(env)
-                {
-                    (selector, end)
-                } else {
-                    (name, command_end)
-                }
-            } else {
-                (name, command_end)
-            };
+            let (name, command_end) =
+                environment_selector(source, name, command_end, analysis, config);
             if let Some(settings) = selected_name(name)
                 .then(|| settings(name, config))
                 .flatten()
             {
                 let base = name.trim_end_matches('*');
-                if matches!(
-                    base,
-                    "usetikzlibrary"
-                        | "usepgflibrary"
-                        | "usepgfplotslibrary"
-                        | "documentclass"
-                        | "usepackage"
-                        | "setlist"
-                        | "lstset"
-                        | "pgfkeys"
-                        | "pgfplotsset"
-                        | "tikzset"
-                ) && declared.contains(base)
-                    && !config.config.arguments.rules.contains_key(name)
-                {
-                    cursor = command_end;
-                    token_index += 1;
-                    continue;
-                }
-                let syntax_rule = config.config.syntax.commands.get(base).or_else(|| {
-                    crate::package_commands::builtin_command_rule(base)
-                        .filter(|_| !declared.contains(base))
-                });
-                if settings.optional_argument.is_none()
-                    && syntax_rule
-                        .and_then(|rule| rule.arguments)
-                        .is_some_and(|count| settings.argument >= count)
-                {
-                    cursor = command_end;
-                    token_index += 1;
-                    continue;
-                }
-                let optional = syntax_rule.is_none_or(|rule| rule.optional_arguments);
                 let ctex_keys = name == "ctexset";
-                let selected = if ctex_keys {
-                    let start = crate::trivia::skip(source, command_end);
-                    protected_at(start, &protected)
-                        .filter(|span| {
-                            settings.argument == 0
-                                && settings.optional_argument.is_none()
-                                && !config.config.syntax.commands.contains_key(name)
-                                && span.start == command_end
-                                && source.as_bytes().get(start) == Some(&b'{')
-                                && syntax::balanced_end(source, start, b'{', b'}') == Some(span.end)
-                        })
-                        .map(|span| (start..span.end, span.end))
-                } else if let Some(env) = base
-                    .strip_prefix("begin{")
-                    .and_then(|s| s.strip_suffix('}'))
-                    && settings.argument == 0
-                    && settings.optional_argument.is_none()
-                {
-                    syntax::column_specification(source, env, command_end)
-                        .filter(|group| protected_at(group.start, &protected) == Some(group))
-                        .map(|group| {
-                            let end = group.end;
-                            (group, end)
-                        })
-                } else if library_loader(base)
-                    && !config.config.arguments.rules.contains_key(name)
-                    && !config.config.syntax.commands.contains_key(name)
-                {
-                    let start = crate::trivia::skip(source, command_end);
-                    matches!(source.as_bytes().get(start), Some(b'{' | b'['))
-                        .then(|| group_end(source, start, &protected))
-                        .flatten()
-                        .filter(|_| protected_at(start, &protected).is_none())
-                        .map(|end| (start..end, end))
-                } else if base == "setlist"
-                    && settings.optional_argument.is_none()
-                    && settings.argument == 0
-                    && !config.config.syntax.commands.contains_key(base)
-                {
-                    signature_groups(source, command_end, "oom", &protected).and_then(|groups| {
-                        let group = groups.last()?;
-                        (source.as_bytes()[group.start] == b'{'
-                            && protected_at(group.start, &protected).is_none())
-                        .then(|| (group.clone(), group.end))
-                    })
-                } else if let Some(index) = settings.optional_argument {
-                    optional_group(
-                        source,
-                        name,
-                        command_end,
-                        index,
-                        config,
-                        declared,
-                        &protected,
-                    )
-                } else {
-                    argument_group(source, command_end, settings.argument, optional, &protected)
-                        .map(|group| {
-                            let resume = group.end;
-                            (group, resume)
-                        })
-                };
+                let selected = selected_argument(
+                    source,
+                    name,
+                    command_end,
+                    &settings,
+                    config,
+                    declared,
+                    protected,
+                );
                 if let Some((group, resume)) = selected {
-                    if base == "lstset" && !config.config.arguments.rules.contains_key(name) {
-                        let body = &source[group.start + 1..group.end - 1];
-                        if body.contains("literate")
-                            && crate::packages::keys::definition_entries(body)
-                                .iter()
-                                .any(|entry| {
-                                    body[entry.clone()]
-                                        .split_once('=')
-                                        .is_some_and(|(key, _)| key.trim() == "literate")
-                                })
-                        {
-                            cursor = resume;
-                            token_index =
-                                lexical_tokens.partition_point(|token| token.span.end <= cursor);
-                            continue;
-                        }
-                    }
-                    if parents
-                        .last()
-                        .is_some_and(|&parent| resume > candidates[parent].group.end - 1)
+                    if base == "lstset"
+                        && !config.config.arguments.rules.contains_key(name)
+                        && has_literate_setting(source, &group)
                     {
-                        cursor = command_end;
-                        token_index += 1;
-                        continue;
-                    }
-                    // The tree is traversed iteratively. Extremely deep
-                    // selected invocations retain their deeper body instead
-                    // of building unbounded intermediate formatted strings.
-                    if parents.len() >= 128 {
-                        cursor = group.end;
-                        token_index =
-                            lexical_tokens.partition_point(|token| token.span.end <= cursor);
-                        continue;
-                    }
-                    let index = candidates.len();
-                    if let Some(&parent) = parents.last() {
-                        candidates[parent].children.push(index);
-                    } else {
-                        roots.push(index);
-                    }
-                    cursor = group.start + 1;
-                    token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
-                    candidates.push(Candidate {
+                        cursor = resume;
+                    } else if let Some(next) = tree.insert(Candidate {
                         group,
                         ctex_keys,
                         settings,
                         children: Vec::new(),
                         resume,
-                    });
-                    parents.push(index);
+                    }) {
+                        cursor = next;
+                    } else {
+                        cursor = command_end;
+                        token_index += 1;
+                        continue;
+                    }
+                    token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
                     continue;
                 }
             }
             cursor = command_end;
-            token_index += 1;
         } else {
             cursor = token.span.end;
-            token_index += 1;
         }
+        token_index += 1;
     }
+    (tree.candidates, tree.roots)
+}
+fn render_candidate_tree(
+    source: &str,
+    config: &CompiledConfig,
+    protected: &[Range<usize>],
+    candidates: &[Candidate],
+    roots: Vec<usize>,
+) -> Result<(String, Vec<Range<usize>>), FormatError> {
     let mut rendered: Vec<Option<String>> = (0..candidates.len()).map(|_| None).collect();
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -1473,7 +1620,7 @@ pub(crate) fn format_arguments_with_context(
             .collect();
         let inner_protection;
         let group_protection = if !candidate.ctex_keys
-            && protected_at(candidate.group.start, &protected) == Some(&candidate.group)
+            && protected_at(candidate.group.start, protected) == Some(&candidate.group)
         {
             let local = &source[candidate.group.clone()];
             let Ok(ranges) = syntax::protected_ranges(local, &config.config) else {
@@ -1485,7 +1632,7 @@ pub(crate) fn format_arguments_with_context(
                 .collect::<Vec<_>>();
             &inner_protection
         } else {
-            &protected
+            protected
         };
         let mut result = format_group(
             source,
@@ -1503,21 +1650,15 @@ pub(crate) fn format_arguments_with_context(
         }
         rendered[index] = result.filter(|text| text != &source[candidate.group.clone()]);
     }
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     for index in roots {
         if let Some(text) = rendered[index].take() {
             let group = &candidates[index].group;
             edits.replace(group.clone(), text);
         }
     }
-    let (output, changed_groups) = edits.apply_ordered_with_ranges(source)?;
-    if changed_groups.is_empty() {
-        Ok(output)
-    } else {
-        crate::layout::indent_after_arguments(&output, config, kind, parsing, &changed_groups)
-    }
+    edits.apply_ordered_with_ranges(source)
 }
-
 const LOADERS: &[&str] = &[
     "usepackage",
     "RequirePackage",
@@ -1546,11 +1687,11 @@ fn load_arguments_present(source: &str, config: &CompiledConfig) -> bool {
 fn normalize_load_arguments(
     source: &str,
     config: &CompiledConfig,
-    parsing: &mut crate::parse_context::ParseContext<'_>,
+    parsing: &mut ParseContext<'_>,
 ) -> Result<String, FormatError> {
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
-    let mut edits = crate::edit_plan::EditPlan::new();
+    let mut edits = EditPlan::new();
     for token in parsed.tokens.as_deref().expect("loader tokens") {
         if token.kind != syntax::TokenKind::Command {
             continue;
@@ -1568,7 +1709,7 @@ fn normalize_load_arguments(
             || analysis
                 .model()
                 .invocation_rule(token.span.start)
-                .is_some_and(|rule| rule.origin != crate::source_model::RuleOrigin::Builtin)
+                .is_some_and(|rule| rule.origin != RuleOrigin::Builtin)
         {
             continue;
         }
@@ -1584,15 +1725,14 @@ fn normalize_load_arguments(
         {
             continue;
         }
-        let signature = if library
-            && source.as_bytes().get(crate::trivia::skip(source, after)) == Some(&b'[')
-        {
-            "o"
-        } else if library || name.ends_with("WithOptions") {
-            "m"
-        } else {
-            "om"
-        };
+        let signature =
+            if library && source.as_bytes().get(trivia::skip(source, after)) == Some(&b'[') {
+                "o"
+            } else if library || name.ends_with("WithOptions") {
+                "m"
+            } else {
+                "om"
+            };
         for argument in
             crate::layout::signature_argument_ranges(source, after..source.len(), signature.bytes())
         {
@@ -1618,7 +1758,7 @@ fn normalize_load_arguments(
                 continue;
             }
             let mut normalized = String::with_capacity(text.len());
-            for entry in crate::packages::keys::definition_entries(text) {
+            for entry in packages::keys::definition_entries(text) {
                 let entry = &text[entry];
                 let (value, comma) = entry.strip_suffix(',').map_or((entry, ""), |s| (s, ","));
                 normalized.push_str(value.trim_matches([' ', '\t']));

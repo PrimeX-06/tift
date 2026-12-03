@@ -216,12 +216,16 @@ def verify_files(roots):
 
 def invoke(binary, flags, env, cwd, names):
     start = time.perf_counter_ns()
-    proc = subprocess.run([binary, *flags, *names], cwd=cwd, env=env, capture_output=True, timeout=240)
+    proc = subprocess.run([binary, *flags, *names], cwd=cwd, env=env, capture_output=True, timeout=240, check=False)
     elapsed = (time.perf_counter_ns() - start) / 1e6
     stderr = proc.stderr.decode("utf-8", "replace")
     summaries = re.findall(r"(?m)^(\d+) file\(s\) would change; (\d+) checked\.\r?$", stderr)
-    changed, checked = map(int, summaries[0]) if len(summaries) == 1 else (None, None)
-    valid = checked == len(names) and changed <= checked and proc.returncode == int(changed > 0)
+    changed = checked = None
+    valid = False
+    if len(summaries) == 1:
+        changed, checked = map(int, summaries[0])
+        expected_exit = 1 if changed else 0
+        valid = checked == len(names) and changed <= checked and proc.returncode == expected_exit
     row = dict(ms=elapsed, exit=proc.returncode, checked=checked, would_change=changed, ok=valid)
     if not valid:
         row["diagnostics"] = stderr[-4000:]

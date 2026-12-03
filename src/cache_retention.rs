@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
@@ -17,13 +17,13 @@ const DIRTY: &str = ".tift-retention-dirty";
 static ROOTS: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Copy)]
-pub(super) enum Namespace {
+pub enum Namespace {
     ResultV2,
     ProjectV1,
 }
 
 impl Namespace {
-    fn directory(self) -> &'static str {
+    const fn directory(self) -> &'static str {
         match self {
             Self::ResultV2 => "v2",
             Self::ProjectV1 => "project-v1",
@@ -38,11 +38,11 @@ impl Namespace {
     }
 }
 
-pub(super) fn identity(value: &[u8]) -> blake3::Hash {
+pub fn identity(value: &[u8]) -> blake3::Hash {
     blake3::hash(value)
 }
 
-pub(super) fn cache_path(directory: &Path, namespace: Namespace, key: &[u8]) -> PathBuf {
+pub fn cache_path(directory: &Path, namespace: Namespace, key: &[u8]) -> PathBuf {
     let hash = identity(key).to_hex();
     let name = match namespace {
         Namespace::ResultV2 => format!("{hash}.json"),
@@ -51,14 +51,14 @@ pub(super) fn cache_path(directory: &Path, namespace: Namespace, key: &[u8]) -> 
     directory.join(namespace.directory()).join(name)
 }
 
-pub(super) fn resolve_directory(
+pub fn resolve_directory(
     configured: Option<&Path>,
     default: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     configured.map(Path::to_owned).or_else(default)
 }
 
-pub(super) fn default_directory() -> Option<PathBuf> {
+pub fn default_directory() -> Option<PathBuf> {
     let variable = |name| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -85,14 +85,15 @@ pub(super) fn default_directory() -> Option<PathBuf> {
     }
 }
 
-pub(super) enum LockMode {
+#[derive(Clone, Copy)]
+pub enum LockMode {
     Shared,
     TryShared,
     Exclusive,
     TryExclusive,
 }
 
-pub(super) fn lock(path: &Path, mode: LockMode) -> io::Result<File> {
+pub fn lock(path: &Path, mode: LockMode) -> io::Result<File> {
     let file = control(path)?;
     match mode {
         LockMode::Shared => FileExt::lock_shared(&file)?,
@@ -103,11 +104,11 @@ pub(super) fn lock(path: &Path, mode: LockMode) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn lock_path(entry: &Path) -> PathBuf {
+pub fn lock_path(entry: &Path) -> PathBuf {
     entry.with_extension("lock")
 }
 
-pub(super) fn publish(temp: tempfile::TempPath, path: &Path) -> io::Result<()> {
+pub fn publish(temp: tempfile::TempPath, path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !plain(&metadata) || !metadata.is_file() => {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -146,7 +147,7 @@ fn publish_file(mut temp: tempfile::TempPath, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn replace_contention(error: &io::Error, path: &Path) -> bool {
+pub fn replace_contention(error: &io::Error, path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
 
     const DELETE_ACCESS: u32 = 0x0001_0000;
@@ -202,7 +203,7 @@ fn control(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub(super) struct Lease {
+pub struct Lease {
     _pin: File,
     root: PathBuf,
 }
@@ -234,7 +235,7 @@ impl Lease {
 }
 
 #[derive(Default)]
-pub(super) struct Report {
+pub struct Report {
     pub(super) bytes: u64,
     pub(super) active: usize,
 }
@@ -344,6 +345,7 @@ fn remove_locked(
             .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", key.display())))?;
         report.bytes += meta.len();
     }
+    drop(guards);
     Ok(())
 }
 
@@ -376,6 +378,7 @@ fn sweep(root: &Path, clear: bool, now: SystemTime, limit: u64) -> io::Result<(R
     Ok((report, remaining))
 }
 
+#[derive(Clone, Copy)]
 enum Action {
     Schedule(u64),
     Sweep,
@@ -400,26 +403,27 @@ fn launch(root: &Path) -> io::Result<()> {
 }
 
 fn service(root: &Path, action: Action) -> io::Result<Report> {
+    use std::io::{Read, Seek, Write};
+
     directory(root)?;
     let gate_path = root.join(STATE);
     let (mut gate, growth) = match action {
-        Action::Schedule(growth) => match lock(&gate_path, LockMode::TryExclusive) {
-            Ok(gate) => (gate, growth),
-            Err(_) => {
+        Action::Schedule(growth) => {
+            let Ok(gate) = lock(&gate_path, LockMode::TryExclusive) else {
                 if growth > 0 {
                     let _ = File::create_new(root.join(DIRTY));
                 }
                 return Ok(Report::default());
-            }
-        },
+            };
+            (gate, growth)
+        }
         _ => (lock(&gate_path, LockMode::Exclusive)?, 0),
     };
     let now = SystemTime::now();
     let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let mut state = [0; 16];
-    let valid = gate.read_exact(&mut state).is_ok();
-    let mut next = u64::from_le_bytes(state[..8].try_into().unwrap());
-    let mut budget = u64::from_le_bytes(state[8..].try_into().unwrap());
+    let mut state = [[0; 8]; 2];
+    let valid = gate.read_exact(state.as_flattened_mut()).is_ok();
+    let [mut next, mut budget] = state.map(u64::from_le_bytes);
     let dirty = root.join(DIRTY);
     let invalidated = fs::symlink_metadata(&dirty)
         .is_ok_and(|meta| plain(&meta) && meta.is_file() && meta.len() == 0);
@@ -451,14 +455,12 @@ fn service(root: &Path, action: Action) -> io::Result<Report> {
     } else {
         return Ok(report);
     }
-    state[..8].copy_from_slice(&next.to_le_bytes());
-    state[8..].copy_from_slice(&budget.to_le_bytes());
     gate.rewind()?;
-    gate.write_all(&state)?;
+    gate.write_all([next.to_le_bytes(), budget.to_le_bytes()].as_flattened())?;
     Ok(report)
 }
 
-pub(super) fn maintain() {
+pub fn maintain() {
     if let Ok(mut roots) = ROOTS.lock() {
         let touched = std::mem::take(&mut *roots);
         drop(roots);
@@ -468,13 +470,13 @@ pub(super) fn maintain() {
     }
 }
 
-pub(super) fn clear(root: &Path) -> io::Result<Report> {
+pub fn clear(root: &Path) -> io::Result<Report> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Report::default()),
         _ => service(root, Action::Clear),
     }
 }
 
-pub(super) fn scheduled(root: &Path) -> io::Result<()> {
+pub fn scheduled(root: &Path) -> io::Result<()> {
     service(root, Action::Sweep).map(|_| ())
 }

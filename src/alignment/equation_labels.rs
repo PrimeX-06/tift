@@ -1,4 +1,6 @@
-use super::{AlignmentConfig, MeasuredRow, Width, measure_width, trim_cell_end};
+//! Locate trailing equation annotations and align them across a section.
+
+use super::{AlignmentConfig, MeasuredRow, Width};
 use crate::syntax;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -43,15 +45,15 @@ pub(super) fn intertext_end(source: &str, start: usize, end: usize) -> Option<us
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Layout<'a> {
+pub(super) struct Layout<'opaque> {
     limit: usize,
-    opaque: &'a [Range<usize>],
+    opaque: &'opaque [Range<usize>],
     enabled: [bool; 5],
 }
 
 const COMMANDS: [&str; 5] = ["label", "tag", "tag*", "notag", "nonumber"];
 
-pub(crate) fn annotation_name(text: &str) -> Option<&str> {
+pub fn annotation_name(text: &str) -> Option<&str> {
     syntax::command_at(text, 0)
         .map(|(name, _)| name)
         .filter(|name| COMMANDS.contains(name))
@@ -63,11 +65,11 @@ fn may_contain_annotation(text: &str) -> bool {
         .any(|&prefix| text.contains(prefix))
 }
 
-impl<'s> Layout<'s> {
+impl<'opaque> Layout<'opaque> {
     pub(super) fn new(
         body: &str,
         limit: usize,
-        opaque: &'s [Range<usize>],
+        opaque: &'opaque [Range<usize>],
         overridden: impl Fn(&str) -> bool,
     ) -> Option<Self> {
         if !may_contain_annotation(body) {
@@ -91,7 +93,7 @@ impl<'s> Layout<'s> {
         let mut found = false;
         for row in rows
             .iter_mut()
-            .filter(|r| r.eligible && r.starts_physical_line && !r.folded)
+            .filter(|r| r.eligible() && r.starts_physical_line && !r.folded)
         {
             if row.cells.iter().any(|c| c.text.contains('\n')) {
                 continue;
@@ -109,8 +111,8 @@ impl<'s> Layout<'s> {
             }
             let offset = cell.source.start + raw.len()
                 - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-            if let Some(start) = trailing_annotations(text, offset, self.opaque, &self.enabled) {
-                let formula = trim_cell_end(&text[..start]);
+            if let Some(start) = trailing_annotations(text, offset, self.opaque, self.enabled) {
+                let formula = super::trim_cell_end(&text[..start]);
                 if formula.is_empty() && row.delimiters.is_empty() {
                     continue;
                 }
@@ -120,7 +122,7 @@ impl<'s> Layout<'s> {
                     .map(|prefix| &raw[prefix.len()..raw.trim_end().len()]);
                 let Some(label) = label else { continue };
                 row.equation_label = Some(label);
-                cell.width = measure_width(formula, width);
+                cell.width = super::measure_width(formula, width);
                 let end = formula.len();
                 match &mut cell.text {
                     Cow::Borrowed(value) => *value = &value[..end],
@@ -142,7 +144,7 @@ fn trailing_annotations(
     text: &str,
     offset: usize,
     opaque: &[Range<usize>],
-    enabled: &[bool; 5],
+    enabled: [bool; 5],
 ) -> Option<usize> {
     let mut pos = 0;
     let mut start = None;
@@ -196,28 +198,28 @@ fn trailing_annotations(
     start
 }
 
-struct Line<'a> {
+struct Line<'source> {
     indent: usize,
     gap: Range<usize>,
     column: usize,
-    label: Option<&'a str>,
+    label: Option<&'source str>,
     label_width: usize,
     align_break: bool,
     has_break: bool,
     break_width: usize,
 }
 
-pub(super) struct Labels<'a> {
-    lines: Vec<Line<'a>>,
+pub(super) struct Labels<'source> {
+    lines: Vec<Line<'source>>,
     limit: usize,
 }
 
-impl<'a> Labels<'a> {
+impl<'source> Labels<'source> {
     pub(super) fn record(
         &mut self,
         output: &str,
         end: usize,
-        row: &MeasuredRow<'a>,
+        row: &MeasuredRow<'source>,
         align_break: bool,
         settings: &AlignmentConfig,
         tab_width: usize,
@@ -228,7 +230,7 @@ impl<'a> Labels<'a> {
         let line = output[..end].rsplit('\n').next().unwrap_or("");
         let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
         let column = super::trailing_indent_width(&line[..indent], tab_width)
-            + measure_width(&line[indent..], settings.width);
+            + super::measure_width(&line[indent..], settings.width);
         self.lines.push(Line {
             indent: super::trailing_indent_width(&row.prefix, tab_width),
             gap: end..output.len(),
@@ -236,10 +238,10 @@ impl<'a> Labels<'a> {
             label: row.equation_label,
             label_width: row
                 .equation_label
-                .map_or(0, |s| measure_width(s, settings.width)),
+                .map_or(0, |s| super::measure_width(s, settings.width)),
             align_break,
-            has_break: row.has_row_break,
-            break_width: measure_width(&row.suffix[..row.terminator_length], settings.width),
+            has_break: row.has_row_break(),
+            break_width: super::measure_width(&row.suffix[..row.terminator_length], settings.width),
         });
     }
 

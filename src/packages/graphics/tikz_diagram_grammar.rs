@@ -7,11 +7,11 @@ use std::ops::Range;
 
 use crate::config::CommandRule;
 use crate::syntax;
-use crate::trivia::skip;
+use crate::trivia;
 
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["deptext"];
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &["deptext"];
 
-pub(crate) fn format_xy_matrices(
+pub fn format_xy_matrices(
     source: &str,
     config: &crate::CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
@@ -60,7 +60,7 @@ pub(crate) fn format_xy_matrices(
     edits.apply_ordered(source)
 }
 
-pub(crate) fn render_matrix(
+pub fn render_matrix(
     source: &str,
     at: usize,
     literal: Range<usize>,
@@ -79,7 +79,7 @@ pub(crate) fn render_matrix(
     }
     let prefix = source[..at].rsplit('\n').next().unwrap_or("");
     let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
-    let mut rendered = source[literal.start..literal.start + 1].to_owned();
+    let mut rendered = source[literal.start..=literal.start].to_owned();
     for (index, row) in rows.iter().enumerate() {
         rendered.push_str(newline);
         rendered.push_str(indent);
@@ -174,7 +174,7 @@ fn xy_rows(body: &str) -> Option<Vec<Vec<&str>>> {
     (rows.len() > 1 && rows.iter().any(|row| row.len() > 1)).then_some(rows)
 }
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     match name {
         // tikz-dependency.sty:142,150; the collected matrix body follows O{}.
         "dependency" | "deptext" => Some("o"),
@@ -182,21 +182,21 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn default_alignment_delimiter(name: &str) -> Option<&'static str> {
+pub fn default_alignment_delimiter(name: &str) -> Option<&'static str> {
     (name == "deptext").then_some(r"\\&")
 }
 
 /// Styles can replace the matrix's ampersand command. Restrict automatic
 /// alignment to literal spacing keys; explicit alignment rules remain useful
 /// for custom styles and delimiters.
-pub(crate) fn default_separator_safe(header: &str) -> bool {
+pub fn default_separator_safe(header: &str) -> bool {
     let header = header.trim();
     let header = header
         .strip_prefix('[')
         .and_then(|header| header.strip_suffix(']'))
         .unwrap_or(header);
     header.split(',').all(|option| {
-        if skip(option, 0) == option.len() {
+        if trivia::skip(option, 0) == option.len() {
             return true;
         }
         let Some((key, value)) = option.split_once('=') else {
@@ -207,19 +207,19 @@ pub(crate) fn default_separator_safe(header: &str) -> bool {
 }
 
 fn literal_dimension(value: &str) -> bool {
-    let start = skip(value, 0);
+    let start = trivia::skip(value, 0);
     let value = if value.as_bytes().get(start) == Some(&b'{') {
         let Some(end) = syntax::balanced_end(value, start, b'{', b'}') else {
             return false;
         };
-        if skip(value, end) != value.len() {
+        if trivia::skip(value, end) != value.len() {
             return false;
         }
         &value[start + 1..end - 1]
     } else {
         value
     };
-    let mut cursor = skip(value, 0);
+    let mut cursor = trivia::skip(value, 0);
     if matches!(value.as_bytes().get(cursor), Some(b'+' | b'-')) {
         cursor += 1;
     }
@@ -235,37 +235,37 @@ fn literal_dimension(value: &str) -> bool {
             cursor += 1;
         }
     }
-    cursor = skip(value, cursor);
+    cursor = trivia::skip(value, cursor);
     digits > 0
         && matches!(
             value.get(cursor..cursor + 2),
             Some("pt" | "pc" | "in" | "bp" | "cm" | "mm" | "dd" | "cc" | "sp" | "ex" | "em")
         )
-        && skip(value, cursor + 2) == value.len()
+        && trivia::skip(value, cursor + 2) == value.len()
 }
 
-/// Only picture constructors run TikZ's command-shortcut installer. Plain
+/// Only picture constructors run `TikZ`'s command-shortcut installer. Plain
 /// scopes retain the bindings of their enclosing picture.
-pub(crate) fn reinstall_picture_commands(name: &str) -> bool {
+pub fn reinstall_picture_commands(name: &str) -> bool {
     matches!(
         name,
         "tikzpicture" | "dependency" | "circuitikz" | "ganttchart"
     )
 }
 
-pub(crate) fn is_tikz_environment(name: &str) -> bool {
+pub fn is_tikz_environment(name: &str) -> bool {
     name == "dependency"
 }
 
-pub(crate) fn is_box(name: &str) -> bool {
+pub fn is_box(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
-pub(crate) fn is_non_prose(name: &str) -> bool {
+pub fn is_non_prose(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
-pub(crate) fn preserves_tight_whitespace(name: &str) -> bool {
+pub fn preserves_tight_whitespace(name: &str) -> bool {
     header_signature(name).is_some()
 }
 
@@ -283,7 +283,7 @@ fn matrix_command(name: &str) -> bool {
     )
 }
 
-pub(crate) fn is_data_command(name: &str) -> bool {
+pub fn is_data_command(name: &str) -> bool {
     matrix_command(name)
         || matches!(
             name,
@@ -340,7 +340,7 @@ fn mandatory_end(source: &str, start: usize) -> Option<usize> {
 }
 
 fn option_end(source: &str, cursor: usize) -> Option<usize> {
-    let start = skip(source, cursor);
+    let start = trivia::skip(source, cursor);
     if source.as_bytes().get(start) == Some(&b'[') {
         syntax::balanced_end(source, start, b'[', b']')
     } else {
@@ -352,7 +352,7 @@ fn option_end(source: &str, cursor: usize) -> Option<usize> {
 /// a literal node. Braced label text shields both delimiters. Control-word
 /// trailing whitespace and comment newlines do not produce TeX space tokens.
 fn tree_label_end(source: &str, start: usize) -> Option<usize> {
-    let mut cursor = skip(source, start);
+    let mut cursor = trivia::skip(source, start);
     let node = syntax::command_at(source, cursor).is_some_and(|(name, _)| name == "node");
     while cursor < source.len() {
         match source.as_bytes()[cursor] {
@@ -365,7 +365,7 @@ fn tree_label_end(source: &str, start: usize) -> Option<usize> {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphabetic() || byte == b'@')
                 {
-                    cursor = skip(source, cursor);
+                    cursor = trivia::skip(source, cursor);
                 }
             }
             b'%' => {
@@ -385,7 +385,7 @@ fn tree_label_end(source: &str, start: usize) -> Option<usize> {
 /// subtree and pie's value/label list contain delayed drawing tokens. Keep
 /// their physical whitespace intact. Dependency link labels remain available
 /// for normal formatting after the protected options and numeric indices.
-pub(crate) fn literal_data_range(
+pub fn literal_data_range(
     source: &str,
     command_end: usize,
     name: &str,
@@ -393,7 +393,7 @@ pub(crate) fn literal_data_range(
 ) -> Option<Range<usize>> {
     // Xy-pic reads spacing switches and the following alignment as one matrix.
     if matrix_command(name) {
-        let start = skip(source, command_end);
+        let start = trivia::skip(source, command_end);
         let brace = if name == "xymatrix" && source.as_bytes().get(start) != Some(&b'@') {
             start
         } else {
@@ -406,9 +406,9 @@ pub(crate) fn literal_data_range(
         return Some(command_end..end);
     }
     if name == "Tree" {
-        let start = skip(source, command_end);
+        let start = trivia::skip(source, command_end);
         let mut end = syntax::balanced_end(source, start, b'[', b']')?;
-        let after = skip(source, end);
+        let after = trivia::skip(source, end);
         if source.as_bytes().get(after) == Some(&b'.') {
             end = tree_label_end(source, after + 1)?;
         }
@@ -431,10 +431,10 @@ pub(crate) fn literal_data_range(
         command_end
     };
     for _ in 0..count {
-        end = mandatory_end(source, skip(source, end))?;
+        end = mandatory_end(source, trivia::skip(source, end))?;
     }
     if content {
-        mandatory_end(source, skip(source, end))?;
+        mandatory_end(source, trivia::skip(source, end))?;
     }
     Some(command_end..end)
 }

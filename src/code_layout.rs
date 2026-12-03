@@ -1,16 +1,17 @@
 //! Dedicated layout for algorithm2e and expl3 source.
 
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use self::scanner::Command;
+use crate::edit_plan::EditPlan;
+use crate::{CompiledConfig, FileKind, FormatError, syntax};
 
 pub(crate) mod expl3;
 mod printer;
 mod scanner;
-
-use crate::edit_plan::EditPlan;
-use crate::{CompiledConfig, FileKind, FormatError, syntax};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Activity {
@@ -19,15 +20,18 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
-    pub(crate) fn active(self) -> bool {
+    pub(crate) const fn active(self) -> bool {
         self.algorithm2e || self.expl3
     }
 }
 
+/// Enables the dedicated printers for algorithm2e environments and expl3 regions independently.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CodeConfig {
+    /// Apply the algorithm2e printer to recognized algorithm environments.
     pub algorithm2e: bool,
+    /// Apply the expl3 printer to recognized `LaTeX3` code regions.
     pub expl3: bool,
 }
 
@@ -73,34 +77,15 @@ pub(crate) fn has_expl3_marker(source: &str) -> bool {
     {
         return false;
     }
-    let mut cursor = 0;
-    while cursor < source.len() {
-        if source.as_bytes()[cursor] == b'%' {
-            cursor = source[cursor..]
-                .find('\n')
-                .map_or(source.len(), |offset| cursor + offset + 1);
-        } else if let Some((name, end)) = syntax::command_at(source, cursor) {
-            if matches!(
-                name,
-                "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
-            ) {
-                return true;
-            }
-            cursor = syntax::primitive_data_end(source, name, end)
-                .or_else(|| syntax::let_declaration_end(source, name, end))
-                .unwrap_or(end);
-        } else {
-            cursor += source[cursor..]
-                .chars()
-                .next()
-                .expect("source character")
-                .len_utf8();
-        }
-    }
-    false
+    scanner::commands(source, &[]).any(|command| {
+        matches!(
+            command.name,
+            "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
+        )
+    })
 }
 
-fn overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
+const fn overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
     left.start < right.end && right.start < left.end
 }
 
@@ -111,18 +96,9 @@ fn overlapping_ranges<'a>(ranges: &'a [Range<usize>], range: &Range<usize>) -> &
 }
 
 pub(crate) fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
-    let mut result: Vec<Range<usize>> = Vec::new();
-    for range in ranges.into_iter().filter(|range| !range.is_empty()) {
-        if let Some(previous) = result.last_mut()
-            && range.start <= previous.end
-        {
-            previous.end = previous.end.max(range.end);
-        } else {
-            result.push(range);
-        }
-    }
-    result
+    ranges.retain(|range| !range.is_empty());
+    crate::ranges::merge_ranges(&mut ranges);
+    ranges
 }
 
 /// Capture complete formulas and curated math-domain commands as opaque source.
@@ -165,15 +141,11 @@ fn mathematical_command(name: &str) -> bool {
         )
 }
 
-pub(crate) fn algorithm_environment(name: &str) -> bool {
+fn algorithm_environment(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "algorithm" | "algorithm2e" | "algocf"
     )
-}
-
-pub(crate) fn expl3_regions(source: &str, protected: &[Range<usize>]) -> Vec<Range<usize>> {
-    scanner::expl3_regions(source, protected)
 }
 
 fn math_environment(name: &str) -> bool {
@@ -248,7 +220,7 @@ impl Opaque {
             let mut number = index;
             let mut suffix = String::new();
             loop {
-                suffix.push(char::from(b'A' + (number % 26) as u8));
+                suffix.push(char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[number % 26]));
                 number /= 26;
                 if number == 0 {
                     break;
@@ -311,63 +283,7 @@ impl Opaque {
         if self.entries.is_empty() {
             return Some(formatted.to_owned());
         }
-        let mut seen = vec![false; self.entries.len()];
-        let mut positions = Vec::with_capacity(self.entries.len());
-        for (position, _) in formatted.match_indices(&self.marker_prefix) {
-            let mut end = position + self.marker_prefix.len();
-            while formatted
-                .as_bytes()
-                .get(end)
-                .is_some_and(u8::is_ascii_uppercase)
-            {
-                end += 1;
-            }
-            let word_end = end;
-            while formatted
-                .as_bytes()
-                .get(end)
-                .is_some_and(u8::is_ascii_whitespace)
-            {
-                end += 1;
-            }
-            if formatted.as_bytes().get(end) != Some(&b'{') {
-                continue;
-            }
-            end += 1;
-            while formatted
-                .as_bytes()
-                .get(end)
-                .is_some_and(u8::is_ascii_whitespace)
-            {
-                end += 1;
-            }
-            if formatted.as_bytes().get(end) != Some(&b'}') {
-                continue;
-            }
-            end += 1;
-            let marker_name = &formatted[position..word_end];
-            let Some(suffix) = marker_name.strip_prefix(&self.marker_prefix) else {
-                continue;
-            };
-            let index = opaque_marker_index(suffix, self.entries.len())
-                .filter(|&index| self.entries[index].0.strip_suffix("{}") == Some(marker_name))
-                .or_else(|| {
-                    let suffix = suffix.strip_prefix("DISPLAY")?;
-                    opaque_marker_index(suffix, self.entries.len()).filter(|&index| {
-                        self.entries[index].0.strip_suffix("{}") == Some(marker_name)
-                    })
-                });
-            let Some(index) = index else {
-                continue;
-            };
-            if std::mem::replace(&mut seen[index], true) {
-                return None;
-            }
-            positions.push((position, end, index));
-        }
-        if seen.contains(&false) {
-            return None;
-        }
+        let positions = self.marker_positions(formatted)?;
         // A printer normally preserves marker order. Retain the original
         // restoration order for a reordered result, whose inserted line ends
         // can affect another marker's indentation boundary.
@@ -428,6 +344,67 @@ impl Opaque {
         }
         edits.replace(edit_start..cursor, replacement);
         edits.apply_ordered(formatted).ok()
+    }
+
+    fn marker_positions(&self, formatted: &str) -> Option<Vec<(usize, usize, usize)>> {
+        let mut seen = vec![false; self.entries.len()];
+        let mut positions = Vec::with_capacity(self.entries.len());
+        for (position, _) in formatted.match_indices(&self.marker_prefix) {
+            let mut end = position + self.marker_prefix.len();
+            while formatted
+                .as_bytes()
+                .get(end)
+                .is_some_and(u8::is_ascii_uppercase)
+            {
+                end += 1;
+            }
+            let word_end = end;
+            while formatted
+                .as_bytes()
+                .get(end)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                end += 1;
+            }
+            if formatted.as_bytes().get(end) != Some(&b'{') {
+                continue;
+            }
+            end += 1;
+            while formatted
+                .as_bytes()
+                .get(end)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                end += 1;
+            }
+            if formatted.as_bytes().get(end) != Some(&b'}') {
+                continue;
+            }
+            end += 1;
+            let marker_name = &formatted[position..word_end];
+            let Some(suffix) = marker_name.strip_prefix(&self.marker_prefix) else {
+                continue;
+            };
+            let index = opaque_marker_index(suffix, self.entries.len())
+                .filter(|&index| self.entries[index].0.strip_suffix("{}") == Some(marker_name))
+                .or_else(|| {
+                    let suffix = suffix.strip_prefix("DISPLAY")?;
+                    opaque_marker_index(suffix, self.entries.len()).filter(|&index| {
+                        self.entries[index].0.strip_suffix("{}") == Some(marker_name)
+                    })
+                });
+            let Some(index) = index else {
+                continue;
+            };
+            if std::mem::replace(&mut seen[index], true) {
+                return None;
+            }
+            positions.push((position, end, index));
+        }
+        if seen.contains(&false) {
+            return None;
+        }
+        Some(positions)
     }
 
     fn restore_reordered(&self, formatted: &str) -> Option<String> {
@@ -532,7 +509,7 @@ pub(crate) fn protected_ranges(
                             .unwrap_or(end);
                     }
                 } else {
-                    cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                    cursor = source.ceil_char_boundary(cursor + 1);
                 }
             }
             if !bodies.is_empty() {
@@ -545,7 +522,7 @@ pub(crate) fn protected_ranges(
                         Ok(local) => {
                             ranges.extend(local.into_iter().map(|range| {
                                 interior.start + range.start..interior.start + range.end
-                            }))
+                            }));
                         }
                         Err(_) => ranges.push(body),
                     }
@@ -622,84 +599,117 @@ pub(crate) fn format_code_with_context(
     let parsed = parsing.snapshot(source, false, false)?;
     let mut protected = expl3_ranges.unwrap_or_else(|| parsed.protected.clone());
     if expl3_active {
-        let exposed_model = (protected != parsed.protected).then(|| {
-            parsed
-                .metadata
-                .exposed_model(source, &config.config, &protected)
-        });
-        let analysis = parsed.analysis(&config.config);
-        let model = exposed_model.as_deref().unwrap_or_else(|| analysis.model());
-        let mut stored = model
-            .stored_argument_ranges()
-            .iter()
-            .map(|range| {
-                // Keep delimiters visible to the expl3 argument printer. Replacing
-                // only their contents also preserves leading and trailing spaces.
-                match source.as_bytes().get(range.start) {
-                    Some(b'{' | b'[') if range.end > range.start + 1 => {
-                        range.start + 1..range.end - 1
-                    }
-                    _ => range.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
-        if config.config.protect.macro_bodies && !config.config.protect.format_macro_bodies {
-            stored.extend(model.declarations().iter().filter_map(|declaration| {
-                syntax::command_at(source, declaration.span.start)
-                    .filter(|(name, _)| syntax::expl3_definition_variant(name).is_some())
-                    .map(|_| declaration.span.clone())
-            }));
-        }
-        // Keep module names opaque while exposing the key-definition command
-        // to the code printer. Explicit whole-invocation protection stays intact.
-        let prefixes = scanner::commands(source, &[])
-            .into_iter()
-            .filter(|(_, name, _)| *name == "keys_define:nn")
-            .filter_map(|(_, _, end)| {
-                let arguments = crate::layout::signature_argument_ranges(
-                    source,
-                    end..source.len(),
-                    "mm".bytes(),
-                );
-                arguments
-                    .first()
-                    .map(|argument| (argument.end, argument.clone()))
-            })
-            .collect::<HashMap<_, _>>();
-        for range in &mut protected {
-            if let Some(argument) = prefixes
-                .get(&range.end)
-                .filter(|argument| range.start <= argument.start)
-            {
-                // Leave the argument delimiters available to the expl3
-                // printer while preserving the module name byte for byte.
-                range.start = argument.start + 1;
-                range.end = argument.end - 1;
-            }
-        }
-        protected.extend(stored.into_iter().filter(|range| !range.is_empty()));
+        extend_expl3_protection(source, config, parsed, &mut protected);
         protected = merged(protected);
     }
     let declaration_protection = if expl3_active && !config.config.protect.expl3 {
         let mut scope_config = config.config.clone();
         scope_config.protect.expl3 = true;
-        Cow::Owned(syntax::protected_ranges_with_syntax(
+        Some(syntax::protected_ranges_with_syntax(
             source,
             &scope_config,
             &config.syntax,
         )?)
     } else {
-        Cow::Borrowed(parsed.protected.as_slice())
+        None
     };
+    let fragments = code_fragments(
+        source,
+        config,
+        parsed,
+        &protected,
+        declaration_protection.as_deref(),
+        expl3_active,
+    );
+    if fragments.is_empty() {
+        return Ok(CodeOutput {
+            text: source.to_owned(),
+            math_recheck: false,
+        });
+    }
+    if expl3_active {
+        let nested_data = nested_expl3_data(source, &fragments, &protected);
+        protected.extend(nested_data);
+        protected = merged(protected);
+    }
+    render_fragments(source, config, parsed, &protected, fragments)
+}
+
+fn extend_expl3_protection(
+    source: &str,
+    config: &CompiledConfig,
+    parsed: &crate::parse_context::ParsedText,
+    protected: &mut Vec<Range<usize>>,
+) {
+    let exposed_model = (*protected != parsed.protected).then(|| {
+        parsed
+            .metadata
+            .exposed_model(source, &config.config, protected)
+    });
+    let analysis = parsed.analysis(&config.config);
+    let model = exposed_model.as_deref().unwrap_or_else(|| analysis.model());
+    let stored = model.stored_argument_ranges().iter().map(|range| {
+        // Keep delimiters visible to the expl3 argument printer. Replacing
+        // only their contents also preserves leading and trailing spaces.
+        match source.as_bytes().get(range.start) {
+            Some(b'{' | b'[') if range.end > range.start + 1 => range.start + 1..range.end - 1,
+            _ => range.clone(),
+        }
+    });
+    // Keep module names opaque while exposing the key-definition command
+    // to the code printer. Explicit whole-invocation protection stays intact.
+    let prefixes: HashMap<_, _> = scanner::commands(source, &[])
+        .filter(|command| command.name == "keys_define:nn")
+        .filter_map(|command| {
+            let arguments = crate::layout::signature_argument_ranges(
+                source,
+                command.end..source.len(),
+                "mm".bytes(),
+            );
+            arguments
+                .into_iter()
+                .next()
+                .map(|argument| (argument.end, argument))
+        })
+        .collect();
+    for range in &mut *protected {
+        if let Some(argument) = prefixes
+            .get(&range.end)
+            .filter(|argument| range.start <= argument.start)
+        {
+            // Leave the argument delimiters available to the expl3
+            // printer while preserving the module name byte for byte.
+            range.start = argument.start + 1;
+            range.end = argument.end - 1;
+        }
+    }
+    protected.extend(stored);
+    if config.config.protect.macro_bodies && !config.config.protect.format_macro_bodies {
+        protected.extend(model.declarations().iter().filter_map(|declaration| {
+            syntax::command_at(source, declaration.span.start)
+                .filter(|(name, _)| syntax::expl3_definition_variant(name).is_some())
+                .map(|_| declaration.span.clone())
+        }));
+    }
+}
+
+fn code_fragments(
+    source: &str,
+    config: &CompiledConfig,
+    parsed: &crate::parse_context::ParsedText,
+    protected: &[Range<usize>],
+    scope_protection: Option<&[Range<usize>]>,
+    expl3_active: bool,
+) -> Vec<(Range<usize>, bool)> {
     let mut fragments = Vec::new();
     if config.config.code.algorithm2e {
         fragments.extend(
-            scanner::environments(source, &protected)
+            scanner::environments(source, protected)
                 .into_iter()
                 .filter(|(name, range)| {
                     algorithm_environment(name)
                         && !(name.trim_end_matches('*') == "algorithm"
-                            && overlapping_ranges(&protected, range).iter().any(|child| {
+                            && overlapping_ranges(protected, range).iter().any(|child| {
                                 syntax::env_at(source, child.start)
                                     .is_some_and(|(name, begin, _)| begin && name == "algorithmic")
                             }))
@@ -707,15 +717,12 @@ pub(crate) fn format_code_with_context(
                 .map(|(_, range)| (range, false)),
         );
         if !fragments.is_empty() {
-            let analysis = if matches!(declaration_protection, Cow::Borrowed(_)) {
-                parsed.analysis(&config.config)
-            } else {
-                crate::source_analysis::SourceAnalysis::new(
-                    source,
-                    &config.config,
-                    &declaration_protection,
-                )
-            };
+            let analysis = scope_protection.map_or_else(
+                || parsed.analysis(&config.config),
+                |ranges| {
+                    crate::source_analysis::SourceAnalysis::new(source, &config.config, ranges)
+                },
+            );
             let declared = analysis.declared_commands();
             if [
                 "For", "ForEach", "ForAll", "While", "If", "ElseIf", "Else", "eIf", "Repeat",
@@ -729,8 +736,9 @@ pub(crate) fn format_code_with_context(
         }
     }
     if expl3_active {
+        let declaration_protection = scope_protection.unwrap_or(&parsed.protected);
         fragments.extend(
-            expl3_regions(source, &protected)
+            scanner::expl3_regions(source, protected)
                 .into_iter()
                 .map(|mut range| {
                     // Executed expl3 boundaries include local catcode restoration.
@@ -762,146 +770,165 @@ pub(crate) fn format_code_with_context(
         );
     }
     fragments.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
-    if fragments.is_empty() {
-        return Ok(CodeOutput {
-            text: source.to_owned(),
-            math_recheck: false,
-        });
-    }
-    if expl3_active {
-        let mut nested_data = Vec::new();
-        for (fragment, expl3) in &fragments {
-            if !expl3 {
+    fragments
+}
+
+fn literal_call_ranges(data: &str, commands: &[Command<'_>]) -> Vec<Range<usize>> {
+    let mut literal_calls = Vec::new();
+    for &Command { start, name, end } in commands {
+        let setting = crate::packages::keys::setting_command(name);
+        let has_expanded_argument = name
+            .rsplit_once(':')
+            .is_some_and(|(_, signature)| signature.as_bytes().contains(&b'e'));
+        if !setting && !has_expanded_argument {
+            continue;
+        }
+        let Some(call) = expl3::parse_call(data, name, end) else {
+            continue;
+        };
+        if setting
+            && !call.arguments.iter().enumerate().any(|(slot, _)| {
+                expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
+            })
+        {
+            literal_calls.push(start..call.end);
+            continue;
+        }
+        for (slot, argument) in call.arguments.iter().enumerate() {
+            if call.signature.as_bytes()[slot] != b'e'
+                || expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
+            {
                 continue;
             }
-            let mut end_of_data = fragment.start;
-            // Commands in a replacement body do not enter the top-level
-            // declaration model. Keep their literal arguments opaque here
-            // so enclosing indentation cannot alter the stored bytes either.
-            let data = &source[fragment.clone()];
-            let excluded = overlapping_ranges(&protected, fragment)
-                .iter()
-                .map(|range| {
-                    range.start.saturating_sub(fragment.start)
-                        ..range.end.min(fragment.end) - fragment.start
-                })
-                .collect::<Vec<_>>();
-            let commands = scanner::commands(data, &excluded);
-            let mut literal_calls = Vec::new();
-            for &(start, name, end) in &commands {
-                let setting = crate::packages::keys::setting_command(name);
-                let has_expanded_argument = name
-                    .rsplit_once(':')
-                    .is_some_and(|(_, signature)| signature.as_bytes().contains(&b'e'));
-                if !setting && !has_expanded_argument {
-                    continue;
+            let range = match data.as_bytes().get(argument.range.start) {
+                Some(b'{' | b'[') if argument.range.len() > 1 => {
+                    argument.range.start + 1..argument.range.end - 1
                 }
-                let Some(call) = expl3::parse_call(data, name, end) else {
-                    continue;
-                };
-                if setting
-                    && !call.arguments.iter().enumerate().any(|(slot, _)| {
-                        expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
-                    })
-                {
-                    literal_calls.push(start..call.end);
-                    continue;
-                }
-                for (slot, argument) in call.arguments.iter().enumerate() {
-                    if call.signature.as_bytes()[slot] != b'e'
-                        || expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
-                    {
-                        continue;
-                    }
-                    let range = match data.as_bytes().get(argument.range.start) {
-                        Some(b'{' | b'[') if argument.range.len() > 1 => {
-                            argument.range.start + 1..argument.range.end - 1
-                        }
-                        _ => argument.range.clone(),
-                    };
-                    if !range.is_empty() {
-                        literal_calls.push(range);
-                    }
-                }
+                _ => argument.range.clone(),
+            };
+            if !range.is_empty() {
+                literal_calls.push(range);
             }
-            let literal_calls = merged(literal_calls);
-            nested_data.extend(
-                literal_calls
-                    .iter()
-                    .map(|range| fragment.start + range.start..fragment.start + range.end),
-            );
-            let mut literal_call_index = 0;
-            for (start, name, end) in commands {
-                while literal_calls
-                    .get(literal_call_index)
-                    .is_some_and(|range| range.end <= start)
-                {
-                    literal_call_index += 1;
-                }
-                if literal_calls
-                    .get(literal_call_index)
-                    .is_some_and(|range| range.start <= start)
-                {
-                    continue;
-                }
-                if fragment.start + start < end_of_data {
-                    continue;
-                }
-                if let Some(argument) = crate::source_model::expl3_stored_arguments(data, name, end)
-                {
-                    let literal_call = expl3::parse_call(data, name, end).filter(|call| {
-                        !call.arguments.iter().enumerate().any(|(slot, _)| {
-                            expl3::is_code_argument(call, slot, call.signature.as_bytes()[slot])
-                        })
-                    });
-                    if let Some(call) = literal_call {
-                        end_of_data = fragment.start + call.end;
-                        nested_data.push(fragment.start + start..fragment.start + call.end);
-                    } else {
-                        end_of_data = fragment.start + argument.end;
-                        if data.as_bytes().get(argument.start) == Some(&b'{')
-                            && argument.end > argument.start + 2
-                        {
-                            nested_data.push(
-                                fragment.start + argument.start + 1
-                                    ..fragment.start + argument.end - 1,
-                            );
-                        }
+        }
+    }
+    merged(literal_calls)
+}
+
+fn nested_expl3_data(
+    source: &str,
+    fragments: &[(Range<usize>, bool)],
+    protected: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut nested_data = Vec::new();
+    for (fragment, expl3) in fragments {
+        if !expl3 {
+            continue;
+        }
+        let mut end_of_data = fragment.start;
+        // Commands in a replacement body do not enter the top-level
+        // declaration model. Keep their literal arguments opaque here
+        // so enclosing indentation cannot alter the stored bytes either.
+        let data = &source[fragment.clone()];
+        let excluded = overlapping_ranges(protected, fragment)
+            .iter()
+            .map(|range| {
+                range.start.saturating_sub(fragment.start)
+                    ..range.end.min(fragment.end) - fragment.start
+            })
+            .collect::<Vec<_>>();
+        let commands: Vec<_> = scanner::commands(data, &excluded).collect();
+        let literal_calls = literal_call_ranges(data, &commands);
+        nested_data.extend(
+            literal_calls
+                .iter()
+                .map(|range| fragment.start + range.start..fragment.start + range.end),
+        );
+        let mut literal_call_index = 0;
+        for Command { start, name, end } in commands {
+            while literal_calls
+                .get(literal_call_index)
+                .is_some_and(|range| range.end <= start)
+            {
+                literal_call_index += 1;
+            }
+            if literal_calls
+                .get(literal_call_index)
+                .is_some_and(|range| range.start <= start)
+            {
+                continue;
+            }
+            if fragment.start + start < end_of_data {
+                continue;
+            }
+            if let Some(argument) = crate::source_model::expl3_stored_arguments(data, name, end) {
+                let literal_call = expl3::parse_call(data, name, end).filter(|call| {
+                    !call.arguments.iter().enumerate().any(|(slot, _)| {
+                        expl3::is_code_argument(call, slot, call.signature.as_bytes()[slot])
+                    })
+                });
+                if let Some(call) = literal_call {
+                    end_of_data = fragment.start + call.end;
+                    nested_data.push(fragment.start + start..fragment.start + call.end);
+                } else {
+                    end_of_data = fragment.start + argument.end;
+                    if data.as_bytes().get(argument.start) == Some(&b'{')
+                        && argument.end > argument.start + 2
+                    {
+                        nested_data.push(
+                            fragment.start + argument.start + 1..fragment.start + argument.end - 1,
+                        );
                     }
                 }
             }
         }
-        protected.extend(nested_data);
-        protected = merged(protected);
     }
-    let mathematics = math_ranges(source, &protected);
+    nested_data
+}
+
+fn math_recheck_ranges(
+    source: &str,
+    protected: &[Range<usize>],
+    mathematics: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut ranges = mathematics
+        .iter()
+        .filter(|range| {
+            let body = &source[(*range).clone()];
+            body.starts_with("\\[") || body.starts_with("$$") || body.starts_with("\\begin")
+        })
+        .cloned()
+        .chain(
+            scanner::commands(source, protected)
+                .filter(|command| {
+                    matches!(
+                        command.name,
+                        "mathbb"
+                            | "mathcal"
+                            | "mathfrak"
+                            | "mathrm"
+                            | "mathbf"
+                            | "mathit"
+                            | "mathsf"
+                            | "mathtt"
+                    )
+                })
+                .map(|command| command.start..command.end),
+        )
+        .collect::<Vec<_>>();
+    crate::ranges::merge_ranges(&mut ranges);
+    ranges
+}
+
+fn render_fragments(
+    source: &str,
+    config: &CompiledConfig,
+    parsed: &crate::parse_context::ParsedText,
+    protected: &[Range<usize>],
+    fragments: Vec<(Range<usize>, bool)>,
+) -> Result<CodeOutput, FormatError> {
+    let mathematics = math_ranges(source, protected);
     let recheck_ranges = if config.config.math.enabled {
-        mathematics
-            .iter()
-            .filter(|range| {
-                let body = &source[(*range).clone()];
-                body.starts_with("\\[") || body.starts_with("$$") || body.starts_with("\\begin")
-            })
-            .cloned()
-            .chain(
-                scanner::commands(source, &protected)
-                    .into_iter()
-                    .filter(|(_, name, _)| {
-                        matches!(
-                            *name,
-                            "mathbb"
-                                | "mathcal"
-                                | "mathfrak"
-                                | "mathrm"
-                                | "mathbf"
-                                | "mathit"
-                                | "mathsf"
-                                | "mathtt"
-                        )
-                    })
-                    .map(|(start, _, end)| start..end),
-            )
-            .collect::<Vec<_>>()
+        math_recheck_ranges(source, protected, &mathematics)
     } else {
         Vec::new()
     };
@@ -909,7 +936,7 @@ pub(crate) fn format_code_with_context(
     let mut edits = EditPlan::new();
     let mut cursor = 0;
     for (fragment, expl3) in fragments {
-        let fragment_protection = overlapping_ranges(&protected, &fragment);
+        let fragment_protection = overlapping_ranges(protected, &fragment);
         if fragment.start < cursor
             || fragment_protection.iter().any(|range| {
                 overlap(range, &fragment)

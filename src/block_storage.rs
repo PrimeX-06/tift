@@ -8,8 +8,9 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
+/// A cheaply cloned block name; the empty name needs no allocation.
 #[derive(Clone, Default)]
-pub(crate) struct SharedName(Option<Rc<str>>);
+pub struct SharedName(Option<Rc<str>>);
 
 impl SharedName {
     pub(crate) fn as_str(&self) -> &str {
@@ -78,8 +79,9 @@ impl From<String> for SharedName {
     }
 }
 
+/// Interns repeated nonempty names during a structural scan.
 #[derive(Default)]
-pub(crate) struct NamePool {
+pub struct NamePool {
     names: HashSet<SharedName>,
 }
 impl NamePool {
@@ -96,8 +98,9 @@ impl NamePool {
     }
 }
 
+/// A block whose name storage is chosen by the parser's caller.
 #[derive(Clone)]
-pub(crate) struct StructuralBlock<N> {
+pub struct StructuralBlock<N> {
     pub(crate) kind: BlockKind,
     pub(crate) name: N,
     pub(crate) begin: Range<usize>,
@@ -106,7 +109,8 @@ pub(crate) struct StructuralBlock<N> {
     pub(crate) parent: Option<usize>,
     pub(crate) branches: Vec<(bool, Range<usize>)>,
 }
-pub(crate) type SharedBlock = StructuralBlock<SharedName>;
+/// A structural block that shares its name with other blocks in the snapshot.
+pub type SharedBlock = StructuralBlock<SharedName>;
 impl<N: fmt::Debug> fmt::Debug for StructuralBlock<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Block")
@@ -134,7 +138,7 @@ impl From<SharedBlock> for Block {
     }
 }
 
-pub(crate) trait BlockName:
+pub trait BlockName:
     Clone
     + Default
     + AsRef<str>
@@ -151,11 +155,13 @@ pub(crate) trait BlockName:
 impl BlockName for String {}
 impl BlockName for SharedName {}
 
-pub(crate) trait NameStore {
+/// Chooses the representation used when a parser records a block name.
+pub trait NameStore {
     type Name: BlockName;
     fn make(&mut self, name: &str) -> Self::Name;
 }
-pub(crate) struct OwnedNames;
+/// Stores each block name as an independent string.
+pub struct OwnedNames;
 impl NameStore for OwnedNames {
     type Name = String;
     fn make(&mut self, name: &str) -> String {

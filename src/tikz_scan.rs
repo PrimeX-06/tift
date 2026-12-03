@@ -2,10 +2,9 @@
 
 use std::ops::Range;
 
-use crate::syntax;
-use crate::trivia::skip_until;
+use crate::{syntax, trivia};
 
-pub(crate) fn path_command(name: &str) -> bool {
+pub fn path_command(name: &str) -> bool {
     matches!(
         name,
         "draw"
@@ -25,7 +24,7 @@ pub(crate) fn path_command(name: &str) -> bool {
     )
 }
 
-pub(crate) fn environment(name: &str) -> bool {
+pub fn environment(name: &str) -> bool {
     if crate::packages::tikz_diagrams::is_tikz_environment(name) {
         return true;
     }
@@ -36,14 +35,14 @@ pub(crate) fn environment(name: &str) -> bool {
         )
 }
 
-pub(crate) fn comment_end(source: &str, start: usize, limit: usize) -> usize {
+pub fn comment_end(source: &str, start: usize, limit: usize) -> usize {
     memchr::memchr(b'\n', &source.as_bytes()[start..limit])
         .map_or(limit, |offset| start + offset + 1)
 }
 
 /// Match braces, options or coordinates. Braces protect other delimiters.
 /// Counters replace recursive scans, without allocating a nesting stack.
-pub(crate) fn group_end(
+pub fn group_end(
     source: &str,
     start: usize,
     limit: usize,
@@ -103,7 +102,7 @@ pub(crate) fn group_end(
 }
 
 /// Node/matrix text follows literal options, names and `at (coordinate)`.
-pub(crate) fn node_body(
+pub fn node_body(
     source: &str,
     mut cursor: usize,
     limit: usize,
@@ -111,7 +110,7 @@ pub(crate) fn node_body(
 ) -> Option<Range<usize>> {
     let source = source.get(..limit)?;
     loop {
-        cursor = skip_until(source, cursor, limit);
+        cursor = trivia::skip_until(source, cursor, limit);
         match source.as_bytes().get(cursor).copied()? {
             b'[' | b'(' => cursor = group_end(source, cursor, limit, protected)?,
             b'{' => {
@@ -123,7 +122,7 @@ pub(crate) fn node_body(
                     byte.is_ascii_whitespace() || matches!(byte, b'(' | b'%')
                 }) =>
             {
-                cursor = skip_until(source, cursor + 2, limit);
+                cursor = trivia::skip_until(source, cursor + 2, limit);
                 if source.as_bytes().get(cursor) != Some(&b'(') {
                     return None;
                 }

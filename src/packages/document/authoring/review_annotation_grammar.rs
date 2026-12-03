@@ -1,6 +1,6 @@
 use super::{BTreeMap, CommandRule};
 
-pub(crate) fn explicitly_disables_todonotes(options: &str) -> bool {
+pub fn explicitly_disables_todonotes(options: &str) -> bool {
     let mut disabled = false;
     for option in options.split(',').map(str::trim_ascii) {
         match option {
@@ -16,7 +16,7 @@ pub(crate) fn explicitly_disables_todonotes(options: &str) -> bool {
     disabled
 }
 
-pub(crate) fn disabled_missingfigure_end(source: &str, end: usize) -> Option<usize> {
+pub fn disabled_missingfigure_end(source: &str, end: usize) -> Option<usize> {
     let argument_start = |cursor| {
         let start = crate::trivia::skip(source, cursor);
         memchr::memchr_iter(b'\n', &source.as_bytes()[cursor..start])
@@ -44,7 +44,7 @@ pub(crate) fn disabled_missingfigure_end(source: &str, end: usize) -> Option<usi
     crate::syntax::arguments::signature_end(source, start, "m")
 }
 
-pub(crate) fn missingfigure_binding_uncertain(source: &str, name: &str, end: usize) -> bool {
+pub fn missingfigure_binding_uncertain(source: &str, name: &str, end: usize) -> bool {
     let base = name.trim_end_matches('*');
     if matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet")
         && crate::syntax::command_at(source, crate::trivia::skip(source, end))

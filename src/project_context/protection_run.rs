@@ -1,5 +1,6 @@
-use super::{Config, ImportSource, Input, ProjectContext, Sources, StoredSource, syntax};
-use rayon::prelude::*;
+use super::{
+    Config, ImportSource, Input, LoaderPosition, ProjectContext, Sources, StoredSource, syntax,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,12 @@ struct Cut {
 struct LoaderProbe {
     file: Arc<ImportSource>,
     span: Range<usize>,
-    result: OnceLock<(Arc<Config>, Option<Option<usize>>)>,
+    result: OnceLock<LoaderPrediction>,
+}
+
+pub(super) struct LoaderPrediction {
+    options: Arc<Config>,
+    pub(super) position: Option<LoaderPosition>,
 }
 
 pub(super) struct PredictionState {
@@ -72,22 +78,23 @@ impl ProtectionRun {
             loaders,
             ..
         } = plan;
-        cuts.sort_unstable_by_key(|&(end, prefetch, infer)| (end, !infer, !prefetch));
-        cuts.dedup_by_key(|cut| cut.0);
+        cuts.sort_unstable_by_key(|cut| (cut.end, cut.work));
+        cuts.dedup_by_key(|cut| cut.end);
         let mut scan = 0;
         (cuts.len() >= 5).then(|| {
             Arc::new(Self {
                 tape: syntax::ProtectionTape::new(tape),
                 cuts: cuts
                     .into_iter()
-                    .map(|(end, prefetch, infer)| {
+                    .map(|PlannedCut { end, work }| {
+                        let prefetch = work != CutWork::OnDemand;
                         if prefetch {
                             scan += end;
                         }
                         Cut {
                             end,
                             prefetch: prefetch && scan <= MAX_SCAN,
-                            infer,
+                            infer: work == CutWork::Infer,
                             ranges: OnceLock::new(),
                             inference: OnceLock::new(),
                             exports: OnceLock::new(),
@@ -135,7 +142,7 @@ impl ProtectionRun {
             if child.extension().is_none() {
                 child.set_extension("tex");
             }
-            let file = sources.files.lock().unwrap().get(&child).cloned();
+            let file = sources.files.lock().ok()?.get(&child).cloned();
             let Some(Ok(StoredSource::Decoded(leaf))) = file.as_deref().and_then(|file| file.get())
             else {
                 break;
@@ -195,10 +202,10 @@ impl ProtectionRun {
     fn ranges<'cut>(&self, cut: &'cut Cut) -> Option<&'cut Arc<Vec<Range<usize>>>> {
         cut.ranges
             .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(|| {
                     self.tape
                         .ranges(cut.end, &self.config, self.compiled.as_ref())
-                }))
+                })
                 .ok()??
                 .ok()
                 .map(Arc::new)
@@ -238,7 +245,13 @@ impl ProtectionRun {
             return cut.inference.get()?.as_ref();
         }
         cut.inference
-            .get_or_init(|| self.read_state(cut, &mut Default::default(), &mut Default::default()))
+            .get_or_init(|| {
+                self.read_state(
+                    cut,
+                    &mut syntax::DeclarationIndex::default(),
+                    &mut tift::source_model::ProjectExportIndex::default(),
+                )
+            })
             .as_ref()
     }
 
@@ -326,17 +339,19 @@ impl ProtectionRun {
         file: &Arc<ImportSource>,
         input: &Input,
         options: &Config,
-    ) -> Option<Option<Option<usize>>> {
+    ) -> Option<&LoaderPrediction> {
         let probe = self.loaders.get(&end)?;
-        let (state, result) = probe.result.get()?;
+        let result = probe.result.get()?;
         (Arc::ptr_eq(file, &probe.file)
             && probe.span == input.span
-            && state.syntax == options.syntax
-            && state.protect == options.protect)
-            .then_some(*result)
+            && result.options.syntax == options.syntax
+            && result.options.protect == options.protect)
+            .then_some(result)
     }
 
     pub(super) fn fill(&self) {
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
         if self.dense() {
             let workers = rayon::current_num_threads().saturating_sub(1).max(1);
             let mut cost = 0usize;
@@ -382,7 +397,10 @@ impl ProtectionRun {
             if cut.prefetch
                 && let Some(ranges) = self.ranges(cut)
             {
-                let source = self.tape.prefix(cut.end).unwrap();
+                let source = self
+                    .tape
+                    .prefix(cut.end)
+                    .expect("cut endpoints are recorded at tape character boundaries");
                 if !cut.infer {
                     let _ = cut
                         .exports
@@ -409,9 +427,14 @@ impl ProtectionRun {
                                 .inputs
                                 .iter()
                                 .any(|input| input.span == probe.span)
-                                .then_some(parsed.document_start)
+                                .then_some(LoaderPosition {
+                                    document_start: parsed.document_start,
+                                })
                         });
-                    (Arc::clone(options), result)
+                    LoaderPrediction {
+                        options: Arc::clone(options),
+                        position: result,
+                    }
                 });
             }
         }
@@ -429,6 +452,19 @@ impl ProtectionRun {
     }
 }
 
+/// For coincident cuts, retain the most complete work when deduplicating.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CutWork {
+    Infer,
+    Prefetch,
+    OnDemand,
+}
+
+struct PlannedCut {
+    end: usize,
+    work: CutWork,
+}
+
 struct Prediction<'a> {
     root: &'a Path,
     selected: &'a HashSet<PathBuf>,
@@ -437,15 +473,18 @@ struct Prediction<'a> {
     context: &'a mut ProjectContext,
     active: HashSet<PathBuf>,
     tape: String,
-    cuts: Vec<(usize, bool, bool)>,
+    cuts: Vec<PlannedCut>,
     visits: usize,
     loaders: HashMap<usize, LoaderProbe>,
 }
 
 impl Prediction<'_> {
-    fn cut(&mut self, prefetch: bool, infer: bool) {
+    fn cut(&mut self, work: CutWork) {
         if self.tape.len() >= 4096 {
-            self.cuts.push((self.tape.len(), prefetch, infer));
+            self.cuts.push(PlannedCut {
+                end: self.tape.len(),
+                work,
+            });
         }
     }
 
@@ -463,8 +502,30 @@ impl Prediction<'_> {
             .ok()
             .flatten();
         if self.selected.contains(path) {
-            self.cut(false, false);
+            self.cut(CutWork::OnDemand);
         }
+        let cursor = self.visit_loaders(path, file, file_endinput)?;
+        self.tape.push_str(&super::project_file_segment(
+            &file.text[cursor..],
+            cursor,
+            file_endinput,
+        ));
+        self.tape.push('\n');
+        self.cut(if self.selected.contains(path) {
+            CutWork::Infer
+        } else {
+            CutWork::OnDemand
+        });
+        self.active.remove(path);
+        Some(())
+    }
+
+    fn visit_loaders(
+        &mut self,
+        path: &Path,
+        file: &Arc<ImportSource>,
+        file_endinput: Option<usize>,
+    ) -> Option<usize> {
         let mut cursor = 0;
         if !file.candidates.is_empty() {
             let structural = file
@@ -537,42 +598,44 @@ impl Prediction<'_> {
                     file_endinput,
                 ));
                 let preview = !file.text[cursor..input.span.start].trim().is_empty();
-                self.cut(preview, preview && dynamic);
+                self.cut(match (preview, dynamic) {
+                    (false, _) => CutWork::OnDemand,
+                    (true, false) => CutWork::Prefetch,
+                    (true, true) => CutWork::Infer,
+                });
                 self.tape.push_str(&file.text[input.span.clone()]);
                 self.tape.push('\n');
                 let child_selected = paths
                     .last()
                     .is_some_and(|child| self.selected.contains(child));
                 for child in paths {
-                    if self.active.contains(&child) {
-                        continue;
-                    }
-                    if !child.starts_with(self.root.parent()?) {
-                        return None;
-                    }
-                    if !self.context.sources.contains(&child)
-                        && std::fs::metadata(&child).ok()?.len() > MAX_TAPE as u64
-                    {
-                        return None;
-                    }
-                    let child_file = self.context.sources.import(&child, None).ok()?;
-                    self.visit(&child, &child_file)?;
+                    self.visit_child(&child)?;
                 }
                 self.tape.push('\n');
                 if self.selected.contains(path) {
-                    self.cut(!child_selected, !child_selected);
+                    self.cut(if child_selected {
+                        CutWork::OnDemand
+                    } else {
+                        CutWork::Infer
+                    });
                 }
                 cursor = input.span.end;
             }
         }
-        self.tape.push_str(&super::project_file_segment(
-            &file.text[cursor..],
-            cursor,
-            file_endinput,
-        ));
-        self.tape.push('\n');
-        self.cut(self.selected.contains(path), self.selected.contains(path));
-        self.active.remove(path);
-        Some(())
+        Some(cursor)
+    }
+
+    fn visit_child(&mut self, child: &Path) -> Option<()> {
+        if self.active.contains(child) {
+            return Some(());
+        }
+        if !child.starts_with(self.root.parent()?)
+            || !self.context.sources.contains(child).ok()?
+                && std::fs::metadata(child).ok()?.len() > MAX_TAPE as u64
+        {
+            return None;
+        }
+        let child_file = self.context.sources.import(child, None).ok()?;
+        self.visit(child, &child_file)
     }
 }

@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::{syntax, trivia};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArgumentKind {
+pub(super) enum ArgumentKind {
     Token,
     Value,
     General,
@@ -14,14 +14,14 @@ pub(crate) enum ArgumentKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Argument {
-    pub(crate) kind: ArgumentKind,
+pub struct Argument {
+    pub(super) kind: ArgumentKind,
     pub(crate) range: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Call<'a> {
-    pub(crate) name: &'a str,
+pub struct Call<'a> {
+    name: &'a str,
     pub(crate) base: &'a str,
     pub(crate) signature: &'a str,
     pub(crate) arguments: Vec<Argument>,
@@ -29,16 +29,19 @@ pub(crate) struct Call<'a> {
 }
 
 pub(super) fn is_expl3_name(name: &str) -> bool {
-    let Some((base, signature)) = name.rsplit_once(':') else {
-        return false;
-    };
-    !base.is_empty()
+    signature_parts(name).is_some()
+}
+
+fn signature_parts(name: &str) -> Option<(&str, &str)> {
+    let (base, signature) = name.rsplit_once(':')?;
+    (!base.is_empty()
         && base
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@'))
         && signature
             .bytes()
-            .all(|byte| b"NncVvofxeTFpwD".contains(&byte))
+            .all(|byte| b"NncVvofxeTFpwD".contains(&byte)))
+    .then_some((base, signature))
 }
 
 fn tex_argument_end(source: &str, start: usize) -> Option<usize> {
@@ -59,11 +62,8 @@ fn tex_argument_end(source: &str, start: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn parse_call<'a>(source: &str, name: &'a str, command_end: usize) -> Option<Call<'a>> {
-    if !is_expl3_name(name) {
-        return None;
-    }
-    let (base, signature) = name.rsplit_once(':')?;
+pub fn parse_call<'a>(source: &str, name: &'a str, command_end: usize) -> Option<Call<'a>> {
+    let (base, signature) = signature_parts(name)?;
     if signature.bytes().any(|kind| matches!(kind, b'w' | b'D')) {
         return None;
     }
@@ -103,7 +103,7 @@ pub(crate) fn parse_call<'a>(source: &str, name: &'a str, command_end: usize) ->
     })
 }
 
-pub(crate) fn is_code_argument(call: &Call, slot: usize, kind: u8) -> bool {
+pub fn is_code_argument(call: &Call, slot: usize, kind: u8) -> bool {
     if slot == 1
         && matches!(
             call.base,
@@ -121,9 +121,7 @@ pub(crate) fn is_code_argument(call: &Call, slot: usize, kind: u8) -> bool {
     if slot + 1 == call.arguments.len()
         && matches!(
             (call.base, call.signature),
-            ("hook_gput_code", "nnn")
-                | ("hook_gput_next_code", "nn")
-                | ("hook_gput_next_code", "ne")
+            ("hook_gput_code", "nnn") | ("hook_gput_next_code", "nn" | "ne")
         )
     {
         return true;
@@ -131,7 +129,7 @@ pub(crate) fn is_code_argument(call: &Call, slot: usize, kind: u8) -> bool {
     if matches!(kind, b'T' | b'F') {
         return true;
     }
-    if crate::syntax::expl3_definition_variant(call.name).is_some() {
+    if syntax::expl3_definition_variant(call.name).is_some() {
         return slot + 1 == call.arguments.len();
     }
 

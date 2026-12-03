@@ -48,6 +48,108 @@ impl Intervals {
     }
 }
 
+fn whitespace_keeps_reader_boundaries(
+    parsed: &ParsedText,
+    model: &crate::source_model::SourceModel,
+    old: &str,
+    new: &str,
+    edits: &WhitespaceEdits,
+) -> bool {
+    let tokens = model.tokens();
+    let lexical = Intervals::new(model.lexical_protection());
+    let protected = Intervals::new(&parsed.protected);
+    let delimiters = Intervals::new(
+        parsed
+            .blocks
+            .iter()
+            .flatten()
+            .flat_map(|block| [&block.begin, &block.end]),
+    );
+    let windows = model.reader_windows();
+    for (from, to) in &edits.runs {
+        let (before, after) = (&old.as_bytes()[from.clone()], &new.as_bytes()[to.clone()]);
+        // Reader windows follow the line structure beyond the edited run,
+        // so a run keeps its role: inline space, line break or paragraph.
+        // Inserted or deleted runs are therefore horizontal.
+        if line_ends(before).min(2) != line_ends(after).min(2) {
+            return false;
+        }
+        // Space directly after a backslash spells a control space.
+        if syntax::is_escaped(old, from.start) {
+            return false;
+        }
+        // Whitespace inside reader-protected text is literal, and an
+        // environment name may contain it. Text that only a semantic reader
+        // protects, such as a definition body, is lexed as usual, but an
+        // inserted or deleted run stays clear of every protected edge.
+        let joins = before.is_empty() || after.is_empty();
+        let reach = if joins {
+            from.start.saturating_sub(1)..from.end + 1
+        } else {
+            from.clone()
+        };
+        if lexical.overlaps(&reach)
+            || delimiters.overlaps(from)
+            || joins && protected.overlaps(&reach)
+        {
+            return false;
+        }
+        // A run lies between tokens. New space may split ordinary text,
+        // but not a control word. A comment may only end in the run, at
+        // its first line end.
+        let first = tokens.partition_point(|token| token.span.end <= from.start);
+        if tokens[first..]
+            .iter()
+            .take_while(|token| token.span.start < from.end)
+            .any(|token| match token.kind {
+                SourceTokenKind::Space | SourceTokenKind::Newline => false,
+                SourceTokenKind::Text => !before.is_empty(),
+                SourceTokenKind::Comment => line_ends(before) == 0,
+                _ => true,
+            })
+        {
+            return false;
+        }
+        // Space before an argument, a star or a script decides whether the
+        // reader attaches it to the preceding token. Removing space can
+        // also extend a control word.
+        if joins {
+            let next = old[from.end..].chars().next();
+            let after_control = after.is_empty()
+                && first
+                    .checked_sub(1)
+                    .is_some_and(|i| tokens[i].kind == SourceTokenKind::Control);
+            if next.is_none_or(|c| {
+                matches!(c, '{' | '[' | '(' | '<' | '*' | '_' | '^')
+                    || after_control
+                        && (c == '@' || !c.is_ascii_punctuation() && !c.is_ascii_digit())
+            }) {
+                return false;
+            }
+            // The scanner reads the space after a control word as its own
+            // reader window. Inserted or deleted space therefore stays
+            // strictly inside one window, which keeps both edges.
+            let i = windows.partition_point(|w| w.span.end <= from.start);
+            if !windows
+                .get(i)
+                .is_some_and(|w| w.span.start < from.start && from.end < w.span.end)
+            {
+                return false;
+            }
+        }
+        let window = windows.partition_point(|w| w.span.end < from.start);
+        let text = |bytes| std::str::from_utf8(bytes).expect("ASCII whitespace");
+        if windows[window..]
+            .iter()
+            .take_while(|w| w.span.start <= from.end)
+            .any(|w| !w.accepts(text(before)) || !w.accepts(text(after)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl ParseContext<'_> {
     /// Edits that only resize whitespace between unchanged tokens leave the
     /// protection scan and the structural blocks in place, so they move with
@@ -77,97 +179,8 @@ impl ParseContext<'_> {
         if edits.runs.is_empty() {
             return false;
         }
-        let tokens = model.tokens();
-        let lexical = Intervals::new(model.lexical_protection());
-        let protected = Intervals::new(&parsed.protected);
-        let delimiters = Intervals::new(
-            parsed
-                .blocks
-                .iter()
-                .flatten()
-                .flat_map(|block| [&block.begin, &block.end]),
-        );
-        let windows = model.reader_windows();
-        for (from, to) in &edits.runs {
-            let (before, after) = (&old.as_bytes()[from.clone()], &new.as_bytes()[to.clone()]);
-            // Reader windows follow the line structure beyond the edited run,
-            // so a run keeps its role: inline space, line break or paragraph.
-            // Inserted or deleted runs are therefore horizontal.
-            if line_ends(before).min(2) != line_ends(after).min(2) {
-                return false;
-            }
-            // Space directly after a backslash spells a control space.
-            if syntax::is_escaped(old, from.start) {
-                return false;
-            }
-            // Whitespace inside reader-protected text is literal, and an
-            // environment name may contain it. Text that only a semantic reader
-            // protects, such as a definition body, is lexed as usual, but an
-            // inserted or deleted run stays clear of every protected edge.
-            let joins = before.is_empty() || after.is_empty();
-            let reach = if joins {
-                from.start.saturating_sub(1)..from.end + 1
-            } else {
-                from.clone()
-            };
-            if lexical.overlaps(&reach)
-                || delimiters.overlaps(from)
-                || joins && protected.overlaps(&reach)
-            {
-                return false;
-            }
-            // A run lies between tokens. New space may split ordinary text,
-            // but not a control word. A comment may only end in the run, at
-            // its first line end.
-            let first = tokens.partition_point(|token| token.span.end <= from.start);
-            if tokens[first..]
-                .iter()
-                .take_while(|token| token.span.start < from.end)
-                .any(|token| match token.kind {
-                    SourceTokenKind::Space | SourceTokenKind::Newline => false,
-                    SourceTokenKind::Text => !before.is_empty(),
-                    SourceTokenKind::Comment => line_ends(before) == 0,
-                    _ => true,
-                })
-            {
-                return false;
-            }
-            // Space before an argument, a star or a script decides whether the
-            // reader attaches it to the preceding token. Removing space can
-            // also extend a control word.
-            if joins {
-                let next = old[from.end..].chars().next();
-                let after_control = after.is_empty()
-                    && first
-                        .checked_sub(1)
-                        .is_some_and(|i| tokens[i].kind == SourceTokenKind::Control);
-                if next.is_none_or(|c| {
-                    matches!(c, '{' | '[' | '(' | '<' | '*' | '_' | '^')
-                        || after_control
-                            && (c == '@' || !c.is_ascii_punctuation() && !c.is_ascii_digit())
-                }) {
-                    return false;
-                }
-                // The scanner reads the space after a control word as its own
-                // reader window. Inserted or deleted space therefore stays
-                // strictly inside one window, which keeps both edges.
-                let i = windows.partition_point(|w| w.span.end <= from.start);
-                if !windows
-                    .get(i)
-                    .is_some_and(|w| w.span.start < from.start && from.end < w.span.end)
-                {
-                    return false;
-                }
-            }
-            let window = windows.partition_point(|w| w.span.end < from.start);
-            let text = |bytes| std::str::from_utf8(bytes).expect("ASCII whitespace");
-            if windows[window..]
-                .iter()
-                .take_while(|w| w.span.start <= from.end)
-                .any(|w| !w.accepts(text(before)) || !w.accepts(text(after)))
-            {
-                return false;
-            }
+        if !whitespace_keeps_reader_boundaries(parsed, model, old, new, &edits) {
+            return false;
         }
         let mut blocks = parsed.blocks.clone();
         for block in blocks.iter_mut().flatten() {

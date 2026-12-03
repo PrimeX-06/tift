@@ -1,45 +1,67 @@
-use std::borrow::Cow;
+//! Literal and regular-expression substitutions before or after layout.
 
-use crate::edit_plan::EditPlan;
-use crate::syntax::protected_ranges;
+use std::borrow::Cow;
+use std::ops::Range;
+
+use crate::edit_plan::{EditHistory, EditPlan};
+use crate::syntax;
 use crate::{CompiledConfig, FileKind, FormatError};
 use serde::{Deserialize, Serialize};
 
+/// The layout stage at which a substitution runs.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum When {
+    /// Substitute in the source before layout begins.
     #[default]
     Before,
+    /// Substitute after the document has been laid out.
     After,
 }
+/// Whether a rule may modify literal or otherwise protected source.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Scope {
+    /// Match only in gaps between protected source regions.
     #[default]
     Unprotected,
+    /// Match against the whole document, including protected regions.
     All,
 }
+/// How to interpret the rule's search pattern.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum MatchMode {
+    /// Match the search string verbatim.
     #[default]
     Literal,
+    /// Use the standard regex engine and expand capture references.
     Regex,
+    /// Allow backtracking constructs such as lookaround and backreferences.
     Enhanced,
 }
 
+/// A substitution rule. Rules in the same stage run in configuration order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ReplacementConfig {
+    /// Nonempty search string or pattern, interpreted according to `match_mode`.
     pub find: String,
+    /// Replacement text; capture references are expanded in the regex modes.
     pub replace: String,
+    /// How to interpret `find` and `replace`.
     #[serde(rename = "match")]
     pub match_mode: MatchMode,
+    /// Whether to apply this rule before or after layout.
     #[serde(rename = "stage")]
     pub when: When,
+    /// Whether protected regions are eligible for substitution.
     pub scope: Scope,
+    /// Disabled rules are skipped without compiling their patterns.
     pub enabled: bool,
+    /// Maximum matches per document, including matches whose text is unchanged.
     pub count: Option<usize>,
+    /// Backtracking budget for the enhanced regex engine.
     pub backtrack_limit: usize,
 }
 impl Default for ReplacementConfig {
@@ -63,16 +85,24 @@ enum Pattern {
     Regex(regex::Regex),
     Enhanced(fancy_regex::Regex),
 }
+/// An enabled substitution with its search pattern compiled for reuse.
 #[derive(Debug)]
 pub struct CompiledReplacement {
-    config: ReplacementConfig,
     pattern: Pattern,
+    replacement: String,
+    when: When,
+    scope: Scope,
+    count: Option<usize>,
 }
 
+/// Compiles enabled replacement rules.
+///
+/// # Errors
+/// Returns an error for an empty search pattern or an invalid regular expression.
 pub fn compile(rules: &[ReplacementConfig]) -> Result<Vec<CompiledReplacement>, String> {
     rules
         .iter()
-        .filter(|r| r.enabled)
+        .filter(|rule| rule.enabled)
         .map(|rule| {
             if rule.find.is_empty() {
                 return Err("replacement.find must not be empty".into());
@@ -90,8 +120,11 @@ pub fn compile(rules: &[ReplacementConfig]) -> Result<Vec<CompiledReplacement>, 
                 ),
             };
             Ok(CompiledReplacement {
-                config: rule.clone(),
                 pattern,
+                replacement: rule.replace.clone(),
+                when: rule.when,
+                scope: rule.scope,
+                count: rule.count,
             })
         })
         .collect()
@@ -110,28 +143,24 @@ impl CompiledReplacement {
         }
         match &self.pattern {
             Pattern::Literal(pattern) => {
-                for (pos, matched) in source.match_indices(pattern) {
-                    if *remaining == 0 {
-                        break;
-                    }
+                let matches = source.match_indices(pattern).take(*remaining);
+                for (pos, matched) in matches {
                     Self::propose_match(
                         source,
                         offset,
                         pos..pos + matched.len(),
-                        self.config.replace.as_str(),
+                        self.replacement.as_str(),
                         edits,
                     );
                     *remaining -= 1;
                 }
             }
             Pattern::Regex(regex) => {
-                for capture in regex.captures_iter(source) {
-                    if *remaining == 0 {
-                        break;
-                    }
-                    let matched = capture.get(0).expect("capture zero");
+                let captures = regex.captures_iter(source).take(*remaining);
+                for capture in captures {
+                    let matched = capture.get_match();
                     let mut replacement = String::new();
-                    capture.expand(&self.config.replace, &mut replacement);
+                    capture.expand(&self.replacement, &mut replacement);
                     Self::propose_match(
                         source,
                         offset,
@@ -143,14 +172,14 @@ impl CompiledReplacement {
                 }
             }
             Pattern::Enhanced(regex) => {
-                for capture in regex.captures_iter(source) {
-                    if *remaining == 0 {
-                        break;
-                    }
+                let captures = regex.captures_iter(source).take(*remaining);
+                for capture in captures {
                     let capture = capture.map_err(|e| FormatError::Replacement(e.to_string()))?;
-                    let matched = capture.get(0).expect("capture zero");
+                    let matched = capture
+                        .get(0)
+                        .expect("capture group zero contains the entire match");
                     let mut replacement = String::new();
-                    capture.expand(&self.config.replace, &mut replacement);
+                    capture.expand(&self.replacement, &mut replacement);
                     Self::propose_match(
                         source,
                         offset,
@@ -168,7 +197,7 @@ impl CompiledReplacement {
     fn propose_match<'a>(
         source: &str,
         offset: usize,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         replacement: impl Into<Cow<'a, str>>,
         edits: &mut EditPlan<'a>,
     ) {
@@ -180,16 +209,21 @@ impl CompiledReplacement {
 }
 
 pub(crate) fn is_active(config: &CompiledConfig, when: When) -> bool {
-    config
-        .replacements
-        .iter()
-        .any(|rule| rule.config.when == when)
+    config.replacements.iter().any(|rule| rule.when == when)
 }
 
+/// Applies the configured TeX replacements for one formatting stage.
+///
+/// # Errors
+/// Returns a formatting error when replacement evaluation fails.
 pub fn apply(source: &str, config: &CompiledConfig, when: When) -> Result<String, FormatError> {
     apply_for_kind(source, FileKind::Tex, config, when)
 }
 
+/// Applies replacements using syntax rules for the selected file kind.
+///
+/// # Errors
+/// Returns a formatting error when parsing or replacement evaluation fails.
 pub fn apply_for_kind(
     source: &str,
     kind: FileKind,
@@ -204,23 +238,21 @@ pub(crate) fn apply_recording(
     kind: FileKind,
     config: &CompiledConfig,
     when: When,
-    mut history: Option<&mut crate::edit_plan::EditHistory>,
+    mut history: Option<&mut EditHistory>,
 ) -> Result<String, FormatError> {
     let mut text = source.to_owned();
-    for rule in config.replacements.iter().filter(|r| r.config.when == when) {
-        let mut remaining = rule.config.count.unwrap_or(usize::MAX);
+    let stage_rules = config.replacements.iter().filter(|rule| rule.when == when);
+    for rule in stage_rules {
+        let mut remaining = rule.count.unwrap_or(usize::MAX);
         let mut edits = EditPlan::new();
-        if rule.config.scope == Scope::All {
+        if rule.scope == Scope::All {
             rule.propose_edits(&text, 0, &mut remaining, &mut edits)?;
         } else {
-            let ranges = if kind == FileKind::Bibtex {
-                crate::bibtex::protected_ranges(&text)?
-            } else if kind == FileKind::Bst {
-                crate::bst::protected_ranges(&text, true)
-            } else if kind == FileKind::Ist {
-                crate::ist::protected_ranges(&text, true)
-            } else {
-                protected_ranges(&text, &config.config)?
+            let ranges = match kind {
+                FileKind::Bibtex => crate::bibtex::protected_ranges(&text),
+                FileKind::Bst => crate::bst::protected_ranges(&text, true),
+                FileKind::Ist => crate::ist::protected_ranges(&text, true),
+                _ => syntax::protected_ranges(&text, &config.config)?,
             };
             let mut pos = 0usize;
             for range in ranges {

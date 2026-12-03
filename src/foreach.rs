@@ -3,11 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::block_storage::{BlockName, StructuralBlock as Block};
+use crate::edit_plan::RuleEdits;
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, Token, TokenKind};
-use crate::tikz_scan::{comment_end, group_end, node_body, path_command};
-use crate::trivia::skip_until as trivia;
-use crate::{CompiledConfig, FormatError};
+use crate::{CompiledConfig, FormatError, tikz_scan, trivia};
 
 #[derive(Clone)]
 struct Loop {
@@ -25,7 +24,7 @@ fn token_end(
     protected: &[Range<usize>],
 ) -> Option<usize> {
     let end = if source.as_bytes().get(start) == Some(&b'{') {
-        group_end(source, start, limit, protected)?
+        tikz_scan::group_end(source, start, limit, protected)?
     } else if source.as_bytes().get(start) == Some(&b'\\') {
         let (name, end) = syntax::command_at(source, start)?;
         end - usize::from(name.len() > 1 && name.ends_with('*'))
@@ -56,7 +55,7 @@ fn header_list(
     }
     let mut variables = 0;
     while cursor < limit {
-        cursor = trivia(source, cursor, limit);
+        cursor = trivia::skip_until(source, cursor, limit);
         if cursor >= limit {
             return None;
         }
@@ -64,11 +63,11 @@ fn header_list(
             if variables == 0 {
                 return None;
             }
-            let list = trivia(source, cursor + 2, limit);
+            let list = trivia::skip_until(source, cursor + 2, limit);
             return Some(list..token_end(source, list, limit, protected)?);
         }
         match source.as_bytes()[cursor] {
-            b'[' => cursor = group_end(source, cursor, limit, protected)?,
+            b'[' => cursor = tikz_scan::group_end(source, cursor, limit, protected)?,
             b'/' => cursor += 1,
             b'\\' => {
                 variables += 1;
@@ -80,22 +79,22 @@ fn header_list(
     None
 }
 
-pub(crate) fn list_edits(
+pub fn list_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+) -> Result<RuleEdits, FormatError> {
     use crate::argument_layout::ForeachListMode;
     use unicode_width::UnicodeWidthStr;
     if !source.contains("\\foreach") {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
     if analysis.declared_commands().contains("foreach")
         || config.config.syntax.commands.contains_key("foreach")
     {
-        return Ok(Default::default());
+        return Ok(RuleEdits::default());
     }
     let settings = &config.config.arguments;
     let width = config.config.wrap.columns;
@@ -104,12 +103,12 @@ pub(crate) fn list_edits(
     } else {
         "\n"
     };
-    let mut plan = crate::edit_plan::RuleEdits::default();
+    let mut plan = RuleEdits::default();
     for token in parsed.tokens.as_deref().expect("foreach tokens") {
         if token.kind != TokenKind::Command
             || syntax::is_protected(token.span.start, &parsed.protected)
-            || !syntax::command_at(source, token.span.start)
-                .is_some_and(|(name, _)| name == "foreach")
+            || syntax::command_at(source, token.span.start)
+                .is_none_or(|(name, _)| name != "foreach")
         {
             continue;
         }
@@ -160,7 +159,7 @@ pub(crate) fn list_edits(
         let mut output = String::from("{");
         let mut previous = list.start + 1;
         for item in items {
-            let start = trivia(source, item.start, item.end);
+            let start = trivia::skip_until(source, item.start, item.end);
             let mut end = item.start
                 + source[item.clone()]
                     .trim_end_matches([' ', '\t', '\r', '\n'])
@@ -191,13 +190,15 @@ fn list_boundary(output: &mut String, gap: &str, newline: &str, indent: &str) {
     if gap.contains('%') {
         // Retain comment text, its line ending, and any intentional blank lines.
         if let Some(end) = gap.rfind('\n') {
-            output.push_str(&gap[..end + 1]);
+            output.push_str(&gap[..=end]);
         } else {
             output.push_str(gap);
             output.push_str(newline);
         }
-    } else if gap.bytes().filter(|&byte| byte == b'\n').count() > 1 {
-        output.push_str(&gap[..gap.rfind('\n').expect("blank line") + 1]);
+    } else if let Some(end) = gap.rfind('\n')
+        && gap[..end].contains('\n')
+    {
+        output.push_str(&gap[..=end]);
     } else {
         if gap.is_empty() {
             output.push('%');
@@ -217,13 +218,13 @@ fn list_items(
     let mut at = start;
     while at < body.end {
         match source.as_bytes()[at] {
-            b'{' => at = group_end(source, at, body.end, protected)?,
+            b'{' => at = tikz_scan::group_end(source, at, body.end, protected)?,
             // pgffor.code.tex's scanround shields a leading coordinate's comma.
-            b'(' if trivia(source, start, at) == at => {
-                at = syntax::balanced_end(source, at, b'(', b')').filter(|end| *end <= body.end)?
+            b'(' if trivia::skip_until(source, start, at) == at => {
+                at = syntax::balanced_end(source, at, b'(', b')').filter(|end| *end <= body.end)?;
             }
             b'\\' => at = syntax::command_at(source, at)?.1,
-            b'%' => at = comment_end(source, at, body.end),
+            b'%' => at = tikz_scan::comment_end(source, at, body.end),
             b',' => {
                 items.push(start..at + 1);
                 at += 1;
@@ -249,8 +250,8 @@ fn statement_end(
             continue;
         }
         match source.as_bytes()[cursor] {
-            b'%' => cursor = comment_end(source, cursor, limit),
-            b'{' => cursor = group_end(source, cursor, limit, protected)?,
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, limit),
+            b'{' => cursor = tikz_scan::group_end(source, cursor, limit, protected)?,
             b'\\' => cursor = syntax::command_at(source, cursor)?.1,
             b';' => return Some(cursor + 1),
             b'}' => return None,
@@ -275,7 +276,7 @@ fn parse(
         return None;
     }
     let header = header_end(source, start, limit, protected)?;
-    let body_start = trivia(source, header, limit);
+    let body_start = trivia::skip_until(source, header, limit);
     let result = if source[body_start..].starts_with("\\foreach")
         && syntax::command_at(source, body_start).is_some_and(|(name, _)| name == "foreach")
     {
@@ -288,7 +289,7 @@ fn parse(
             group: None,
         }
     } else if source.as_bytes().get(body_start) == Some(&b'{') {
-        let finish = group_end(source, body_start, limit, protected)?;
+        let finish = tikz_scan::group_end(source, body_start, limit, protected)?;
         if finish > limit {
             return None;
         }
@@ -344,7 +345,7 @@ impl ScopeIndex {
                     events.push((block.body.end, false, block.body.end));
                 }
             }
-            if block.kind == BlockKind::Environment && crate::tikz_scan::environment(&block.name)
+            if block.kind == BlockKind::Environment && tikz_scan::environment(&block.name)
                 || block.kind == BlockKind::Command && block.name == "tikz"
             {
                 tikz.push(block.body.clone());
@@ -454,21 +455,22 @@ impl<N: BlockName> PathScanner<'_, N> {
             {
                 continue;
             }
-            let path = path_command(name) && (tikz || self.scopes.in_tikz(token));
+            let path = tikz_scan::path_command(name) && (tikz || self.scopes.in_tikz(token));
             if name != "tikz" && !path {
                 continue;
             }
             let limit = self.scopes.limit(token, self.blocks, scope.end);
             if name == "tikz" {
-                let mut cursor = trivia(source, token.span.end, limit);
+                let mut cursor = trivia::skip_until(source, token.span.end, limit);
                 if source.as_bytes().get(cursor) == Some(&b'[') {
-                    let Some(end) = group_end(source, cursor, limit, self.protected) else {
+                    let Some(end) = tikz_scan::group_end(source, cursor, limit, self.protected)
+                    else {
                         continue;
                     };
-                    cursor = trivia(source, end, limit);
+                    cursor = trivia::skip_until(source, end, limit);
                 }
                 if source.as_bytes().get(cursor) == Some(&b'{') {
-                    if let Some(end) = group_end(source, cursor, limit, self.protected) {
+                    if let Some(end) = tikz_scan::group_end(source, cursor, limit, self.protected) {
                         self.with_body(token.span.start..end, cursor + 1..end - 1, depth);
                         skip_until = end;
                     }
@@ -480,7 +482,7 @@ impl<N: BlockName> PathScanner<'_, N> {
                 && let Some(end) = statement_end(source, token.span.end, limit, self.protected)
             {
                 let body = matches!(name, "node" | "matrix")
-                    .then(|| node_body(source, token.span.end, end, self.protected))
+                    .then(|| tikz_scan::node_body(source, token.span.end, end, self.protected))
                     .flatten();
                 if let Some(body) = body {
                     self.with_body(token.span.start..end, body, depth);
@@ -499,7 +501,7 @@ impl<N: BlockName> PathScanner<'_, N> {
     }
 }
 
-pub(crate) fn add_blocks<N: BlockName>(
+pub fn add_blocks<N: BlockName>(
     source: &str,
     tokens: &[Token],
     blocks: &mut Vec<Block<N>>,

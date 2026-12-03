@@ -51,8 +51,9 @@ impl Slots {
     }
 }
 
+/// A parsed xparse argument specification in logical slot order.
 #[derive(Clone, Debug)]
-pub(crate) struct Signature {
+pub struct Signature {
     slots: Slots,
 }
 
@@ -118,18 +119,20 @@ static STAR_OPTIONAL_SLOTS: [Slot; 9] = [
     STAR, OPTIONAL, MANDATORY, MANDATORY, MANDATORY, MANDATORY, MANDATORY, MANDATORY, MANDATORY,
 ];
 
+/// A present operand's slot index, complete spelling and body range.
 #[derive(Clone, Debug)]
-pub(crate) struct ArgumentSlot {
+pub struct ArgumentSlot {
     pub range: Range<usize>,
     pub body: Range<usize>,
     pub slot: usize,
 }
 
-pub(crate) fn extended(signature: &str) -> bool {
+/// Tests whether a signature needs parsing beyond the compact argument alphabet.
+pub fn extended(signature: &str) -> bool {
     !signature.bytes().all(|byte| b"moOpgld".contains(&byte))
 }
 
-fn token(source: &str, cursor: &mut usize) -> Option<String> {
+fn token<'source>(source: &'source str, cursor: &mut usize) -> Option<&'source str> {
     *cursor = trivia::skip(source, *cursor);
     let start = *cursor;
     if let Some((name, end)) = command_at(source, start) {
@@ -137,13 +140,151 @@ fn token(source: &str, cursor: &mut usize) -> Option<String> {
     } else {
         *cursor += source[start..].chars().next()?.len_utf8();
     }
-    Some(source[start..*cursor].to_owned())
+    Some(&source[start..*cursor])
 }
 
 fn group(source: &str, cursor: &mut usize) -> Option<Range<usize>> {
     let start = trivia::skip(source, *cursor);
     *cursor = balanced_end(source, start, b'{', b'}')?;
     Some(start + 1..*cursor - 1)
+}
+
+fn embellishment_tokens(
+    source: &str,
+    cursor: &mut usize,
+    defaults_expected: bool,
+) -> Option<Vec<String>> {
+    let range = group(source, cursor)?;
+    let mut position = range.start;
+    let mut tokens = Vec::new();
+    while trivia::skip(source, position) < range.end {
+        let value = token(source, &mut position)?;
+        if position > range.end || tokens.iter().any(|token| token == value) {
+            return None;
+        }
+        tokens.push(value.to_owned());
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    if defaults_expected {
+        let defaults = group(source, cursor)?;
+        let mut position = defaults.start;
+        let mut default_count = 0;
+        while trivia::skip(source, position) < defaults.end {
+            let begin = trivia::skip(source, position);
+            if source.as_bytes()[begin] == b'{' {
+                group(source, &mut position)?;
+            } else {
+                token(source, &mut position)?;
+            }
+            default_count += 1;
+        }
+        if default_count != tokens.len() {
+            return None;
+        }
+    }
+    Some(tokens)
+}
+
+fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
+    let mut cursor = 0;
+    let mut slots = Vec::new();
+    let mut arguments = 0;
+    while trivia::skip(source, cursor) < source.len() {
+        cursor = trivia::skip(source, cursor);
+        let mut skip_space = true;
+        let mut modifiers = false;
+        loop {
+            match source.as_bytes().get(cursor) {
+                Some(b'+' | b'!') => {
+                    if source.as_bytes()[cursor] == b'!' {
+                        skip_space = false;
+                    }
+                    cursor = trivia::skip(source, cursor + 1);
+                    modifiers = true;
+                }
+                Some(b'>') => {
+                    cursor += 1;
+                    group(source, &mut cursor)?;
+                    cursor = trivia::skip(source, cursor);
+                    modifiers = true;
+                }
+                _ => break,
+            }
+        }
+        let kind = *source.as_bytes().get(cursor)?;
+        cursor += 1;
+        let mut count = 1;
+        let kind = match kind {
+            b'm' => Kind::Mandatory,
+            b'o' | b'O' => {
+                if kind == b'O' {
+                    group(source, &mut cursor)?;
+                }
+                Kind::Optional {
+                    open: Cow::Borrowed("["),
+                    close: Cow::Borrowed("]"),
+                    required: false,
+                }
+            }
+            b'g' | b'G' => {
+                if kind == b'G' {
+                    group(source, &mut cursor)?;
+                }
+                Kind::Optional {
+                    open: Cow::Borrowed("{"),
+                    close: Cow::Borrowed("}"),
+                    required: false,
+                }
+            }
+            b'd' | b'D' | b'r' | b'R' => {
+                let open = token(source, &mut cursor)?;
+                let close = token(source, &mut cursor)?;
+                if matches!(kind, b'D' | b'R') {
+                    group(source, &mut cursor)?;
+                }
+                Kind::Optional {
+                    open: Cow::Owned(open.to_owned()),
+                    close: Cow::Owned(close.to_owned()),
+                    required: matches!(kind, b'r' | b'R'),
+                }
+            }
+            b's' => Kind::Token(Cow::Borrowed("*")),
+            b't' => {
+                let start = trivia::skip(source, cursor);
+                if source.as_bytes().get(start) == Some(&b'{') {
+                    let range = group(source, &mut cursor)?;
+                    let mut position = range.start;
+                    let value = token(source, &mut position)?;
+                    if trivia::skip(source, position) != range.end {
+                        return None;
+                    }
+                    Kind::Token(Cow::Owned(value.to_owned()))
+                } else {
+                    Kind::Token(Cow::Owned(token(source, &mut cursor)?.to_owned()))
+                }
+            }
+            b'e' | b'E' => {
+                let tokens = embellishment_tokens(source, &mut cursor, kind == b'E')?;
+                count = tokens.len();
+                Kind::Embellishments(tokens)
+            }
+            b'u' => Kind::Until(source[group(source, &mut cursor)?].to_owned()),
+            b'v' => Kind::Verbatim,
+            b'b' => Kind::Body,
+            _ => return None,
+        };
+        if modifiers && matches!(kind, Kind::Body) && !skip_space {
+            return None;
+        }
+        arguments += count;
+        if arguments > 9 {
+            return None;
+        }
+        slots.push(Slot { kind, skip_space });
+    }
+    Some(slots)
 }
 
 impl Signature {
@@ -175,7 +316,7 @@ impl Signature {
         if source.as_bytes().get(end.wrapping_sub(1)) != Some(&b'*') {
             return end;
         }
-        for slot in self.slots.as_slice().iter() {
+        for slot in self.slots.as_slice() {
             match &slot.kind {
                 Kind::Token(token) if token == "*" => return end - 1,
                 Kind::Optional {
@@ -192,14 +333,11 @@ impl Signature {
         // Built-in and compact declaration grammars share immutable slots.
         // Extended grammars keep the full parser and its validation below.
         if source.len() <= 9 {
-            let (slots, tail) = if let Some(tail) = source.strip_prefix("so") {
-                (&STAR_OPTIONAL_SLOTS, tail)
-            } else if let Some(tail) = source.strip_prefix('s') {
-                (&STAR_SLOTS, tail)
-            } else if let Some(tail) = source.strip_prefix('o') {
-                (&OPTIONAL_SLOTS, tail)
-            } else {
-                (&MANDATORY_SLOTS, source)
+            let (slots, tail) = match source.as_bytes() {
+                [b's', b'o', ..] => (&STAR_OPTIONAL_SLOTS, &source[2..]),
+                [b's', ..] => (&STAR_SLOTS, &source[1..]),
+                [b'o', ..] => (&OPTIONAL_SLOTS, &source[1..]),
+                _ => (&MANDATORY_SLOTS, source),
             };
             if tail.bytes().all(|byte| byte == b'm') {
                 return Some(Self {
@@ -216,131 +354,7 @@ impl Signature {
                 slots: Slots::Shared(Arc::clone(slots)),
             });
         }
-        let mut cursor = 0;
-        let mut slots = Vec::new();
-        let mut arguments = 0;
-        while trivia::skip(source, cursor) < source.len() {
-            cursor = trivia::skip(source, cursor);
-            let mut skip_space = true;
-            let mut modifiers = false;
-            loop {
-                match source.as_bytes().get(cursor) {
-                    Some(b'+' | b'!') => {
-                        if source.as_bytes()[cursor] == b'!' {
-                            skip_space = false;
-                        }
-                        cursor = trivia::skip(source, cursor + 1);
-                        modifiers = true;
-                    }
-                    Some(b'>') => {
-                        cursor += 1;
-                        group(source, &mut cursor)?;
-                        cursor = trivia::skip(source, cursor);
-                        modifiers = true;
-                    }
-                    _ => break,
-                }
-            }
-            let kind = *source.as_bytes().get(cursor)?;
-            cursor += 1;
-            let mut count = 1;
-            let kind = match kind {
-                b'm' => Kind::Mandatory,
-                b'o' | b'O' => {
-                    if kind == b'O' {
-                        group(source, &mut cursor)?;
-                    }
-                    Kind::Optional {
-                        open: Cow::Borrowed("["),
-                        close: Cow::Borrowed("]"),
-                        required: false,
-                    }
-                }
-                b'g' | b'G' => {
-                    if kind == b'G' {
-                        group(source, &mut cursor)?;
-                    }
-                    Kind::Optional {
-                        open: Cow::Borrowed("{"),
-                        close: Cow::Borrowed("}"),
-                        required: false,
-                    }
-                }
-                b'd' | b'D' | b'r' | b'R' => {
-                    let open = token(source, &mut cursor)?;
-                    let close = token(source, &mut cursor)?;
-                    if matches!(kind, b'D' | b'R') {
-                        group(source, &mut cursor)?;
-                    }
-                    Kind::Optional {
-                        open: open.into(),
-                        close: close.into(),
-                        required: matches!(kind, b'r' | b'R'),
-                    }
-                }
-                b's' => Kind::Token(Cow::Borrowed("*")),
-                b't' => {
-                    let start = trivia::skip(source, cursor);
-                    if source.as_bytes().get(start) == Some(&b'{') {
-                        let range = group(source, &mut cursor)?;
-                        let mut position = range.start;
-                        let value = token(source, &mut position)?;
-                        if trivia::skip(source, position) != range.end {
-                            return None;
-                        }
-                        Kind::Token(value.into())
-                    } else {
-                        Kind::Token(token(source, &mut cursor)?.into())
-                    }
-                }
-                b'e' | b'E' => {
-                    let range = group(source, &mut cursor)?;
-                    let mut position = range.start;
-                    let mut tokens = Vec::new();
-                    while trivia::skip(source, position) < range.end {
-                        let value = token(source, &mut position)?;
-                        if position > range.end || tokens.contains(&value) {
-                            return None;
-                        }
-                        tokens.push(value);
-                    }
-                    if tokens.is_empty() {
-                        return None;
-                    }
-                    count = tokens.len();
-                    if kind == b'E' {
-                        let defaults = group(source, &mut cursor)?;
-                        let mut position = defaults.start;
-                        let mut default_count = 0;
-                        while trivia::skip(source, position) < defaults.end {
-                            let begin = trivia::skip(source, position);
-                            if source.as_bytes()[begin] == b'{' {
-                                group(source, &mut position)?;
-                            } else {
-                                token(source, &mut position)?;
-                            }
-                            default_count += 1;
-                        }
-                        if default_count != tokens.len() {
-                            return None;
-                        }
-                    }
-                    Kind::Embellishments(tokens)
-                }
-                b'u' => Kind::Until(source[group(source, &mut cursor)?].to_owned()),
-                b'v' => Kind::Verbatim,
-                b'b' => Kind::Body,
-                _ => return None,
-            };
-            if modifiers && matches!(kind, Kind::Body) && !skip_space {
-                return None;
-            }
-            arguments += count;
-            if arguments > 9 {
-                return None;
-            }
-            slots.push(Slot { kind, skip_space });
-        }
+        let slots = parse_extended_slots(source)?;
         let slots = Arc::from(slots.into_boxed_slice());
         if cacheable && let Ok(mut cache) = signature_cache().lock() {
             cache.insert(source, Arc::clone(&slots));
@@ -458,7 +472,7 @@ impl Signature {
     ) -> Option<usize> {
         let mut cursor = body.start;
         let mut argument_slot = 0;
-        for slot in self.slots.as_slice().iter() {
+        for slot in self.slots.as_slice() {
             let start = if slot.skip_space {
                 trivia::skip_until(source, cursor, body.end)
             } else {
@@ -512,34 +526,15 @@ impl Signature {
                     }
                 }
                 Kind::Embellishments(tokens) => {
-                    let mut seen = [false; 9];
-                    let mut next = start;
-                    loop {
-                        let token_start = if slot.skip_space {
-                            trivia::skip_until(source, next, body.end)
-                        } else {
-                            next
-                        };
-                        let Some(index) = tokens.iter().enumerate().position(|(i, token)| {
-                            !seen[i] && matches_token(source, token_start, body.end, token)
-                        }) else {
-                            break;
-                        };
-                        let token_end = token_start + tokens[index].len();
-                        let argument = trivia::skip_until(source, token_end, body.end);
-                        let end = argument_end(source, argument, body.end)?;
-                        visit(
-                            ArgumentSlot {
-                                range: token_start..end,
-                                body: argument_body(source, argument..end),
-                                slot: argument_slot + index,
-                            },
-                            true,
-                        );
-                        seen[index] = true;
-                        next = end;
-                        cursor = end;
-                    }
+                    scan_embellishments(
+                        source,
+                        body.end,
+                        &mut cursor,
+                        slot.skip_space,
+                        tokens,
+                        argument_slot,
+                        &mut visit,
+                    )?;
                 }
                 Kind::Until(delimiter) => {
                     let end = until_end(source, start, body.end, delimiter)?;
@@ -575,6 +570,48 @@ impl Signature {
         }
         Some(cursor)
     }
+}
+
+fn scan_embellishments(
+    source: &str,
+    limit: usize,
+    cursor: &mut usize,
+    skip_space: bool,
+    tokens: &[String],
+    argument_slot: usize,
+    visit: &mut impl FnMut(ArgumentSlot, bool),
+) -> Option<()> {
+    let mut seen = [false; 9];
+    let mut next = *cursor;
+    loop {
+        let token_start = if skip_space {
+            trivia::skip_until(source, next, limit)
+        } else {
+            next
+        };
+        let Some(index) = tokens
+            .iter()
+            .enumerate()
+            .position(|(i, token)| !seen[i] && matches_token(source, token_start, limit, token))
+        else {
+            break;
+        };
+        let token_end = token_start + tokens[index].len();
+        let argument = trivia::skip_until(source, token_end, limit);
+        let end = argument_end(source, argument, limit)?;
+        visit(
+            ArgumentSlot {
+                range: token_start..end,
+                body: argument_body(source, argument..end),
+                slot: argument_slot + index,
+            },
+            true,
+        );
+        seen[index] = true;
+        next = end;
+        *cursor = end;
+    }
+    Some(())
 }
 
 fn argument_body(source: &str, range: Range<usize>) -> Range<usize> {

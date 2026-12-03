@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    AlignmentInput, CompiledConfig, DEFAULT_ROW_BREAK, FormatError, Justification,
+    RowLayoutContext, column_spec, row_scanner,
+};
 use crate::syntax::{self, TokenKind};
 
 fn rows(body: &str, columns: usize) -> Option<Vec<&str>> {
@@ -95,54 +98,12 @@ pub(super) fn format(
             continue;
         };
         let table = crate::trivia::skip(source, end);
-        let Some((name, true, header)) = syntax::env_at(source, table) else {
+        let Some((name, header, rule)) = supertabular_rule(source, table, config, &analysis) else {
             continue;
         };
-        if !matches!(
-            name,
-            "supertabular" | "mpsupertabular" | "supertabular*" | "mpsupertabular*"
-        ) || analysis.declared_environments().contains(name)
-            || config
-                .config
-                .syntax
-                .environment_arguments
-                .contains_key(name)
-        {
-            continue;
-        }
-        let Some(rule) = config.alignment.rules.get(name).filter(|rule| {
-            rule.settings.enabled
-                && rule.settings.delimiter == "&"
-                && rule.settings.row_break == DEFAULT_ROW_BREAK
-        }) else {
+        let Some((spec, preamble_end)) = simple_preamble(source, header, name) else {
             continue;
         };
-        let args = crate::layout::signature_argument_ranges(
-            source,
-            header..source.len(),
-            crate::package_tables::header_signature(name)
-                .unwrap()
-                .bytes(),
-        );
-        if args
-            .iter()
-            .filter(|arg| source.as_bytes()[arg.start] == b'{')
-            .count()
-            != if name.ends_with('*') { 2 } else { 1 }
-        {
-            continue;
-        }
-        let Some(arg) = args.last() else { continue };
-        let preamble = &source[arg.clone()];
-        let Some(spec) = preamble
-            .strip_prefix('{')
-            .and_then(|spec| spec.strip_suffix('}'))
-        else {
-            continue;
-        };
-        if !spec.bytes().all(|byte| b"lcr| ".contains(&byte)) {
-            continue;
-        }
         let count = spec.bytes().filter(|byte| b"lcr".contains(byte)).count();
         let Some(lines) = rows(&source[start + 1..end - 1], count).filter(|_| count >= 2) else {
             continue;
@@ -161,13 +122,10 @@ pub(super) fn format(
             continue;
         }
         let columns = (rule.settings.justification == Justification::Columns)
-            .then(|| column_spec::for_environment(name, &source[header..arg.end], declarations))
+            .then(|| {
+                column_spec::for_environment(name, &source[header..preamble_end], declarations)
+            })
             .flatten();
-        let newline = if source.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
         let prefix = &source[syntax::line_start(source, token.span.start)..token.span.start];
         if !prefix.trim_matches([' ', '\t']).is_empty() {
             continue;
@@ -180,8 +138,8 @@ pub(super) fn format(
             body.push_str(&unit);
             body.push_str(line);
         }
-        let parsed = split_rows(&body, 0..body.len(), rule, &[], name, false, false)?;
-        let aligned = format_rows(
+        let parsed = row_scanner::split_rows(&body, 0..body.len(), rule, &[], name, false, false)?;
+        let aligned = super::format_rows(
             &body,
             parsed,
             rule,
@@ -201,20 +159,82 @@ pub(super) fn format(
                 protected: &[],
             },
         )?;
-        let mut result = String::from("{%");
-        for line in aligned.trim_start_matches('\n').lines() {
-            result.push_str(newline);
-            result.push_str(line);
-            if line.trim() != r"\hline" {
-                result.push('%');
-            }
-        }
-        result.push_str(newline);
-        result.push_str(prefix);
-        result.push('}');
+        let result = render_head(&aligned, prefix, source);
         if result != source[start..end] {
             edits.replace(start..end, result);
         }
     }
     edits.apply_ordered(source)
+}
+
+fn simple_preamble<'a>(source: &'a str, header: usize, name: &str) -> Option<(&'a str, usize)> {
+    let args = crate::layout::signature_argument_ranges(
+        source,
+        header..source.len(),
+        crate::package_tables::header_signature(name)?.bytes(),
+    );
+    if args
+        .iter()
+        .filter(|arg| source.as_bytes()[arg.start] == b'{')
+        .count()
+        != if name.ends_with('*') { 2 } else { 1 }
+    {
+        return None;
+    }
+    let arg = args.last()?;
+    let preamble = &source[arg.clone()];
+    let spec = preamble.strip_prefix('{')?.strip_suffix('}')?;
+    if !spec.bytes().all(|byte| b"lcr| ".contains(&byte)) {
+        return None;
+    }
+    Some((spec, arg.end))
+}
+
+fn render_head(aligned: &str, prefix: &str, source: &str) -> String {
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut result = String::from("{%");
+    for line in aligned.trim_start_matches('\n').lines() {
+        result.push_str(newline);
+        result.push_str(line);
+        if line.trim() != r"\hline" {
+            result.push('%');
+        }
+    }
+    result.push_str(newline);
+    result.push_str(prefix);
+    result.push('}');
+    result
+}
+
+fn supertabular_rule<'s, 'c>(
+    source: &'s str,
+    table: usize,
+    config: &'c CompiledConfig,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Option<(&'s str, usize, &'c super::CompiledRule)> {
+    let (name, true, header) = syntax::env_at(source, table)? else {
+        return None;
+    };
+    if !matches!(
+        name,
+        "supertabular" | "mpsupertabular" | "supertabular*" | "mpsupertabular*"
+    ) || analysis.declared_environments().contains(name)
+        || config
+            .config
+            .syntax
+            .environment_arguments
+            .contains_key(name)
+    {
+        return None;
+    }
+    let rule = config.alignment.rules.get(name).filter(|rule| {
+        rule.settings.enabled
+            && rule.settings.delimiter == "&"
+            && rule.settings.row_break == DEFAULT_ROW_BREAK
+    })?;
+    Some((name, header, rule))
 }

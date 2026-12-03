@@ -1,6 +1,7 @@
+//! Fold wide mathematical table cells while preserving nested matrix boundaries.
+
 use super::RowFold;
-use crate::syntax;
-use crate::wrap::display_width;
+use crate::{syntax, wrap};
 
 pub(super) fn layout(
     text: &str,
@@ -15,7 +16,8 @@ pub(super) fn layout(
     let unit = fold.unit.as_str();
     let limit = fold.limit;
     let newline = fold.newline;
-    let margin = display_width(indent, 0, tab_width) + display_width(unit, 0, tab_width);
+    let margin =
+        wrap::display_width(indent, 0, tab_width) + wrap::display_width(unit, 0, tab_width);
     let continuation = format!("{indent}{unit}{unit}");
     let start_column = margin + 1 + after;
     let (prefix, math, suffix) = if let Some(arg) = text.strip_prefix(r"\parbox") {
@@ -37,7 +39,7 @@ pub(super) fn layout(
         .strip_prefix(r"$\begin{matrix}")
         .and_then(|body| body.strip_suffix(r"\end{matrix}$"))
     {
-        if !fold.compact_matrix {
+        if fold.table_math != super::TableMath::CompactMatrices {
             return None;
         }
         if body.contains(['&', '$']) || body.contains(r"\begin") || body.contains(r"\end") {
@@ -67,13 +69,14 @@ pub(super) fn layout(
         let open = format!(r"{prefix}$\begin{{matrix}}");
         let close = format!(r"\end{{matrix}}${suffix}");
         let compact = format!("{open}{rows}{close}");
-        let fits =
-            |value: &str, offset| offset + display_width(value, offset, tab_width) + 3 <= limit;
+        let fits = |value: &str, offset| {
+            offset + wrap::display_width(value, offset, tab_width) + 3 <= limit
+        };
         if fits(&compact, start_column) {
             return Some(compact);
         }
         let close_indent = format!("{indent}{unit}");
-        let inner_column = display_width(&continuation, 0, tab_width);
+        let inner_column = wrap::display_width(&continuation, 0, tab_width);
         let rows = if fits(&rows, inner_column) {
             rows
         } else {
@@ -107,7 +110,7 @@ fn wrap_math(
     newline: &str,
     tab_width: usize,
 ) -> Option<String> {
-    if start_column + display_width(text, start_column, tab_width) <= limit {
+    if start_column + wrap::display_width(text, start_column, tab_width) <= limit {
         return None;
     }
     let mut gaps = Vec::new();
@@ -132,16 +135,16 @@ fn wrap_math(
     for (index, gap) in gaps.iter().enumerate() {
         let part = &text[start..gap.start];
         result.push_str(part);
-        column += display_width(part, column, tab_width);
+        column += wrap::display_width(part, column, tab_width);
         let next = gaps.get(index + 1).map_or(text.len(), |next| next.start);
-        if column + display_width(&text[gap.start..next], column, tab_width) > limit {
+        if column + wrap::display_width(&text[gap.start..next], column, tab_width) > limit {
             result.push_str(newline);
             result.push_str(continuation);
-            column = display_width(continuation, 0, tab_width);
+            column = wrap::display_width(continuation, 0, tab_width);
             split = true;
         } else {
             result.push_str(&text[gap.clone()]);
-            column += display_width(&text[gap.clone()], column, tab_width);
+            column += wrap::display_width(&text[gap.clone()], column, tab_width);
         }
         start = gap.end;
     }

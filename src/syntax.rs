@@ -1,6 +1,9 @@
+//! TeX tokenization, protected source ranges and structural blocks for layout.
+
 pub(crate) mod arguments;
 mod context_verbatim;
 mod declarations;
+mod passive_runs;
 mod protection_branch;
 mod protection_tape;
 #[doc(hidden)]
@@ -17,6 +20,7 @@ use conditions::{
     inactive_branch_marker, literal_case_number, literal_integer, literal_numeric_condition,
     numeric_test_end,
 };
+use protection_branch::EnvironmentBranch;
 
 pub(crate) use crate::block_storage::SharedBlock;
 use crate::block_storage::{BlockName, NamePool, NameStore, OwnedNames, StructuralBlock};
@@ -28,6 +32,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,6 +42,7 @@ pub(crate) enum CompiledRegex {
     Backtrack(Arc<fancy_regex::Regex>),
 }
 
+/// Compiled command, environment, conditional, item and special-delimiter matchers.
 #[derive(Debug)]
 pub struct CompiledSyntax {
     pub(crate) command: Option<Arc<CompiledRegex>>,
@@ -56,14 +62,14 @@ enum Matcher {
 static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Arc<CompiledRegex>>>> = OnceLock::new();
 
 fn compile_regex(pattern: &str) -> Result<Arc<CompiledRegex>, String> {
-    match regex::Regex::new(pattern) {
-        Ok(re) => Ok(Arc::new(CompiledRegex::Fast(Arc::new(re)))),
-        Err(_) => fancy_regex::RegexBuilder::new(pattern)
-            .backtrack_limit(1_000_000)
-            .build()
-            .map(|re| Arc::new(CompiledRegex::Backtrack(Arc::new(re))))
-            .map_err(|e| e.to_string()),
+    if let Ok(regex) = regex::Regex::new(pattern) {
+        return Ok(Arc::new(CompiledRegex::Fast(Arc::new(regex))));
     }
+    fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(1_000_000)
+        .build()
+        .map(|re| Arc::new(CompiledRegex::Backtrack(Arc::new(re))))
+        .map_err(|e| e.to_string())
 }
 
 fn cached_regex(pattern: &str, enabled: bool) -> Result<Arc<CompiledRegex>, String> {
@@ -71,24 +77,37 @@ fn cached_regex(pattern: &str, enabled: bool) -> Result<Arc<CompiledRegex>, Stri
         return compile_regex(pattern);
     }
     let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(regex) = cache.get(pattern) {
+    if let Ok(entries) = cache.lock()
+        && let Some(regex) = entries.get(pattern)
+    {
         return Ok(Arc::clone(regex));
     }
     let regex = compile_regex(pattern)?;
-    if cache.len() >= 256 {
-        cache.clear();
+    if let Ok(mut entries) = cache.lock() {
+        if let Some(existing) = entries.get(pattern) {
+            return Ok(Arc::clone(existing));
+        }
+        if entries.len() >= 256 {
+            entries.clear();
+        }
+        entries.insert(pattern.into(), Arc::clone(&regex));
     }
-    cache.insert(pattern.into(), Arc::clone(&regex));
     Ok(regex)
 }
 
+/// Compiles the configured syntax patterns using the shared regex cache.
+///
+/// # Errors
+/// Returns a pattern or delimiter error as described in [`compile_with_cache`].
 pub fn compile(config: &SyntaxConfig) -> Result<CompiledSyntax, String> {
     compile_with_cache(config, true)
 }
 
+/// Compiles syntax patterns, optionally reusing previously compiled regexes.
+///
+/// # Errors
+/// Returns an error for invalid patterns, missing special-rule names or delimiters,
+/// a special regex matching the empty input, or a middle delimiter equal to an endpoint.
 pub fn compile_with_cache(config: &SyntaxConfig, enabled: bool) -> Result<CompiledSyntax, String> {
     let optional = |s: &Option<String>| {
         s.as_deref()
@@ -218,17 +237,26 @@ fn special_matches(
         .collect()
 }
 
+/// Tests a byte offset against sorted, non-overlapping protected ranges.
+#[must_use]
 pub fn is_protected(offset: usize, ranges: &[Range<usize>]) -> bool {
     let index = ranges.partition_point(|range| range.end <= offset);
     ranges.get(index).is_some_and(|range| range.start <= offset)
 }
 
+/// Tests a nonempty span against sorted, non-overlapping protected ranges.
+#[must_use]
 pub fn overlaps(range: &Range<usize>, ranges: &[Range<usize>]) -> bool {
     let index = ranges.partition_point(|r| r.end <= range.start);
     ranges.get(index).is_some_and(|r| r.start < range.end)
 }
 
-pub fn is_escaped(source: &str, offset: usize) -> bool {
+/// Returns whether an odd number of backslashes immediately precedes `offset`.
+///
+/// # Panics
+/// Panics if `offset` exceeds the byte length of `source`.
+#[must_use]
+pub const fn is_escaped(source: &str, offset: usize) -> bool {
     let bytes = source.as_bytes();
     let mut count = 0;
     let mut pos = offset;
@@ -239,6 +267,8 @@ pub fn is_escaped(source: &str, offset: usize) -> bool {
     count % 2 == 1
 }
 
+/// Reads a control sequence at a backslash, returning its name and exclusive byte end.
+#[must_use]
 pub fn command_at(source: &str, start: usize) -> Option<(&str, usize)> {
     if source.as_bytes().get(start) != Some(&b'\\') {
         return None;
@@ -357,71 +387,13 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
         return Some(argument.end);
     }
     if base == "use:c" {
-        let start = skip_trivia(source, end);
-        if let Some(finish) = balanced_end(source, start, b'{', b'}') {
-            let factory = source[start + 1..finish - 1]
-                .split_whitespace()
-                .collect::<String>();
-            if matches!(
-                factory.as_str(),
-                "#1DocumentEnvironment" | "#1DocumentCommand"
-            ) {
-                return arguments::signature_end(
-                    source,
-                    finish,
-                    if factory.ends_with("Environment") {
-                        "mmmm"
-                    } else {
-                        "mmm"
-                    },
-                );
-            }
-        }
+        return constructed_factory_end(source, end);
     }
     if base == "MakeSetupCommand" {
         return delayed_data_end(source, base, end);
     }
     if base == "begingroup" {
-        // Common expansion idiom: the generated replacement closes the local
-        // group before executing its expanded payload. Keep the unit intact.
-        let mut start = skip_trivia(source, end);
-        while let Some(("catcode", after)) = command_at(source, start) {
-            let Some((character, code, finish)) = literal_catcode_assignment(source, after, true)
-            else {
-                break;
-            };
-            if matches!(character, 37 | 92 | 123 | 125) || matches!(code, 0 | 1 | 2 | 14) {
-                break;
-            }
-            start = skip_trivia(source, finish);
-        }
-        if let Some((kind @ ("def" | "edef" | "xdef"), after)) = command_at(source, start)
-            && let Some((target, after_target)) = command_at(source, skip_trivia(source, after))
-            && let Some(body) = parameter_text_end(source, after_target)
-            && let Some(finish) = balanced_end(source, body, b'{', b'}')
-            && let Some(("endgroup", payload)) = command_at(source, skip_trivia(source, body + 1))
-            && let Some((called, after_call)) = command_at(source, skip_trivia(source, finish))
-            && target == called
-        {
-            let parameters = source[after_target..body].trim();
-            if parameters.is_empty() {
-                return Some(after_call);
-            }
-            // An expanded identity macro replays its delimited argument with
-            // the delimiter converted to a character by \string.
-            if kind != "def"
-                && let Some(delimiter) = parameters.strip_prefix("#1")
-                && delimiter.len() == 1
-                && delimiter.as_bytes()[0].is_ascii_alphabetic()
-                && let Some(rest) = source[payload..finish - 1].trim().strip_prefix("#1")
-                && let rest = rest.trim_start()
-                && let Some(("string", end)) = command_at(rest, 0)
-                && rest[end..].trim() == delimiter
-                && xparse::until_end(source, after_call, source.len(), delimiter).is_some()
-            {
-                return Some(after_call);
-            }
-        }
+        return expanded_group_call_end(source, end);
     }
     // Expansion suppression and token comparisons read tokens as data. A
     // literal \verb, conditional or incomplete command in these operands
@@ -470,31 +442,7 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
     ) {
         return literal_integer(source, end).map(|(_, finish)| finish);
     }
-    let token_list = match base {
-        "message" | "errmessage" | "special" | "mark" | "unexpanded" | "expanded" => {
-            Some(skip_trivia(source, end))
-        }
-        "write" | "marks" => {
-            literal_integer(source, end).map(|(_, after)| skip_trivia(source, after))
-        }
-        "toks" => literal_integer(source, end).map(|(_, after)| {
-            let next = skip_trivia(source, after);
-            skip_trivia(
-                source,
-                next + usize::from(source.as_bytes().get(next) == Some(&b'=')),
-            )
-        }),
-        "everyjob" | "everypar" | "everymath" | "everydisplay" | "everyhbox" | "everyvbox"
-        | "everycr" | "everyeof" | "output" | "errhelp" => {
-            let start = skip_trivia(source, end);
-            Some(skip_trivia(
-                source,
-                start + usize::from(source.as_bytes().get(start) == Some(&b'=')),
-            ))
-        }
-        _ => None,
-    };
-    if let Some(start) = token_list {
+    if let Some(start) = token_list_start(source, base, end) {
         return balanced_end(source, start, b'{', b'}');
     }
     if !matches!(
@@ -520,6 +468,101 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
     } else {
         None
     }
+}
+
+fn constructed_factory_end(source: &str, end: usize) -> Option<usize> {
+    let start = skip_trivia(source, end);
+    if let Some(finish) = balanced_end(source, start, b'{', b'}') {
+        let factory = source[start + 1..finish - 1]
+            .split_whitespace()
+            .collect::<String>();
+        if matches!(
+            factory.as_str(),
+            "#1DocumentEnvironment" | "#1DocumentCommand"
+        ) {
+            return arguments::signature_end(
+                source,
+                finish,
+                if factory.ends_with("Environment") {
+                    "mmmm"
+                } else {
+                    "mmm"
+                },
+            );
+        }
+    }
+    None
+}
+
+fn token_list_start(source: &str, base: &str, end: usize) -> Option<usize> {
+    match base {
+        "message" | "errmessage" | "special" | "mark" | "unexpanded" | "expanded" => {
+            Some(skip_trivia(source, end))
+        }
+        "write" | "marks" => {
+            literal_integer(source, end).map(|(_, after)| skip_trivia(source, after))
+        }
+        "toks" => literal_integer(source, end).map(|(_, after)| {
+            let next = skip_trivia(source, after);
+            skip_trivia(
+                source,
+                next + usize::from(source.as_bytes().get(next) == Some(&b'=')),
+            )
+        }),
+        "everyjob" | "everypar" | "everymath" | "everydisplay" | "everyhbox" | "everyvbox"
+        | "everycr" | "everyeof" | "output" | "errhelp" => {
+            let start = skip_trivia(source, end);
+            Some(skip_trivia(
+                source,
+                start + usize::from(source.as_bytes().get(start) == Some(&b'=')),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn expanded_group_call_end(source: &str, end: usize) -> Option<usize> {
+    // Common expansion idiom: the generated replacement closes the local
+    // group before executing its expanded payload. Keep the unit intact.
+    let mut start = skip_trivia(source, end);
+    while let Some(("catcode", after)) = command_at(source, start) {
+        let Some((character, code, finish)) = literal_catcode_assignment(source, after, true)
+        else {
+            break;
+        };
+        if matches!(character, 37 | 92 | 123 | 125) || matches!(code, 0 | 1 | 2 | 14) {
+            break;
+        }
+        start = skip_trivia(source, finish);
+    }
+    if let Some((kind @ ("def" | "edef" | "xdef"), after)) = command_at(source, start)
+        && let Some((target, after_target)) = command_at(source, skip_trivia(source, after))
+        && let Some(body) = parameter_text_end(source, after_target)
+        && let Some(finish) = balanced_end(source, body, b'{', b'}')
+        && let Some(("endgroup", payload)) = command_at(source, skip_trivia(source, body + 1))
+        && let Some((called, after_call)) = command_at(source, skip_trivia(source, finish))
+        && target == called
+    {
+        let parameters = source[after_target..body].trim();
+        if parameters.is_empty() {
+            return Some(after_call);
+        }
+        // An expanded identity macro replays its delimited argument with
+        // the delimiter converted to a character by \string.
+        if kind != "def"
+            && let Some(delimiter) = parameters.strip_prefix("#1")
+            && delimiter.len() == 1
+            && delimiter.as_bytes()[0].is_ascii_alphabetic()
+            && let Some(rest) = source[payload..finish - 1].trim().strip_prefix("#1")
+            && let rest = rest.trim_start()
+            && let Some(("string", end)) = command_at(rest, 0)
+            && rest[end..].trim() == delimiter
+            && xparse::until_end(source, after_call, source.len(), delimiter).is_some()
+        {
+            return Some(after_call);
+        }
+    }
+    None
 }
 
 fn tex_token_end(source: &str, start: usize) -> Option<usize> {
@@ -612,7 +655,7 @@ fn primitive_test_end(source: &str, name: &str, end: usize) -> Option<usize> {
         | "if_mode_math:"
         | "if_mode_vertical:" => Some(start),
         "if_bool:N" | "if_box_empty:N" | "if_eof:w" | "if_hbox:N" | "if_vbox:N"
-        | "if_cs_exist:N" => tex_token_end(source, start),
+        | "if_cs_exist:N" | "ifdefined" | "ifprimitive" => tex_token_end(source, start),
         "if:w" | "if_catcode:w" | "if_charcode:w" | "if_meaning:w" => {
             tex_token_end(source, tex_token_end(source, start)?)
         }
@@ -620,8 +663,7 @@ fn primitive_test_end(source: &str, name: &str, end: usize) -> Option<usize> {
         "if_cs_exist:w" => constructed_csname_body(source, start).map(|(_, finish)| finish),
         "if_dim:w" => conditions::numeric_test_end(source, "ifdim", start),
         "if_int_compare:w" => conditions::numeric_test_end(source, "ifnum", start),
-        "if_int_odd:w" => conditions::numeric_test_end(source, "ifodd", start),
-        "if_predicate:w" => conditions::numeric_test_end(source, "ifodd", start),
+        "if_int_odd:w" | "if_predicate:w" => conditions::numeric_test_end(source, "ifodd", start),
         "ifcase" => literal_integer(source, start)
             .filter(|(_, finish)| source[start..*finish].contains('`'))
             .map(|(_, finish)| finish),
@@ -638,7 +680,6 @@ fn primitive_test_end(source: &str, name: &str, end: usize) -> Option<usize> {
             };
             tex_token_end(source, first_end.or_else(|| tex_token_end(source, start))?)
         }
-        "ifdefined" | "ifprimitive" => tex_token_end(source, start),
         "if" | "ifcat" => {
             // Expanded operands require macro execution to determine. Direct
             // character operands can be read precisely without expansion.
@@ -1079,6 +1120,8 @@ pub(crate) fn constant_constructed_commands(
         .into_constructed_commands()
 }
 
+/// Returns the byte after the matching closer, skipping comments and control sequences.
+#[must_use]
 pub fn balanced_end(source: &str, start: usize, open: u8, close: u8) -> Option<usize> {
     balanced_end_with_comments(source, start, open, close, true)
 }
@@ -1212,7 +1255,7 @@ pub(crate) struct FormatDirectiveState {
 }
 
 impl FormatDirectiveState {
-    pub(crate) fn is_disabled(&self) -> bool {
+    pub(crate) const fn is_disabled(&self) -> bool {
         self.off.is_some()
     }
 
@@ -1574,6 +1617,7 @@ pub(crate) fn loop_end(name: &str) -> Option<&'static str> {
 }
 
 /// Whether a command opens a primitive, known package, or configured condition.
+#[must_use]
 pub fn is_condition_command(name: &str, config: &Config) -> bool {
     primitive_condition(name)
         || conditions::package_condition(name)
@@ -1953,7 +1997,6 @@ pub(crate) fn macro_definitions_from_model(
             continue;
         }
         pos = end;
-        continue;
     }
     output
 }
@@ -2400,7 +2443,7 @@ pub(crate) fn environment_argument_map_with_definitions(
     }
     let mut selected = HashMap::new();
     let mut cursor = 0;
-    let mut definition_index = 0;
+    let mut definitions = definitions.iter().peekable();
     let mut depth = 0usize;
     let mut conditions = 0usize;
     let mut environments = 0usize;
@@ -2412,49 +2455,20 @@ pub(crate) fn environment_argument_map_with_definitions(
             continue;
         }
         while definitions
-            .get(definition_index)
-            .is_some_and(|definition| definition.start < cursor)
-        {
-            definition_index += 1;
-        }
-        if let Some(definition) = definitions
-            .get(definition_index)
-            .filter(|definition| definition.start == cursor)
-        {
-            let finish = definition.end;
-            if let Some(name) = &definition.environment {
-                if depth == 0 && environments == 0 {
-                    let base = definition.name.trim_end_matches('*');
-                    if conditions > 0 {
-                        selected.insert(name.clone(), None);
-                    } else if !base.starts_with("Provide")
-                        || !selected.contains_key(name)
-                            && !config.syntax.environment_arguments.contains_key(name)
-                            && crate::layout::environment_signature(name).is_none()
-                    {
-                        let (_, end) =
-                            command_at(source, cursor).expect("parsed definition command");
-                        let arguments =
-                            source_environment_declaration(source, cursor, &definition.name, end)
-                                .and_then(|declaration| declaration.signature);
-                        selected.insert(name.clone(), arguments);
-                    }
-                }
-            } else if depth == 0
-                && environments == 0
-                && let Some(name) = &definition.command
-            {
-                for target in [Some(name.as_str()), name.strip_prefix("end")]
-                    .into_iter()
-                    .flatten()
-                {
-                    if selected.contains_key(target) {
-                        selected.insert(target.to_owned(), None);
-                    }
-                }
+            .next_if(|definition| definition.start < cursor)
+            .is_some()
+        {}
+        if let Some(definition) = definitions.next_if(|definition| definition.start == cursor) {
+            if depth == 0 && environments == 0 {
+                select_environment_arguments(
+                    source,
+                    config,
+                    definition,
+                    conditions > 0,
+                    &mut selected,
+                );
             }
-            cursor = finish;
-            definition_index += 1;
+            cursor = definition.end;
             continue;
         }
         if source.as_bytes()[cursor] == b'%' {
@@ -2474,17 +2488,7 @@ pub(crate) fn environment_argument_map_with_definitions(
                 && let Some(declaration) = context_primitive_declaration(source, cursor, base, end)
             {
                 if depth == 0 && environments == 0 {
-                    for target in [
-                        Some(declaration.name.as_str()),
-                        declaration.name.strip_prefix("end"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if selected.contains_key(target) {
-                            selected.insert(target.to_owned(), None);
-                        }
-                    }
+                    invalidate_environment_arguments(&declaration.name, &mut selected);
                 }
                 cursor = let_declaration_end(source, base, end).unwrap_or(declaration.span.end);
                 continue;
@@ -2509,7 +2513,7 @@ pub(crate) fn environment_argument_map_with_definitions(
                 "endgroup" | "egroup" => depth = depth.saturating_sub(1),
                 "fi" => conditions = conditions.saturating_sub(1),
                 _ if is_condition_command(base, config) || known_conditions.contains(base) => {
-                    conditions += 1
+                    conditions += 1;
                 }
                 _ => (),
             }
@@ -2531,6 +2535,44 @@ pub(crate) fn environment_argument_map_with_definitions(
         .into_iter()
         .filter_map(|(name, arguments)| arguments.map(|arguments| (name, arguments)))
         .collect()
+}
+
+fn select_environment_arguments(
+    source: &str,
+    config: &Config,
+    definition: &MacroDefinition,
+    conditional: bool,
+    selected: &mut HashMap<String, Option<crate::config::EnvironmentArguments>>,
+) {
+    if let Some(name) = &definition.environment {
+        let base = definition.name.trim_end_matches('*');
+        if conditional {
+            selected.insert(name.clone(), None);
+        } else if !base.starts_with("Provide")
+            || !selected.contains_key(name)
+                && !config.syntax.environment_arguments.contains_key(name)
+                && crate::layout::environment_signature(name).is_none()
+        {
+            let (_, end) = command_at(source, definition.start).expect("parsed definition command");
+            let arguments =
+                source_environment_declaration(source, definition.start, &definition.name, end)
+                    .and_then(|declaration| declaration.signature);
+            selected.insert(name.clone(), arguments);
+        }
+    } else if let Some(name) = &definition.command {
+        invalidate_environment_arguments(name, selected);
+    }
+}
+
+fn invalidate_environment_arguments(
+    name: &str,
+    selected: &mut HashMap<String, Option<crate::config::EnvironmentArguments>>,
+) {
+    for target in [Some(name), name.strip_prefix("end")].into_iter().flatten() {
+        if let Some(arguments) = selected.get_mut(target) {
+            *arguments = None;
+        }
+    }
 }
 
 fn context_factory_range(source: &str, range: &Range<usize>) -> bool {
@@ -2796,6 +2838,7 @@ fn context_declaration_command(command: &str) -> bool {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn input_package(operand: &str) -> Option<&'static str> {
     match operand {
         "pitex" | "pitex.tex" | "{pitex}" | "{pitex.tex}" => Some("pitex"),
@@ -2812,6 +2855,7 @@ pub fn input_package(operand: &str) -> Option<&'static str> {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn project_loader(name: &str) -> bool {
     matches!(
         name,
@@ -2829,6 +2873,7 @@ pub fn project_loader(name: &str) -> bool {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn project_export_reader(name: &str) -> bool {
     context_declaration_command(name)
         || project_loader(name)
@@ -2849,6 +2894,7 @@ pub fn project_export_reader(name: &str) -> bool {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn project_export_boundary(source: &str) -> bool {
     source.match_indices('\\').all(|(start, _)| {
         let Some((name, end)) = command_at(source, start) else {
@@ -3033,10 +3079,13 @@ pub(crate) fn declared_command_names_with_ranges(
 /// Infer literal list wrappers, including transitive wrappers and enumitem
 /// lists.
 /// The returned names exclude those already present in `known`.
+#[must_use]
 pub fn infer_list_environments(source: &str, known: &[String]) -> Vec<String> {
     infer_list_environments_with_config(source, known, &Config::default())
 }
 
+/// Infers additional list environments using the supplied protection and syntax settings.
+#[must_use]
 pub fn infer_list_environments_with_config(
     source: &str,
     known: &[String],
@@ -3073,6 +3122,7 @@ pub(crate) fn infer_list_environments_with_definitions(
         .resolve(known)
 }
 
+/// List-wrapper dependencies that can be resolved against different sets of known lists.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct ListEnvironmentDependencies {
@@ -3081,6 +3131,8 @@ pub struct ListEnvironmentDependencies {
 }
 
 impl ListEnvironmentDependencies {
+    /// Checks whether list inference needs a dependency scan for this source.
+    #[must_use]
     pub fn needed_for_source(source: &str, rules: &crate::config::SyntaxConfig) -> bool {
         if !rules.infer_list_environments {
             return false;
@@ -3138,6 +3190,7 @@ impl ListEnvironmentDependencies {
             })
     }
 
+    #[must_use]
     pub fn from_source(source: &str, config: &crate::CompiledConfig) -> Self {
         let rules = &config.config.syntax;
         if (!source.contains(r"\end") || !environment_definition_spellings().is_match(source))
@@ -3165,6 +3218,62 @@ impl ListEnvironmentDependencies {
         )
     }
 
+    fn definition_bases(body: &str, boundary: usize, tokens: Vec<Token>) -> Vec<String> {
+        let mut bases = Vec::new();
+        let mut depth = 0usize;
+        let mut environments: Vec<(String, usize, usize)> = Vec::new();
+        let mut direct: Vec<(String, usize)> = Vec::new();
+        let mut valid = true;
+        for token in tokens {
+            match token.kind {
+                TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseBrace | TokenKind::CloseBracket => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokenKind::BeginEnvironment => {
+                    if let Some((base, _, _)) = env_at(body, token.span.start) {
+                        environments.push((base.to_owned(), token.span.start, depth));
+                    }
+                }
+                TokenKind::EndEnvironment => {
+                    let Some((base, _, _)) = env_at(body, token.span.start) else {
+                        continue;
+                    };
+                    let Some((open, start, group)) = environments.pop() else {
+                        valid = false;
+                        break;
+                    };
+                    if open != base {
+                        valid = false;
+                        break;
+                    }
+                    if group == 0 && start < boundary && token.span.start >= boundary {
+                        bases.push(open);
+                    }
+                }
+                TokenKind::Command if depth == 0 => {
+                    if let Some((base, _)) = command_at(body, token.span.start) {
+                        if matches!(base, "list" | "trivlist") {
+                            direct.push((base.into(), token.span.start));
+                        } else if matches!(base, "endlist" | "endtrivlist")
+                            && let Some((open, start)) = direct.pop()
+                            && base.strip_prefix("end") == Some(open.as_str())
+                            && start < boundary
+                            && token.span.start >= boundary
+                        {
+                            bases.push(open);
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        if !valid || !environments.is_empty() || !direct.is_empty() {
+            bases.clear();
+        }
+        bases
+    }
+
     fn from_definitions(
         source: &str,
         config: &Config,
@@ -3185,58 +3294,7 @@ impl ListEnvironmentDependencies {
             let Ok(tokens) = lex(&body, config, compiled) else {
                 continue;
             };
-            let mut bases = Vec::new();
-            let mut depth = 0usize;
-            let mut environments: Vec<(String, usize, usize)> = Vec::new();
-            let mut direct: Vec<(String, usize)> = Vec::new();
-            let mut valid = true;
-            for token in tokens {
-                match token.kind {
-                    TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
-                    TokenKind::CloseBrace | TokenKind::CloseBracket => {
-                        depth = depth.saturating_sub(1)
-                    }
-                    TokenKind::BeginEnvironment => {
-                        if let Some((base, _, _)) = env_at(&body, token.span.start) {
-                            environments.push((base.to_owned(), token.span.start, depth));
-                        }
-                    }
-                    TokenKind::EndEnvironment => {
-                        let Some((base, _, _)) = env_at(&body, token.span.start) else {
-                            continue;
-                        };
-                        let Some((open, start, group)) = environments.pop() else {
-                            valid = false;
-                            break;
-                        };
-                        if open != base {
-                            valid = false;
-                            break;
-                        }
-                        if group == 0 && start < boundary && token.span.start >= boundary {
-                            bases.push(open);
-                        }
-                    }
-                    TokenKind::Command if depth == 0 => {
-                        if let Some((base, _)) = command_at(&body, token.span.start) {
-                            if matches!(base, "list" | "trivlist") {
-                                direct.push((base.into(), token.span.start));
-                            } else if matches!(base, "endlist" | "endtrivlist")
-                                && let Some((open, start)) = direct.pop()
-                                && base.strip_prefix("end") == Some(open.as_str())
-                                && start < boundary
-                                && token.span.start >= boundary
-                            {
-                                bases.push(open);
-                            }
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            if !valid || !environments.is_empty() || !direct.is_empty() {
-                bases.clear();
-            }
+            let bases = Self::definition_bases(&body, boundary, tokens);
             declarations.push((definition.start, name, bases));
         }
         // Read literal enumitem declarations outside comments and protected regions.
@@ -3286,6 +3344,7 @@ impl ListEnvironmentDependencies {
         graph
     }
 
+    /// Returns inferred wrapper names in declaration order, excluding names already known.
     pub fn resolve(&self, known: &[String]) -> Vec<String> {
         if self.names.is_empty() {
             return Vec::new();
@@ -3326,6 +3385,13 @@ pub(crate) fn macro_layout_active(source: &str, config: &crate::CompiledConfig) 
         })
 }
 
+/// Formats eligible macro bodies in their declaration context.
+///
+/// # Errors
+/// Returns an error if protection scanning fails or the indentation configuration
+/// for macro bodies cannot be compiled, or an edit has invalid byte boundaries.
+/// Bodies that cannot be parsed or indented
+/// with that configuration keep their original text.
 pub fn format_macro_definitions(
     source: &str,
     config: &crate::CompiledConfig,
@@ -3351,19 +3417,11 @@ pub(crate) fn format_macro_definitions_with_context(
     format_macro_definitions_parsed(source, config, definitions)
 }
 
-fn format_macro_definitions_parsed(
-    source: &str,
+type MacroBodyMarker = (String, String, Range<usize>);
+
+fn macro_indent_config(
     config: &crate::CompiledConfig,
-    definitions: Vec<MacroDefinition>,
-) -> Result<String, FormatError> {
-    if !definitions.iter().any(|definition| {
-        definition
-            .bodies
-            .iter()
-            .any(|body| source[body.clone()].contains('\n'))
-    }) {
-        return Ok(source.into());
-    }
+) -> Result<crate::CompiledConfig, FormatError> {
     let mut options = config.config.clone();
     options.protect.format_macro_bodies = false;
     options.syntax.infer_list_environments = false;
@@ -3379,8 +3437,205 @@ fn format_macro_definitions_parsed(
     options.output.line_ending = crate::config::LineEnding::Preserve;
     options.output.final_newline = crate::config::FinalNewline::Preserve;
     options.indent.preamble = true;
-    let inner = crate::CompiledConfig::new(options)
-        .map_err(|error| FormatError::Syntax(error.to_string()))?;
+    crate::CompiledConfig::new(options).map_err(|error| FormatError::Syntax(error.to_string()))
+}
+
+fn macro_body_fragment(
+    source: &str,
+    definition: &MacroDefinition,
+) -> (String, Vec<MacroBodyMarker>) {
+    let wrapper = if matches!(definition.name.as_str(), "def" | "gdef" | "edef" | "xdef") {
+        "tiftdefinition"
+    } else {
+        &definition.name
+    };
+    let mut synthetic = format!("\\{wrapper}{{\n");
+    let mut markers = Vec::new();
+    for (index, body) in definition.bodies.iter().enumerate() {
+        let begin = format!("%\u{1}tift-macro-body-{index}-begin");
+        let end = format!("%\u{1}tift-macro-body-{index}-end");
+        synthetic.push_str(&begin);
+        synthetic.push('\n');
+        let start = synthetic.len();
+        synthetic.push_str(&source[body.clone()]);
+        let finish = synthetic.len();
+        synthetic.push('\n');
+        synthetic.push_str(&end);
+        synthetic.push('\n');
+        markers.push((begin, end, start..finish));
+    }
+    synthetic.push_str("}\n");
+    (synthetic, markers)
+}
+
+fn macro_opaque_lines(
+    synthetic: &str,
+    markers: &[MacroBodyMarker],
+    parsed: &crate::parse_context::ParsedText,
+) -> Option<Vec<Range<usize>>> {
+    let tokens = parsed.tokens.as_deref().expect("requested macro tokens");
+    let blocks = parsed.blocks.as_deref().expect("requested macro blocks");
+    let mut opaque_lines = Vec::new();
+    let risky = tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Command)
+        .any(|token| {
+            command_at(synthetic, token.span.start).is_some_and(|(name, end)| {
+                let name = name.trim_end_matches('*');
+                let delayed = if name == "let" {
+                    let_declaration_end(synthetic, name, end)
+                } else if token.span.start != 0 && expl3_definition_variant(name).is_some() {
+                    expl3_definition_body(synthetic, name, end).map(|body| body.end)
+                } else if token.span.start != 0
+                    && (latex_macro_definition(name)
+                        || matches!(name, "def" | "gdef" | "edef" | "xdef" | "newcolumntype"))
+                {
+                    macro_body(synthetic, name, end).map(|body| body.end)
+                } else {
+                    None
+                };
+                if let Some(finish) = delayed {
+                    opaque_lines.push(token.span.start..finish);
+                    return false;
+                }
+                matches!(
+                    name,
+                    "def"
+                        | "gdef"
+                        | "edef"
+                        | "xdef"
+                        | "let"
+                        | "futurelet"
+                        | "expandafter"
+                        | "afterassignment"
+                        | "aftergroup"
+                        | "csname"
+                        | "endcsname"
+                        | "newif"
+                        | "newcolumntype"
+                ) || latex_macro_definition(name) && token.span.start != 0
+            })
+        })
+        || parsed.protected.iter().any(|range| {
+            command_at(synthetic, range.start).is_some_and(|(name, _)| {
+                matches!(
+                    name,
+                    "catcode"
+                        | "obeyspaces"
+                        | "obeylines"
+                        | "scantokens"
+                        | "endlinechar"
+                        | "ExplSyntaxOn"
+                )
+            })
+        })
+        || blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Condition)
+            .any(|block| {
+                markers
+                    .iter()
+                    .any(|(_, _, body)| block.begin.start < body.end && block.end.end > body.end)
+            });
+    (!risky).then(|| crate::code_layout::merged(opaque_lines))
+}
+
+fn collect_macro_indent_edits(
+    source: &str,
+    definition: &MacroDefinition,
+    markers: Vec<MacroBodyMarker>,
+    formatted: &str,
+    protected: &[Range<usize>],
+    opaque_lines: &[Range<usize>],
+    edits: &mut Vec<(Range<usize>, String)>,
+) {
+    let declaration_line = &source[line_start(source, definition.start)..definition.start];
+    let base = &declaration_line
+        [..declaration_line.len() - declaration_line.trim_start_matches([' ', '\t']).len()];
+    for (body_index, (body, (begin_marker, end_marker, synthetic_body))) in
+        definition.bodies.iter().zip(markers).enumerate()
+    {
+        let Some(begin_at) = formatted
+            .find(&begin_marker)
+            .map(|pos| pos + begin_marker.len() + 1)
+        else {
+            continue;
+        };
+        let Some(end_at) = formatted
+            .find(&end_marker)
+            .map(|pos| line_start(formatted, pos).saturating_sub(1))
+        else {
+            continue;
+        };
+        if begin_at > end_at {
+            continue;
+        }
+        let original = &source[body.clone()];
+        let replacement = &formatted[begin_at..end_at];
+        let old_lines: Vec<_> = original.split_inclusive('\n').collect();
+        let mut new_lines: Vec<_> = replacement.split_inclusive('\n').collect();
+        if old_lines
+            .last()
+            .is_some_and(|line| !line.ends_with('\n') && line.trim_matches([' ', '\t']).is_empty())
+            && new_lines.len() + 1 == old_lines.len()
+        {
+            new_lines.push("");
+        }
+        if old_lines.len() != new_lines.len() {
+            continue;
+        }
+        let mut text = String::with_capacity(replacement.len() + base.len() * new_lines.len());
+        let mut offset = synthetic_body.start;
+        for (index, (&old, &new)) in old_lines.iter().zip(&new_lines).enumerate() {
+            let inline_start = index == 0 && !original.starts_with('\n');
+            let leading = old.len() - old.trim_start_matches([' ', '\t']).len();
+            let raw = overlaps(&(offset..offset + old.len()), opaque_lines)
+                || is_protected(offset + leading, protected);
+            let content = new.trim_start_matches([' ', '\t']);
+            if inline_start || raw || old.trim_start_matches([' ', '\t']) != content {
+                text.push_str(old);
+            } else if content.trim_matches(['\r', '\n']).is_empty() {
+                if index + 1 == old_lines.len() && !old.ends_with('\n') {
+                    text.push_str(base);
+                } else {
+                    text.push_str(content);
+                }
+            } else {
+                text.push_str(base);
+                text.push_str(new);
+            }
+            offset += old.len();
+        }
+        if body_index > 0 {
+            // The protected definition includes the gap between its bodies.
+            // Reindent a standalone opening brace only after validating the
+            // definition; the body and any gap comments remain untouched.
+            let opening = body.start - 1;
+            let prefix = line_start(source, opening)..opening;
+            if source[prefix.clone()].trim_matches([' ', '\t']).is_empty()
+                && source[prefix.clone()] != *base
+            {
+                edits.push((prefix, base.to_owned()));
+            }
+        }
+        edits.push((body.clone(), text));
+    }
+}
+
+fn format_macro_definitions_parsed(
+    source: &str,
+    config: &crate::CompiledConfig,
+    definitions: Vec<MacroDefinition>,
+) -> Result<String, FormatError> {
+    if !definitions.iter().any(|definition| {
+        definition
+            .bodies
+            .iter()
+            .any(|body| source[body.clone()].contains('\n'))
+    }) {
+        return Ok(source.into());
+    }
+    let inner = macro_indent_config(config)?;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut pending: Vec<_> = definitions.into_iter().rev().collect();
     while let Some(definition) = pending.pop() {
@@ -3401,27 +3656,7 @@ fn format_macro_definitions_parsed(
         {
             continue;
         }
-        let wrapper = if matches!(definition.name.as_str(), "def" | "gdef" | "edef" | "xdef") {
-            "tiftdefinition"
-        } else {
-            &definition.name
-        };
-        let mut synthetic = format!("\\{wrapper}{{\n");
-        let mut markers = Vec::new();
-        for (index, body) in definition.bodies.iter().enumerate() {
-            let begin = format!("%\u{1}tift-macro-body-{index}-begin");
-            let end = format!("%\u{1}tift-macro-body-{index}-end");
-            synthetic.push_str(&begin);
-            synthetic.push('\n');
-            let start = synthetic.len();
-            synthetic.push_str(&source[body.clone()]);
-            let finish = synthetic.len();
-            synthetic.push('\n');
-            synthetic.push_str(&end);
-            synthetic.push('\n');
-            markers.push((begin, end, start..finish));
-        }
-        synthetic.push_str("}\n");
+        let (synthetic, markers) = macro_body_fragment(source, &definition);
         let mut parsing = crate::parse_context::ParseContext::new(&inner);
         let Ok(parsed) = parsing.snapshot(&synthetic, true, true) else {
             if definition.bodies.len() > 1 && definition.environment.is_some() {
@@ -3437,74 +3672,9 @@ fn format_macro_definitions_parsed(
             continue;
         };
         let protected = parsed.protected.clone();
-        let tokens = parsed.tokens.as_deref().expect("requested macro tokens");
-        let blocks = parsed.blocks.as_deref().expect("requested macro blocks");
-        let mut opaque_lines = Vec::new();
-        let risky = tokens
-            .iter()
-            .filter(|token| token.kind == TokenKind::Command)
-            .any(|token| {
-                command_at(&synthetic, token.span.start).is_some_and(|(name, end)| {
-                    let name = name.trim_end_matches('*');
-                    let delayed = if name == "let" {
-                        let_declaration_end(&synthetic, name, end)
-                    } else if token.span.start != 0 && expl3_definition_variant(name).is_some() {
-                        expl3_definition_body(&synthetic, name, end).map(|body| body.end)
-                    } else if token.span.start != 0
-                        && (latex_macro_definition(name)
-                            || matches!(name, "def" | "gdef" | "edef" | "xdef" | "newcolumntype"))
-                    {
-                        macro_body(&synthetic, name, end).map(|body| body.end)
-                    } else {
-                        None
-                    };
-                    if let Some(finish) = delayed {
-                        opaque_lines.push(token.span.start..finish);
-                        return false;
-                    }
-                    matches!(
-                        name,
-                        "def"
-                            | "gdef"
-                            | "edef"
-                            | "xdef"
-                            | "let"
-                            | "futurelet"
-                            | "expandafter"
-                            | "afterassignment"
-                            | "aftergroup"
-                            | "csname"
-                            | "endcsname"
-                            | "newif"
-                            | "newcolumntype"
-                    ) || latex_macro_definition(name) && token.span.start != 0
-                })
-            })
-            || protected.iter().any(|range| {
-                command_at(&synthetic, range.start).is_some_and(|(name, _)| {
-                    matches!(
-                        name,
-                        "catcode"
-                            | "obeyspaces"
-                            | "obeylines"
-                            | "scantokens"
-                            | "endlinechar"
-                            | "ExplSyntaxOn"
-                    )
-                })
-            })
-            || blocks
-                .iter()
-                .filter(|block| block.kind == BlockKind::Condition)
-                .any(|block| {
-                    markers.iter().any(|(_, _, body)| {
-                        block.begin.start < body.end && block.end.end > body.end
-                    })
-                });
-        if risky {
+        let Some(opaque_lines) = macro_opaque_lines(&synthetic, &markers, parsed) else {
             continue;
-        }
-        let opaque_lines = crate::code_layout::merged(opaque_lines);
+        };
         let Ok(formatted) = crate::layout::indent_after_arguments(
             &synthetic,
             &inner,
@@ -3514,78 +3684,15 @@ fn format_macro_definitions_parsed(
         ) else {
             continue;
         };
-        let declaration_line = &source[line_start(source, definition.start)..definition.start];
-        let base = &declaration_line
-            [..declaration_line.len() - declaration_line.trim_start_matches([' ', '\t']).len()];
-        for (body_index, (body, (begin_marker, end_marker, synthetic_body))) in
-            definition.bodies.iter().zip(markers).enumerate()
-        {
-            let Some(begin_at) = formatted
-                .find(&begin_marker)
-                .map(|pos| pos + begin_marker.len() + 1)
-            else {
-                continue;
-            };
-            let Some(end_at) = formatted
-                .find(&end_marker)
-                .map(|pos| line_start(&formatted, pos).saturating_sub(1))
-            else {
-                continue;
-            };
-            if begin_at > end_at {
-                continue;
-            }
-            let original = &source[body.clone()];
-            let replacement = &formatted[begin_at..end_at];
-            let old_lines: Vec<_> = original.split_inclusive('\n').collect();
-            let mut new_lines: Vec<_> = replacement.split_inclusive('\n').collect();
-            if old_lines.last().is_some_and(|line| {
-                !line.ends_with('\n') && line.trim_matches([' ', '\t']).is_empty()
-            }) && new_lines.len() + 1 == old_lines.len()
-            {
-                new_lines.push("");
-            }
-            if old_lines.len() != new_lines.len() {
-                continue;
-            }
-            let mut text = String::with_capacity(replacement.len() + base.len() * new_lines.len());
-            let mut offset = synthetic_body.start;
-            for (index, (&old, &new)) in old_lines.iter().zip(&new_lines).enumerate() {
-                let inline_start = index == 0 && !original.starts_with('\n');
-                let leading = old.len() - old.trim_start_matches([' ', '\t']).len();
-                let raw = overlaps(&(offset..offset + old.len()), &opaque_lines)
-                    || is_protected(offset + leading, &protected);
-                let content = new.trim_start_matches([' ', '\t']);
-                if inline_start || raw || old.trim_start_matches([' ', '\t']) != content {
-                    text.push_str(old);
-                } else {
-                    if content.trim_matches(['\r', '\n']).is_empty() {
-                        if index + 1 == old_lines.len() && !old.ends_with('\n') {
-                            text.push_str(base);
-                        } else {
-                            text.push_str(content);
-                        }
-                    } else {
-                        text.push_str(base);
-                        text.push_str(new);
-                    }
-                }
-                offset += old.len();
-            }
-            if body_index > 0 {
-                // The protected definition includes the gap between its bodies.
-                // Reindent a standalone opening brace only after validating the
-                // definition; the body and any gap comments remain untouched.
-                let opening = body.start - 1;
-                let prefix = line_start(source, opening)..opening;
-                if source[prefix.clone()].trim_matches([' ', '\t']).is_empty()
-                    && source[prefix.clone()] != *base
-                {
-                    edits.push((prefix, base.to_owned()));
-                }
-            }
-            edits.push((body.clone(), text));
-        }
+        collect_macro_indent_edits(
+            source,
+            &definition,
+            markers,
+            &formatted,
+            &protected,
+            &opaque_lines,
+            &mut edits,
+        );
     }
     let mut plan = crate::edit_plan::EditPlan::new();
     for (range, text) in edits {
@@ -3762,71 +3869,8 @@ fn inferred_environment_protection(
         } else {
             continue;
         };
-        let mut body = String::new();
-        for range in &definition.bodies {
-            body.push_str(&source[range.clone()]);
-            body.push('\n');
-        }
-        let literal = protected_ranges_basic(&body, &body_config).unwrap_or_default();
-        let mut bases = HashSet::new();
-        let mut direct = false;
-        let mut pos = 0usize;
-        while pos < body.len() {
-            let index = literal.partition_point(|range| range.end <= pos);
-            if let Some(range) = literal.get(index).filter(|range| range.start <= pos) {
-                if let Some((name, begin, _)) = env_at(&body, range.start) {
-                    if begin {
-                        bases.insert(format!("environment:{name}"));
-                    }
-                } else if let Some((name, _)) = command_at(&body, range.start) {
-                    bases.insert(format!("command:{}", name.trim_end_matches('*')));
-                }
-                pos = range.end;
-                continue;
-            }
-            match body.as_bytes()[pos] {
-                b'%' => pos = line_end(&body, pos),
-                b'\\' => {
-                    let Some((name, end)) = command_at(&body, pos) else {
-                        break;
-                    };
-                    let name = name.trim_end_matches('*');
-                    if config.protect.dynamic_catcodes
-                        && matches!(
-                            name,
-                            "catcode" | "obeyspaces" | "obeylines" | "scantokens" | "endlinechar"
-                        )
-                        || config.protect.expl3 && name == "ExplSyntaxOn"
-                    {
-                        direct = true;
-                    }
-                    if let Some((name, begin, finish)) = env_at(&body, pos) {
-                        if begin {
-                            bases.insert(format!("environment:{name}"));
-                        }
-                        pos = finish;
-                        continue;
-                    }
-                    bases.insert(format!("command:{name}"));
-                    if environments.contains(name) {
-                        bases.insert(format!("environment:{name}"));
-                    }
-                    if let Some(name) = name.strip_prefix("end")
-                        && environments.contains(name)
-                    {
-                        bases.insert(format!("environment:{name}"));
-                    }
-                    pos = end;
-                }
-                _ => {
-                    pos += body[pos..]
-                        .chars()
-                        .next()
-                        .expect("valid position")
-                        .len_utf8()
-                }
-            }
-        }
+        let (direct, bases) =
+            definition_reader_dependencies(source, definition, config, &body_config, &environments);
         if direct {
             dangerous.insert(target.clone());
         }
@@ -3870,6 +3914,143 @@ fn inferred_environment_protection(
     {
         return Vec::new();
     }
+    scoped_environment_protection(source, &model, &definitions, &effects, &dangerous)
+}
+
+fn definition_reader_dependencies(
+    source: &str,
+    definition: &MacroDefinition,
+    config: &Config,
+    body_config: &Config,
+    environments: &HashSet<&str>,
+) -> (bool, HashSet<String>) {
+    let mut body = String::new();
+    for range in &definition.bodies {
+        body.push_str(&source[range.clone()]);
+        body.push('\n');
+    }
+    let literal = protected_ranges_basic(&body, body_config).unwrap_or_default();
+    let mut bases = HashSet::new();
+    let mut direct = false;
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let index = literal.partition_point(|range| range.end <= pos);
+        if let Some(range) = literal.get(index).filter(|range| range.start <= pos) {
+            if let Some((name, begin, _)) = env_at(&body, range.start) {
+                if begin {
+                    bases.insert(format!("environment:{name}"));
+                }
+            } else if let Some((name, _)) = command_at(&body, range.start) {
+                bases.insert(format!("command:{}", name.trim_end_matches('*')));
+            }
+            pos = range.end;
+            continue;
+        }
+        match body.as_bytes()[pos] {
+            b'%' => pos = line_end(&body, pos),
+            b'\\' => {
+                let Some((name, end)) = command_at(&body, pos) else {
+                    break;
+                };
+                let name = name.trim_end_matches('*');
+                if config.protect.dynamic_catcodes
+                    && matches!(
+                        name,
+                        "catcode" | "obeyspaces" | "obeylines" | "scantokens" | "endlinechar"
+                    )
+                    || config.protect.expl3 && name == "ExplSyntaxOn"
+                {
+                    direct = true;
+                }
+                if let Some((name, begin, finish)) = env_at(&body, pos) {
+                    if begin {
+                        bases.insert(format!("environment:{name}"));
+                    }
+                    pos = finish;
+                    continue;
+                }
+                bases.insert(format!("command:{name}"));
+                if environments.contains(name) {
+                    bases.insert(format!("environment:{name}"));
+                }
+                if let Some(name) = name.strip_prefix("end")
+                    && environments.contains(name)
+                {
+                    bases.insert(format!("environment:{name}"));
+                }
+                pos = end;
+            }
+            _ => {
+                pos += body[pos..]
+                    .chars()
+                    .next()
+                    .expect("valid position")
+                    .len_utf8();
+            }
+        }
+    }
+    (direct, bases)
+}
+
+enum ProtectionScope {
+    Enter(String),
+    Leave(String),
+}
+
+fn environment_protection_scope(
+    source: &str,
+    token: &crate::source_model::SourceToken,
+    cursor: &mut usize,
+) -> Option<ProtectionScope> {
+    match token.kind {
+        crate::source_model::SourceTokenKind::OpenGroup => {
+            Some(ProtectionScope::Enter("}".to_owned()))
+        }
+        crate::source_model::SourceTokenKind::CloseGroup => {
+            Some(ProtectionScope::Leave("}".to_owned()))
+        }
+        crate::source_model::SourceTokenKind::Control => {
+            let (name, end) = token.control(source)?;
+            *cursor = end;
+            if let Some(finish) = primitive_data_end(source, name, end)
+                .or_else(|| test_operand_end(source, name, end))
+                .or_else(|| let_declaration_end(source, name, end))
+            {
+                *cursor = finish;
+                return None;
+            }
+            if let Some((environment, begin, finish)) = env_at(source, token.span.start) {
+                *cursor = finish;
+                if begin {
+                    Some(ProtectionScope::Enter(format!("environment:{environment}")))
+                } else {
+                    Some(ProtectionScope::Leave(format!("environment:{environment}")))
+                }
+            } else {
+                match name {
+                    "bgroup" => Some(ProtectionScope::Enter("}".to_owned())),
+                    "egroup" => Some(ProtectionScope::Leave("}".to_owned())),
+                    "begingroup" | "group_begin:" => {
+                        Some(ProtectionScope::Enter("endgroup".to_owned()))
+                    }
+                    "endgroup" | "group_end:" => {
+                        Some(ProtectionScope::Leave("endgroup".to_owned()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn scoped_environment_protection(
+    source: &str,
+    model: &crate::source_model::SourceModel,
+    definitions: &[MacroDefinition],
+    effects: &HashMap<usize, (bool, HashSet<String>)>,
+    dangerous: &HashSet<String>,
+) -> Vec<InferredEnvironmentProtection> {
     let mut bindings = HashMap::new();
     let mut rules: Vec<InferredEnvironmentProtection> = Vec::new();
     let mut active = HashMap::new();
@@ -3940,44 +4121,9 @@ fn inferred_environment_protection(
             definitions.next();
             continue;
         }
-        let (open, close) = match token.kind {
-            crate::source_model::SourceTokenKind::OpenGroup => (Some("}".to_owned()), None),
-            crate::source_model::SourceTokenKind::CloseGroup => (None, Some("}".to_owned())),
-            crate::source_model::SourceTokenKind::Control => {
-                let Some((name, end)) = token.control(source) else {
-                    continue;
-                };
-                cursor = end;
-                if let Some(finish) = primitive_data_end(source, name, end)
-                    .or_else(|| test_operand_end(source, name, end))
-                    .or_else(|| let_declaration_end(source, name, end))
-                {
-                    cursor = finish;
-                    continue;
-                }
-                if let Some((environment, begin, finish)) = env_at(source, at) {
-                    cursor = finish;
-                    if begin {
-                        (Some(format!("environment:{environment}")), None)
-                    } else {
-                        (None, Some(format!("environment:{environment}")))
-                    }
-                } else {
-                    match name {
-                        "bgroup" => (Some("}".to_owned()), None),
-                        "egroup" => (None, Some("}".to_owned())),
-                        "begingroup" | "group_begin:" => (Some("endgroup".to_owned()), None),
-                        "endgroup" | "group_end:" => (None, Some("endgroup".to_owned())),
-                        _ => (None, None),
-                    }
-                }
-            }
-            _ => (None, None),
-        };
-        if let Some(close) = close
-            && scopes
-                .last()
-                .is_some_and(|(expected, _)| expected == &close)
+        let boundary = environment_protection_scope(source, token, &mut cursor);
+        if let Some(ProtectionScope::Leave(close)) = &boundary
+            && scopes.last().is_some_and(|(expected, _)| expected == close)
         {
             for (name, previous) in scopes.pop().expect("matching scope").1 {
                 set_environment_protection(
@@ -3994,7 +4140,7 @@ fn inferred_environment_protection(
                 }
             }
         }
-        if let Some(open) = open {
+        if let Some(ProtectionScope::Enter(open)) = boundary {
             scopes.push((open, HashMap::new()));
         }
     }
@@ -4096,17 +4242,25 @@ pub(crate) struct RawReaderFacts<'a, 's> {
 struct ReaderScan<'a, 's> {
     raw: Option<RawReaderFacts<'a, 's>>,
     tape: Option<&'a protection_tape::TapeFacts>,
-    passive: Option<&'a protection_tape::PassiveRuns>,
+    passive: Option<&'a passive_runs::PassiveRuns>,
     file_endinput: Option<&'a Cell<Option<usize>>>,
     expl3: bool,
     windows: Option<&'a mut Vec<ReaderWindow>>,
 }
 
 /// Source regions whose original bytes must survive all formatting passes.
+///
+/// # Errors
+/// Returns an error if syntax patterns cannot be compiled or the protection reader
+/// cannot determine a required boundary, such as the end of a verbatim environment.
 pub fn protected_ranges(source: &str, config: &Config) -> Result<Vec<Range<usize>>, FormatError> {
     protected_ranges_impl(source, config, None, None, ReaderScan::default())
 }
 
+/// Scans protected ranges using precompiled syntax matchers.
+///
+/// # Errors
+/// Returns a reader or matcher error if a protected boundary cannot be determined.
 #[doc(hidden)]
 pub fn protected_ranges_with_syntax(
     source: &str,
@@ -4116,6 +4270,7 @@ pub fn protected_ranges_with_syntax(
     protected_ranges_impl(source, config, Some(compiled), None, ReaderScan::default())
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn file_endinput(source: &str, config: &Config) -> Result<Option<usize>, FormatError> {
     if !source.contains(r"\endinput") && !source.contains("^^") {
         return Ok(None);
@@ -4142,6 +4297,10 @@ pub(crate) fn protected_ranges_with_diagnostics(
     protection_snapshot(source, config, compiled, None, None)
 }
 
+/// Returns the protection ranges used for declaration export, discarding warnings.
+///
+/// # Errors
+/// Propagates syntax compilation and protection reader failures.
 #[doc(hidden)]
 pub fn declaration_export_protection(
     source: &str,
@@ -4237,6 +4396,7 @@ impl ExportProtectionCursor {
     }
 
     /// The last successful scan, when it covers exactly these bytes and settings.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn settled(&self, source: &str, config: &Config) -> Option<Arc<Vec<Range<usize>>>> {
         let settled = self.settled.as_ref()?;
         (settled.end == source.len()
@@ -4646,7 +4806,7 @@ fn terminal_branch(source: &str, start: usize, limit: usize) -> bool {
                 })
                 .unwrap_or(end);
         } else {
-            cursor += source[cursor..].chars().next().unwrap().len_utf8();
+            cursor = source.ceil_char_boundary(cursor + 1);
         }
     }
     terminal && cursor <= limit
@@ -4712,7 +4872,7 @@ pub(crate) fn opens_final_condition(body: &str) -> bool {
         }
         let Some((name, end)) = command_at(body, cursor) else {
             final_open = false;
-            cursor += body[cursor..].chars().next().unwrap().len_utf8();
+            cursor = body.ceil_char_boundary(cursor + 1);
             continue;
         };
         if let Some(finish) = primitive_data_end(body, name, end)
@@ -4836,6 +4996,56 @@ fn add_conditional_environment_protection(
     add_conditional_environment_protection_until(source, config, ranges, compiled, source.len())
 }
 
+fn balanced_conditional_interval(source: &str, tokens: &[Token], start: usize, end: usize) -> bool {
+    let mut groups = Vec::new();
+    let mut math = Vec::new();
+    let mut specials = Vec::new();
+    let mut balanced = true;
+    // Completed uncertain intervals are bounded in the
+    // ordered token stream. Restrict validation to that
+    // interval instead of visiting every file token again.
+    let first = tokens.partition_point(|token| token.span.start < start);
+    let last = tokens.partition_point(|token| token.span.end <= end);
+    for candidate in &tokens[first..last] {
+        match candidate.kind {
+            TokenKind::OpenBrace => groups.push(false),
+            TokenKind::CloseBrace => {
+                balanced &= groups.pop() == Some(false);
+            }
+            TokenKind::Command => {
+                match command_at(source, candidate.span.start)
+                    .expect("command token")
+                    .0
+                {
+                    "bgroup" => groups.push(false),
+                    "begingroup" => groups.push(true),
+                    "egroup" => balanced &= groups.pop() == Some(false),
+                    "endgroup" => balanced &= groups.pop() == Some(true),
+                    "[" => math.push("displayMath"),
+                    "(" => math.push("inlineMath"),
+                    "]" => balanced &= math.pop() == Some("displayMath"),
+                    ")" => balanced &= math.pop() == Some("inlineMath"),
+                    _ => (),
+                }
+            }
+            TokenKind::Math => {
+                let delimiter = if candidate.span.len() == 2 { "$$" } else { "$" };
+                if math.last() == Some(&delimiter) {
+                    math.pop();
+                } else {
+                    math.push(delimiter);
+                }
+            }
+            TokenKind::SpecialBegin(rule) => specials.push(rule),
+            TokenKind::SpecialEnd(rule) => {
+                balanced &= specials.pop() == Some(rule);
+            }
+            _ => (),
+        }
+    }
+    balanced && groups.is_empty() && math.is_empty() && specials.is_empty()
+}
+
 fn add_conditional_environment_protection_until(
     source: &str,
     config: &Config,
@@ -4853,16 +5063,8 @@ fn add_conditional_environment_protection_until(
         None,
         limit,
     )?;
-    struct Branch {
-        start: usize,
-        name: String,
-        entered: Vec<Vec<String>>,
-        outcomes: Vec<Vec<String>>,
-        has_alternative: bool,
-        has_else: bool,
-    }
     let mut states = vec![Vec::<String>::new()];
-    let mut branches: Vec<Branch> = Vec::new();
+    let mut branches: Vec<EnvironmentBranch> = Vec::new();
     let mut ambiguous = None;
     let mut additions = Vec::new();
     let mut known: HashSet<String> = config.syntax.conditions.iter().cloned().collect();
@@ -4877,16 +5079,8 @@ fn add_conditional_environment_protection_until(
             }
             TokenKind::EndEnvironment => {
                 let (name, _, _) = token.environment_at(source).expect("environment token");
-                let matching = states
-                    .iter()
-                    .filter(|s| s.last().is_some_and(|n| n == name))
-                    .count();
-                if matching == 0 || matching != states.len() && branches.is_empty() {
+                if !protection_branch::close_environment(&mut states, name, !branches.is_empty()) {
                     break;
-                }
-                states.retain(|state| state.last().is_some_and(|n| n == name));
-                for state in &mut states {
-                    state.pop();
                 }
             }
             TokenKind::Command => {
@@ -4914,88 +5108,28 @@ fn add_conditional_environment_protection_until(
                     let Some(branch) = branches.last_mut() else {
                         break;
                     };
-                    if branch.has_else
-                        || base == "or"
-                            && primitive_condition(&branch.name)
-                            && !case_condition(&branch.name)
-                    {
+                    if !branch.switch(base, &mut states) {
                         break;
                     }
-                    branch.outcomes.append(&mut states);
-                    states = branch.entered.clone();
-                    branch.has_alternative = true;
-                    branch.has_else = base == "else";
                 } else if base == "fi" {
-                    let Some(mut branch) = branches.pop() else {
+                    let Some(branch) = branches.pop() else {
                         break;
                     };
-                    branch.outcomes.append(&mut states);
-                    if !branch.has_alternative {
-                        branch.outcomes.append(&mut branch.entered);
-                    }
-                    branch.outcomes.sort();
-                    branch.outcomes.dedup();
-                    states = branch.outcomes;
+                    let start = branch.start;
+                    states = branch.finish(states);
                     if states.len() > 32 {
                         break;
                     }
                     if states.len() > 1 {
-                        ambiguous.get_or_insert(
-                            branches.first().map_or(branch.start, |outer| outer.start),
-                        );
+                        ambiguous.get_or_insert_with(|| {
+                            branches.first().map_or(start, |outer| outer.start)
+                        });
                     } else if ambiguous
                         .is_some_and(|start| !branches.iter().any(|outer| outer.start >= start))
                     {
                         let start = ambiguous.take().expect("ambiguous environment interval");
                         let end = token.span.end;
-                        let mut groups = Vec::new();
-                        let mut math = Vec::new();
-                        let mut specials = Vec::new();
-                        let mut balanced = true;
-                        // Completed uncertain intervals are bounded in the
-                        // ordered token stream. Restrict validation to that
-                        // interval instead of visiting every file token again.
-                        let first = tokens.partition_point(|token| token.span.start < start);
-                        let last = tokens.partition_point(|token| token.span.end <= end);
-                        for candidate in &tokens[first..last] {
-                            match candidate.kind {
-                                TokenKind::OpenBrace => groups.push(false),
-                                TokenKind::CloseBrace => {
-                                    balanced &= groups.pop() == Some(false);
-                                }
-                                TokenKind::Command => {
-                                    match command_at(source, candidate.span.start)
-                                        .expect("command token")
-                                        .0
-                                    {
-                                        "bgroup" => groups.push(false),
-                                        "begingroup" => groups.push(true),
-                                        "egroup" => balanced &= groups.pop() == Some(false),
-                                        "endgroup" => balanced &= groups.pop() == Some(true),
-                                        "[" => math.push("displayMath"),
-                                        "(" => math.push("inlineMath"),
-                                        "]" => balanced &= math.pop() == Some("displayMath"),
-                                        ")" => balanced &= math.pop() == Some("inlineMath"),
-                                        _ => (),
-                                    }
-                                }
-                                TokenKind::Math => {
-                                    let delimiter =
-                                        if candidate.span.len() == 2 { "$$" } else { "$" };
-                                    if math.last() == Some(&delimiter) {
-                                        math.pop();
-                                    } else {
-                                        math.push(delimiter);
-                                    }
-                                }
-                                TokenKind::SpecialBegin(rule) => specials.push(rule),
-                                TokenKind::SpecialEnd(rule) => {
-                                    balanced &= specials.pop() == Some(rule)
-                                }
-                                _ => (),
-                            }
-                        }
-                        if balanced && groups.is_empty() && math.is_empty() && specials.is_empty() {
+                        if balanced_conditional_interval(source, &tokens, start, end) {
                             additions.push(start..end);
                         }
                     }
@@ -5009,30 +5143,14 @@ fn add_conditional_environment_protection_until(
                             CompiledRegex::Backtrack(re) => re.is_match(base).unwrap_or(false),
                         })
                 {
-                    branches.push(Branch {
-                        start: token.span.start,
-                        name: base.into(),
-                        entered: states.clone(),
-                        outcomes: Vec::new(),
-                        has_alternative: false,
-                        has_else: false,
-                    });
+                    branches.push(EnvironmentBranch::new(token.span.start, base, &states));
                 }
             }
             _ => (),
         }
     }
     ranges.extend(additions);
-    ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges.drain(..) {
-        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end) {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    *ranges = merged;
+    crate::ranges::merge_ranges(ranges);
     Ok(())
 }
 
@@ -5094,7 +5212,7 @@ pub(crate) fn inferred_environment_end(
                     .chars()
                     .next()
                     .expect("valid position")
-                    .len_utf8()
+                    .len_utf8();
             }
         }
     }
@@ -5103,7 +5221,7 @@ pub(crate) fn inferred_environment_end(
     source.len()
 }
 
-fn default_catcode(character: u32) -> u8 {
+const fn default_catcode(character: u32) -> u8 {
     match char::from_u32(character) {
         Some('\\') => 0,
         Some('{') => 1,
@@ -5215,15 +5333,20 @@ struct CatcodeScan<'a> {
     literal_carets: Option<&'a mut Vec<usize>>,
 }
 
-fn dynamic_catcode_end(
+struct CatcodeState {
+    changed: HashMap<u32, u8>,
+    nested: Vec<(String, HashMap<u32, u8>)>,
+    can_restore_scope: bool,
+    pending_global: bool,
+    pending_conditions: Vec<usize>,
+}
+
+fn initial_catcodes(
     source: &str,
     name: &str,
     end: usize,
-    scope: Option<&str>,
-    global: bool,
     kernel_active: bool,
-    scan: &mut CatcodeScan<'_>,
-) -> usize {
+) -> ControlFlow<usize, (HashMap<u32, u8>, usize)> {
     let mut changed = HashMap::new();
     let mut cursor = end;
     match name {
@@ -5231,18 +5354,18 @@ fn dynamic_catcode_end(
             let Some((character, code, finish)) =
                 catcode_assignment(source, name, end, kernel_active)
             else {
-                return source.len();
+                return Break(source.len());
             };
             cursor = finish;
             if code == default_catcode(character) {
-                return finish;
+                return Break(finish);
             }
             if character == '\\' as u32
                 || character == '{' as u32
                 || character == '}' as u32
                 || char::from_u32(character).is_some_and(|c| c.is_ascii_alphabetic())
             {
-                return source.len();
+                return Break(source.len());
             }
             changed.insert(character, code);
         }
@@ -5259,15 +5382,311 @@ fn dynamic_catcode_end(
             changed.insert(' ' as u32, 9);
             changed.insert('\n' as u32, 9);
         }
-        _ => return source.len(),
+        _ => return Break(source.len()),
     }
-    let mut nested = Vec::<(String, HashMap<u32, u8>)>::new();
-    let mut can_restore_scope = !global;
-    let mut pending_global = false;
-    let mut pending_conditions = Vec::new();
+    Continue((changed, cursor))
+}
+
+fn catcode_definition_end(
+    source: &str,
+    finish: usize,
+    changed: &HashMap<u32, u8>,
+) -> Option<usize> {
+    let mut next = finish;
+    while next < source.len() {
+        let token = source[next..].chars().next().expect("catcode token");
+        let code = changed
+            .get(&(token as u32))
+            .copied()
+            .unwrap_or_else(|| default_catcode(token as u32));
+        if code == 1 {
+            break;
+        }
+        if code == 0 {
+            let (_, end) = control_after_escape(source, next + token.len_utf8())?;
+            next = end;
+        } else if code == 14 {
+            next = line_end(source, next);
+        } else {
+            next += token.len_utf8();
+        }
+    }
+    catcode_group_end(source, next, changed)
+}
+
+fn catcode_data_end(source: &str, command: &str, finish: usize) -> Option<usize> {
+    primitive_data_end(source, command, finish)
+        .or_else(|| let_declaration_end(source, command, finish))
+        .or_else(|| primitive_literal_argument_end(source, command, finish))
+        .or_else(|| expl3_definition_body(source, command, finish).map(|body| body.end))
+        .or_else(|| {
+            inline_end(source, command, finish).filter(|_| matches!(command, "verb" | "verb*"))
+        })
+        .or_else(|| {
+            macro_body(source, command, finish)
+                .map(|body| body.end)
+                .filter(|_| {
+                    latex_macro_definition(command)
+                        || matches!(command, "def" | "gdef" | "edef" | "xdef")
+                })
+        })
+}
+
+impl CatcodeState {
+    fn assignment(
+        &mut self,
+        source: &str,
+        c: char,
+        command: &str,
+        finish: usize,
+        kernel_active: bool,
+    ) -> ControlFlow<usize, usize> {
+        if !self.pending_conditions.is_empty() {
+            return Break(source.len());
+        }
+        let translated;
+        let (assignment_source, assignment_end, base_offset) = if c != '\\' && c.is_ascii() {
+            translated = source[finish..].replace(&format!("`{c}"), "`\\");
+            (translated.as_str(), 0, finish)
+        } else {
+            (source, finish, 0)
+        };
+        let Some((character, value, relative_next)) =
+            catcode_assignment(assignment_source, command, assignment_end, kernel_active)
+        else {
+            return Break(source.len());
+        };
+        let next = base_offset + relative_next;
+        if self.pending_global {
+            self.can_restore_scope = false;
+            for (_, snapshot) in &mut self.nested {
+                if value == default_catcode(character) {
+                    snapshot.remove(&character);
+                } else {
+                    snapshot.insert(character, value);
+                }
+            }
+        }
+        self.pending_global = false;
+        if value != default_catcode(character)
+            && (character == '\\' as u32
+                && !self
+                    .changed
+                    .iter()
+                    .any(|(&character, &code)| character != '\\' as u32 && code == 0)
+                || character == '{' as u32 && !self.changed.values().any(|&code| code == 1)
+                || character == '}' as u32 && !self.changed.values().any(|&code| code == 2)
+                || char::from_u32(character).is_some_and(|c| c.is_ascii_alphabetic()))
+        {
+            return Break(source.len());
+        }
+        if value == default_catcode(character) {
+            self.changed.remove(&character);
+        } else {
+            self.changed.insert(character, value);
+        }
+        if self.changed.is_empty() && self.nested.is_empty() {
+            return Break(next);
+        }
+        Continue(next)
+    }
+
+    fn group_command(
+        &mut self,
+        source: &str,
+        command_range: Range<usize>,
+        command: &str,
+        c: char,
+        scope: Option<&str>,
+        scan: &mut CatcodeScan<'_>,
+    ) -> ControlFlow<usize, usize> {
+        let cursor = command_range.start;
+        let finish = command_range.end;
+        if let Some((environment, begin, next)) = env_at(source, cursor) {
+            let terminator = format!("\\end{{{environment}}}");
+            if begin {
+                self.nested.push((terminator, self.changed.clone()));
+            } else if self.pending_conditions.last() == Some(&self.nested.len()) {
+                return Break(source.len());
+            } else if self
+                .nested
+                .last()
+                .is_some_and(|(end, _)| end == &terminator)
+            {
+                self.changed = self.nested.pop().expect("catcode scope").1;
+            } else if self.nested.is_empty()
+                && self.can_restore_scope
+                && scope == Some(terminator.as_str())
+            {
+                return Break(cursor);
+            } else {
+                return Break(source.len());
+            }
+            return Continue(next);
+        }
+        if matches!(command, "begingroup" | "bgroup" | "group_begin:") {
+            self.nested.push((
+                if command == "group_begin:" {
+                    "\\group_end:"
+                } else if command == "begingroup" {
+                    "\\endgroup"
+                } else {
+                    "\\egroup"
+                }
+                .into(),
+                self.changed.clone(),
+            ));
+        } else if matches!(command, "endgroup" | "egroup" | "group_end:") {
+            if self.pending_conditions.last() == Some(&self.nested.len()) {
+                return Break(source.len());
+            }
+            let terminator = format!("\\{command}");
+            if self
+                .nested
+                .last()
+                .is_some_and(|(end, _)| end == &terminator)
+            {
+                self.changed = self.nested.pop().expect("catcode scope").1;
+            } else if self.nested.is_empty()
+                && self.can_restore_scope
+                && scope == Some(terminator.as_str())
+            {
+                if c != '\\' {
+                    scan.closed_scope = true;
+                    return Break(finish);
+                }
+                return Break(cursor);
+            } else {
+                return Break(source.len());
+            }
+        }
+        Continue(finish)
+    }
+
+    fn control(
+        &mut self,
+        source: &str,
+        cursor: usize,
+        c: char,
+        context: &CatcodeContext<'_>,
+        scan: &mut CatcodeScan<'_>,
+    ) -> ControlFlow<usize, usize> {
+        let Some((command, finish)) = control_after_escape(source, cursor + c.len_utf8()) else {
+            return Break(source.len());
+        };
+        if command == "global" {
+            self.pending_global = true;
+            return Continue(finish);
+        }
+        if matches!(command, "long" | "outer" | "protected") {
+            return Continue(finish);
+        }
+        if command == "catcode" || crate::packages::code::catcode_value(command).is_some() {
+            return self.assignment(source, c, command, finish, context.kernel_active);
+        }
+        self.pending_global = false;
+        // A kernel constant remains usable only while its source binding
+        // is unchanged. Do not execute replacement text to recover a value.
+        if context.kernel_active
+            && (matches!(
+                command,
+                "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet" | "chardef" | "mathchardef"
+            ) && command_at(source, skip_trivia(source, finish))
+                .is_some_and(|(target, _)| target == "active")
+                || latex_macro_definition(command)
+                    && context_macro_declaration(source, cursor, command, finish).is_some_and(
+                        |declaration| !declaration.environment && declaration.name == "active",
+                    ))
+        {
+            return Break(source.len());
+        }
+        if (c != '\\' || self.changed.values().any(|code| matches!(code, 1 | 2)))
+            && matches!(command, "def" | "gdef" | "edef" | "xdef")
+        {
+            return catcode_definition_end(source, finish, &self.changed)
+                .map_or(Break(source.len()), Continue);
+        }
+        if matches!(
+            command,
+            "obeylines" | "obeyspaces" | "scantokens" | "endlinechar" | "globaldefs"
+        ) {
+            return Break(source.len());
+        }
+        if command == "ExplSyntaxOn" {
+            if context.name != "ExplSyntaxOn" || !self.pending_conditions.is_empty() {
+                return Break(source.len());
+            }
+            return Continue(finish);
+        }
+        if command == "ExplSyntaxOff" {
+            if context.name != "ExplSyntaxOn" || !self.pending_conditions.is_empty() {
+                return Break(source.len());
+            }
+            if self.nested.is_empty() {
+                return Break(finish);
+            }
+            for character in ['_', ':', ' ', '\n'] {
+                self.changed.remove(&(character as u32));
+            }
+            return Continue(finish);
+        }
+        // Each possible branch must return to its entry scope. Balanced
+        // argument groups and local groups do not delay catcode recovery.
+        if primitive_condition(command) || inferred_condition(command, source, finish) {
+            self.pending_conditions.push(self.nested.len());
+            return Continue(primitive_test_end(source, command, finish).unwrap_or(finish));
+        }
+        if let Some(next) = catcode_data_end(source, command, finish) {
+            return Continue(next);
+        }
+        if matches!(command, "else" | "or" | "fi") {
+            if self.pending_conditions.last() != Some(&self.nested.len()) {
+                return Break(source.len());
+            }
+            if command == "fi" {
+                self.pending_conditions.pop();
+            }
+            return Continue(finish);
+        }
+        self.group_command(source, cursor..finish, command, c, context.scope, scan)
+    }
+}
+
+struct CatcodeContext<'a> {
+    name: &'a str,
+    scope: Option<&'a str>,
+    kernel_active: bool,
+}
+
+fn dynamic_catcode_end(
+    source: &str,
+    name: &str,
+    end: usize,
+    scope: Option<&str>,
+    global: bool,
+    kernel_active: bool,
+    scan: &mut CatcodeScan<'_>,
+) -> usize {
+    let (changed, mut cursor) = match initial_catcodes(source, name, end, kernel_active) {
+        Continue(initial) => initial,
+        Break(end) => return end,
+    };
+    let context = CatcodeContext {
+        name,
+        scope,
+        kernel_active,
+    };
+    let mut state = CatcodeState {
+        changed,
+        nested: Vec::new(),
+        can_restore_scope: !global,
+        pending_global: false,
+        pending_conditions: Vec::new(),
+    };
     while cursor < source.len() {
         let c = source[cursor..].chars().next().expect("catcode token");
-        let code = changed
+        let code = state
+            .changed
             .get(&(c as u32))
             .copied()
             .unwrap_or_else(|| default_catcode(c as u32));
@@ -5283,255 +5702,23 @@ fn dynamic_catcode_end(
             continue;
         }
         if code == 0 {
-            let Some((command, finish)) = control_after_escape(source, cursor + c.len_utf8())
-            else {
-                return source.len();
-            };
-            if command == "global" {
-                pending_global = true;
-                cursor = finish;
-                continue;
+            match state.control(source, cursor, c, &context, scan) {
+                Continue(next) => {
+                    cursor = next;
+                    continue;
+                }
+                Break(end) => return end,
             }
-            if matches!(command, "long" | "outer" | "protected") {
-                cursor = finish;
-                continue;
-            }
-            if command == "catcode" || crate::packages::code::catcode_value(command).is_some() {
-                if !pending_conditions.is_empty() {
-                    return source.len();
-                }
-                let translated;
-                let (assignment_source, assignment_end, base_offset) = if c != '\\' && c.is_ascii()
-                {
-                    translated = source[finish..].replace(&format!("`{c}"), "`\\");
-                    (translated.as_str(), 0, finish)
-                } else {
-                    (source, finish, 0)
-                };
-                let Some((character, value, relative_next)) =
-                    catcode_assignment(assignment_source, command, assignment_end, kernel_active)
-                else {
-                    return source.len();
-                };
-                let next = base_offset + relative_next;
-                if pending_global {
-                    can_restore_scope = false;
-                    for (_, snapshot) in &mut nested {
-                        if value == default_catcode(character) {
-                            snapshot.remove(&character);
-                        } else {
-                            snapshot.insert(character, value);
-                        }
-                    }
-                }
-                pending_global = false;
-                if value != default_catcode(character)
-                    && (character == '\\' as u32
-                        && !changed
-                            .iter()
-                            .any(|(&character, &code)| character != '\\' as u32 && code == 0)
-                        || character == '{' as u32 && !changed.values().any(|&code| code == 1)
-                        || character == '}' as u32 && !changed.values().any(|&code| code == 2)
-                        || char::from_u32(character).is_some_and(|c| c.is_ascii_alphabetic()))
-                {
-                    return source.len();
-                }
-                if value == default_catcode(character) {
-                    changed.remove(&character);
-                } else {
-                    changed.insert(character, value);
-                }
-                cursor = next;
-                if changed.is_empty() && nested.is_empty() {
-                    return cursor;
-                }
-                continue;
-            }
-            pending_global = false;
-            // A kernel constant remains usable only while its source binding
-            // is unchanged. Do not execute replacement text to recover a value.
-            if kernel_active
-                && (matches!(
-                    command,
-                    "def"
-                        | "gdef"
-                        | "edef"
-                        | "xdef"
-                        | "let"
-                        | "futurelet"
-                        | "chardef"
-                        | "mathchardef"
-                ) && command_at(source, skip_trivia(source, finish))
-                    .is_some_and(|(target, _)| target == "active")
-                    || latex_macro_definition(command)
-                        && context_macro_declaration(source, cursor, command, finish).is_some_and(
-                            |declaration| !declaration.environment && declaration.name == "active",
-                        ))
-            {
-                return source.len();
-            }
-            if (c != '\\' || changed.values().any(|code| matches!(code, 1 | 2)))
-                && matches!(command, "def" | "gdef" | "edef" | "xdef")
-            {
-                let mut next = finish;
-                while next < source.len() {
-                    let token = source[next..].chars().next().expect("catcode token");
-                    let code = changed
-                        .get(&(token as u32))
-                        .copied()
-                        .unwrap_or_else(|| default_catcode(token as u32));
-                    if code == 1 {
-                        break;
-                    }
-                    if code == 0 {
-                        let Some((_, end)) = control_after_escape(source, next + token.len_utf8())
-                        else {
-                            return source.len();
-                        };
-                        next = end;
-                    } else if code == 14 {
-                        next = line_end(source, next);
-                    } else {
-                        next += token.len_utf8();
-                    }
-                }
-                let Some(end) = catcode_group_end(source, next, &changed) else {
-                    return source.len();
-                };
-                cursor = end;
-                continue;
-            }
-            if matches!(
-                command,
-                "obeylines" | "obeyspaces" | "scantokens" | "endlinechar" | "globaldefs"
-            ) {
-                return source.len();
-            }
-            if command == "ExplSyntaxOn" {
-                if name != "ExplSyntaxOn" || !pending_conditions.is_empty() {
-                    return source.len();
-                }
-                cursor = finish;
-                continue;
-            }
-            if command == "ExplSyntaxOff" {
-                if name != "ExplSyntaxOn" || !pending_conditions.is_empty() {
-                    return source.len();
-                }
-                if nested.is_empty() {
-                    return finish;
-                }
-                for character in ['_', ':', ' ', '\n'] {
-                    changed.remove(&(character as u32));
-                }
-                cursor = finish;
-                continue;
-            }
-            // Each possible branch must return to its entry scope. Balanced
-            // argument groups and local groups do not delay catcode recovery.
-            if primitive_condition(command) {
-                pending_conditions.push(nested.len());
-                cursor = primitive_test_end(source, command, finish).unwrap_or(finish);
-                continue;
-            }
-            if inferred_condition(command, source, finish) {
-                pending_conditions.push(nested.len());
-                cursor = primitive_test_end(source, command, finish).unwrap_or(finish);
-                continue;
-            }
-            if let Some(next) = primitive_data_end(source, command, finish)
-                .or_else(|| let_declaration_end(source, command, finish))
-                .or_else(|| primitive_literal_argument_end(source, command, finish))
-                .or_else(|| expl3_definition_body(source, command, finish).map(|body| body.end))
-                .or_else(|| {
-                    inline_end(source, command, finish)
-                        .filter(|_| matches!(command, "verb" | "verb*"))
-                })
-                .or_else(|| {
-                    macro_body(source, command, finish)
-                        .map(|body| body.end)
-                        .filter(|_| {
-                            latex_macro_definition(command)
-                                || matches!(command, "def" | "gdef" | "edef" | "xdef")
-                        })
-                })
-            {
-                cursor = next;
-                continue;
-            }
-            if matches!(command, "else" | "or" | "fi") {
-                if pending_conditions.last() != Some(&nested.len()) {
-                    return source.len();
-                }
-                if command == "fi" {
-                    pending_conditions.pop();
-                }
-                cursor = finish;
-                continue;
-            }
-            if let Some((environment, begin, next)) = env_at(source, cursor) {
-                let terminator = format!("\\end{{{environment}}}");
-                if begin {
-                    nested.push((terminator, changed.clone()));
-                } else if pending_conditions.last() == Some(&nested.len()) {
-                    return source.len();
-                } else if nested.last().is_some_and(|(end, _)| end == &terminator) {
-                    changed = nested.pop().expect("catcode scope").1;
-                } else if nested.is_empty()
-                    && can_restore_scope
-                    && scope == Some(terminator.as_str())
-                {
-                    return cursor;
-                } else {
-                    return source.len();
-                }
-                cursor = next;
-                continue;
-            }
-            if matches!(command, "begingroup" | "bgroup" | "group_begin:") {
-                nested.push((
-                    if command == "group_begin:" {
-                        "\\group_end:"
-                    } else if command == "begingroup" {
-                        "\\endgroup"
-                    } else {
-                        "\\egroup"
-                    }
-                    .into(),
-                    changed.clone(),
-                ));
-            } else if matches!(command, "endgroup" | "egroup" | "group_end:") {
-                if pending_conditions.last() == Some(&nested.len()) {
-                    return source.len();
-                }
-                let terminator = format!("\\{command}");
-                if nested.last().is_some_and(|(end, _)| end == &terminator) {
-                    changed = nested.pop().expect("catcode scope").1;
-                } else if nested.is_empty()
-                    && can_restore_scope
-                    && scope == Some(terminator.as_str())
-                {
-                    if c != '\\' {
-                        scan.closed_scope = true;
-                        return finish;
-                    }
-                    return cursor;
-                } else {
-                    return source.len();
-                }
-            }
-            cursor = finish;
-            continue;
         }
         if code == 1 {
-            nested.push(("}".into(), changed.clone()));
+            state.nested.push(("}".into(), state.changed.clone()));
         } else if code == 2 {
-            if pending_conditions.last() == Some(&nested.len()) {
+            if state.pending_conditions.last() == Some(&state.nested.len()) {
                 return source.len();
             }
-            if nested.last().is_some_and(|(end, _)| end == "}") {
-                changed = nested.pop().expect("catcode scope").1;
-            } else if nested.is_empty() && can_restore_scope && scope == Some("}") {
+            if state.nested.last().is_some_and(|(end, _)| end == "}") {
+                state.changed = state.nested.pop().expect("catcode scope").1;
+            } else if state.nested.is_empty() && state.can_restore_scope && scope == Some("}") {
                 if c != '}' {
                     scan.closed_scope = true;
                     return cursor + c.len_utf8();
@@ -5587,25 +5774,117 @@ fn protected_ranges_with_inferred_environments(
     mut visual_headers: Option<&mut HashMap<usize, bool>>,
     compiled: Option<&CompiledSyntax>,
     mut diagnostics: Option<&mut Vec<crate::Diagnostic>>,
-    scan: ReaderScan<'_, '_>,
+    mut scan: ReaderScan<'_, '_>,
 ) -> Result<Vec<Range<usize>>, FormatError> {
-    if !source.contains("^^") {
-        return protected_ranges_with_inferred_environments_inner(
+    if source.contains("^^")
+        && let Some(ranges) = translated_protected_ranges(
             source,
             config,
             inferred_environments,
-            visual_headers,
+            visual_headers.as_deref_mut(),
             compiled,
-            diagnostics,
-            scan,
-        );
+            diagnostics.as_deref_mut(),
+            &mut scan,
+        )?
+    {
+        return Ok(ranges);
+    }
+    protected_ranges_with_inferred_environments_inner(
+        source,
+        config,
+        inferred_environments,
+        visual_headers,
+        compiled,
+        diagnostics,
+        scan,
+    )
+}
+
+fn translated_line_protection(
+    document: &SourceDocument,
+    ranges: &[Range<usize>],
+    dynamic_catcodes: bool,
+    source_ranges: &mut Vec<Range<usize>>,
+    diagnostics: &mut Vec<crate::Diagnostic>,
+) -> Option<Vec<Range<usize>>> {
+    let source = document.as_str();
+    let analysis = document.analysis_text();
+    let mut translated_tokens = SourceTokens::mapped(document, ranges);
+    let literal_blocks = verbatim_blocks_with_ranges(analysis, ranges);
+    let mut translated_token = translated_tokens.next();
+    let mut translated_lines = Vec::new();
+    for translated in document.translated_ranges() {
+        while translated_token
+            .as_ref()
+            .is_some_and(|token| token.analysis.end <= translated.start)
+        {
+            translated_token = translated_tokens.next();
+        }
+        let Some(token) = translated_token.as_ref().filter(|token| {
+            token.analysis.start <= translated.start && translated.start < token.analysis.end
+        }) else {
+            continue;
+        };
+        let value = analysis.as_bytes()[translated.start];
+        if value == b'%'
+            && token.kind == SourceTokenKind::Comment
+            && token.analysis.start == translated.start
+        {
+            let mut comment = token.source.clone();
+            if source[comment.end..].starts_with("\r\n") {
+                comment.end += 2;
+            } else if source[comment.end..].starts_with('\n') {
+                comment.end += 1;
+            }
+            source_ranges.push(comment);
+            if dynamic_catcodes {
+                let sequence = document.to_source_range(translated.clone())?;
+                diagnostics.push(crate::Diagnostic {
+                    severity: crate::Severity::Warning,
+                    message: "TeX character translation line preserved for safe analysis".into(),
+                    span: sequence,
+                });
+            }
+            continue;
+        }
+        if token.kind == SourceTokenKind::Comment || value == b'\t' || !dynamic_catcodes {
+            continue;
+        }
+        if token.kind == SourceTokenKind::Opaque
+            && translation_is_in_literal(analysis, translated.start, ranges, &literal_blocks)
+        {
+            continue;
+        }
+
+        let sequence = document.to_source_range(translated.clone())?;
+        let line = line_start(source, sequence.start)..line_end(source, sequence.end);
+        if translated_lines.last() != Some(&line) {
+            translated_lines.push(line);
+        }
+        diagnostics.push(crate::Diagnostic {
+            severity: crate::Severity::Warning,
+            message: "TeX character translation line preserved for safe analysis".into(),
+            span: sequence,
+        });
     }
 
+    Some(translated_lines)
+}
+
+fn protection_document(
+    source: &str,
+    config: &Config,
+    inferred_environments: &[InferredEnvironmentProtection],
+    compiled: Option<&CompiledSyntax>,
+    scan: &ReaderScan<'_, '_>,
+) -> SourceDocument {
     let document = SourceDocument::new(source);
     // Classify literal payloads using their original delimiters. Translating
     // the payload first could consume the closing character of a verbatim
     // command, causing the virtual reader to reject otherwise valid input.
-    let document = if !document.translated_ranges().is_empty() {
+    if document.translated_ranges().is_empty() {
+        document
+    } else {
         let protected = protected_ranges_with_inferred_environments_inner(
             source,
             config,
@@ -5624,23 +5903,14 @@ fn protected_ranges_with_inferred_environments(
         )
         .unwrap_or_default();
         preserve_literal_translations(document, &protected)
-    } else {
-        document
-    };
-    let analysis = document.analysis_text();
-    if analysis == source {
-        return protected_ranges_with_inferred_environments_inner(
-            source,
-            config,
-            inferred_environments,
-            visual_headers,
-            compiled,
-            diagnostics,
-            scan,
-        );
     }
+}
 
-    let Some(analysis_inferred_environments) = inferred_environments
+fn translated_environment_scopes(
+    document: &SourceDocument,
+    inferred_environments: &[InferredEnvironmentProtection],
+) -> Option<Vec<InferredEnvironmentProtection>> {
+    inferred_environments
         .iter()
         .map(|inferred| {
             Some(InferredEnvironmentProtection {
@@ -5648,17 +5918,28 @@ fn protected_ranges_with_inferred_environments(
                 active: document.to_analysis_range(inferred.active.clone())?,
             })
         })
-        .collect::<Option<Vec<_>>>()
+        .collect()
+}
+
+fn translated_protected_ranges(
+    source: &str,
+    config: &Config,
+    inferred_environments: &[InferredEnvironmentProtection],
+    mut visual_headers: Option<&mut HashMap<usize, bool>>,
+    compiled: Option<&CompiledSyntax>,
+    mut diagnostics: Option<&mut Vec<crate::Diagnostic>>,
+    scan: &mut ReaderScan<'_, '_>,
+) -> Result<Option<Vec<Range<usize>>>, FormatError> {
+    let document = protection_document(source, config, inferred_environments, compiled, scan);
+    let analysis = document.analysis_text();
+    if analysis == source {
+        return Ok(None);
+    }
+
+    let Some(analysis_inferred_environments) =
+        translated_environment_scopes(&document, inferred_environments)
     else {
-        return protected_ranges_with_inferred_environments_inner(
-            source,
-            config,
-            inferred_environments,
-            visual_headers,
-            compiled,
-            diagnostics,
-            scan,
-        );
+        return Ok(None);
     };
 
     let mut analysis_headers = HashMap::new();
@@ -5698,100 +5979,19 @@ fn protected_ranges_with_inferred_environments(
         .map(|range| document.to_source_range(range))
         .collect::<Option<Vec<_>>>()
     else {
-        return protected_ranges_with_inferred_environments_inner(
-            source,
-            config,
-            inferred_environments,
-            visual_headers,
-            compiled,
-            diagnostics,
-            scan,
-        );
+        return Ok(None);
     };
 
-    let mut translated_tokens = SourceTokens::mapped(&document, &ranges);
-    let literal_blocks = verbatim_blocks_with_ranges(analysis, &ranges);
-    let mut translated_token = translated_tokens.next();
     let mut translation_diagnostics = Vec::new();
-    let mut translated_lines = Vec::new();
-    for translated in document.translated_ranges() {
-        while translated_token
-            .as_ref()
-            .is_some_and(|token| token.analysis.end <= translated.start)
-        {
-            translated_token = translated_tokens.next();
-        }
-        let Some(token) = translated_token.as_ref().filter(|token| {
-            token.analysis.start <= translated.start && translated.start < token.analysis.end
-        }) else {
-            continue;
-        };
-        let value = analysis.as_bytes()[translated.start];
-        if value == b'%'
-            && token.kind == SourceTokenKind::Comment
-            && token.analysis.start == translated.start
-        {
-            let mut comment = token.source.clone();
-            if source[comment.end..].starts_with("\r\n") {
-                comment.end += 2;
-            } else if source[comment.end..].starts_with('\n') {
-                comment.end += 1;
-            }
-            source_ranges.push(comment);
-            if config.protect.dynamic_catcodes {
-                let Some(sequence) = document.to_source_range(translated.clone()) else {
-                    return protected_ranges_with_inferred_environments_inner(
-                        source,
-                        config,
-                        inferred_environments,
-                        visual_headers,
-                        compiled,
-                        diagnostics,
-                        scan,
-                    );
-                };
-                translation_diagnostics.push(crate::Diagnostic {
-                    severity: crate::Severity::Warning,
-                    message: "TeX character translation line preserved for safe analysis".into(),
-                    span: sequence,
-                });
-            }
-            continue;
-        }
-        if token.kind == SourceTokenKind::Comment
-            || value == b'\t'
-            || !config.protect.dynamic_catcodes
-        {
-            continue;
-        }
-        if token.kind == SourceTokenKind::Opaque
-            && translation_is_in_literal(analysis, translated.start, &ranges, &literal_blocks)
-        {
-            continue;
-        }
-
-        let Some(sequence) = document.to_source_range(translated.clone()) else {
-            return protected_ranges_with_inferred_environments_inner(
-                source,
-                config,
-                inferred_environments,
-                visual_headers,
-                compiled,
-                diagnostics,
-                scan,
-            );
-        };
-        let line = line_start(source, sequence.start)..line_end(source, sequence.end);
-        if translated_lines.last() != Some(&line) {
-            translated_lines.push(line);
-        }
-        translation_diagnostics.push(crate::Diagnostic {
-            severity: crate::Severity::Warning,
-            message: "TeX character translation line preserved for safe analysis".into(),
-            span: sequence,
-        });
-    }
-
+    let Some(translated_lines) = translated_line_protection(
+        &document,
+        &ranges,
+        config.protect.dynamic_catcodes,
+        &mut source_ranges,
+        &mut translation_diagnostics,
+    ) else {
+        return Ok(None);
+    };
     if !translated_lines.is_empty() {
         protect_translated_structure(
             &document,
@@ -5808,15 +6008,7 @@ fn protected_ranges_with_inferred_environments(
         .map(|(offset, value)| Some((document.to_source_offset(offset)?, value)))
         .collect::<Option<Vec<_>>>()
     else {
-        return protected_ranges_with_inferred_environments_inner(
-            source,
-            config,
-            inferred_environments,
-            visual_headers,
-            compiled,
-            diagnostics,
-            scan,
-        );
+        return Ok(None);
     };
 
     let Some(mapped_diagnostics) = analysis_diagnostics
@@ -5827,41 +6019,42 @@ fn protected_ranges_with_inferred_environments(
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return protected_ranges_with_inferred_environments_inner(
-            source,
-            config,
-            inferred_environments,
-            visual_headers,
-            compiled,
-            diagnostics,
-            scan,
-        );
+        return Ok(None);
     };
 
     if let Some(headers) = visual_headers.as_mut() {
         headers.extend(mapped_headers);
     }
-    if let Some(windows) = scan.windows {
-        // An encoded delimiter may change the grammar inside its physical
-        // line. Keep the next wholly unchanged reader interval as a checkpoint.
-        windows.clear();
-        let translated = document.translated_ranges();
-        for mut window in analysis_windows {
-            let i = translated.partition_point(|r| r.end <= window.span.start);
-            if !translated.get(i).is_some_and(|r| r.start < window.span.end)
-                && let Some(raw) = document.to_source_range(window.span.clone())
-            {
-                window.span = raw;
-                windows.push(window);
-            }
-        }
+    if let Some(windows) = scan.windows.as_deref_mut() {
+        remap_reader_windows(&document, analysis_windows, windows);
     }
     if let Some(diagnostics) = diagnostics.as_mut() {
         diagnostics.extend(mapped_diagnostics);
         diagnostics.extend(translation_diagnostics);
     }
 
-    Ok(merge_reader_ranges(source_ranges))
+    crate::ranges::merge_ranges(&mut source_ranges);
+    Ok(Some(source_ranges))
+}
+
+fn remap_reader_windows(
+    document: &SourceDocument,
+    analysis_windows: Vec<ReaderWindow>,
+    windows: &mut Vec<ReaderWindow>,
+) {
+    // An encoded delimiter may change the grammar inside its physical
+    // line. Keep the next wholly unchanged reader interval as a checkpoint.
+    windows.clear();
+    let translated = document.translated_ranges();
+    for mut window in analysis_windows {
+        let i = translated.partition_point(|r| r.end <= window.span.start);
+        if translated.get(i).is_none_or(|r| r.start >= window.span.end)
+            && let Some(raw) = document.to_source_range(window.span.clone())
+        {
+            window.span = raw;
+            windows.push(window);
+        }
+    }
 }
 
 /// Error messages can identify both the failing token and its opener.
@@ -5963,9 +6156,10 @@ fn extend_hidden_boundaries(
         let span = block.begin.start..block.end.end;
         // A pair already contained in a single hidden line needs no extension.
         let first = lines.partition_point(|line| line.end <= span.start);
-        if lines.get(first).is_none_or(|line| {
-            line.start >= span.end || (line.start <= span.start && span.end <= line.end)
-        }) {
+        let Some(line) = lines.get(first).filter(|line| line.start < span.end) else {
+            continue;
+        };
+        if line.start <= span.start && span.end <= line.end {
             continue;
         }
         if overlaps(&block.begin, lines)
@@ -6159,16 +6353,19 @@ impl ForeachGroups {
         }
         self.all
             .get_or_insert_with(|| {
-                if let Some(raw) = raw {
-                    crate::source_model::SourceModel::literal_group_ends(
-                        raw.complete().iter().cloned(),
-                    )
-                } else {
-                    crate::source_model::SourceModel::literal_group_ends(SourceTokens::new(
-                        source,
-                        &[],
-                    ))
-                }
+                raw.map_or_else(
+                    || {
+                        crate::source_model::SourceModel::literal_group_ends(SourceTokens::new(
+                            source,
+                            &[],
+                        ))
+                    },
+                    |raw| {
+                        crate::source_model::SourceModel::literal_group_ends(
+                            raw.complete().iter().cloned(),
+                        )
+                    },
+                )
             })
             .get(&start)
             .copied()
@@ -6216,6 +6413,226 @@ fn reader_restart_end(
     })
 }
 
+fn inline_reader_end(
+    source: &str,
+    name: &str,
+    end: usize,
+    bindings: &arguments::SignatureBindings,
+    package_context: &crate::packages::ContextIndex,
+    pos: usize,
+) -> Option<usize> {
+    let base = unstarred(name);
+    if let Some(kind) = bindings.inline_code(base) {
+        let position = end - usize::from(kind.accepts_star_delimiter() && name.ends_with('*'));
+        return crate::code_package_syntax::generated_inline_end(source, kind, position);
+    }
+    if crate::code_package_syntax::is_pythontex_inline(base)
+        && !bindings.contains(false, base)
+        && package_context.at(pos).has_package("pythontex")
+    {
+        // The lexer includes a trailing * in the name. Here * can
+        // itself be the PythonTeX literal delimiter.
+        crate::code_package_syntax::pythontex_inline_end(
+            source,
+            base,
+            end - usize::from(name.ends_with('*') && !base.is_empty()),
+        )
+    } else if matches!(base, "VerbatimCopy" | "setOutputDir")
+        && !bindings.contains(false, base)
+        && package_context.at(pos).has_package("verbatimcopy")
+    {
+        crate::code_package_syntax::verbatim_copy_end(
+            source,
+            base,
+            end - usize::from(name.ends_with('*')),
+        )
+    } else if matches!(base, "hll" | "pyth" | "KKverb") && !bindings.contains(false, base) {
+        crate::packages::listing_wrappers::inline_end(
+            source,
+            base,
+            end - usize::from(name.ends_with('*')),
+            &package_context.at(pos),
+        )
+    } else {
+        None
+    }
+}
+
+fn verbatim_environment_end(
+    source: &str,
+    name: &str,
+    opening: Range<usize>,
+    listing_header: Option<&str>,
+    terminator_kind: Option<crate::package_environments::VerbatimTerminator>,
+    context: &crate::packages::context::InvocationContext<'_>,
+) -> Result<usize, FormatError> {
+    use crate::package_environments::VerbatimTerminator;
+    let pos = opening.start;
+    let finish = opening.end;
+    let finish = listing_header
+        .or_else(|| crate::packages::listing_wrappers::header_signature(name))
+        .and_then(|signature| {
+            // A leading bracket on the first code line of a
+            // listings wrapper can be part of the payload.
+            let limit = if signature == "o" {
+                line_end(source, finish)
+            } else {
+                source.len()
+            };
+            crate::layout::signature_argument_ranges(source, finish..limit, signature.bytes())
+                .last()
+                .map(|range| range.end)
+        })
+        .unwrap_or(finish);
+    let terminator = format!("\\end{{{name}}}");
+    let comment_reader = name == "comment" && terminator_kind.is_none();
+    let strict_comment = comment_reader && {
+        let strict = context.package_position("comment");
+        strict.is_some() && strict >= context.package_position("verbatim")
+    };
+    let line_delimited =
+        strict_comment || terminator_kind == Some(VerbatimTerminator::UnindentedLine);
+    let indented_line_delimited = listing_header.is_some()
+        && crate::packages::listing_wrappers::is_terminal_listing(name)
+        || crate::luadraw_syntax::is_line_delimited_environment(name)
+        || crate::code_environments::is_line_delimited_environment(name)
+        || crate::code_package_syntax::is_line_delimited_environment(name)
+        || terminator_kind == Some(VerbatimTerminator::IndentedLine);
+    let end = if name == "ebnf" && listing_header.is_some()
+        || name == "xy" && context.has_package("xy")
+    {
+        // Both DSLs read TeX tokens, including comments and balanced groups.
+        tokenized_environment_end(source, finish, name, true)
+    } else if crate::code_package_syntax::obeys_tex_command_boundaries(name) {
+        tokenized_environment_end(source, finish, name, false)
+    } else if crate::packages::visual_languages::has_exact_line_end(name) {
+        crate::packages::visual_languages::exact_line_end(source, finish, name)
+    } else if indented_line_delimited || comment_reader && !strict_comment {
+        line_delimited_environment_end(source, finish, &terminator)
+    } else {
+        source[finish..]
+            .match_indices(&terminator)
+            .find(|(offset, _)| {
+                let start = finish + offset;
+                !line_delimited
+                    || (line_start(source, start) == start
+                        && source[start + terminator.len()..line_end(source, start)]
+                            .trim_end_matches(['\r', '\n', ' '])
+                            .is_empty())
+            })
+            .map(|(i, _)| finish + i + terminator.len())
+    }
+    .ok_or_else(|| {
+        if name == "comment"
+            && line_delimited
+            && let Some(end) = line_delimited_environment_end(source, finish, &terminator)
+        {
+            let start = end - terminator.len();
+            if line_start(source, start) != start {
+                return FormatError::Syntax(format!(
+                    "comment.sty requires \\end{{comment}} at column 1; indented \
+                        terminator at byte {start}"
+                ));
+            }
+        }
+        FormatError::Syntax(format!(
+            "unclosed verbatim environment {name:?} at byte {pos}"
+        ))
+    })?;
+    let end = if crate::code_environments::ignores_end_line_tail(name)
+        || crate::packages::visual_languages::ignores_end_line_tail(name)
+    {
+        line_end(source, end)
+    } else {
+        end
+    };
+    Ok(end)
+}
+
+fn extend_skipped_environments(
+    source: &str,
+    config: &Config,
+    compiled: &CompiledSyntax,
+    skipped_environments: Vec<(usize, Range<usize>)>,
+    ranges: &mut Vec<Range<usize>>,
+) -> Result<(), FormatError> {
+    if skipped_environments.is_empty() {
+        return Ok(());
+    }
+    crate::ranges::merge_ranges(ranges);
+    let tokens = lex_with_ranges(source, config, compiled, ranges)?;
+    let mut pending = skipped_environments.into_iter().peekable();
+    let mut opens = Vec::new();
+    for token in &tokens {
+        let skip = pending.next_if(|(at, _)| *at == token.span.start);
+        match token.kind {
+            TokenKind::BeginEnvironment => opens.push(skip),
+            TokenKind::EndEnvironment => {
+                if let Some(Some((opening, skipped))) = opens.pop()
+                    && env_at(source, opening).map(|env| env.0)
+                        == token.environment_at(source).map(|env| env.0)
+                {
+                    ranges.push(skipped.start..token.span.end.max(skipped.end));
+                }
+            }
+            TokenKind::Protected => {
+                if let Some((_, skipped)) = skip {
+                    ranges.push(skipped.start..skipped.end.max(token.span.end));
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn extend_legacy_line_protection(
+    source: &str,
+    config: &Config,
+    compiled: &CompiledSyntax,
+    mut legacy_lines: Vec<Range<usize>>,
+    ranges: &mut Vec<Range<usize>>,
+) -> Result<(), FormatError> {
+    if legacy_lines.is_empty() {
+        return Ok(());
+    }
+    crate::ranges::merge_ranges(ranges);
+    let options = crate::CompiledConfig::new(config.clone())
+        .map_err(|error| FormatError::Syntax(error.to_string()))?;
+    let analysis = crate::source_analysis::SourceAnalysis::new(source, config, ranges);
+    let tokens = lex_with_analysis(source, config, compiled, ranges, &analysis)?;
+    match blocks_from_tokens(source, &options, ranges, &analysis, &tokens) {
+        Ok(blocks) => {
+            let mut boundaries = Vec::new();
+            extend_hidden_boundaries(&blocks, &legacy_lines, |span| boundaries.push(span));
+            legacy_lines.extend(boundaries);
+        }
+        Err(error) => {
+            // Leave a diagnosed structural token visible to the ordinary
+            // recovery pass, including a stray brace on an encoded line.
+            if let Some(at) = error.byte_offset() {
+                legacy_lines.retain(|line| !line.contains(&at));
+            }
+        }
+    }
+    ranges.extend(legacy_lines);
+    Ok(())
+}
+
+fn apply_short_verbatim_declarations(pending: &mut Vec<(char, bool)>, active: &mut HashSet<char>) {
+    for (delimiter, enable) in pending.drain(..) {
+        if enable {
+            active.insert(delimiter);
+        } else {
+            active.remove(&delimiter);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "At each source offset, apply deferred argument and branch boundaries before reading the token; record restart windows only where the resulting reader and catcode scopes permit."
+)]
 fn protected_ranges_with_inferred_environments_inner(
     source: &str,
     config: &Config,
@@ -6225,6 +6642,8 @@ fn protected_ranges_with_inferred_environments_inner(
     mut diagnostics: Option<&mut Vec<crate::Diagnostic>>,
     mut scan: ReaderScan<'_, '_>,
 ) -> Result<Vec<Range<usize>>, FormatError> {
+    use crate::package_environments::VerbatimTerminator;
+
     let protect_expl3_bodies = scan.expl3;
     if let Some(windows) = &mut scan.windows {
         windows.clear();
@@ -6283,14 +6702,13 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut short_verbatim = HashSet::<char>::new();
     let mut document_short_verbatim = Vec::new();
     let mut delayed_key_ranges = std::collections::BTreeMap::new();
-    let owned_positions;
-    let loader_positions = if let Some(raw) = scan.raw {
-        raw.loaders
-    } else {
-        owned_positions = crate::source_model::SourceModel::has_anchored_loader_events(config)
-            .then(|| crate::source_model::SourceModel::loader_positions(source, None));
-        owned_positions.as_ref()
-    };
+    let owned_positions = (scan.raw.is_none()
+        && crate::source_model::SourceModel::has_anchored_loader_events(config))
+    .then(|| crate::source_model::SourceModel::loader_positions(source, None));
+    let loader_positions = scan
+        .raw
+        .and_then(|raw| raw.loaders)
+        .or(owned_positions.as_ref());
     let mut package_context = crate::packages::ContextIndex::with_config(config, loader_positions);
     if ["ltxdoc", "l3doc", "ltxguide"]
         .iter()
@@ -6304,7 +6722,6 @@ fn protected_ranges_with_inferred_environments_inner(
     let command_imports =
         crate::source_model::SourceModel::command_imports(source, config, loader_positions);
     let mut command_imports = command_imports.iter().peekable();
-    use crate::package_environments::VerbatimTerminator;
     let mut package_verbatim = HashMap::new();
     let mut verbatim_imports = config
         .syntax
@@ -6347,8 +6764,8 @@ fn protected_ranges_with_inferred_environments_inner(
         .or(scan.passive)
         .filter(|_| scan.windows.is_none() && config.syntax.special.is_empty());
     while pos < input_end {
-        while verbatim_imports.peek().is_some_and(|(at, _)| *at <= pos) {
-            for (name, terminator) in verbatim_imports.next().unwrap().1 {
+        while let Some((_, environments)) = verbatim_imports.next_if(|(at, _)| *at <= pos) {
+            for (name, terminator) in environments {
                 if let Some(terminator) = terminator {
                     package_verbatim.insert(name.clone(), *terminator);
                 } else {
@@ -6356,8 +6773,8 @@ fn protected_ranges_with_inferred_environments_inner(
                 }
             }
         }
-        while command_imports.peek().is_some_and(|event| event.at <= pos) {
-            for (name, command) in &command_imports.next().unwrap().commands {
+        while let Some(event) = command_imports.next_if(|event| event.at <= pos) {
+            for (name, command) in &event.commands {
                 if !config.syntax.commands.contains_key(name) {
                     xparse_bindings.import(name, command);
                 }
@@ -6700,7 +7117,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                 cursor = next;
                             }
                         } else {
-                            cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                            cursor = source.ceil_char_boundary(cursor + 1);
                         }
                     }
                 }
@@ -6806,13 +7223,10 @@ fn protected_ranges_with_inferred_environments_inner(
                 command.and_then(|(name, end)| env_after_command(source, name, end))
             {
                 if begin && name == "document" {
-                    for (delimiter, enable) in document_short_verbatim.drain(..) {
-                        if enable {
-                            short_verbatim.insert(delimiter);
-                        } else {
-                            short_verbatim.remove(&delimiter);
-                        }
-                    }
+                    apply_short_verbatim_declarations(
+                        &mut document_short_verbatim,
+                        &mut short_verbatim,
+                    );
                 }
                 if begin
                     && let Some(headers) = visual_headers.as_deref_mut()
@@ -6932,91 +7346,14 @@ fn protected_ranges_with_inferred_environments_inner(
                         pos = end;
                         continue;
                     }
-                    let finish = listing_header
-                        .or_else(|| crate::packages::listing_wrappers::header_signature(name))
-                        .and_then(|signature| {
-                            // A leading bracket on the first code line of a
-                            // listings wrapper can be part of the payload.
-                            let limit = if signature == "o" {
-                                line_end(source, finish)
-                            } else {
-                                source.len()
-                            };
-                            crate::layout::signature_argument_ranges(
-                                source,
-                                finish..limit,
-                                signature.bytes(),
-                            )
-                            .last()
-                            .map(|range| range.end)
-                        })
-                        .unwrap_or(finish);
-                    let terminator = format!("\\end{{{name}}}");
-                    let terminator_kind = package_verbatim.get(name).copied();
-                    let comment_reader = name == "comment" && terminator_kind.is_none();
-                    let strict_comment = comment_reader && {
-                        let context = package_context.at(pos);
-                        let strict = context.package_position("comment");
-                        strict.is_some() && strict >= context.package_position("verbatim")
-                    };
-                    let line_delimited = strict_comment
-                        || terminator_kind == Some(VerbatimTerminator::UnindentedLine);
-                    let indented_line_delimited = listing_header.is_some()
-                        && crate::packages::listing_wrappers::is_terminal_listing(name)
-                        || crate::luadraw_syntax::is_line_delimited_environment(name)
-                        || crate::code_environments::is_line_delimited_environment(name)
-                        || crate::code_package_syntax::is_line_delimited_environment(name)
-                        || terminator_kind == Some(VerbatimTerminator::IndentedLine);
-                    let end = if name == "ebnf" && listing_header.is_some()
-                        || name == "xy" && package_context.at(pos).has_package("xy")
-                    {
-                        // Both DSLs read TeX tokens, including comments and balanced groups.
-                        tokenized_environment_end(source, finish, name, true)
-                    } else if crate::code_package_syntax::obeys_tex_command_boundaries(name) {
-                        tokenized_environment_end(source, finish, name, false)
-                    } else if crate::packages::visual_languages::has_exact_line_end(name) {
-                        crate::packages::visual_languages::exact_line_end(source, finish, name)
-                    } else if indented_line_delimited || comment_reader && !strict_comment {
-                        line_delimited_environment_end(source, finish, &terminator)
-                    } else {
-                        source[finish..]
-                            .match_indices(&terminator)
-                            .find(|(offset, _)| {
-                                let start = finish + offset;
-                                !line_delimited
-                                    || (line_start(source, start) == start
-                                        && source
-                                            [start + terminator.len()..line_end(source, start)]
-                                            .trim_end_matches(['\r', '\n', ' '])
-                                            .is_empty())
-                            })
-                            .map(|(i, _)| finish + i + terminator.len())
-                    }
-                    .ok_or_else(|| {
-                        if name == "comment"
-                            && line_delimited
-                            && let Some(end) =
-                                line_delimited_environment_end(source, finish, &terminator)
-                        {
-                            let start = end - terminator.len();
-                            if line_start(source, start) != start {
-                                return FormatError::Syntax(format!(
-                                    "comment.sty requires \\end{{comment}} at column 1; indented \
-                                        terminator at byte {start}"
-                                ));
-                            }
-                        }
-                        FormatError::Syntax(format!(
-                            "unclosed verbatim environment {name:?} at byte {pos}"
-                        ))
-                    })?;
-                    let end = if crate::code_environments::ignores_end_line_tail(name)
-                        || crate::packages::visual_languages::ignores_end_line_tail(name)
-                    {
-                        line_end(source, end)
-                    } else {
-                        end
-                    };
+                    let end = verbatim_environment_end(
+                        source,
+                        name,
+                        pos..finish,
+                        listing_header,
+                        package_verbatim.get(name).copied(),
+                        &package_context.at(pos),
+                    )?;
                     package_context.skip_environment(name, end);
                     ranges.push(pos..end);
                     pos = end;
@@ -7289,7 +7626,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                 )
                             {
                                 xparse_bindings.assign_inline_code(
-                                    declaration.name.clone(),
+                                    &declaration.name,
                                     kind,
                                     global_catcode,
                                 );
@@ -7490,42 +7827,14 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                 }
                 if configured.is_none() && !protected_command {
-                    let finish = if let Some(kind) = xparse_bindings.inline_code(base) {
-                        let position =
-                            end - usize::from(kind.accepts_star_delimiter() && name.ends_with('*'));
-                        crate::code_package_syntax::generated_inline_end(source, kind, position)
-                    } else if crate::code_package_syntax::is_pythontex_inline(base)
-                        && !xparse_bindings.contains(false, base)
-                        && package_context.at(pos).has_package("pythontex")
-                    {
-                        // The lexer includes a trailing * in the name. Here * can
-                        // itself be the PythonTeX literal delimiter.
-                        crate::code_package_syntax::pythontex_inline_end(
-                            source,
-                            base,
-                            end - usize::from(name.ends_with('*') && !base.is_empty()),
-                        )
-                    } else if matches!(base, "VerbatimCopy" | "setOutputDir")
-                        && !xparse_bindings.contains(false, base)
-                        && package_context.at(pos).has_package("verbatimcopy")
-                    {
-                        crate::code_package_syntax::verbatim_copy_end(
-                            source,
-                            base,
-                            end - usize::from(name.ends_with('*')),
-                        )
-                    } else if matches!(base, "hll" | "pyth" | "KKverb")
-                        && !xparse_bindings.contains(false, base)
-                    {
-                        crate::packages::listing_wrappers::inline_end(
-                            source,
-                            base,
-                            end - usize::from(name.ends_with('*')),
-                            &package_context.at(pos),
-                        )
-                    } else {
-                        None
-                    };
+                    let finish = inline_reader_end(
+                        source,
+                        name,
+                        end,
+                        &xparse_bindings,
+                        &package_context,
+                        pos,
+                    );
                     if let Some(finish) = finish {
                         ranges.push(pos..finish);
                         pos = finish;
@@ -7544,7 +7853,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                     || crate::code_package_syntax::INLINE_CODE_COMMANDS
                                         .contains(&target.as_str()))
                             {
-                                xparse_bindings.assign_inline_code(target, kind, global_catcode);
+                                xparse_bindings.assign_inline_code(&target, kind, global_catcode);
                             }
                         }
                         if let Some(declaration) =
@@ -7591,16 +7900,17 @@ fn protected_ranges_with_inferred_environments_inner(
                         ranges.extend(arguments);
                         continue;
                     }
-                    let arguments = if let Some(math) = configured
+                    let math = configured
                         .is_none()
                         .then(|| xparse_bindings.math_signature(base))
-                        .flatten()
-                    {
-                        arguments::domain_ranges(source, end, math.shape, math.domains)
-                            .unwrap_or_default()
-                    } else {
-                        signature.literal_ranges(source, start..source.len())
-                    };
+                        .flatten();
+                    let arguments = math.map_or_else(
+                        || signature.literal_ranges(source, start..source.len()),
+                        |math| {
+                            arguments::domain_ranges(source, end, math.shape, math.domains)
+                                .unwrap_or_default()
+                        },
+                    );
                     delayed_key_ranges.extend(
                         arguments
                             .into_iter()
@@ -7821,7 +8131,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                 }
                                 cursor = finish;
                             } else {
-                                cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                                cursor = source.ceil_char_boundary(cursor + 1);
                             }
                         }
                         ranges.push(pos..declaration.end);
@@ -8051,7 +8361,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         {
                             preserve_dead = meaning == ConditionalMeaning::False;
                             let start = case_number
-                                .or(numeric.map(|(_, finish)| (0, finish)))
+                                .or_else(|| numeric.map(|(_, finish)| (0, finish)))
                                 .map_or(executed_end, |(_, finish)| finish);
                             skip_to = inactive_branch_marker(
                                 source,
@@ -8204,7 +8514,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                         .unwrap_or(after);
                                 }
                             } else {
-                                cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                                cursor = source.ceil_char_boundary(cursor + 1);
                             }
                         }
                     }
@@ -8355,100 +8665,63 @@ fn protected_ranges_with_inferred_environments_inner(
     for (_, start) in noindent {
         ranges.push(start..source.len());
     }
-    if !skipped_environments.is_empty() {
-        ranges = merge_reader_ranges(ranges);
-        let tokens = lex_with_ranges(source, config, compiled, &ranges)?;
-        let mut pending = skipped_environments.into_iter().peekable();
-        let mut opens = Vec::new();
-        for token in &tokens {
-            let skip = pending.next_if(|(at, _)| *at == token.span.start);
-            match token.kind {
-                TokenKind::BeginEnvironment => opens.push(skip),
-                TokenKind::EndEnvironment => {
-                    if let Some(Some((opening, skipped))) = opens.pop()
-                        && env_at(source, opening).map(|env| env.0)
-                            == token.environment_at(source).map(|env| env.0)
-                    {
-                        ranges.push(skipped.start..token.span.end.max(skipped.end));
-                    }
-                }
-                TokenKind::Protected => {
-                    if let Some((_, skipped)) = skip {
-                        ranges.push(skipped.start..skipped.end.max(token.span.end));
-                    }
-                }
-                _ => (),
-            }
-        }
-    }
-    if !legacy_lines.is_empty() {
-        let protected = merge_reader_ranges(ranges);
-        let options = crate::CompiledConfig::new(config.clone())
-            .map_err(|error| FormatError::Syntax(error.to_string()))?;
-        let analysis = crate::source_analysis::SourceAnalysis::new(source, config, &protected);
-        let tokens = lex_with_analysis(source, config, compiled, &protected, &analysis)?;
-        match blocks_from_tokens(source, &options, &protected, &analysis, &tokens) {
-            Ok(blocks) => {
-                let mut boundaries = Vec::new();
-                extend_hidden_boundaries(&blocks, &legacy_lines, |span| boundaries.push(span));
-                legacy_lines.extend(boundaries);
-            }
-            Err(error) => {
-                // Leave a diagnosed structural token visible to the ordinary
-                // recovery pass, including a stray brace on an encoded line.
-                if let Some(at) = error.byte_offset() {
-                    legacy_lines.retain(|line| !line.contains(&at));
-                }
-            }
-        }
-        ranges = protected;
-        ranges.extend(legacy_lines);
-    }
-    Ok(merge_reader_ranges(ranges))
+    extend_skipped_environments(source, config, compiled, skipped_environments, &mut ranges)?;
+    extend_legacy_line_protection(source, config, compiled, legacy_lines, &mut ranges)?;
+    crate::ranges::merge_ranges(&mut ranges);
+    Ok(ranges)
 }
 
-fn merge_reader_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    ranges.sort_by_key(|r| r.start);
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end) {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    merged
-}
-
+/// The syntactic role of a token in the layout lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
+    /// A control sequence, possibly including operands consumed by its reader.
     Command,
+    /// An environment opener, either spelled directly or resolved through an alias.
     BeginEnvironment,
+    /// An environment closer, either spelled directly or resolved through an alias.
     EndEnvironment,
+    /// A literal opening brace available to the structural parser.
     OpenBrace,
+    /// A literal closing brace available to the structural parser.
     CloseBrace,
+    /// A left square bracket; the structural parser decides whether it opens an argument.
     OpenBracket,
+    /// A right square bracket, which may be ordinary text or close an argument.
     CloseBracket,
+    /// A math shift such as `$`, `$$`, or a resolved inline shift alias.
     Math,
+    /// A percent comment up to, but excluding, the next LF.
     Comment,
+    /// Whitespace read separately from text and not recognized as a line ending.
     Space,
+    /// An LF or CRLF read as a separate layout token.
     Newline,
+    /// Ordinary text between structural boundaries; its span can include whitespace.
     Text,
+    /// An opaque interval whose contents are skipped by the layout lexer.
     Protected,
+    /// Opens a configured special region; the index selects its syntax rule.
     SpecialBegin(usize),
+    /// Marks an interior delimiter of the indexed special region.
     SpecialMiddle(usize),
+    /// Closes the special region identified by the rule index.
     SpecialEnd(usize),
 }
 
+/// A layout token spanning the original spelling, including any resolved environment alias.
 #[derive(Debug, Clone)]
 pub struct Token {
+    /// The role assigned by the layout lexer.
     pub kind: TokenKind,
+    /// Half-open byte range in the string passed to the lexer.
     pub span: Range<usize>,
     /// Resolved meaning while `span` retains the literal alias spelling.
     pub environment: Option<crate::config::EnvironmentAlias>,
 }
 
 impl Token {
+    /// Returns the environment name, whether it opens, and its exclusive byte end.
+    #[must_use]
     pub fn environment_at<'a>(&'a self, source: &'a str) -> Option<(&'a str, bool, usize)> {
         self.environment
             .as_ref()
@@ -8457,6 +8730,10 @@ impl Token {
     }
 }
 
+/// Tokenizes source using its configured protection rules.
+///
+/// # Errors
+/// Propagates errors from protection scanning and [`lex_with_ranges`].
 pub fn lex(
     source: &str,
     config: &Config,
@@ -8466,6 +8743,11 @@ pub fn lex(
     lex_with_ranges(source, config, compiled, &ranges)
 }
 
+/// Tokenizes source with the supplied protected byte ranges.
+///
+/// # Errors
+/// Returns an error if a configured special delimiter matches zero bytes or its
+/// regex fails during matching, or if a control sequence is incomplete.
 pub fn lex_with_ranges(
     source: &str,
     config: &Config,
@@ -8503,224 +8785,198 @@ pub(crate) fn lex_with_analysis(
     )
 }
 
-fn lex_with_constructed_commands(
-    source: &str,
-    config: &Config,
-    compiled: &CompiledSyntax,
-    ranges: &[Range<usize>],
-    constructed_commands: &HashMap<usize, (String, usize)>,
-    model: Option<&crate::source_model::SourceModel>,
-    token_start_limit: usize,
-) -> Result<Vec<Token>, FormatError> {
-    let special_matches = special_matches(source, config, compiled, false)?;
-    let mut output = Vec::with_capacity((token_start_limit / 32).min(65_536));
-    let mut pos = 0usize;
-    let mut protected_index = 0usize;
-    let source_tokens = model.map(|model| model.tokens());
-    let mut source_token_index = 0usize;
-    let opaque = model.map_or(&[][..], |model| model.opaque_ranges());
-    let mut opaque_index = 0usize;
-    let mut special_stack: Vec<usize> = Vec::new();
-    let mut special_depths = Vec::new();
-    let mut brace_depth = 0usize;
-    let mut dollar_mode = None;
-    let mut restricted_text = false;
-    let mut pending_text_mode = false;
-    let mut math_groups = Vec::new();
-    while pos < token_start_limit {
-        // Both the semantic walk and this lexer advance in source order.
-        // Each opaque interval is visited once, including overlapping spans.
-        while opaque_index < opaque.len() && opaque[opaque_index].end <= pos {
-            opaque_index += 1;
+fn special_delimiter_at(
+    pos: usize,
+    brace_depth: usize,
+    rules: &[crate::config::SpecialRule],
+    matches: &[SpecialMatches],
+    stack: &mut Vec<(usize, usize)>,
+) -> Option<(TokenKind, usize)> {
+    if let Some(&(index, depth)) = stack.last() {
+        if let Some(end) = at_match(&matches[index].end, pos) {
+            stack.pop();
+            return Some((TokenKind::SpecialEnd(index), end));
         }
-        if let Some(range) = opaque.get(opaque_index).filter(|range| range.start <= pos) {
-            output.push(Token {
-                kind: TokenKind::Protected,
-                span: pos..range.end,
-                environment: None,
-            });
-            pos = range.end;
+        if depth == brace_depth
+            && let Some(end) = at_match(&matches[index].middle, pos)
+        {
+            return Some((TokenKind::SpecialMiddle(index), end));
+        }
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        if rule.verbatim || !rule.nested && stack.last().is_some_and(|&(open, _)| open == index) {
             continue;
         }
-        while protected_index < ranges.len() && ranges[protected_index].end <= pos {
-            protected_index += 1;
+        if let Some(end) = at_match(&matches[index].begin, pos) {
+            stack.push((index, brace_depth));
+            return Some((TokenKind::SpecialBegin(index), end));
         }
-        if let Some(range) = ranges.get(protected_index).filter(|r| r.start == pos) {
-            output.push(Token {
-                kind: TokenKind::Protected,
-                span: range.clone(),
-                environment: None,
-            });
-            pos = range.end;
-            continue;
+    }
+    None
+}
+
+#[derive(Default)]
+struct LexMathState {
+    brace_depth: usize,
+    dollar_mode: Option<usize>,
+    restricted_text: bool,
+    pending_text_mode: bool,
+    math_groups: Vec<Option<(Option<usize>, bool)>>,
+}
+
+impl LexMathState {
+    fn open_group(&mut self) {
+        self.math_groups.push(
+            self.pending_text_mode
+                .then_some((self.dollar_mode, self.restricted_text)),
+        );
+        if self.pending_text_mode {
+            self.dollar_mode = None;
+            self.restricted_text = true;
         }
-        let start = pos;
-        let mut special_match = None;
-        if let Some(&index) = special_stack.last() {
-            if let Some(end) = at_match(&special_matches[index].end, pos) {
-                special_match = Some((TokenKind::SpecialEnd(index), end));
-                special_stack.pop();
-                special_depths.pop();
-            } else if special_depths.last() == Some(&brace_depth)
-                && let Some(end) = at_match(&special_matches[index].middle, pos)
-            {
-                special_match = Some((TokenKind::SpecialMiddle(index), end));
+    }
+
+    fn close_group(&mut self) {
+        if let Some(Some((saved_mode, saved_text))) = self.math_groups.pop() {
+            self.dollar_mode = saved_mode;
+            self.restricted_text = saved_text;
+        }
+    }
+
+    fn shift_width(&mut self, tail: &str) -> usize {
+        if self.dollar_mode == Some(1) {
+            // Closing inline math consumes one shift, including the
+            // first shift between adjacent formulas such as $a$$b$.
+            self.dollar_mode = None;
+            1
+        } else if tail.starts_with("$$") && !self.restricted_text {
+            self.dollar_mode = if self.dollar_mode == Some(2) {
+                None
+            } else {
+                Some(2)
+            };
+            2
+        } else {
+            if self.dollar_mode.is_none() {
+                self.dollar_mode = Some(1);
             }
+            1
         }
-        if special_match.is_none() {
-            for (i, rule) in config
-                .syntax
-                .special
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !r.verbatim)
-            {
-                if special_stack
-                    .last()
-                    .is_some_and(|&j| j == i && !rule.nested)
-                {
-                    continue;
-                }
-                if let Some(end) = at_match(&special_matches[i].begin, pos) {
-                    special_match = Some((TokenKind::SpecialBegin(i), end));
-                    special_stack.push(i);
-                    special_depths.push(brace_depth);
-                    break;
-                }
+    }
+
+    fn control_token(
+        &mut self,
+        source: &str,
+        mut pos: usize,
+        control: Option<(&str, usize)>,
+        model: Option<&crate::source_model::SourceModel>,
+        constructed_commands: &HashMap<usize, (String, usize)>,
+    ) -> Result<(TokenKind, usize), FormatError> {
+        let kind = if let Some(alias) = model.and_then(|model| model.boundary_at(pos)) {
+            pos = model
+                .and_then(|model| {
+                    model
+                        .explicit_wrapper_end(pos)
+                        .or_else(|| model.constructed_commands().get(&pos).map(|(_, end)| *end))
+                })
+                .unwrap_or_else(|| control.expect("resolved alias token").1);
+            self.pending_text_mode = false;
+            if alias.begin {
+                TokenKind::BeginEnvironment
+            } else {
+                TokenKind::EndEnvironment
             }
-        }
-        if let Some((kind, end)) = special_match {
-            output.push(Token {
-                kind,
-                span: start..end,
-                environment: None,
-            });
+        } else if model.is_some_and(|model| model.inline_math_shift_at(pos)) {
+            pos = control.expect("math shift alias").1;
+            self.dollar_mode = if self.dollar_mode == Some(1) {
+                None
+            } else {
+                Some(1)
+            };
+            self.pending_text_mode = false;
+            TokenKind::Math
+        } else if let Some((_, begin, end)) =
+            control.and_then(|(name, end)| env_after_command(source, name, end))
+        {
             pos = end;
-            continue;
-        }
-        let kind = match source.as_bytes()[pos] {
-            b'\\' => {
-                while source_tokens
-                    .and_then(|tokens| tokens.get(source_token_index))
-                    .is_some_and(|token| token.span.end <= pos)
-                {
-                    source_token_index += 1;
-                }
-                let control = source_tokens
-                    .and_then(|tokens| tokens.get(source_token_index))
-                    .filter(|token| token.span.start == pos)
-                    .and_then(|token| token.control(source))
-                    .or_else(|| command_at(source, pos));
-                if let Some(alias) = model.and_then(|model| model.boundary_at(pos)) {
-                    pos = model
-                        .and_then(|model| {
-                            model.explicit_wrapper_end(pos).or_else(|| {
-                                model.constructed_commands().get(&pos).map(|(_, end)| *end)
-                            })
-                        })
-                        .unwrap_or_else(|| control.expect("resolved alias token").1);
-                    pending_text_mode = false;
-                    if alias.begin {
-                        TokenKind::BeginEnvironment
-                    } else {
-                        TokenKind::EndEnvironment
-                    }
-                } else if model.is_some_and(|model| model.inline_math_shift_at(pos)) {
-                    pos = control.expect("math shift alias").1;
-                    dollar_mode = if dollar_mode == Some(1) {
-                        None
-                    } else {
-                        Some(1)
-                    };
-                    pending_text_mode = false;
-                    TokenKind::Math
-                } else if let Some((_, begin, end)) =
-                    control.and_then(|(name, end)| env_after_command(source, name, end))
-                {
-                    pos = end;
-                    pending_text_mode = false;
-                    if begin {
-                        TokenKind::BeginEnvironment
-                    } else {
-                        TokenKind::EndEnvironment
-                    }
-                } else {
-                    let (name, end) = control.ok_or_else(|| {
-                        FormatError::Syntax(format!("incomplete control sequence at byte {pos}"))
-                    })?;
-                    if matches!(name, "bgroup" | "begingroup") {
-                        math_groups
-                            .push(pending_text_mode.then_some((dollar_mode, restricted_text)));
-                        if pending_text_mode {
-                            dollar_mode = None;
-                            restricted_text = true;
-                        }
-                    } else if matches!(name, "egroup" | "endgroup")
-                        && let Some(Some((saved_mode, saved_text))) = math_groups.pop()
-                    {
-                        dollar_mode = saved_mode;
-                        restricted_text = saved_text;
-                    }
-                    pending_text_mode = matches!(
-                        name.trim_end_matches('*'),
-                        "text"
-                            | "textrm"
-                            | "textsf"
-                            | "texttt"
-                            | "textnormal"
-                            | "textup"
-                            | "textit"
-                            | "textsl"
-                            | "textsc"
-                            | "textmd"
-                            | "textbf"
-                            | "mbox"
-                            | "hbox"
-                    );
-                    if let Some(finish) = primitive_data_end(source, name, end) {
-                        pos = finish;
-                        TokenKind::Protected
-                    } else if let Some(finish) = let_declaration_end(source, name, end) {
-                        pos = finish;
-                        TokenKind::Command
-                    } else {
-                        pos = constructed_commands
-                            .get(&pos)
-                            .map(|(_, finish)| *finish)
-                            .or_else(|| literal_csname(source, pos).map(|(_, finish)| finish))
-                            .unwrap_or_else(|| {
-                                primitive_test_end(source, name, end)
-                                    .or_else(|| next_character_test_end(source, name, end))
-                                    .or_else(|| definition_header_end(source, name, end))
-                                    .unwrap_or(end)
-                            });
-                        TokenKind::Command
-                    }
-                }
+            self.pending_text_mode = false;
+            if begin {
+                TokenKind::BeginEnvironment
+            } else {
+                TokenKind::EndEnvironment
             }
+        } else {
+            let (name, end) = control.ok_or_else(|| {
+                FormatError::Syntax(format!("incomplete control sequence at byte {pos}"))
+            })?;
+            if matches!(name, "bgroup" | "begingroup") {
+                self.open_group();
+            } else if matches!(name, "egroup" | "endgroup") {
+                self.close_group();
+            }
+            self.pending_text_mode = matches!(
+                name.trim_end_matches('*'),
+                "text"
+                    | "textrm"
+                    | "textsf"
+                    | "texttt"
+                    | "textnormal"
+                    | "textup"
+                    | "textit"
+                    | "textsl"
+                    | "textsc"
+                    | "textmd"
+                    | "textbf"
+                    | "mbox"
+                    | "hbox"
+            );
+            if let Some(finish) = primitive_data_end(source, name, end) {
+                pos = finish;
+                TokenKind::Protected
+            } else if let Some(finish) = let_declaration_end(source, name, end) {
+                pos = finish;
+                TokenKind::Command
+            } else {
+                pos = constructed_commands
+                    .get(&pos)
+                    .map(|(_, finish)| *finish)
+                    .or_else(|| literal_csname(source, pos).map(|(_, finish)| finish))
+                    .unwrap_or_else(|| {
+                        primitive_test_end(source, name, end)
+                            .or_else(|| next_character_test_end(source, name, end))
+                            .or_else(|| definition_header_end(source, name, end))
+                            .unwrap_or(end)
+                    });
+                TokenKind::Command
+            }
+        };
+        Ok((kind, pos))
+    }
+
+    fn plain_token(
+        &mut self,
+        source: &str,
+        mut pos: usize,
+        next_protected: Option<&Range<usize>>,
+        special_matches: &[SpecialMatches],
+    ) -> (TokenKind, usize) {
+        let kind = match source.as_bytes()[pos] {
             b'%' => {
                 pos = source[pos..].find('\n').map_or(source.len(), |i| pos + i);
                 TokenKind::Comment
             }
             b'{' => {
                 pos += 1;
-                brace_depth += 1;
-                math_groups.push(pending_text_mode.then_some((dollar_mode, restricted_text)));
-                if pending_text_mode {
-                    dollar_mode = None;
-                    restricted_text = true;
-                }
-                pending_text_mode = false;
+                self.brace_depth += 1;
+                self.open_group();
+                self.pending_text_mode = false;
                 TokenKind::OpenBrace
             }
             b'}' => {
                 pos += 1;
-                brace_depth = brace_depth.saturating_sub(1);
-                if let Some(Some((saved_mode, saved_text))) = math_groups.pop() {
-                    dollar_mode = saved_mode;
-                    restricted_text = saved_text;
-                }
-                pending_text_mode = false;
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+                self.close_group();
+                self.pending_text_mode = false;
                 TokenKind::CloseBrace
             }
             b'[' => {
@@ -8732,25 +8988,7 @@ fn lex_with_constructed_commands(
                 TokenKind::CloseBracket
             }
             b'$' => {
-                let width = if dollar_mode == Some(1) {
-                    // Closing inline math consumes one shift, including the
-                    // first shift between adjacent formulas such as $a$$b$.
-                    dollar_mode = None;
-                    1
-                } else if source[pos..].starts_with("$$") && !restricted_text {
-                    dollar_mode = if dollar_mode == Some(2) {
-                        None
-                    } else {
-                        Some(2)
-                    };
-                    2
-                } else {
-                    if dollar_mode.is_none() {
-                        dollar_mode = Some(1);
-                    }
-                    1
-                };
-                pos += width;
+                pos += self.shift_width(&source[pos..]);
                 TokenKind::Math
             }
             b'\r' if source.as_bytes().get(pos + 1) == Some(&b'\n') => {
@@ -8792,7 +9030,7 @@ fn lex_with_constructed_commands(
                         source.as_bytes()[pos],
                         b'\\' | b'%' | b'{' | b'}' | b'[' | b']' | b'$'
                     )
-                    && ranges.get(protected_index).is_none_or(|r| r.start != pos)
+                    && next_protected.is_none_or(|r| r.start != pos)
                     && pos < special_limit
                 {
                     // Delimiters are ASCII; scanning bytes lands at a UTF-8 boundary.
@@ -8801,6 +9039,89 @@ fn lex_with_constructed_commands(
                 TokenKind::Text
             }
         };
+        (kind, pos)
+    }
+}
+
+fn lex_with_constructed_commands(
+    source: &str,
+    config: &Config,
+    compiled: &CompiledSyntax,
+    ranges: &[Range<usize>],
+    constructed_commands: &HashMap<usize, (String, usize)>,
+    model: Option<&crate::source_model::SourceModel>,
+    token_start_limit: usize,
+) -> Result<Vec<Token>, FormatError> {
+    let special_matches = special_matches(source, config, compiled, false)?;
+    let mut output = Vec::with_capacity((token_start_limit / 32).min(65_536));
+    let mut pos = 0usize;
+    let mut protected_index = 0usize;
+    let source_tokens = model.map(crate::source_model::SourceModel::tokens);
+    let mut source_token_index = 0usize;
+    let opaque = model.map_or(&[][..], |model| model.opaque_ranges());
+    let mut opaque_index = 0usize;
+    let mut special_stack = Vec::new();
+    let mut math = LexMathState::default();
+    while pos < token_start_limit {
+        // Both the semantic walk and this lexer advance in source order.
+        // Each opaque interval is visited once, including overlapping spans.
+        while opaque_index < opaque.len() && opaque[opaque_index].end <= pos {
+            opaque_index += 1;
+        }
+        if let Some(range) = opaque.get(opaque_index).filter(|range| range.start <= pos) {
+            output.push(Token {
+                kind: TokenKind::Protected,
+                span: pos..range.end,
+                environment: None,
+            });
+            pos = range.end;
+            continue;
+        }
+        while protected_index < ranges.len() && ranges[protected_index].end <= pos {
+            protected_index += 1;
+        }
+        if let Some(range) = ranges.get(protected_index).filter(|r| r.start == pos) {
+            output.push(Token {
+                kind: TokenKind::Protected,
+                span: range.clone(),
+                environment: None,
+            });
+            pos = range.end;
+            continue;
+        }
+        let start = pos;
+        if let Some((kind, end)) = special_delimiter_at(
+            pos,
+            math.brace_depth,
+            &config.syntax.special,
+            &special_matches,
+            &mut special_stack,
+        ) {
+            output.push(Token {
+                kind,
+                span: start..end,
+                environment: None,
+            });
+            pos = end;
+            continue;
+        }
+        let (kind, end) = if source.as_bytes()[pos] == b'\\' {
+            while source_tokens
+                .and_then(|tokens| tokens.get(source_token_index))
+                .is_some_and(|token| token.span.end <= pos)
+            {
+                source_token_index += 1;
+            }
+            let control = source_tokens
+                .and_then(|tokens| tokens.get(source_token_index))
+                .filter(|token| token.span.start == pos)
+                .and_then(|token| token.control(source))
+                .or_else(|| command_at(source, pos));
+            math.control_token(source, pos, control, model, constructed_commands)?
+        } else {
+            math.plain_token(source, pos, ranges.get(protected_index), &special_matches)
+        };
+        pos = end;
         output.push(Token {
             kind,
             span: start..pos,
@@ -8810,20 +9131,30 @@ fn lex_with_constructed_commands(
             output.last().expect("token").kind,
             TokenKind::Space | TokenKind::Newline | TokenKind::Comment | TokenKind::Command
         ) {
-            pending_text_mode = false;
+            math.pending_text_mode = false;
         }
     }
     Ok(output)
 }
 
+/// Opening, body and closing byte ranges of a matched environment.
 #[derive(Debug, Clone)]
 pub struct Environment {
+    /// Resolved environment name shared by both boundaries.
     pub name: String,
+    /// Byte span of the opening token, including the name in a literal opener.
     pub begin: Range<usize>,
+    /// Bytes between the end of the opener and the start of the closer.
     pub body: Range<usize>,
+    /// Closing token span, or an empty range where an opaque suffix begins.
     pub end: Range<usize>,
 }
 
+/// Finds the opening, body and closing spans of environments.
+///
+/// # Errors
+/// Propagates syntax and tokenization errors and reports unmatched or mismatched
+/// environment boundaries.
 pub fn environment_ranges(source: &str, config: &Config) -> Result<Vec<Environment>, FormatError> {
     let compiled = compile(&config.syntax).map_err(FormatError::Syntax)?;
     let protected = protected_ranges(source, config)?;
@@ -8889,25 +9220,42 @@ pub(crate) fn environment_ranges_with_tokens(
     Ok(output)
 }
 
+/// The layout role of a structural block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
+    /// A recognized loop and its repeated body.
     Loop,
+    /// A path or related drawing construct recognized by the `TikZ` reader.
     TikzPath,
+    /// An environment whose interior is available to structural layout.
     Environment,
+    /// An environment whose body is preserved as literal input.
     Verbatim,
+    /// A command invocation that can own argument blocks.
     Command,
+    /// An operand bound to a required argument slot.
     MandatoryArgument,
+    /// An operand bound to an optional argument slot.
     OptionalArgument,
+    /// A grouping construct without a more specific argument or key role.
     Group,
+    /// A conditional from its opening test to its explicit or inferred end.
     Condition,
+    /// A list item extending to its next sibling or the end of the enclosing list.
     Item,
+    /// A heading and the content governed by its level within the enclosing block.
     Heading,
+    /// A region delimited by a configured special rule or a recognized math delimiter.
     Special,
+    /// A grouped value associated with a key, with the key stored as the block name.
     KeyValue,
+    /// A group identified by a preceding name or a recognized package construct.
     NamedGroup,
 }
 impl BlockKind {
-    pub fn category(self) -> &'static str {
+    /// Returns the category label used in structural diagnostics.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
         match self {
             Self::Loop => "loop",
             Self::TikzPath => "tikz-path",
@@ -8926,17 +9274,29 @@ impl BlockKind {
         }
     }
 }
+/// A structural region with byte spans and an optional parent index in the same block list.
 #[derive(Debug, Clone)]
 pub struct Block {
+    /// Structural role used to select layout behavior.
     pub kind: BlockKind,
+    /// Command, environment, key, or other identifying name; empty for unnamed blocks.
     pub name: String,
+    /// Half-open byte range identifying the opener in the parsed text.
     pub begin: Range<usize>,
+    /// Half-open byte range of the content governed by this block.
     pub body: Range<usize>,
+    /// Closing byte span; an inferred end can be a zero-width boundary.
     pub end: Range<usize>,
+    /// Index of the enclosing block in the same result, or `None` at the top level.
     pub parent: Option<usize>,
+    /// Interior marker spans paired with `true` for `\or`, `false` for `\else` or a special middle.
     pub branches: Vec<(bool, Range<usize>)>,
 }
 
+/// Finds complete verbatim environment blocks among the protected regions.
+///
+/// # Errors
+/// Propagates errors from [`protected_ranges`].
 pub fn verbatim_blocks(source: &str, config: &Config) -> Result<Vec<Block>, FormatError> {
     let protected = protected_ranges(source, config)?;
     Ok(
@@ -8981,6 +9341,11 @@ fn parse_verbatim_blocks_with_ranges<S: NameStore>(
     output
 }
 
+/// Collects structural tokens and their nested blocks.
+///
+/// # Errors
+/// Returns an error if protection scanning, tokenization, or matching block
+/// openers and closers fails.
 pub fn blocks(
     source: &str,
     config: &crate::CompiledConfig,
@@ -8990,6 +9355,10 @@ pub fn blocks(
     blocks_with_analysis(source, config, &protected, &analysis)
 }
 
+/// Collects tokens and blocks with the given source regions protected.
+///
+/// # Errors
+/// Returns an error if tokenization fails or structural delimiters cannot be paired.
 pub fn blocks_with_ranges(
     source: &str,
     config: &crate::CompiledConfig,
@@ -9152,25 +9521,273 @@ fn scoped_pairs(events: &[(usize, bool, Option<usize>)]) -> (BoundaryPairs, Boun
     (local_pairs, cross_pairs)
 }
 
-fn parse_blocks_from_tokens<S: NameStore>(
+fn finish_block_spans<N: BlockName>(
+    source_len: usize,
+    config: &Config,
+    blocks: &mut [StructuralBlock<N>],
+) {
+    // TeX conditionals and groups have independent lifetimes. Crossing scopes
+    // share their enclosing parent so indentation only uses containing scopes.
+    for i in 0..blocks.len() {
+        if matches!(blocks[i].kind, BlockKind::Item | BlockKind::Heading) {
+            continue;
+        }
+        while let Some(parent) = blocks[i].parent {
+            if blocks[parent].begin.start <= blocks[i].begin.start
+                && blocks[i].end.end <= blocks[parent].end.end
+            {
+                break;
+            }
+            blocks[i].parent = blocks[parent].parent;
+        }
+    }
+    // Items and headings span following content until a sibling or enclosing end.
+    let mut next_item: HashMap<Option<usize>, usize> = HashMap::new();
+    let mut next_headings: HashMap<Option<usize>, Vec<(usize, usize)>> = HashMap::new();
+    for i in (0..blocks.len()).rev() {
+        if blocks[i].kind == BlockKind::Item {
+            let parent = blocks[i].parent;
+            let end = next_item
+                .get(&parent)
+                .copied()
+                .unwrap_or_else(|| parent.map_or(source_len, |p| blocks[p].body.end));
+            blocks[i].body.end = end;
+            blocks[i].end = end..end;
+            next_item.insert(parent, blocks[i].begin.start);
+        } else if blocks[i].kind == BlockKind::Heading {
+            let base = blocks[i].name.trim_end_matches('*');
+            let level = config.syntax.headings.get(base).map_or(1, |h| h.level);
+            let headings = next_headings.entry(blocks[i].parent).or_default();
+            while headings
+                .last()
+                .is_some_and(|&(next_level, _)| next_level > level)
+            {
+                headings.pop();
+            }
+            let end = headings.last().map_or_else(
+                || blocks[i].parent.map_or(source_len, |p| blocks[p].body.end),
+                |&(_, start)| start,
+            );
+            blocks[i].body.start = blocks[i].body.end;
+            blocks[i].body.end = end;
+            blocks[i].end = end..end;
+            headings.push((level, blocks[i].begin.start));
+        }
+    }
+}
+
+type BoundaryEvents = Vec<(usize, bool, Option<usize>)>;
+
+#[derive(Default)]
+struct BlockBoundaryPairs {
+    environment_ends: HashMap<usize, usize>,
+    paired_brackets: HashSet<usize>,
+    cross_argument_environments: HashSet<usize>,
+    cross_argument_control_groups: HashSet<usize>,
+    cross_argument_math: HashSet<usize>,
+}
+
+#[derive(Default)]
+struct BlockBoundaryScan {
+    pairs: BlockBoundaryPairs,
+    environment_headers: Vec<usize>,
+    brace_groups: Vec<usize>,
+    enclosing_environments: Vec<usize>,
+    simple_group_environments: HashMap<usize, Option<usize>>,
+    open_brackets: Vec<usize>,
+    bracket_scopes: Vec<usize>,
+    environment_events: HashMap<String, BoundaryEvents>,
+    control_group_events: HashMap<&'static str, BoundaryEvents>,
+    math_events: HashMap<usize, BoundaryEvents>,
+    math_next_is_open: HashMap<usize, bool>,
+}
+
+impl BlockBoundaryScan {
+    fn observe_bracket(&mut self, token: &Token) {
+        // Square brackets in prose are printable characters. Infer an
+        // unowned bracket group only when it closes in the same TeX scope.
+        match token.kind {
+            TokenKind::BeginEnvironment | TokenKind::OpenBrace => {
+                self.bracket_scopes.push(self.open_brackets.len());
+            }
+            TokenKind::EndEnvironment | TokenKind::CloseBrace => {
+                self.open_brackets
+                    .truncate(self.bracket_scopes.pop().unwrap_or(0));
+            }
+            TokenKind::OpenBracket => self.open_brackets.push(token.span.start),
+            TokenKind::CloseBracket
+                if self.open_brackets.len() > self.bracket_scopes.last().copied().unwrap_or(0) =>
+            {
+                self.pairs.paired_brackets.insert(
+                    self.open_brackets
+                        .pop()
+                        .expect("open bracket in this scope"),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, source: &str, token: &Token, model: &crate::source_model::SourceModel) {
+        while self
+            .environment_headers
+            .last()
+            .is_some_and(|&end| token.span.start >= end)
+        {
+            self.environment_headers.pop();
+        }
+        let brace_owner = self.brace_groups.last().copied();
+        self.observe_bracket(token);
+        match token.kind {
+            TokenKind::BeginEnvironment => {
+                let (name, _, _) = token.environment_at(source).expect("environment token");
+                self.enclosing_environments.push(token.span.start);
+                self.environment_events
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((token.span.start, true, brace_owner));
+                let start = skip_trivia(source, token.span.end);
+                if source.as_bytes().get(start) == Some(&b'[')
+                    && let Some(end) = balanced_end(source, start, b'[', b']')
+                    && crate::packages::header_signature(name)
+                        .is_some_and(|shape| shape.starts_with('o'))
+                {
+                    self.environment_headers.push(end);
+                }
+            }
+            TokenKind::EndEnvironment => {
+                let (name, _, _) = token.environment_at(source).expect("environment token");
+                if !self.environment_headers.is_empty() {
+                    self.pairs
+                        .cross_argument_environments
+                        .insert(token.span.start);
+                    return;
+                }
+                self.enclosing_environments.pop();
+                self.environment_events
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((token.span.start, false, brace_owner));
+            }
+            TokenKind::OpenBrace => self.brace_groups.push(token.span.start),
+            TokenKind::CloseBrace => {
+                self.brace_groups.pop();
+            }
+            TokenKind::Math => {
+                let width = token.span.len();
+                let is_open = *self.math_next_is_open.entry(width).or_insert(true);
+                self.math_next_is_open.insert(width, !is_open);
+                self.math_events.entry(width).or_default().push((
+                    token.span.start,
+                    is_open,
+                    brace_owner,
+                ));
+            }
+            TokenKind::Command => {
+                if let Some((name, _)) = command_at(source, token.span.start) {
+                    match if model.opens_group_at(token.span.start) {
+                        "begingroup"
+                    } else {
+                        conditions::canonical_condition_control(name.trim_end_matches('*'))
+                    } {
+                        name @ ("begingroup" | "endgroup") => {
+                            self.simple_group_environments.insert(
+                                token.span.start,
+                                self.enclosing_environments.last().copied(),
+                            );
+                            self.control_group_events.entry("group").or_default().push((
+                                token.span.start,
+                                name == "begingroup",
+                                brace_owner,
+                            ));
+                        }
+                        "bgroup" => self.control_group_events.entry("brace").or_default().push((
+                            token.span.start,
+                            true,
+                            brace_owner,
+                        )),
+                        "egroup" => self.control_group_events.entry("brace").or_default().push((
+                            token.span.start,
+                            false,
+                            brace_owner,
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> BlockBoundaryPairs {
+        for events in self.environment_events.values() {
+            let (local_pairs, cross_pairs) = scoped_pairs(events);
+            for (start, end) in local_pairs {
+                self.pairs.environment_ends.insert(start, end);
+            }
+            for (start, end) in cross_pairs {
+                self.pairs.cross_argument_environments.insert(start);
+                self.pairs.cross_argument_environments.insert(end);
+            }
+        }
+        for (kind, events) in &self.control_group_events {
+            let (local_pairs, cross_pairs) = scoped_pairs(events);
+            if *kind == "group" {
+                // An environment's implicit endgroup can close a simple group
+                // opened in its body, leaving the explicit endgroup for later.
+                // Keep the named environment tree intact for indentation.
+                for (start, end) in local_pairs {
+                    let Some(inner) = self.simple_group_environments[&start] else {
+                        continue;
+                    };
+                    if self
+                        .pairs
+                        .environment_ends
+                        .get(&inner)
+                        .is_some_and(|&close| close < end)
+                        && self.simple_group_environments[&end].is_none_or(|outer| {
+                            outer < inner
+                                && self
+                                    .pairs
+                                    .environment_ends
+                                    .get(&outer)
+                                    .is_some_and(|&close| end < close)
+                        })
+                    {
+                        self.pairs
+                            .cross_argument_control_groups
+                            .extend([start, end]);
+                    }
+                }
+            }
+            for (start, end) in cross_pairs {
+                self.pairs.cross_argument_control_groups.insert(start);
+                self.pairs.cross_argument_control_groups.insert(end);
+            }
+        }
+        for events in self.math_events.values() {
+            let (_, cross_pairs) = scoped_pairs(events);
+            for (start, end) in cross_pairs {
+                self.pairs.cross_argument_math.insert(start);
+                self.pairs.cross_argument_math.insert(end);
+            }
+        }
+        self.pairs
+    }
+}
+
+struct BlockArgumentRanges {
+    deferred_ranges: Vec<Range<usize>>,
+    literal_ranges: Vec<Range<usize>>,
+    reverse_if_condition_arguments: HashMap<usize, Range<usize>>,
+}
+
+fn block_argument_ranges(
     source: &str,
-    config: &crate::CompiledConfig,
-    protected: &[Range<usize>],
+    config: &Config,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
     tokens: &[Token],
-    names: &mut S,
-) -> Result<Vec<StructuralBlock<S::Name>>, FormatError> {
-    let mut blocks: Vec<StructuralBlock<S::Name>> = Vec::new();
-    let constructed_commands = analysis.constructed_commands(protected);
-    let mut stack: Vec<usize> = Vec::new();
-    let mut pending: Option<usize> = None;
-    let mut new_if = false;
-    let mut known_conditions: HashSet<String> =
-        config.config.syntax.conditions.iter().cloned().collect();
-    let mut case_list_delimiters = HashSet::new();
-    let mut conditional_bindings = ConditionalBindings::default();
-    let mut condition_meanings = HashMap::new();
-    let mut condition_scopes = HashMap::<usize, Option<usize>>::new();
+) -> BlockArgumentRanges {
     let mut deferred_ranges: Vec<Range<usize>> = analysis
         .model()
         .declarations()
@@ -9220,7 +9837,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                         && slot == 0
                         && call.signature.as_bytes()[slot] == b'N'
                         && let Some((condition, _)) = command_at(source, argument.range.start)
-                        && is_condition_command(condition, &config.config)
+                        && is_condition_command(condition, config)
                     {
                         reverse_if_condition_arguments
                             .insert(argument.range.start, argument.range.clone());
@@ -9242,6 +9859,41 @@ fn parse_blocks_from_tokens<S: NameStore>(
     deferred_ranges.dedup();
     literal_ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
     literal_ranges.dedup();
+    BlockArgumentRanges {
+        deferred_ranges,
+        literal_ranges,
+        reverse_if_condition_arguments,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Expire deferred conditions before selecting each token's parent; when an opaque token covers leading arguments, retain the pending command if a later argument still belongs to it."
+)]
+fn parse_blocks_from_tokens<S: NameStore>(
+    source: &str,
+    config: &crate::CompiledConfig,
+    protected: &[Range<usize>],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    tokens: &[Token],
+    names: &mut S,
+) -> Result<Vec<StructuralBlock<S::Name>>, FormatError> {
+    let mut blocks: Vec<StructuralBlock<S::Name>> = Vec::new();
+    let constructed_commands = analysis.constructed_commands(protected);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pending: Option<usize> = None;
+    let mut new_if = false;
+    let mut known_conditions: HashSet<String> =
+        config.config.syntax.conditions.iter().cloned().collect();
+    let mut case_list_delimiters = HashSet::new();
+    let mut conditional_bindings = ConditionalBindings::default();
+    let mut condition_meanings = HashMap::new();
+    let mut condition_scopes = HashMap::<usize, Option<usize>>::new();
+    let BlockArgumentRanges {
+        deferred_ranges,
+        literal_ranges,
+        reverse_if_condition_arguments,
+    } = block_argument_ranges(source, &config.config, analysis, tokens);
     let mut active_deferred = Vec::new();
     let mut next_deferred = 0;
     let mut active_literal = Vec::new();
@@ -9266,168 +9918,17 @@ fn parse_blocks_from_tokens<S: NameStore>(
     let mut loop_conditions: HashMap<usize, usize> = HashMap::new();
     let mut configured_headers: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
     let mut forest_groups = HashMap::new();
-    let mut environment_ends = HashMap::new();
-    let mut environment_headers = Vec::<usize>::new();
-    let mut brace_groups = Vec::new();
-    let mut enclosing_environments = Vec::new();
-    let mut simple_group_environments = HashMap::new();
-    let mut open_brackets = Vec::new();
-    let mut bracket_scopes = Vec::new();
-    let mut paired_brackets = HashSet::new();
-    let mut cross_argument_environments = HashSet::new();
-    let mut cross_argument_control_groups = HashSet::new();
-    let mut cross_argument_math = HashSet::new();
-    let mut environment_events = HashMap::<String, Vec<(usize, bool, Option<usize>)>>::new();
-    let mut control_group_events = HashMap::<&str, Vec<(usize, bool, Option<usize>)>>::new();
-    let mut math_events = HashMap::<usize, Vec<(usize, bool, Option<usize>)>>::new();
-    let mut math_next_is_open = HashMap::<usize, bool>::new();
+    let mut boundaries = BlockBoundaryScan::default();
     for token in tokens {
-        while environment_headers
-            .last()
-            .is_some_and(|&end| token.span.start >= end)
-        {
-            environment_headers.pop();
-        }
-        let brace_owner = brace_groups.last().copied();
-        // Square brackets in prose are printable characters. Infer an
-        // unowned bracket group only when it closes in the same TeX scope.
-        match token.kind {
-            TokenKind::BeginEnvironment | TokenKind::OpenBrace => {
-                bracket_scopes.push(open_brackets.len())
-            }
-            TokenKind::EndEnvironment | TokenKind::CloseBrace => {
-                open_brackets.truncate(bracket_scopes.pop().unwrap_or(0))
-            }
-            TokenKind::OpenBracket => open_brackets.push(token.span.start),
-            TokenKind::CloseBracket
-                if open_brackets.len() > bracket_scopes.last().copied().unwrap_or(0) =>
-            {
-                paired_brackets.insert(open_brackets.pop().expect("open bracket in this scope"));
-            }
-            _ => {}
-        }
-        match token.kind {
-            TokenKind::BeginEnvironment => {
-                let (name, _, _) = token.environment_at(source).expect("environment token");
-                enclosing_environments.push(token.span.start);
-                environment_events
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push((token.span.start, true, brace_owner));
-                let start = skip_trivia(source, token.span.end);
-                if source.as_bytes().get(start) == Some(&b'[')
-                    && let Some(end) = balanced_end(source, start, b'[', b']')
-                    && crate::packages::header_signature(name)
-                        .is_some_and(|shape| shape.starts_with('o'))
-                {
-                    environment_headers.push(end);
-                }
-            }
-            TokenKind::EndEnvironment => {
-                let (name, _, _) = token.environment_at(source).expect("environment token");
-                if !environment_headers.is_empty() {
-                    cross_argument_environments.insert(token.span.start);
-                    continue;
-                }
-                enclosing_environments.pop();
-                environment_events
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push((token.span.start, false, brace_owner));
-            }
-            TokenKind::OpenBrace => brace_groups.push(token.span.start),
-            TokenKind::CloseBrace => {
-                brace_groups.pop();
-            }
-            TokenKind::Math => {
-                let width = token.span.len();
-                let is_open = *math_next_is_open.entry(width).or_insert(true);
-                math_next_is_open.insert(width, !is_open);
-                math_events.entry(width).or_default().push((
-                    token.span.start,
-                    is_open,
-                    brace_owner,
-                ));
-            }
-            TokenKind::Command => {
-                if let Some((name, _)) = command_at(source, token.span.start) {
-                    match if analysis.model().opens_group_at(token.span.start) {
-                        "begingroup"
-                    } else {
-                        conditions::canonical_condition_control(name.trim_end_matches('*'))
-                    } {
-                        name @ ("begingroup" | "endgroup") => {
-                            simple_group_environments
-                                .insert(token.span.start, enclosing_environments.last().copied());
-                            control_group_events.entry("group").or_default().push((
-                                token.span.start,
-                                name == "begingroup",
-                                brace_owner,
-                            ));
-                        }
-                        "bgroup" => control_group_events.entry("brace").or_default().push((
-                            token.span.start,
-                            true,
-                            brace_owner,
-                        )),
-                        "egroup" => control_group_events.entry("brace").or_default().push((
-                            token.span.start,
-                            false,
-                            brace_owner,
-                        )),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
+        boundaries.observe(source, token, analysis.model());
     }
-    for events in environment_events.values() {
-        let (local_pairs, cross_pairs) = scoped_pairs(events);
-        for (start, end) in local_pairs {
-            environment_ends.insert(start, end);
-        }
-        for (start, end) in cross_pairs {
-            cross_argument_environments.insert(start);
-            cross_argument_environments.insert(end);
-        }
-    }
-    for (kind, events) in &control_group_events {
-        let (local_pairs, cross_pairs) = scoped_pairs(events);
-        if *kind == "group" {
-            // An environment's implicit endgroup can close a simple group
-            // opened in its body, leaving the explicit endgroup for later.
-            // Keep the named environment tree intact for indentation.
-            for (start, end) in local_pairs {
-                let Some(inner) = simple_group_environments[&start] else {
-                    continue;
-                };
-                if environment_ends
-                    .get(&inner)
-                    .is_some_and(|&close| close < end)
-                    && simple_group_environments[&end].is_none_or(|outer| {
-                        outer < inner
-                            && environment_ends
-                                .get(&outer)
-                                .is_some_and(|&close| end < close)
-                    })
-                {
-                    cross_argument_control_groups.extend([start, end]);
-                }
-            }
-        }
-        for (start, end) in cross_pairs {
-            cross_argument_control_groups.insert(start);
-            cross_argument_control_groups.insert(end);
-        }
-    }
-    for events in math_events.values() {
-        let (_, cross_pairs) = scoped_pairs(events);
-        for (start, end) in cross_pairs {
-            cross_argument_math.insert(start);
-            cross_argument_math.insert(end);
-        }
-    }
+    let BlockBoundaryPairs {
+        environment_ends,
+        paired_brackets,
+        cross_argument_environments,
+        cross_argument_control_groups,
+        cross_argument_math,
+    } = boundaries.finish();
     for token in tokens {
         while next_literal < literal_ranges.len()
             && literal_ranges[next_literal].start <= token.span.start
@@ -9768,7 +10269,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                     .rsplit(|c: char| c.is_whitespace() || "{}[]\\,".contains(c))
                     .next()
                     .unwrap_or("");
-                let named = !word.is_empty()
+                let has_group_name = !word.is_empty()
                     && word
                         .chars()
                         .all(|c| c.is_alphanumeric() || ".*@><".contains(c))
@@ -9785,47 +10286,48 @@ fn parse_blocks_from_tokens<S: NameStore>(
                     parent.is_some_and(|i| source.as_bytes()[blocks[i].begin.start] == b'[');
                 if token.kind == TokenKind::OpenBracket
                     && owner.is_none()
-                    && (key.is_none() && !named && !inside_bracket
+                    && (key.is_none() && !has_group_name && !inside_bracket
                         || !paired_brackets.contains(&token.span.start))
                 {
                     pending = None;
                     continue;
                 }
-                let (kind, name, group_parent) = if let Some(i) = owner {
-                    if token.kind == TokenKind::OpenBrace
-                        && blocks[i].kind == BlockKind::Command
-                        && config
-                            .config
-                            .syntax
-                            .commands
-                            .get(blocks[i].name.trim_end_matches('*'))
-                            .or_else(|| {
-                                crate::package_commands::builtin_command_rule(&blocks[i].name)
-                                    .filter(|_| {
-                                        !analysis
-                                            .declared_commands()
-                                            .contains(blocks[i].name.trim_end_matches('*'))
-                                    })
-                            })
-                            .is_some_and(|r| r.arguments.is_some())
-                    {
-                        *argument_counts.entry(i).or_default() += 1;
+                let (kind, name, group_parent) = match (owner, key) {
+                    (Some(i), _) => {
+                        if token.kind == TokenKind::OpenBrace
+                            && blocks[i].kind == BlockKind::Command
+                            && config
+                                .config
+                                .syntax
+                                .commands
+                                .get(blocks[i].name.trim_end_matches('*'))
+                                .or_else(|| {
+                                    crate::package_commands::builtin_command_rule(&blocks[i].name)
+                                        .filter(|_| {
+                                            !analysis
+                                                .declared_commands()
+                                                .contains(blocks[i].name.trim_end_matches('*'))
+                                        })
+                                })
+                                .is_some_and(|r| r.arguments.is_some())
+                        {
+                            *argument_counts.entry(i).or_default() += 1;
+                        }
+                        (
+                            if token.kind == TokenKind::OpenBracket {
+                                BlockKind::OptionalArgument
+                            } else {
+                                BlockKind::MandatoryArgument
+                            },
+                            blocks[i].name.clone(),
+                            Some(i),
+                        )
                     }
-                    (
-                        if token.kind == TokenKind::OpenBracket {
-                            BlockKind::OptionalArgument
-                        } else {
-                            BlockKind::MandatoryArgument
-                        },
-                        blocks[i].name.clone(),
-                        Some(i),
-                    )
-                } else if let Some(key) = key {
-                    (BlockKind::KeyValue, names.make(key), parent)
-                } else if named {
-                    (BlockKind::NamedGroup, names.make(word), parent)
-                } else {
-                    (BlockKind::Group, S::Name::default(), parent)
+                    (None, Some(key)) => (BlockKind::KeyValue, names.make(key), parent),
+                    (None, None) if has_group_name => {
+                        (BlockKind::NamedGroup, names.make(word), parent)
+                    }
+                    _ => (BlockKind::Group, S::Name::default(), parent),
                 };
                 let i = add!(kind, name, group_parent);
                 stack.push(i);
@@ -10116,15 +10618,15 @@ fn parse_blocks_from_tokens<S: NameStore>(
                 {
                     let i = add!(BlockKind::Condition, names.make(name), parent);
                     condition_meanings.insert(i, meaning);
-                    let condition_scope =
-                        match reverse_if_condition_arguments.get(&token.span.start) {
-                            Some(argument) => active_deferred
+                    let condition_scope = reverse_if_condition_arguments
+                        .get(&token.span.start)
+                        .map_or(deferred_scope, |argument| {
+                            active_deferred
                                 .iter()
                                 .rev()
                                 .find(|&&scope| deferred_ranges[scope] != *argument)
-                                .copied(),
-                            None => deferred_scope,
-                        };
+                                .copied()
+                        });
                     condition_scopes.insert(i, condition_scope);
                     stack.push(i);
                     pending = None;
@@ -10219,25 +10721,25 @@ fn parse_blocks_from_tokens<S: NameStore>(
                             .unwrap_or(source.len());
                         let start =
                             token.span.end - usize::from(user_signature && name.ends_with('*'));
-                        let ranges = if let Some(arguments) = analysis
+                        let ranges = match analysis
                             .model()
                             .invocation_argument_ranges_at(token.span.start)
                         {
-                            arguments
+                            Some(arguments) => arguments
                                 .iter()
                                 .map(|argument| argument.range.clone())
-                                .collect()
-                        } else if xparse::extended(signature) {
-                            let cursor = arguments::invocation_cursor(source, start, signature);
-                            xparse::Signature::parse(signature)
-                                .and_then(|signature| signature.ranges(source, cursor..limit))
-                                .unwrap_or_default()
-                        } else {
-                            crate::layout::signature_argument_ranges(
+                                .collect(),
+                            None if xparse::extended(signature) => {
+                                let cursor = arguments::invocation_cursor(source, start, signature);
+                                xparse::Signature::parse(signature)
+                                    .and_then(|signature| signature.ranges(source, cursor..limit))
+                                    .unwrap_or_default()
+                            }
+                            None => crate::layout::signature_argument_ranges(
                                 source,
                                 start..limit,
                                 signature.bytes(),
-                            )
+                            ),
                         };
                         if let Some(last) = ranges.last() {
                             blocks[i].body.end = last.end;
@@ -10457,60 +10959,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
             )));
         }
     }
-    // TeX conditionals and groups have independent lifetimes. Crossing scopes
-    // share their enclosing parent so indentation only uses containing scopes.
-    for i in 0..blocks.len() {
-        if matches!(blocks[i].kind, BlockKind::Item | BlockKind::Heading) {
-            continue;
-        }
-        while let Some(parent) = blocks[i].parent {
-            if blocks[parent].begin.start <= blocks[i].begin.start
-                && blocks[i].end.end <= blocks[parent].end.end
-            {
-                break;
-            }
-            blocks[i].parent = blocks[parent].parent;
-        }
-    }
-    // Items and headings span following content until a sibling or enclosing end.
-    let mut next_item: HashMap<Option<usize>, usize> = HashMap::new();
-    let mut next_headings: HashMap<Option<usize>, Vec<(usize, usize)>> = HashMap::new();
-    for i in (0..blocks.len()).rev() {
-        if blocks[i].kind == BlockKind::Item {
-            let parent = blocks[i].parent;
-            let end = next_item
-                .get(&parent)
-                .copied()
-                .unwrap_or_else(|| parent.map_or(source.len(), |p| blocks[p].body.end));
-            blocks[i].body.end = end;
-            blocks[i].end = end..end;
-            next_item.insert(parent, blocks[i].begin.start);
-        } else if blocks[i].kind == BlockKind::Heading {
-            let base = blocks[i].name.trim_end_matches('*');
-            let level = config
-                .config
-                .syntax
-                .headings
-                .get(base)
-                .map_or(1, |h| h.level);
-            let headings = next_headings.entry(blocks[i].parent).or_default();
-            while headings
-                .last()
-                .is_some_and(|&(next_level, _)| next_level > level)
-            {
-                headings.pop();
-            }
-            let end = headings.last().map(|&(_, start)| start).unwrap_or_else(|| {
-                blocks[i]
-                    .parent
-                    .map_or(source.len(), |p| blocks[p].body.end)
-            });
-            blocks[i].body.start = blocks[i].body.end;
-            blocks[i].body.end = end;
-            blocks[i].end = end..end;
-            headings.push((level, blocks[i].begin.start));
-        }
-    }
+    finish_block_spans(source.len(), &config.config, &mut blocks);
     crate::foreach::add_blocks(source, tokens, &mut blocks, config, protected, analysis);
     crate::tikz::add_blocks(source, tokens, &mut blocks, config, protected, analysis);
     Ok(blocks)
@@ -10609,9 +11058,12 @@ fn declaration_stable_let_end(source: &str, end: usize) -> Option<usize> {
 }
 
 /// Whether an already inferred project prefix has a stable declaration
-/// boundary. Open ordinary groups and environments retain their scope; token
+/// boundary.
+///
+/// Open ordinary groups and environments retain their scope; token
 /// operands, declarations and protected content must be complete. This is a
 /// conservative cache predicate and never changes formatter parsing.
+#[must_use]
 pub fn declaration_reuse_boundary(source: &str, config: &Config) -> bool {
     declaration_reuse_boundary_status(source, config) == DeclarationReuseBoundary::Safe
 }
@@ -10626,6 +11078,7 @@ pub enum DeclarationReuseBoundary {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn declaration_reuse_boundary_status(
     source: &str,
     config: &Config,
@@ -10639,6 +11092,66 @@ pub fn declaration_reuse_boundary_status(
         return Pending;
     };
     declaration_reuse_boundary_with_ranges(source, config, &ranges)
+}
+
+fn declaration_operand_end(
+    source: &str,
+    cursor: usize,
+    name: &str,
+    base: &str,
+    end: usize,
+) -> Result<usize, DeclarationReuseBoundary> {
+    use DeclarationReuseBoundary::{Pending, PolicyRefused};
+    let finish = if latex_macro_definition(base)
+        || matches!(base, "def" | "gdef" | "edef" | "xdef" | "newcolumntype")
+    {
+        let mut target = skip_trivia(source, end);
+        if source.as_bytes().get(target) == Some(&b'{') {
+            target = skip_trivia(source, target + 1);
+        }
+        if command_at(source, target)
+            .is_some_and(|(name, _)| !declaration_ordinary_binding_name(name))
+        {
+            return Err(if macro_body(source, base, end).is_some() {
+                PolicyRefused
+            } else {
+                Pending
+            });
+        }
+        macro_body(source, base, end).map(|body| body.end)
+    } else if base == "let" {
+        declaration_stable_let_end(source, end)
+    } else if base == "futurelet" {
+        None
+    } else if matches!(base, "string" | "meaning" | "show" | "noexpand") {
+        primitive_data_end(source, name, end).or_else(|| {
+            // A character after noexpand still executes structurally.
+            (base == "noexpand" && tex_token_end(source, end).is_some()).then_some(end)
+        })
+    } else if matches!(base, "detokenize" | "showtokens") {
+        primitive_literal_argument_end(source, name, end)
+    } else if matches!(base, "begin" | "end") {
+        env_at(source, cursor).map(|(_, _, finish)| finish)
+    } else if base == "newlist" {
+        let mut finish = end;
+        (0..3)
+            .all(|_| context_argument(source, &mut finish, b'{', b'}').is_some())
+            .then_some(finish)
+    } else if has_context_declaration(&source[cursor..end]) {
+        context_box_declaration(source, cursor, base, end)
+            .map(|declaration| declaration.span.end)
+            .or_else(|| {
+                crate::package_environments::verbatim_declaration(source, base, end)
+                    .map(|declaration| declaration.end)
+            })
+            .or_else(|| {
+                crate::code_package_syntax::source_inline_declaration(source, base, end)
+                    .map(|(_, end)| end)
+            })
+    } else {
+        Some(end)
+    };
+    finish.ok_or(Pending)
 }
 
 fn declaration_reuse_boundary_with_ranges(
@@ -10669,14 +11182,7 @@ fn declaration_reuse_boundary_with_ranges(
                 && (name == "futurelet"
                     || name == "let" && declaration_stable_let_end(source, end).is_none())
             {
-                let complete = if name == "futurelet" {
-                    tex_token_end(source, end)
-                        .and_then(|target| tex_token_end(source, target))
-                        .and_then(|first| tex_token_end(source, first))
-                        .is_some()
-                } else {
-                    let_declaration_end(source, name, end).is_some()
-                };
+                let complete = declaration_reader_complete(source, name, cursor, end);
                 return if complete { PolicyRefused } else { Pending };
             }
             cursor = range.end;
@@ -10744,57 +11250,9 @@ fn declaration_reuse_boundary_with_ranges(
                 PolicyRefused
             };
         }
-        let finish = if latex_macro_definition(base)
-            || matches!(base, "def" | "gdef" | "edef" | "xdef" | "newcolumntype")
-        {
-            let mut target = skip_trivia(source, end);
-            if source.as_bytes().get(target) == Some(&b'{') {
-                target = skip_trivia(source, target + 1);
-            }
-            if command_at(source, target)
-                .is_some_and(|(name, _)| !declaration_ordinary_binding_name(name))
-            {
-                return if macro_body(source, base, end).is_some() {
-                    PolicyRefused
-                } else {
-                    Pending
-                };
-            }
-            macro_body(source, base, end).map(|body| body.end)
-        } else if base == "let" {
-            declaration_stable_let_end(source, end)
-        } else if base == "futurelet" {
-            None
-        } else if matches!(base, "string" | "meaning" | "show" | "noexpand") {
-            primitive_data_end(source, name, end).or_else(|| {
-                // A character after noexpand still executes structurally.
-                (base == "noexpand" && tex_token_end(source, end).is_some()).then_some(end)
-            })
-        } else if matches!(base, "detokenize" | "showtokens") {
-            primitive_literal_argument_end(source, name, end)
-        } else if matches!(base, "begin" | "end") {
-            env_at(source, cursor).map(|(_, _, finish)| finish)
-        } else if base == "newlist" {
-            let mut finish = end;
-            (0..3)
-                .all(|_| context_argument(source, &mut finish, b'{', b'}').is_some())
-                .then_some(finish)
-        } else if has_context_declaration(&source[cursor..end]) {
-            context_box_declaration(source, cursor, base, end)
-                .map(|declaration| declaration.span.end)
-                .or_else(|| {
-                    crate::package_environments::verbatim_declaration(source, base, end)
-                        .map(|declaration| declaration.end)
-                })
-                .or_else(|| {
-                    crate::code_package_syntax::source_inline_declaration(source, base, end)
-                        .map(|(_, end)| end)
-                })
-        } else {
-            Some(end)
-        };
-        let Some(finish) = finish else {
-            return Pending;
+        let finish = match declaration_operand_end(source, cursor, name, base, end) {
+            Ok(finish) => finish,
+            Err(boundary) => return boundary,
         };
         cursor = finish;
     }
@@ -10802,8 +11260,11 @@ fn declaration_reuse_boundary_with_ranges(
 }
 
 /// Whether a complete independent project segment preserves every inferred
-/// declaration and enclosing scope. Uncertain custom syntax and any declaration
+/// declaration and enclosing scope.
+///
+/// Uncertain custom syntax and any declaration
 /// or token-reading state use the complete project scanner instead.
+#[must_use]
 pub fn declaration_neutral_segment(source: &str, config: &Config) -> bool {
     let Ok(compiled) = compile(&config.syntax) else {
         return false;
@@ -10812,6 +11273,7 @@ pub fn declaration_neutral_segment(source: &str, config: &Config) -> bool {
 }
 
 /// Check a project segment using syntax already compiled for its configuration.
+#[must_use]
 pub fn declaration_neutral_segment_with_syntax(
     source: &str,
     config: &Config,
@@ -10901,9 +11363,10 @@ pub fn declaration_neutral_segment_with_syntax(
     let Ok(tokens) = lex_with_ranges(source, config, compiled, &ranges) else {
         return false;
     };
-    let mut groups = 0usize;
-    let mut brackets = 0usize;
-    let mut environments = Vec::new();
+    neutral_segment_scopes(source, &tokens)
+}
+
+fn neutral_segment_scopes(source: &str, tokens: &[Token]) -> bool {
     struct NeutralCondition<'a> {
         case: bool,
         had_else: bool,
@@ -10911,8 +11374,11 @@ pub fn declaration_neutral_segment_with_syntax(
         brackets: usize,
         environments: Vec<&'a str>,
     }
+    let mut groups = 0usize;
+    let mut brackets = 0usize;
+    let mut environments = Vec::new();
     let mut conditions: Vec<NeutralCondition<'_>> = Vec::new();
-    for token in &tokens {
+    for token in tokens {
         match token.kind {
             TokenKind::OpenBrace => groups += 1,
             TokenKind::CloseBrace => {

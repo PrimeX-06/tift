@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -37,7 +37,7 @@ struct Slots {
     size: usize,
 }
 
-pub(super) struct ProjectCache {
+pub struct ProjectCache {
     path: PathBuf,
     lease: OnceLock<super::cache_retention::Lease>,
     base: blake3::Hasher,
@@ -46,7 +46,7 @@ pub(super) struct ProjectCache {
 }
 
 impl ProjectCache {
-    pub(super) fn has_saved_entries(&self) -> bool {
+    pub(super) const fn has_saved_entries(&self) -> bool {
         !self.slots.file.is_empty()
     }
 
@@ -102,11 +102,13 @@ impl ProjectCache {
     }
 
     fn read(path: &Path) -> Option<Slots> {
+        use std::io::Read;
+
         let metadata = fs::symlink_metadata(path).ok()?;
         if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
             return None;
         }
-        let mut file = Vec::with_capacity(metadata.len() as usize);
+        let mut file = Vec::with_capacity(usize::try_from(metadata.len()).ok()?);
         fs::File::open(path)
             .ok()?
             .take(MAX_BYTES as u64 + 1)
@@ -206,17 +208,21 @@ impl ProjectCache {
         let mut payload = Vec::with_capacity(self.slots.size);
         for (key, slot) in &self.slots.entries {
             let value = slot.bytes(&self.slots.file);
-            payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            for length in [key.len(), value.len()] {
+                let length = u32::try_from(length).map_err(|_| io::ErrorKind::FileTooLarge)?;
+                payload.extend_from_slice(&length.to_le_bytes());
+            }
             payload.extend_from_slice(key.as_bytes());
             payload.extend_from_slice(value);
         }
         debug_assert_eq!(payload.len(), self.slots.size);
-        if self.lease.get().is_none() {
-            let lease = super::cache_retention::Lease::acquire(&self.path)
+        let lease = if let Some(lease) = self.lease.get() {
+            lease
+        } else {
+            let acquired = super::cache_retention::Lease::acquire(&self.path)
                 .ok_or(io::ErrorKind::PermissionDenied)?;
-            let _ = self.lease.set(lease);
-        }
+            self.lease.get_or_init(|| acquired)
+        };
         let _lock = super::cache_retention::lock(
             &super::cache_retention::lock_path(&self.path),
             super::cache_retention::LockMode::Exclusive,
@@ -227,10 +233,7 @@ impl ProjectCache {
         temp.write_all(&payload)?;
         let old = fs::metadata(&self.path).map_or(0, |meta| meta.len());
         super::cache_retention::publish(temp.into_temp_path(), &self.path)?;
-        self.lease
-            .get()
-            .unwrap()
-            .published(old, fs::metadata(&self.path)?.len());
+        lease.published(old, fs::metadata(&self.path)?.len());
         Ok(())
     }
 }

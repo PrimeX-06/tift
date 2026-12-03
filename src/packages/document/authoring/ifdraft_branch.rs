@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::{syntax, trivia};
 
 #[derive(Debug, Clone)]
-pub(crate) struct Ifdraft {
+pub struct Ifdraft {
     draft: bool,
     class_option: Option<bool>,
     checked: usize,

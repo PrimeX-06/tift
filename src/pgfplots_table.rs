@@ -1,13 +1,15 @@
 //! Source columns for the whitespace-separated records of a literal plot table.
 
+use unicode_width::UnicodeWidthStr;
+
+use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FormatError, syntax};
-use unicode_width::UnicodeWidthStr;
 
 fn slash_rows(options: &str) -> Option<bool> {
     let mut slash = false;
     for option in crate::alignment::comma_parts(options)? {
-        let (key, value) = option.trim().split_once('=').unwrap_or((option.trim(), ""));
+        let (key, value) = option.split_once('=').unwrap_or((option, ""));
         let value = value.trim();
         let value = value
             .strip_prefix('{')
@@ -197,11 +199,28 @@ fn named_rows(data: &str, slash: bool, base: &str, unit: &str) -> Option<String>
     Some(output)
 }
 
-pub(crate) fn table_edits(
+fn changes_table_reader(name: &str, options: &str) -> bool {
+    if name != r"\pgfplotstableset" {
+        return options.contains("table/") || options.contains("/pgfplots/table");
+    }
+    crate::alignment::comma_parts(options).is_none_or(|parts| {
+        parts.iter().any(|part| {
+            let key = part.split_once('=').map_or(*part, |(key, _)| key).trim();
+            !matches!(
+                key,
+                "" | "columns" | "precision" | "fixed" | "sci" | "fixed zerofill"
+            ) && !key.starts_with("columns/")
+                && !key.starts_with("every head row/")
+                && !key.starts_with("every last row/")
+        })
+    })
+}
+
+pub fn table_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+) -> Result<RuleEdits, FormatError> {
     let parsed = parsing.snapshot(source, true, false)?;
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -209,7 +228,7 @@ pub(crate) fn table_edits(
         "\n"
     };
     let unit = config.config.indent.unit("tikz-path", "addplot");
-    let mut plan = crate::edit_plan::RuleEdits::default();
+    let mut plan = RuleEdits::default();
     let mut inherited_reader = false;
     for token in parsed.tokens.as_deref().expect("plot tokens") {
         if token.kind != syntax::TokenKind::Command {
@@ -221,26 +240,7 @@ pub(crate) fn table_edits(
             if let Some(end) = syntax::balanced_end(source, arg, b'{', b'}') {
                 plan.reads.push(token.span.start..end);
                 let options = &source[arg + 1..end - 1];
-                inherited_reader |= match name {
-                    r"\pgfplotstableset" => {
-                        crate::alignment::comma_parts(options).is_none_or(|parts| {
-                            parts.iter().any(|part| {
-                                let key = part.trim().split('=').next().unwrap_or("").trim();
-                                !matches!(
-                                    key,
-                                    "" | "columns"
-                                        | "precision"
-                                        | "fixed"
-                                        | "sci"
-                                        | "fixed zerofill"
-                                ) && !key.starts_with("columns/")
-                                    && !key.starts_with("every head row/")
-                                    && !key.starts_with("every last row/")
-                            })
-                        })
-                    }
-                    _ => options.contains("table/") || options.contains("/pgfplots/table"),
-                };
+                inherited_reader |= changes_table_reader(name, options);
             }
             continue;
         }
@@ -285,19 +285,20 @@ pub(crate) fn table_edits(
         ) else {
             continue;
         };
-        let line = source[..token.span.start].rsplit('\n').next().unwrap_or("");
+        let line = &source[line_start..token.span.start];
         let base = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
         let body = data.start + 1..data.end - 1;
         if named && (line != base || !standalone_target(&source[data.end..])) {
             continue;
         }
+        let original = &source[body.clone()];
         let rendered = if named {
-            named_rows(&source[body.clone()], slash, base, &unit)
+            named_rows(original, slash, base, &unit)
         } else {
-            render(&source[body.clone()], slash, base, &unit, newline)
+            render(original, slash, base, &unit, newline)
         };
         if let Some(text) = rendered
-            && text != source[body.clone()]
+            && text != original
         {
             plan.edits.replace(body, text);
         }

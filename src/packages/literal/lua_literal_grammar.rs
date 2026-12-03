@@ -6,11 +6,11 @@
 use crate::config::CommandRule;
 use std::collections::BTreeMap;
 
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &["luadraw", "luadraw*", "luacode", "luacode*"];
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &["luadraw", "luadraw*", "luacode", "luacode*"];
 
-pub(crate) const LUA_CODE_COMMANDS: &[&str] = &["luaexec", "luadirect"];
+pub const LUA_CODE_COMMANDS: &[&str] = &["luaexec", "luadirect"];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // luadraw.sty declares both forms with [2][]. The optional first
         // argument is unused; the required group carries name/exec/auto keys.
@@ -22,7 +22,7 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
 
 /// luacode@grab@lines compares its stripped physical line with the end marker.
 /// An end spelling inside a Lua string or comment remains ordinary code.
-pub(crate) fn is_line_delimited_environment(name: &str) -> bool {
+pub fn is_line_delimited_environment(name: &str) -> bool {
     VERBATIM_ENVIRONMENTS.contains(&name)
 }
 

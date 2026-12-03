@@ -2,7 +2,6 @@
 //! before lookup; in-process analysis reuse is independent of this storage.
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
-pub(super) use super::cache_retention::default_directory;
+pub use super::cache_retention::default_directory;
 
 const SCHEMA: u32 = 2;
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
@@ -153,7 +152,7 @@ impl PersistentCache {
         );
         *options.fingerprint.get_or_init(|| {
             let mut options = config.config.clone();
-            options.cache = Default::default();
+            options.cache = tift::config::CacheConfig::default();
             let mut fingerprint = blake3::Hasher::new();
             serde_json::to_writer(&mut fingerprint, &options).ok()?;
             // Imported bindings affect formatting while remaining absent from
@@ -316,6 +315,8 @@ impl Group {
     }
 
     fn flush(&self) {
+        use std::io::{BufWriter, Write};
+
         let Ok(mut pending) = self.pending.lock() else {
             return;
         };
@@ -376,6 +377,8 @@ impl Group {
 }
 
 fn read_group(path: &Path) -> Option<BTreeMap<String, Box<RawValue>>> {
+    use std::io::Read;
+
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES {
         return None;
@@ -412,7 +415,7 @@ fn field(hash: &mut blake3::Hasher, value: &[u8]) {
     hash.update(value);
 }
 
-pub(super) fn engine_hash() -> Option<blake3::Hash> {
+pub fn engine_hash() -> Option<blake3::Hash> {
     static ENGINE: OnceLock<Option<blake3::Hash>> = OnceLock::new();
     *ENGINE.get_or_init(|| {
         let mut reader = fs::File::open(std::env::current_exe().ok()?).ok()?;

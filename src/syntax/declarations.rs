@@ -1,20 +1,7 @@
 //! Persistent declaration state and checkpoint inference for project
 //! preparation.
 
-use super::{
-    CompiledSyntax, ContextDeclaration, DeclarationReuseBoundary, balanced_end, command_at,
-    compile, context_argument, context_box_declaration, context_builtin_command,
-    context_declaration_command, context_factory_range, context_literal_name,
-    context_macro_declaration_with_config, context_primitive_declaration,
-    context_theorem_declaration, declaration_export_protection,
-    declaration_protection_validation_needed, declaration_reader_complete,
-    declaration_reuse_boundary_with_ranges, declaration_reuse_config_supported, env_at,
-    has_context_declaration, infer_list_environments_with_config, inferred_condition,
-    inferred_protected_environments, is_condition_command, latex_macro_definition,
-    let_declaration_end, line_end, literal_csname, macro_body, next_character_test_end,
-    primitive_condition, primitive_data_end, primitive_test_end, protected_ranges, skip_trivia,
-    source_environment_declaration, token_data_range,
-};
+use crate::syntax::{self, CompiledSyntax, ContextDeclaration, DeclarationReuseBoundary};
 
 use crate::config::{CommandRule, EnvironmentArguments, ProtectConfig, SyntaxConfig};
 use crate::{Config, FormatError};
@@ -23,12 +10,18 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Augment explicit settings with supported literal declarations from project
-/// sources. The source is used only as declaration context; formatting and
+/// sources.
+///
+/// The source is used only as declaration context; formatting and
 /// diagnostic offsets continue to refer to the original input file.
 ///
 /// Definitions are read in source order outside groups, conditional branches,
 /// comments and protected content. Explicit configuration always wins. Dynamic
 /// or unsupported argument specifications do not inherit an earlier signature.
+///
+/// # Errors
+/// Propagates syntax compilation and protection-scanning errors encountered
+/// while locating declarations.
 pub fn infer_declaration_config(source: &str, config: &Config) -> Result<Config, FormatError> {
     infer_declaration_config_impl(source, config, false, false, None, None)
         .map(|(config, _, _)| config)
@@ -106,10 +99,10 @@ impl ProtectionSnapshot {
             && tail.start == old_tail.start
             && tail.end > self.end
             && preceding == old_prefix
-            && !context_factory_range(&source[..self.end], old_tail)
-            && !token_data_range(&source[..self.end], old_tail)
-            && !context_factory_range(source, tail)
-            && !token_data_range(source, tail)
+            && !syntax::context_factory_range(&source[..self.end], old_tail)
+            && !syntax::token_data_range(&source[..self.end], old_tail)
+            && !syntax::context_factory_range(source, tail)
+            && !syntax::token_data_range(source, tail)
     }
 }
 
@@ -172,7 +165,7 @@ pub(super) fn plain_protection_text(text: &str) -> bool {
     !text.contains(['\\', '%', '^', '`', '!', '{', '}', '[', ']'])
 }
 
-fn has_reader_events(syntax: &SyntaxConfig) -> bool {
+const fn has_reader_events(syntax: &SyntaxConfig) -> bool {
     !syntax.verbatim_environment_events.is_empty()
         || !syntax.package_load_events.is_empty()
         || !syntax.command_import_events.is_empty()
@@ -182,7 +175,7 @@ fn has_reader_events(syntax: &SyntaxConfig) -> bool {
 
 fn after_plain_definition<'a>(source: &'a str, config: &Config) -> Option<&'a str> {
     let (name @ ("newcommand" | "renewcommand" | "providecommand" | "def"), end) =
-        command_at(source, 0)?
+        syntax::command_at(source, 0)?
     else {
         return None;
     };
@@ -197,7 +190,7 @@ fn after_plain_definition<'a>(source: &'a str, config: &Config) -> Option<&'a st
     } else {
         header.strip_prefix('{')?
     };
-    let (target, end) = command_at(header, 0)?;
+    let (target, end) = syntax::command_at(header, 0)?;
     if !target.bytes().all(|byte| byte.is_ascii_alphabetic())
         || !super::declaration_ordinary_binding_name(target)
     {
@@ -220,7 +213,7 @@ fn after_plain_definition<'a>(source: &'a str, config: &Config) -> Option<&'a st
 
 pub(super) fn plain_protection_boundary(mut source: &str, config: &Config) -> bool {
     let syntax = &config.syntax;
-    if !declaration_reuse_config_supported(config)
+    if !syntax::declaration_reuse_config_supported(config)
         || has_reader_events(syntax)
         || !syntax.environment_aliases.is_empty()
         || !syntax.inferred_environment_aliases.is_empty()
@@ -243,24 +236,44 @@ pub(super) fn plain_protection_boundary(mut source: &str, config: &Config) -> bo
 pub(super) struct ProtectionConfig {
     syntax: SyntaxConfig,
     protect: ProtectConfig,
-    code_algorithm2e: bool,
-    code_expl3: bool,
-    breaks_enabled: bool,
-    breaks_pgfplots_tables: bool,
-    breaks_pgfplots_named_tables: bool,
+    switches: ProtectionSwitches,
+}
+
+#[derive(PartialEq, Eq)]
+struct ProtectionSwitches {
+    algorithm2e: bool,
+    expl3: bool,
+    breaks: BreakProtection,
     align_consecutive: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct BreakProtection {
+    enabled: bool,
+    pgfplots_tables: bool,
+    pgfplots_named_tables: bool,
+}
+
+impl From<&Config> for ProtectionSwitches {
+    fn from(config: &Config) -> Self {
+        Self {
+            algorithm2e: config.code.algorithm2e,
+            expl3: config.code.expl3,
+            breaks: BreakProtection {
+                enabled: config.breaks.enabled,
+                pgfplots_tables: config.breaks.pgfplots_tables,
+                pgfplots_named_tables: config.breaks.pgfplots_named_tables,
+            },
+            align_consecutive: config.arguments.align_consecutive,
+        }
+    }
 }
 
 impl ProtectionConfig {
     pub(super) fn matches(&self, config: &Config) -> bool {
         self.syntax == config.syntax
             && self.protect == config.protect
-            && self.code_algorithm2e == config.code.algorithm2e
-            && self.code_expl3 == config.code.expl3
-            && self.breaks_enabled == config.breaks.enabled
-            && self.breaks_pgfplots_tables == config.breaks.pgfplots_tables
-            && self.breaks_pgfplots_named_tables == config.breaks.pgfplots_named_tables
-            && self.align_consecutive == config.arguments.align_consecutive
+            && self.switches == ProtectionSwitches::from(config)
     }
 }
 
@@ -269,12 +282,7 @@ impl From<&Config> for ProtectionConfig {
         Self {
             syntax: config.syntax.clone(),
             protect: config.protect.clone(),
-            code_algorithm2e: config.code.algorithm2e,
-            code_expl3: config.code.expl3,
-            breaks_enabled: config.breaks.enabled,
-            breaks_pgfplots_tables: config.breaks.pgfplots_tables,
-            breaks_pgfplots_named_tables: config.breaks.pgfplots_named_tables,
-            align_consecutive: config.arguments.align_consecutive,
+            switches: config.into(),
         }
     }
 }
@@ -329,9 +337,7 @@ impl DeclarationIndex {
         {
             return None;
         }
-        let mut text = source;
-        let mut shadowed = configured;
-        if let Some(previous) = previous
+        let (text, shadowed) = if let Some(previous) = previous
             && self.reusable
             && self.source_len == previous.end
             && self.can_extend_reader(source, config)
@@ -343,26 +349,27 @@ impl DeclarationIndex {
             && blake3::hash(&source.as_bytes()[..previous.end]) == previous.digest
             && previous.reader_prefix_matches(source, &offer.ranges)
         {
-            text = &source[previous.end..];
-            shadowed = previous_shadow();
-        }
+            (&source[previous.end..], previous_shadow())
+        } else {
+            (source, configured)
+        };
         for start in memchr::memchr_iter(b'\\', text.as_bytes()) {
-            let Some((command, end)) = command_at(text, start) else {
+            let Some((command, end)) = syntax::command_at(text, start) else {
                 continue;
             };
-            if !context_declaration_command(command) {
+            if !syntax::context_declaration_command(command) {
                 continue;
             }
             let base = super::unstarred(command);
-            let mut target = skip_trivia(text, end);
+            let mut target = syntax::skip_trivia(text, end);
             if super::classic_command_definition(base) {
                 if text.as_bytes().get(target) == Some(&b'{') {
-                    target = skip_trivia(text, target + 1);
+                    target = syntax::skip_trivia(text, target + 1);
                 }
             } else if !matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet") {
                 return None;
             }
-            let (name, _) = command_at(text, target)?;
+            let (name, _) = syntax::command_at(text, target)?;
             if name == loader || name == "csname" {
                 return None;
             }
@@ -372,7 +379,7 @@ impl DeclarationIndex {
 
     fn can_extend_reader(&self, source: &str, config: &Config) -> bool {
         self.source_len < source.len()
-            && declaration_reuse_config_supported(config)
+            && syntax::declaration_reuse_config_supported(config)
             && !has_reader_events(&config.syntax)
     }
 
@@ -471,19 +478,19 @@ impl DeclarationIndex {
     }
 
     #[doc(hidden)]
-    pub fn reader_settled(&self) -> bool {
+    pub const fn reader_settled(&self) -> bool {
         self.reusable
     }
 
     #[doc(hidden)]
-    pub fn scan_work(&self) -> (usize, bool) {
+    pub const fn scan_work(&self) -> (usize, bool) {
         (self.last_scan_bytes, self.last_incremental)
     }
 
     /// Bytes submitted to a full protection scan by the most recent call.
     /// Cached protection reuse reports zero.
     #[doc(hidden)]
-    pub fn protection_scan_bytes(&self) -> usize {
+    pub const fn protection_scan_bytes(&self) -> usize {
         self.last_protection_scan_bytes
     }
 
@@ -493,8 +500,8 @@ impl DeclarationIndex {
     pub fn protected_prefix(&self, source: &str) -> Option<&[Range<usize>]> {
         let snapshot = self.protection.as_ref()?;
         let suffix = source.get(snapshot.end..)?;
-        if !suffix.is_empty()
-            && !(snapshot.plain_append
+        if !(suffix.is_empty()
+            || snapshot.plain_append
                 && suffix
                     .bytes()
                     .all(|byte| matches!(byte, b'\n' | b'\r' | b' ' | b'\t')))
@@ -527,117 +534,153 @@ enum ExportRequest<'a> {
     Aliases(&'a mut crate::source_model::ProjectAliasIndex),
 }
 
-fn infer_declaration_config_impl(
-    source: &str,
-    config: &Config,
-    continuation: bool,
-    reuse: bool,
-    mut index: Option<&mut DeclarationIndex>,
-    exports: Option<ExportRequest<'_>>,
-) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-    let supplied = index.as_mut().and_then(|index| index.supplied.take());
-    if let Some(index) = index.as_mut()
-        && index
-            .protection_config
-            .as_ref()
-            .is_none_or(|base| !base.matches(config))
-    {
-        **index = DeclarationIndex {
-            protection_config: Some(Arc::new(config.into())),
-            ..Default::default()
-        };
-    }
-    let compiled = if let Some(index) = index.as_mut() {
-        if index.compiled.is_none() && memchr::memchr2(b'\\', b'%', source.as_bytes()).is_some() {
-            index.compiled = compile(&config.syntax).ok().map(Arc::new);
-        }
-        index.compiled.clone()
-    } else {
-        None
-    };
-    let mut previous = index.as_mut().and_then(|index| index.protection.take());
-    let digest = index.as_ref().map(|_| {
-        let mut hash = blake3::Hasher::new();
-        if let Some(snapshot) = &previous
-            && let Some(suffix) = source.get(snapshot.end..)
+struct DeclarationProtection<'a> {
+    source: &'a str,
+    config: &'a Config,
+    digest: Option<blake3::Hash>,
+    previous: Option<ProtectionSnapshot>,
+    supplied: Option<Arc<SuppliedProtection>>,
+    compiled: Option<Arc<CompiledSyntax>>,
+    incremental: bool,
+}
+
+impl<'a> DeclarationProtection<'a> {
+    fn prepare(
+        source: &'a str,
+        config: &'a Config,
+        mut index: Option<&mut DeclarationIndex>,
+    ) -> Self {
+        let supplied = index.as_mut().and_then(|index| index.supplied.take());
+        if let Some(index) = index.as_mut()
+            && index
+                .protection_config
+                .as_ref()
+                .is_none_or(|base| !base.matches(config))
         {
-            hash.update(&source.as_bytes()[..snapshot.end]);
-            if hash.finalize() != snapshot.digest {
-                previous = None;
-            }
-            hash.update(suffix.as_bytes());
-        } else {
-            previous = None;
-            hash.update(source.as_bytes());
+            **index = DeclarationIndex {
+                protection_config: Some(Arc::new(config.into())),
+                ..Default::default()
+            };
         }
-        hash.finalize()
-    });
-    if previous.is_none()
-        && let Some(index) = index.as_mut()
-    {
-        index.markers = Default::default();
+        let compiled = if let Some(index) = index.as_mut() {
+            if index.compiled.is_none() && memchr::memchr2(b'\\', b'%', source.as_bytes()).is_some()
+            {
+                index.compiled = syntax::compile(&config.syntax).ok().map(Arc::new);
+            }
+            index.compiled.clone()
+        } else {
+            None
+        };
+        let mut previous = index.as_mut().and_then(|index| index.protection.take());
+        let digest = index.as_ref().map(|_| {
+            let mut hash = blake3::Hasher::new();
+            if let Some(snapshot) = &previous
+                && let Some(suffix) = source.get(snapshot.end..)
+            {
+                hash.update(&source.as_bytes()[..snapshot.end]);
+                if hash.finalize() != snapshot.digest {
+                    previous = None;
+                }
+                hash.update(suffix.as_bytes());
+            } else {
+                previous = None;
+                hash.update(source.as_bytes());
+            }
+            hash.finalize()
+        });
+        if previous.is_none()
+            && let Some(index) = index.as_mut()
+        {
+            index.markers = super::protection_tape::MarkerCursor::default();
+        }
+        let protection_incremental = previous.as_ref().is_some_and(|snapshot| {
+            snapshot.plain_append
+                && source
+                    .get(snapshot.end..)
+                    .is_some_and(|suffix| !suffix.is_empty() && plain_protection_text(suffix))
+        });
+        let supplied = supplied.filter(|offer| {
+            offer.end == source.len()
+                && Some(offer.digest) == digest
+                && offer.config.matches(config)
+        });
+
+        Self {
+            source,
+            config,
+            digest,
+            previous,
+            supplied,
+            compiled,
+            incremental: protection_incremental,
+        }
     }
-    let protection_incremental = previous.as_ref().is_some_and(|snapshot| {
-        snapshot.plain_append
-            && source
-                .get(snapshot.end..)
-                .is_some_and(|suffix| !suffix.is_empty() && plain_protection_text(suffix))
-    });
-    let supplied = supplied.filter(|offer| {
-        offer.end == source.len() && Some(offer.digest) == digest && offer.config.matches(config)
-    });
-    let needs_protection_scan = supplied.is_none() && !protection_incremental;
-    let indexed = index.is_some();
-    let protection = |index: &mut Option<&mut DeclarationIndex>| {
-        if let Some(offer) = &supplied {
+
+    fn ranges(
+        &self,
+        index: Option<&mut DeclarationIndex>,
+    ) -> Result<Arc<Vec<Range<usize>>>, FormatError> {
+        let source = self.source;
+        let config = self.config;
+        if let Some(offer) = &self.supplied {
             Ok(Arc::clone(&offer.ranges))
-        } else if protection_incremental {
-            Ok(Arc::clone(&previous.as_ref().unwrap().ranges))
-        } else if let Some(index) = index.as_mut() {
+        } else if let Some(snapshot) = self.previous.as_ref().filter(|_| self.incremental) {
+            Ok(Arc::clone(&snapshot.ranges))
+        } else if let Some(index) = index {
             if source.len() < 32 * 1024 {
-                return declaration_export_protection(source, config, compiled.as_deref())
-                    .map(Arc::new);
+                return syntax::declaration_export_protection(
+                    source,
+                    config,
+                    self.compiled.as_deref(),
+                )
+                .map(Arc::new);
             }
             let markers = index
                 .markers
-                .update(source, previous.as_ref().map(|snapshot| snapshot.end));
+                .update(source, self.previous.as_ref().map(|snapshot| snapshot.end));
             super::protected_ranges_indexed(
                 source,
                 config,
-                compiled.as_deref(),
+                self.compiled.as_deref(),
                 Some(&mut Vec::new()),
-                Default::default(),
+                super::ReaderScan::default(),
                 markers,
             )
             .map(Arc::new)
         } else {
-            protected_ranges(source, config).map(Arc::new)
+            syntax::protected_ranges(source, config).map(Arc::new)
         }
-    };
-    let snapshot = |ranges: Arc<Vec<Range<usize>>>| ProtectionSnapshot {
-        end: source.len(),
-        digest: digest.expect("only indexed scans publish protection"),
-        plain_append: ranges.last().is_none_or(|range| range.end < source.len())
-            && (if protection_incremental {
-                source.ends_with('\n')
-            } else {
-                let checked = previous
-                    .as_ref()
-                    .filter(|snapshot| snapshot.plain_append)
-                    .map_or(0, |snapshot| snapshot.end);
-                plain_protection_boundary(&source[checked..], config)
-            }),
-        ranges,
-    };
-    let was_reusable = index.as_mut().is_some_and(|index| {
-        index.last_scan_bytes = 0;
-        index.last_incremental = false;
-        std::mem::take(&mut index.reusable)
-    });
-    let has_declaration = has_context_declaration(source);
-    let validate_protection =
-        has_declaration || declaration_protection_validation_needed(source, config);
-    if !has_declaration {
+    }
+
+    fn snapshot(&self, ranges: Arc<Vec<Range<usize>>>) -> ProtectionSnapshot {
+        let source = self.source;
+        ProtectionSnapshot {
+            end: source.len(),
+            digest: self.digest.expect("only indexed scans publish protection"),
+            plain_append: ranges.last().is_none_or(|range| range.end < source.len())
+                && (if self.incremental {
+                    source.ends_with('\n')
+                } else {
+                    let checked = self
+                        .previous
+                        .as_ref()
+                        .filter(|snapshot| snapshot.plain_append)
+                        .map_or(0, |snapshot| snapshot.end);
+                    plain_protection_boundary(&source[checked..], self.config)
+                }),
+            ranges,
+        }
+    }
+
+    fn without_declarations(
+        &self,
+        reuse: bool,
+        mut index: Option<&mut DeclarationIndex>,
+    ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
+        let source = self.source;
+        let config = self.config;
+        let validate_protection = syntax::declaration_protection_validation_needed(source, config);
+        let needs_protection_scan = self.supplied.is_none() && !self.incremental;
         if let Some(index) = index.as_mut() {
             index.last_protection_scan_bytes =
                 usize::from(needs_protection_scan && (validate_protection || reuse)) * source.len();
@@ -646,9 +689,9 @@ fn infer_declaration_config_impl(
         // when requested by its established gate. Conservative false metadata
         // needs no extra reader/protection scan and cannot conceal an error.
         let protected = if validate_protection {
-            Some(protection(&mut index)?)
+            Some(self.ranges(index.as_deref_mut())?)
         } else if reuse {
-            protection(&mut index).ok()
+            self.ranges(index.as_deref_mut()).ok()
         } else {
             None
         };
@@ -656,441 +699,565 @@ fn infer_declaration_config_impl(
             .as_ref()
             .filter(|_| reuse)
             .map_or(DeclarationReuseBoundary::Pending, |ranges| {
-                declaration_reuse_boundary_with_ranges(source, config, ranges)
+                syntax::declaration_reuse_boundary_with_ranges(source, config, ranges)
             });
         if let Some(index) = index {
-            index.protection = protected.map(snapshot);
+            index.protection = protected.map(|ranges| self.snapshot(ranges));
             index.output = None;
         }
-        return Ok((config.clone(), false, boundary));
+        Ok((config.clone(), false, boundary))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeclarationCommand<'a> {
+    source: &'a str,
+    command: &'a str,
+    cursor: usize,
+    end: usize,
+}
+
+impl DeclarationCommand<'_> {
+    fn list_environment(self) -> Option<ContextDeclaration> {
+        let mut after = self.end;
+        let mut argument = || {
+            syntax::context_argument(self.source, &mut after, b'{', b'}')
+                .map(|span| &self.source[span])
+        };
+        let name = syntax::context_literal_name(argument()?)?;
+        syntax::context_literal_name(argument()?)?;
+        argument()?.trim().parse::<usize>().ok()?;
+        Some(ContextDeclaration {
+            name,
+            environment: true,
+            span: self.cursor..after,
+            arguments: Some(EnvironmentArguments {
+                signature: Some("o".into()),
+                ..Default::default()
+            }),
+            raw: false,
+        })
+    }
+
+    fn parsed(
+        self,
+        state: &DeclarationScanState,
+        config: &Config,
+        visible: bool,
+    ) -> (usize, Vec<ContextDeclaration>) {
+        let Self {
+            source,
+            command,
+            cursor,
+            end,
+        } = self;
+        let base = command.trim_end_matches('*');
+        let mut declarations = Vec::new();
+        let mut finish = end;
+        if let Some(declaration) =
+            syntax::source_environment_declaration(source, cursor, command, end)
+        {
+            finish = declaration.span.end;
+            declarations.push(ContextDeclaration {
+                name: declaration.name,
+                environment: true,
+                span: declaration.span,
+                arguments: declaration.signature,
+                raw: false,
+            });
+        } else if syntax::latex_macro_definition(base) {
+            if let Some(declaration) = syntax::context_macro_declaration_with_config(
+                source,
+                cursor,
+                base,
+                end,
+                Some(config),
+            ) {
+                finish = declaration.span.end;
+                declarations.push(declaration);
+            }
+        } else if matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet") {
+            if let Some(declaration) =
+                syntax::context_primitive_declaration(source, cursor, base, end)
+            {
+                finish = declaration.span.end;
+                if state
+                    .selected
+                    .contains_key(&(true, declaration.name.clone()))
+                {
+                    let mut environment = declaration.clone();
+                    environment.environment = true;
+                    declarations.push(environment);
+                }
+                if let Some(name) = declaration.name.strip_prefix("end")
+                    && state.selected.contains_key(&(true, name.to_owned()))
+                {
+                    let mut environment = declaration.clone();
+                    environment.environment = true;
+                    name.clone_into(&mut environment.name);
+                    declarations.push(environment);
+                }
+                declarations.push(declaration);
+            }
+        } else if visible
+            && syntax::context_declaration_command(base)
+            && !config.syntax.commands.contains_key(base)
+            && !state.selected.contains_key(&(false, base.to_owned()))
+            && !state.ambiguous.contains(&(false, base.to_owned()))
+        {
+            if base == "newtheorem" {
+                if let Some(declaration) =
+                    syntax::context_theorem_declaration(source, cursor, command, end)
+                {
+                    finish = declaration.span.end;
+                    declarations.push(declaration);
+                }
+            } else if let Some(declaration) =
+                syntax::context_box_declaration(source, cursor, base, end)
+            {
+                finish = declaration.span.end;
+                declarations.push(declaration);
+            } else if let Some(declaration) =
+                crate::package_environments::verbatim_declaration(source, base, end)
+            {
+                finish = declaration.end;
+                if declaration.terminator
+                    == crate::package_environments::VerbatimTerminator::AnyPosition
+                {
+                    for name in declaration.names {
+                        declarations.push(ContextDeclaration {
+                            name,
+                            environment: true,
+                            span: cursor..finish,
+                            arguments: None,
+                            raw: true,
+                        });
+                    }
+                }
+            } else if base == "newlist"
+                && let Some(declaration) = self.list_environment()
+            {
+                finish = declaration.span.end;
+                declarations.push(declaration);
+            }
+        }
+
+        (finish, declarations)
+    }
+
+    fn complete_for_append(self) -> bool {
+        let Self {
+            source,
+            command,
+            cursor,
+            end,
+        } = self;
+        let base = command.trim_end_matches('*');
+        if syntax::latex_macro_definition(base) || matches!(base, "def" | "gdef" | "edef" | "xdef")
+        {
+            syntax::macro_body(source, base, end).is_some()
+        } else if matches!(base, "let" | "futurelet") {
+            syntax::let_declaration_end(source, base, end).is_some()
+        } else if base == "newtheorem" {
+            syntax::context_theorem_declaration(source, cursor, command, end).is_some()
+        } else if base == "newlist" {
+            let mut after = end;
+            (0..3).all(|_| syntax::context_argument(source, &mut after, b'{', b'}').is_some())
+        } else {
+            syntax::context_box_declaration(source, cursor, base, end).is_some()
+                || crate::package_environments::verbatim_declaration(source, base, end).is_some()
+        }
+    }
+}
+
+struct DeclarationReader {
+    state: DeclarationScanState,
+    changed: bool,
+    complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclarationScope {
+    TopLevel,
+    Conditional,
+    Local,
+}
+
+impl DeclarationScanState {
+    const fn scope(&self) -> DeclarationScope {
+        if self.depth != 0 || self.environment_depth != 0 {
+            DeclarationScope::Local
+        } else if self.conditional_depth == 0 {
+            DeclarationScope::TopLevel
+        } else {
+            DeclarationScope::Conditional
+        }
+    }
+
+    fn accepts_independent_append(&self, source_len: usize, protected: &[Range<usize>]) -> bool {
+        self.append_safe
+            && protected.last().is_none_or(|range| range.end != source_len)
+            && self.conditional_depth == 0
+            && self.continuation_conditions.is_empty()
+            && !self.continuation_groups.contains(&true)
+    }
+}
+
+impl DeclarationReader {
+    fn update_continuation(&mut self, site: DeclarationCommand<'_>) {
+        let DeclarationCommand {
+            source,
+            command,
+            cursor,
+            end,
+        } = site;
+        let base = command.trim_end_matches('*');
+        let constructed = (base == "csname")
+            .then(|| syntax::literal_csname(source, cursor))
+            .flatten();
+        let (executed, executed_end) = constructed
+            .as_ref()
+            .map_or((base, end), |(name, finish)| (name.as_str(), *finish));
+        if base == "newif" {
+            self.state.continuation_operand_end =
+                syntax::command_at(source, syntax::skip_trivia(source, end))
+                    .map_or(end, |(_, finish)| finish);
+        } else if syntax::inferred_condition(executed, source, executed_end) {
+            self.state
+                .continuation_conditions
+                .push((executed == "ifcase", false));
+            self.state.continuation_operand_end = syntax::primitive_test_end(source, command, end)
+                .or_else(|| syntax::next_character_test_end(source, command, end))
+                .unwrap_or(executed_end);
+        } else if executed == "fi" {
+            if self.state.continuation_conditions.pop().is_none() {
+                if let Some(unknown_branch) = self.state.continuation_groups.last_mut() {
+                    // Library-specific condition names can occur in
+                    // delayed argument data. Require their surrounding
+                    // ordinary brace group to close in this scan.
+                    *unknown_branch = true;
+                } else {
+                    self.state.append_safe = false;
+                }
+            }
+        } else if matches!(executed, "else" | "or") {
+            if let Some((case, had_else)) = self.state.continuation_conditions.last_mut() {
+                self.state.append_safe = !*had_else && (executed != "or" || *case);
+                *had_else = executed == "else";
+            } else if let Some(unknown_branch) = self.state.continuation_groups.last_mut() {
+                *unknown_branch = true;
+            } else {
+                self.state.append_safe = false;
+            }
+        } else if let Some(finish) = syntax::next_character_test_end(source, command, end) {
+            self.state.continuation_operand_end = finish;
+        }
+    }
+
+    fn record(
+        &mut self,
+        config: &Config,
+        base: &str,
+        declarations: Vec<ContextDeclaration>,
+        scope: DeclarationScope,
+    ) {
+        if scope == DeclarationScope::TopLevel {
+            let provide = base.starts_with("provide") || base.starts_with("Provide");
+            for declaration in declarations {
+                let key = (declaration.environment, declaration.name.clone());
+                let configured = if declaration.environment {
+                    config
+                        .syntax
+                        .environment_arguments
+                        .contains_key(&declaration.name)
+                        || config.protect.environments.contains(&declaration.name)
+                        || config.syntax.list_environments.contains(&declaration.name)
+                        || crate::layout::environment_signature(&declaration.name).is_some()
+                } else {
+                    config.syntax.commands.contains_key(&declaration.name)
+                        || config.syntax.headings.contains_key(&declaration.name)
+                        || config.protect.commands.contains(&declaration.name)
+                        || syntax::context_builtin_command(&declaration.name)
+                };
+                if !provide
+                    || !configured
+                        && !self.state.selected.contains_key(&key)
+                        && !self.state.ambiguous.contains(&key)
+                {
+                    self.state.ambiguous.remove(&key);
+                    self.state.selected.insert(key, declaration);
+                }
+            }
+        } else if scope == DeclarationScope::Conditional {
+            // An unevaluated branch can replace prior syntax. Dropping that
+            // inference keeps later calls conservative without executing TeX.
+            for declaration in declarations {
+                let key = (declaration.environment, declaration.name);
+                self.state.selected.remove(&key);
+                self.state.ambiguous.insert(key);
+            }
+        }
+    }
+
+    fn command(&mut self, site: DeclarationCommand<'_>, config: &Config, indexed: bool) -> usize {
+        let DeclarationCommand {
+            source,
+            command,
+            cursor,
+            end,
+        } = site;
+        let base = command.trim_end_matches('*');
+        let complete = !(indexed || self.state.append_safe)
+            || syntax::declaration_reader_complete(source, command, cursor, end);
+        if indexed {
+            self.complete &= complete
+                && !(matches!(base, "string" | "noexpand")
+                    && syntax::skip_trivia(source, end) == source.len())
+                && !(syntax::inferred_condition(base, source, end)
+                    && !syntax::primitive_condition(base)
+                    && syntax::skip_trivia(source, end) == source.len());
+        }
+        self.state.append_safe &= complete;
+        if self.state.append_safe && cursor >= self.state.continuation_operand_end {
+            self.update_continuation(site);
+        }
+        if let Some(finish) = syntax::primitive_data_end(source, command, end) {
+            return finish;
+        }
+        if matches!(base, "begingroup" | "bgroup") {
+            self.state.depth += 1;
+        } else if matches!(base, "endgroup" | "egroup") {
+            self.state.depth = self.state.depth.saturating_sub(1);
+        }
+        if syntax::is_condition_command(base, config) {
+            self.state.conditional_depth += 1;
+        } else if base == "fi" {
+            self.state.conditional_depth = self.state.conditional_depth.saturating_sub(1);
+        }
+        if let Some((name, begin, finish)) = syntax::env_at(source, cursor) {
+            if name != "document" {
+                if begin {
+                    self.state.environment_depth += 1;
+                } else {
+                    self.state.environment_depth = self.state.environment_depth.saturating_sub(1);
+                }
+            }
+            return finish;
+        }
+        if base == "string" || base == "noexpand" {
+            let next = syntax::skip_trivia(source, end);
+            return syntax::command_at(source, next).map_or_else(
+                || next + source[next..].chars().next().map_or(0, char::len_utf8),
+                |(_, end)| end,
+            );
+        }
+        let scope = self.state.scope();
+        let visible = scope != DeclarationScope::Local;
+        let (finish, declarations) = site.parsed(&self.state, config, visible);
+        if self.state.append_safe && finish == end && syntax::context_declaration_command(command) {
+            self.state.append_safe = site.complete_for_append();
+        }
+        self.changed |= visible && !declarations.is_empty();
+        if indexed && finish == end && syntax::context_declaration_command(command) {
+            self.complete &=
+                declaration_context_reader_complete(source, command, cursor, end, complete);
+        }
+
+        self.record(config, base, declarations, scope);
+        finish
+    }
+
+    fn scan(
+        &mut self,
+        source: &str,
+        config: &Config,
+        protected: &[Range<usize>],
+        mut cursor: usize,
+        indexed: bool,
+    ) {
+        let reader_start = cursor;
+        let mut reader_positions =
+            crate::source_model::SourceModel::reader_positions(&source[reader_start..])
+                .map(|at| at + reader_start)
+                .peekable();
+        let mut protected_index = if cursor > 0 {
+            protected.partition_point(|range| range.end <= cursor)
+        } else {
+            0
+        };
+        while cursor < source.len() {
+            while protected
+                .get(protected_index)
+                .is_some_and(|range| range.end <= cursor)
+            {
+                protected_index += 1;
+            }
+            let range = protected
+                .get(protected_index)
+                .filter(|range| range.start <= cursor);
+            if let Some(range) = range.filter(|range| range.start == cursor)
+                && (syntax::context_factory_range(source, range)
+                    || syntax::token_data_range(source, range))
+            {
+                self.state.readable_factory_end = Some(range.end);
+            }
+            if let Some(range) =
+                range.filter(|range| self.state.readable_factory_end != Some(range.end))
+            {
+                cursor = range.end;
+                continue;
+            }
+            if source.as_bytes()[cursor] == b'%' {
+                cursor = syntax::line_end(source, cursor);
+                continue;
+            }
+            if let Some((command, end)) = syntax::command_at(source, cursor) {
+                cursor = self.command(
+                    DeclarationCommand {
+                        source,
+                        command,
+                        cursor,
+                        end,
+                    },
+                    config,
+                    indexed,
+                );
+                continue;
+            }
+            match source.as_bytes()[cursor] {
+                b'{' => {
+                    self.state.depth += 1;
+                    if self.state.append_safe {
+                        self.state.continuation_groups.push(false);
+                    }
+                }
+                b'}' => {
+                    self.state.depth = self.state.depth.saturating_sub(1);
+                    if self.state.append_safe {
+                        self.state.continuation_groups.pop();
+                    }
+                }
+                b'\\' => {
+                    self.state.append_safe = false;
+                    self.complete = false;
+                }
+                _ => (),
+            }
+            cursor += source[cursor..]
+                .chars()
+                .next()
+                .expect("valid position")
+                .len_utf8();
+            // Declaration state changes only at these delimiters. A forward range
+            // cursor bounds the byte search so protected text still participates
+            // in exactly the same declaration/reader decisions.
+            let next_range = protected[protected_index..]
+                .iter()
+                .find(|range| range.start >= cursor)
+                .map_or(source.len(), |range| range.start);
+            while reader_positions.next_if(|&at| at < cursor).is_some() {}
+            cursor = reader_positions
+                .peek()
+                .map_or(next_range, |&at| at.min(next_range));
+        }
+    }
+}
+
+fn infer_declaration_config_impl(
+    source: &str,
+    config: &Config,
+    continuation: bool,
+    reuse: bool,
+    mut index: Option<&mut DeclarationIndex>,
+    exports: Option<ExportRequest<'_>>,
+) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
+    let protection = DeclarationProtection::prepare(source, config, index.as_deref_mut());
+    let indexed = index.is_some();
+    let was_reusable = index.as_mut().is_some_and(|index| {
+        index.last_scan_bytes = 0;
+        index.last_incremental = false;
+        std::mem::take(&mut index.reusable)
+    });
+    if !syntax::has_context_declaration(source) {
+        return protection.without_declarations(reuse, index);
     }
     if let Some(index) = index.as_mut() {
-        index.last_protection_scan_bytes = usize::from(needs_protection_scan) * source.len();
+        index.last_protection_scan_bytes =
+            usize::from(protection.supplied.is_none() && !protection.incremental) * source.len();
     }
-    let protected = protection(&mut index)?;
+    let protected = protection.ranges(index.as_deref_mut())?;
     let boundary = if reuse {
-        declaration_reuse_boundary_with_ranges(source, config, &protected)
+        syntax::declaration_reuse_boundary_with_ranges(source, config, &protected)
     } else {
         DeclarationReuseBoundary::Pending
     };
     let initial_append_safe = continuation
-        && declaration_reuse_config_supported(config)
+        && syntax::declaration_reuse_config_supported(config)
         && (source.is_empty() || source.ends_with('\n'));
-    let incremental = index.as_ref().is_some_and(|index| {
-        was_reusable
-            && previous.is_some()
-            && index.can_extend_reader(source, config)
-            && (protection_incremental
-                || previous
-                    .as_ref()
-                    .unwrap()
-                    .reader_prefix_matches(source, &protected))
-    });
-    let mut cursor = if incremental {
-        index.as_ref().unwrap().source_len
-    } else {
-        0
-    };
-    let cached_output = if previous.is_some() {
-        index.as_mut().unwrap().output.take()
+    let cached_output = if protection.previous.is_some() {
+        index.as_mut().and_then(|index| index.output.take())
     } else {
         None
     };
-    let state = if incremental {
-        std::mem::take(&mut index.as_mut().unwrap().state)
-    } else {
-        DeclarationScanState {
-            append_safe: initial_append_safe,
-            ..Default::default()
-        }
-    };
+    let resumed = index.as_deref_mut().filter(|index| {
+        was_reusable
+            && protection.previous.as_ref().is_some_and(|snapshot| {
+                index.can_extend_reader(source, config)
+                    && (protection.incremental
+                        || snapshot.reader_prefix_matches(source, &protected))
+            })
+    });
+    let incremental = resumed.is_some();
+    let (cursor, state) = resumed.map_or_else(
+        || {
+            (
+                0,
+                DeclarationScanState {
+                    append_safe: initial_append_safe,
+                    ..Default::default()
+                },
+            )
+        },
+        |index| (index.source_len, std::mem::take(&mut index.state)),
+    );
     if let Some(index) = index.as_mut() {
         index.reusable = false;
         index.last_scan_bytes = source.len() - cursor;
         index.last_incremental = incremental;
     }
-    let DeclarationScanState {
-        mut selected,
-        mut ambiguous,
-        mut depth,
-        mut conditional_depth,
-        mut environment_depth,
-        mut readable_factory_end,
-        mut continuation_conditions,
-        mut continuation_operand_end,
-        mut continuation_groups,
-        mut append_safe,
-    } = state;
-    let mut declarations_changed = !incremental;
-    let mut reader_complete = source.is_empty() || source.ends_with('\n');
-    let reader_start = cursor;
-    let mut reader_positions =
-        crate::source_model::SourceModel::reader_positions(&source[reader_start..])
-            .map(|at| at + reader_start)
-            .peekable();
-    let mut protected_index = if incremental {
-        protected.partition_point(|range| range.end <= cursor)
-    } else {
-        0
+    let mut reader = DeclarationReader {
+        state,
+        changed: !incremental,
+        complete: source.is_empty() || source.ends_with('\n'),
     };
-    while cursor < source.len() {
-        while protected
-            .get(protected_index)
-            .is_some_and(|range| range.end <= cursor)
-        {
-            protected_index += 1;
-        }
-        let range = protected
-            .get(protected_index)
-            .filter(|range| range.start <= cursor);
-        if let Some(range) = range.filter(|range| range.start == cursor)
-            && (context_factory_range(source, range) || token_data_range(source, range))
-        {
-            readable_factory_end = Some(range.end);
-        }
-        if let Some(range) = range.filter(|range| readable_factory_end != Some(range.end)) {
-            cursor = range.end;
-            continue;
-        }
-        if source.as_bytes()[cursor] == b'%' {
-            cursor = line_end(source, cursor);
-            continue;
-        }
-        if let Some((command, end)) = command_at(source, cursor) {
-            let base = command.trim_end_matches('*');
-            let complete = !(indexed || append_safe)
-                || declaration_reader_complete(source, command, cursor, end);
-            if indexed {
-                reader_complete &= complete
-                    && !(matches!(base, "string" | "noexpand")
-                        && skip_trivia(source, end) == source.len())
-                    && !(inferred_condition(base, source, end)
-                        && !primitive_condition(base)
-                        && skip_trivia(source, end) == source.len());
-            }
-            append_safe &= complete;
-            if append_safe && cursor >= continuation_operand_end {
-                let constructed = (base == "csname")
-                    .then(|| literal_csname(source, cursor))
-                    .flatten();
-                let (executed, executed_end) = constructed
-                    .as_ref()
-                    .map_or((base, end), |(name, finish)| (name.as_str(), *finish));
-                if base == "newif" {
-                    continuation_operand_end = command_at(source, skip_trivia(source, end))
-                        .map_or(end, |(_, finish)| finish);
-                } else if inferred_condition(executed, source, executed_end) {
-                    continuation_conditions.push((executed == "ifcase", false));
-                    continuation_operand_end = primitive_test_end(source, command, end)
-                        .or_else(|| next_character_test_end(source, command, end))
-                        .unwrap_or(executed_end);
-                } else if executed == "fi" {
-                    if continuation_conditions.pop().is_none() {
-                        if let Some(unknown_branch) = continuation_groups.last_mut() {
-                            // Library-specific condition names can occur in
-                            // delayed argument data. Require their surrounding
-                            // ordinary brace group to close in this scan.
-                            *unknown_branch = true;
-                        } else {
-                            append_safe = false;
-                        }
-                    }
-                } else if matches!(executed, "else" | "or") {
-                    if let Some((case, had_else)) = continuation_conditions.last_mut() {
-                        append_safe = !*had_else && (executed != "or" || *case);
-                        *had_else = executed == "else";
-                    } else if let Some(unknown_branch) = continuation_groups.last_mut() {
-                        *unknown_branch = true;
-                    } else {
-                        append_safe = false;
-                    }
-                } else if let Some(finish) = next_character_test_end(source, command, end) {
-                    continuation_operand_end = finish;
-                }
-            }
-            if let Some(finish) = primitive_data_end(source, command, end) {
-                cursor = finish;
-                continue;
-            }
-            if matches!(base, "begingroup" | "bgroup") {
-                depth += 1;
-            } else if matches!(base, "endgroup" | "egroup") {
-                depth = depth.saturating_sub(1);
-            }
-            if is_condition_command(base, config) {
-                conditional_depth += 1;
-            } else if base == "fi" {
-                conditional_depth = conditional_depth.saturating_sub(1);
-            }
-            if let Some((name, begin, finish)) = env_at(source, cursor) {
-                if name != "document" {
-                    if begin {
-                        environment_depth += 1;
-                    } else {
-                        environment_depth = environment_depth.saturating_sub(1);
-                    }
-                }
-                cursor = finish;
-                continue;
-            }
-            if base == "string" || base == "noexpand" {
-                let next = skip_trivia(source, end);
-                cursor = command_at(source, next).map_or_else(
-                    || next + source[next..].chars().next().map_or(0, char::len_utf8),
-                    |(_, end)| end,
-                );
-                continue;
-            }
-            let at_top_level = depth == 0 && conditional_depth == 0 && environment_depth == 0;
-            let in_top_level_condition =
-                depth == 0 && conditional_depth > 0 && environment_depth == 0;
-            let mut declarations = Vec::new();
-            let mut finish = end;
-            if let Some(declaration) = source_environment_declaration(source, cursor, command, end)
-            {
-                finish = declaration.span.end;
-                declarations.push(ContextDeclaration {
-                    name: declaration.name,
-                    environment: true,
-                    span: declaration.span,
-                    arguments: declaration.signature,
-                    raw: false,
-                });
-            } else if latex_macro_definition(base) {
-                if let Some(declaration) =
-                    context_macro_declaration_with_config(source, cursor, base, end, Some(config))
-                {
-                    finish = declaration.span.end;
-                    declarations.push(declaration);
-                }
-            } else if matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet") {
-                if let Some(declaration) = context_primitive_declaration(source, cursor, base, end)
-                {
-                    finish = declaration.span.end;
-                    if selected.contains_key(&(true, declaration.name.clone())) {
-                        let mut environment = declaration.clone();
-                        environment.environment = true;
-                        declarations.push(environment);
-                    }
-                    if let Some(name) = declaration.name.strip_prefix("end")
-                        && selected.contains_key(&(true, name.to_owned()))
-                    {
-                        let mut environment = declaration.clone();
-                        environment.environment = true;
-                        environment.name = name.to_owned();
-                        declarations.push(environment);
-                    }
-                    declarations.push(declaration);
-                }
-            } else if (at_top_level || in_top_level_condition)
-                && context_declaration_command(base)
-                && !config.syntax.commands.contains_key(base)
-                && !selected.contains_key(&(false, base.to_owned()))
-                && !ambiguous.contains(&(false, base.to_owned()))
-            {
-                if base == "newtheorem" {
-                    if let Some(declaration) =
-                        context_theorem_declaration(source, cursor, command, end)
-                    {
-                        finish = declaration.span.end;
-                        declarations.push(declaration);
-                    }
-                } else if let Some(declaration) = context_box_declaration(source, cursor, base, end)
-                {
-                    finish = declaration.span.end;
-                    declarations.push(declaration);
-                } else if let Some(declaration) =
-                    crate::package_environments::verbatim_declaration(source, base, end)
-                {
-                    finish = declaration.end;
-                    if declaration.terminator
-                        == crate::package_environments::VerbatimTerminator::AnyPosition
-                    {
-                        for name in declaration.names {
-                            declarations.push(ContextDeclaration {
-                                name,
-                                environment: true,
-                                span: cursor..finish,
-                                arguments: None,
-                                raw: true,
-                            });
-                        }
-                    }
-                } else if base == "newlist" {
-                    let mut after = end;
-                    let parsed = (|| {
-                        let name = context_literal_name(
-                            &source[context_argument(source, &mut after, b'{', b'}')?],
-                        )?;
-                        context_literal_name(
-                            &source[context_argument(source, &mut after, b'{', b'}')?],
-                        )?;
-                        source[context_argument(source, &mut after, b'{', b'}')?]
-                            .trim()
-                            .parse::<usize>()
-                            .ok()?;
-                        Some(name)
-                    })();
-                    if let Some(name) = parsed {
-                        finish = after;
-                        declarations.push(ContextDeclaration {
-                            name,
-                            environment: true,
-                            span: cursor..finish,
-                            arguments: Some(crate::config::EnvironmentArguments {
-                                signature: Some("o".into()),
-                                ..Default::default()
-                            }),
-                            raw: false,
-                        });
-                    }
-                }
-            }
-            if append_safe && finish == end && context_declaration_command(command) {
-                // Failed inference can mean an unsupported complete signature,
-                // or a declaration waiting for a later segment. Only a fully
-                // read declaration is a stable append boundary.
-                append_safe = if latex_macro_definition(base)
-                    || matches!(base, "def" | "gdef" | "edef" | "xdef")
-                {
-                    macro_body(source, base, end).is_some()
-                } else if matches!(base, "let" | "futurelet") {
-                    let_declaration_end(source, base, end).is_some()
-                } else if base == "newtheorem" {
-                    context_theorem_declaration(source, cursor, command, end).is_some()
-                } else if base == "newlist" {
-                    let mut after = end;
-                    (0..3).all(|_| context_argument(source, &mut after, b'{', b'}').is_some())
-                } else {
-                    context_box_declaration(source, cursor, base, end).is_some()
-                        || crate::package_environments::verbatim_declaration(source, base, end)
-                            .is_some()
-                };
-            }
-            if (at_top_level || in_top_level_condition) && !declarations.is_empty() {
-                declarations_changed = true;
-            }
-            if indexed && finish == end && context_declaration_command(command) {
-                reader_complete &=
-                    declaration_context_reader_complete(source, command, cursor, end, complete);
-            }
-            if at_top_level {
-                let provide = base.starts_with("provide") || base.starts_with("Provide");
-                for declaration in declarations {
-                    let key = (declaration.environment, declaration.name.clone());
-                    let configured = if declaration.environment {
-                        config
-                            .syntax
-                            .environment_arguments
-                            .contains_key(&declaration.name)
-                            || config.protect.environments.contains(&declaration.name)
-                            || config.syntax.list_environments.contains(&declaration.name)
-                            || crate::layout::environment_signature(&declaration.name).is_some()
-                    } else {
-                        config.syntax.commands.contains_key(&declaration.name)
-                            || config.syntax.headings.contains_key(&declaration.name)
-                            || config.protect.commands.contains(&declaration.name)
-                            || context_builtin_command(&declaration.name)
-                    };
-                    if !provide
-                        || !configured && !selected.contains_key(&key) && !ambiguous.contains(&key)
-                    {
-                        ambiguous.remove(&key);
-                        selected.insert(key, declaration);
-                    }
-                }
-            } else if in_top_level_condition {
-                // An unevaluated branch can replace prior syntax. Dropping that
-                // inference keeps later calls conservative without executing TeX.
-                for declaration in declarations {
-                    let key = (declaration.environment, declaration.name);
-                    selected.remove(&key);
-                    ambiguous.insert(key);
-                }
-            }
-            cursor = finish;
-            continue;
-        }
-        match source.as_bytes()[cursor] {
-            b'{' => {
-                depth += 1;
-                if append_safe {
-                    continuation_groups.push(false);
-                }
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if append_safe {
-                    continuation_groups.pop();
-                }
-            }
-            b'\\' => {
-                append_safe = false;
-                reader_complete = false;
-            }
-            _ => (),
-        }
-        cursor += source[cursor..]
-            .chars()
-            .next()
-            .expect("valid position")
-            .len_utf8();
-        // Declaration state changes only at these delimiters. A forward range
-        // cursor bounds the byte search so protected text still participates
-        // in exactly the same declaration/reader decisions.
-        let next_range = protected[protected_index..]
-            .iter()
-            .find(|range| range.start >= cursor)
-            .map_or(source.len(), |range| range.start);
-        while reader_positions.next_if(|&at| at < cursor).is_some() {}
-        cursor = reader_positions
-            .peek()
-            .map_or(next_range, |&at| at.min(next_range));
-    }
-    let independent_append_safe = initial_append_safe
-        && append_safe
-        && protected
-            .last()
-            .is_none_or(|range| range.end != source.len())
-        && conditional_depth == 0
-        && continuation_conditions.is_empty()
-        && !continuation_groups
-            .iter()
-            .any(|unknown_branch| *unknown_branch);
+    reader.scan(source, config, &protected, cursor, indexed);
+    let state = reader.state;
+    let independent_append_safe =
+        initial_append_safe && state.accepts_independent_append(source.len(), &protected);
     let cached_output = cached_output.filter(|_| {
-        !declarations_changed
+        !reader.changed
             || !incremental
                 && index.as_ref().is_some_and(|index| {
-                    index.state.selected == selected && index.state.ambiguous == ambiguous
+                    index.state.selected == state.selected
+                        && index.state.ambiguous == state.ambiguous
                 })
     });
     let mut output = if let Some(cached) = &cached_output {
         cached.apply(config)
     } else {
-        declaration_config_from_state(source, config, &selected, &ambiguous)?
+        declaration_config_from_state(source, config, &state.selected, &state.ambiguous)?
     };
     let file_options = matches!(exports, Some(ExportRequest::FileOptions));
     let reuse_base_aliases = incremental
-        && protection_incremental
+        && protection.incremental
         && index.as_ref().is_some_and(|index| index.aliases_match_base);
     if !reuse_base_aliases {
         apply_declaration_aliases(source, config, &protected, indexed, exports, &mut output);
     }
     if let Some(index) = index {
         index.source_len = source.len();
-        index.protection = Some(snapshot(protected));
-        index.state = DeclarationScanState {
-            selected,
-            ambiguous,
-            depth,
-            conditional_depth,
-            environment_depth,
-            readable_factory_end,
-            continuation_conditions,
-            continuation_operand_end,
-            continuation_groups,
-            append_safe,
-        };
+        index.protection = Some(protection.snapshot(protected));
+        index.state = state;
         index.aliases_match_base = !file_options
             && output.syntax.inferred_environment_aliases
                 == config.syntax.inferred_environment_aliases;
@@ -1098,9 +1265,79 @@ fn infer_declaration_config_impl(
         index
             .output
             .get_or_insert_with(|| Arc::new(InferredSettings::between(config, &output)));
-        index.reusable = reader_complete;
+        index.reusable = reader.complete;
     }
     Ok((output, independent_append_safe, boundary))
+}
+
+fn apply_declaration(output: &mut Config, config: &Config, declaration: &ContextDeclaration) {
+    if declaration.environment {
+        if declaration.raw && !output.protect.environments.contains(&declaration.name) {
+            output.protect.environments.push(declaration.name.clone());
+        }
+        if let Some(arguments) = &declaration.arguments {
+            if !config
+                .syntax
+                .environment_arguments
+                .contains_key(&declaration.name)
+                || config
+                    .syntax
+                    .inferred_environment_arguments
+                    .contains_key(&declaration.name)
+            {
+                output
+                    .syntax
+                    .inferred_environment_arguments
+                    .insert(declaration.name.clone(), arguments.clone());
+            }
+            output
+                .syntax
+                .environment_arguments
+                .entry(declaration.name.clone())
+                .or_insert_with(|| arguments.clone());
+        }
+    } else if declaration.name != "pie" && !output.syntax.commands.contains_key(&declaration.name) {
+        // TikZ installs its picture-local pie alias on every picture entry.
+        // A source binding outside that scope cannot become a global
+        // formatting rule. Explicit user syntax is retained in the clone.
+        let rule = declaration
+            .arguments
+            .as_ref()
+            .and_then(|arguments| {
+                let signature = arguments.signature.as_deref()?;
+                let required = signature.strip_prefix('o').unwrap_or(signature);
+                Some(if required.bytes().all(|slot| slot == b'm') {
+                    crate::config::CommandRule {
+                        arguments: Some(required.len()),
+                        optional_arguments: signature.starts_with('o'),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::config::CommandRule {
+                        signature: Some(signature.to_owned()),
+                        ..Default::default()
+                    }
+                })
+            })
+            .or_else(|| {
+                syntax::context_builtin_command(&declaration.name).then(|| {
+                    crate::config::CommandRule {
+                        // The original built-in grammar is unavailable. This generic
+                        // rule retains ordinary argument grouping and disables package
+                        // or project-loader assumptions about the overwritten command.
+                        optional_arguments: true,
+                        ..Default::default()
+                    }
+                })
+            });
+        if let Some(rule) = rule {
+            output
+                .syntax
+                .commands
+                .entry(declaration.name.clone())
+                .or_insert(rule);
+        }
+    }
 }
 
 fn declaration_config_from_state(
@@ -1139,81 +1376,15 @@ fn declaration_config_from_state(
             declaration_source.push('\n');
             last_span = Some(declaration.span.clone());
         }
-        if declaration.environment {
-            if declaration.raw && !output.protect.environments.contains(&declaration.name) {
-                output.protect.environments.push(declaration.name.clone());
-            }
-            if let Some(arguments) = &declaration.arguments {
-                if !config
-                    .syntax
-                    .environment_arguments
-                    .contains_key(&declaration.name)
-                    || config
-                        .syntax
-                        .inferred_environment_arguments
-                        .contains_key(&declaration.name)
-                {
-                    output
-                        .syntax
-                        .inferred_environment_arguments
-                        .insert(declaration.name.clone(), arguments.clone());
-                }
-                output
-                    .syntax
-                    .environment_arguments
-                    .entry(declaration.name.clone())
-                    .or_insert_with(|| arguments.clone());
-            }
-        } else if declaration.name != "pie"
-            && !output.syntax.commands.contains_key(&declaration.name)
-        {
-            // TikZ installs its picture-local pie alias on every picture entry.
-            // A source binding outside that scope cannot become a global
-            // formatting rule. Explicit user syntax is retained in the clone.
-            let rule = declaration
-                .arguments
-                .as_ref()
-                .and_then(|arguments| {
-                    let signature = arguments.signature.as_deref()?;
-                    let required = signature.strip_prefix('o').unwrap_or(signature);
-                    Some(if required.bytes().all(|slot| slot == b'm') {
-                        crate::config::CommandRule {
-                            arguments: Some(required.len()),
-                            optional_arguments: signature.starts_with('o'),
-                            ..Default::default()
-                        }
-                    } else {
-                        crate::config::CommandRule {
-                            signature: Some(signature.to_owned()),
-                            ..Default::default()
-                        }
-                    })
-                })
-                .or_else(|| {
-                    context_builtin_command(&declaration.name).then(|| crate::config::CommandRule {
-                        // The original built-in grammar is unavailable. This generic
-                        // rule retains ordinary argument grouping and disables package
-                        // or project-loader assumptions about the overwritten command.
-                        optional_arguments: true,
-                        ..Default::default()
-                    })
-                });
-            if let Some(rule) = rule {
-                output
-                    .syntax
-                    .commands
-                    .entry(declaration.name.clone())
-                    .or_insert(rule);
-            }
-        }
+        apply_declaration(&mut output, config, declaration);
     }
     for (environment, name) in ambiguous {
-        if !*environment && context_builtin_command(name) {
+        if !*environment && syntax::context_builtin_command(name) {
             output
                 .syntax
                 .commands
                 .entry(name.clone())
-                .or_insert(crate::config::CommandRule {
+                .or_insert_with(|| crate::config::CommandRule {
                     optional_arguments: true,
                     ..Default::default()
                 });
@@ -1223,17 +1394,19 @@ fn declaration_config_from_state(
         output
             .syntax
             .list_environments
-            .extend(infer_list_environments_with_config(
+            .extend(syntax::infer_list_environments_with_config(
                 &declaration_source,
                 &config.syntax.list_environments,
                 config,
             ));
     }
     if infer_raw {
-        let declaration_ranges = protected_ranges(&declaration_source, &output)?;
-        for name in
-            inferred_protected_environments(&declaration_source, &output, &declaration_ranges)
-        {
+        let declaration_ranges = syntax::protected_ranges(&declaration_source, &output)?;
+        for name in syntax::inferred_protected_environments(
+            &declaration_source,
+            &output,
+            &declaration_ranges,
+        ) {
             if !output.protect.environments.contains(&name) {
                 output.protect.environments.push(name);
             }
@@ -1295,23 +1468,23 @@ fn declaration_context_reader_complete(
     end: usize,
     complete: bool,
 ) -> bool {
-    if source_environment_declaration(source, cursor, command, end).is_some() {
+    if syntax::source_environment_declaration(source, cursor, command, end).is_some() {
         return true;
     }
     let base = command.trim_end_matches('*');
-    if latex_macro_definition(base) || matches!(base, "def" | "gdef" | "edef" | "xdef") {
-        macro_body(source, base, end).is_some()
+    if syntax::latex_macro_definition(base) || matches!(base, "def" | "gdef" | "edef" | "xdef") {
+        syntax::macro_body(source, base, end).is_some()
             || unsupported_macro_reader_settled(source, base, end)
     } else if matches!(base, "let" | "futurelet") {
         complete
     } else if base == "newtheorem" {
-        context_theorem_declaration(source, cursor, command, end).is_some()
+        syntax::context_theorem_declaration(source, cursor, command, end).is_some()
             || unsupported_braced_reader_settled(source, end, 2)
     } else if base == "newlist" {
         let mut after = end;
-        (0..3).all(|_| context_argument(source, &mut after, b'{', b'}').is_some())
+        (0..3).all(|_| syntax::context_argument(source, &mut after, b'{', b'}').is_some())
     } else {
-        context_box_declaration(source, cursor, base, end).is_some()
+        syntax::context_box_declaration(source, cursor, base, end).is_some()
             || crate::package_environments::verbatim_declaration(source, base, end).is_some()
     }
 }
@@ -1319,13 +1492,13 @@ fn declaration_context_reader_complete(
 // Optional brackets may occur between the required groups. A closed but
 // unsupported slot is stable; a missing or unclosed slot needs more source.
 fn unsupported_braced_reader_settled(source: &str, end: usize, groups: usize) -> bool {
-    let mut cursor = skip_trivia(source, end);
+    let mut cursor = syntax::skip_trivia(source, end);
     for _ in 0..groups {
         while source.as_bytes().get(cursor) == Some(&b'[') {
-            let Some(end) = balanced_end(source, cursor, b'[', b']') else {
+            let Some(end) = syntax::balanced_end(source, cursor, b'[', b']') else {
                 return false;
             };
-            cursor = skip_trivia(source, end);
+            cursor = syntax::skip_trivia(source, end);
         }
         let Some(&token) = source.as_bytes().get(cursor) else {
             return false;
@@ -1333,16 +1506,16 @@ fn unsupported_braced_reader_settled(source: &str, end: usize, groups: usize) ->
         if token != b'{' {
             return true;
         }
-        let Some(end) = balanced_end(source, cursor, b'{', b'}') else {
+        let Some(end) = syntax::balanced_end(source, cursor, b'{', b'}') else {
             return false;
         };
-        cursor = skip_trivia(source, end);
+        cursor = syntax::skip_trivia(source, end);
     }
     while source.as_bytes().get(cursor) == Some(&b'[') {
-        let Some(end) = balanced_end(source, cursor, b'[', b']') else {
+        let Some(end) = syntax::balanced_end(source, cursor, b'[', b']') else {
             return false;
         };
-        cursor = skip_trivia(source, end);
+        cursor = syntax::skip_trivia(source, end);
     }
     true
 }
@@ -1354,29 +1527,29 @@ fn unsupported_macro_reader_settled(source: &str, name: &str, end: usize) -> boo
     if matches!(name, "def" | "gdef" | "edef" | "xdef") {
         return false;
     }
-    let mut cursor = skip_trivia(source, end);
+    let mut cursor = syntax::skip_trivia(source, end);
     let Some(&token) = source.as_bytes().get(cursor) else {
         return false;
     };
     cursor = if token == b'{' {
-        let Some(end) = balanced_end(source, cursor, b'{', b'}') else {
+        let Some(end) = syntax::balanced_end(source, cursor, b'{', b'}') else {
             return false;
         };
         end
     } else if token == b'\\' {
-        let Some((_, end)) = command_at(source, cursor) else {
+        let Some((_, end)) = syntax::command_at(source, cursor) else {
             return false;
         };
         end
     } else {
         return true;
     };
-    cursor = skip_trivia(source, cursor);
+    cursor = syntax::skip_trivia(source, cursor);
     while source.as_bytes().get(cursor) == Some(&b'[') {
-        let Some(end) = balanced_end(source, cursor, b'[', b']') else {
+        let Some(end) = syntax::balanced_end(source, cursor, b'[', b']') else {
             return false;
         };
-        cursor = skip_trivia(source, end);
+        cursor = syntax::skip_trivia(source, end);
     }
     let groups = 1
         + usize::from(name.contains("Document"))
@@ -1388,10 +1561,10 @@ fn unsupported_macro_reader_settled(source: &str, name: &str, end: usize) -> boo
         if token != b'{' {
             return true;
         }
-        let Some(end) = balanced_end(source, cursor, b'{', b'}') else {
+        let Some(end) = syntax::balanced_end(source, cursor, b'{', b'}') else {
             return false;
         };
-        cursor = skip_trivia(source, end);
+        cursor = syntax::skip_trivia(source, end);
     }
     true
 }

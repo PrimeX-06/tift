@@ -1,21 +1,20 @@
-//! Literal TikZ statement boundaries. TeX node text and option values stay
+//! Literal `TikZ` statement boundaries. TeX node text and option values stay
 //! opaque.
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::CompiledConfig;
 use crate::block_storage::{BlockName, StructuralBlock as Block};
 use crate::config::BreakMode;
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, Token, TokenKind};
-use crate::tikz_scan::{comment_end, group_end, node_body, path_command};
+use crate::{CompiledConfig, tikz_scan, trivia};
 
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     let double = source.as_bytes().get(start + 1) == Some(&b'$');
     let mut cursor = start + 1 + usize::from(double);
     while cursor < limit {
         match source.as_bytes()[cursor] {
-            b'%' => cursor = comment_end(source, cursor, limit),
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, limit),
             b'\\' => cursor = syntax::command_at(source, cursor)?.1,
             b'$' if !double || source.as_bytes().get(cursor + 1) == Some(&b'$') => {
                 return Some(cursor + 1 + usize::from(double));
@@ -38,15 +37,15 @@ fn child_scope(
     limit: usize,
     protected: &[Range<usize>],
 ) -> Option<Range<usize>> {
-    let mut cursor = crate::trivia::skip_until(source, start, limit);
+    let mut cursor = trivia::skip_until(source, start, limit);
     if source.as_bytes().get(cursor) == Some(&b'[') {
-        cursor =
-            crate::trivia::skip_until(source, group_end(source, cursor, limit, protected)?, limit);
+        let end = tikz_scan::group_end(source, cursor, limit, protected)?;
+        cursor = trivia::skip_until(source, end, limit);
     }
     if source.as_bytes().get(cursor) != Some(&b'{') {
         return None;
     }
-    let end = group_end(source, cursor, limit, protected)?;
+    let end = tikz_scan::group_end(source, cursor, limit, protected)?;
     Some(cursor + 1..end - 1)
 }
 
@@ -82,10 +81,10 @@ fn child_details(
             continue;
         }
         match source.as_bytes()[cursor] {
-            b'%' => cursor = comment_end(source, cursor, body.end),
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, body.end),
             b'\\' => cursor = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, end)| end),
             b'n' if keyword(source, cursor, body.end, "node") => {
-                if let Some(node) = node_body(source, cursor + 4, body.end, protected) {
+                if let Some(node) = tikz_scan::node_body(source, cursor + 4, body.end, protected) {
                     cursor = node.end + 1;
                     text.push(node);
                 } else {
@@ -102,7 +101,7 @@ fn child_details(
                 }
             }
             b'{' | b'[' | b'(' => {
-                let Some(end) = group_end(source, cursor, body.end, protected) else {
+                let Some(end) = tikz_scan::group_end(source, cursor, body.end, protected) else {
                     return;
                 };
                 cursor = end;
@@ -113,11 +112,11 @@ fn child_details(
 }
 
 fn matrix_option(source: &str, start: usize, limit: usize, protected: &[Range<usize>]) -> bool {
-    let cursor = crate::trivia::skip_until(source, start, limit);
+    let cursor = trivia::skip_until(source, start, limit);
     if source.as_bytes().get(cursor) != Some(&b'[') {
         return false;
     }
-    let Some(end) = group_end(source, cursor, limit, protected) else {
+    let Some(end) = tikz_scan::group_end(source, cursor, limit, protected) else {
         return false;
     };
     let mut cursor = cursor + 1;
@@ -126,14 +125,14 @@ fn matrix_option(source: &str, start: usize, limit: usize, protected: &[Range<us
     while cursor < end {
         match source.as_bytes()[cursor] {
             b'{' | b'[' | b'(' => {
-                let Some(next) = group_end(source, cursor, end, protected) else {
+                let Some(next) = tikz_scan::group_end(source, cursor, end, protected) else {
                     return false;
                 };
                 cursor = next;
             }
-            b'%' => cursor = comment_end(source, cursor, end),
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, end),
             b'\\' => {
-                cursor = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, next)| next)
+                cursor = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, next)| next);
             }
             b',' | b']' => {
                 let mut option = source[segment..cursor].splitn(2, '=');
@@ -167,7 +166,7 @@ fn statement(
     let matrix =
         name == "matrix" || name == "node" && matrix_option(source, start, limit, protected);
     if matches!(name, "node" | "matrix")
-        && let Some(body) = node_body(source, cursor, limit, protected)
+        && let Some(body) = tikz_scan::node_body(source, cursor, limit, protected)
     {
         cursor = body.end + 1;
         text.push(body);
@@ -184,23 +183,23 @@ fn statement(
             continue;
         }
         match source.as_bytes()[cursor] {
-            b'%' => cursor = comment_end(source, cursor, limit),
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, limit),
             b'-' if source[cursor..limit].starts_with("--") => {
                 operation(cursor);
                 cursor += 2;
             }
             b'.' if source[cursor..limit].starts_with("..") => {
-                let next = crate::trivia::skip_until(source, cursor + 2, limit);
+                let next = trivia::skip_until(source, cursor + 2, limit);
                 if keyword(source, next, limit, "controls") {
                     operation(cursor);
                 }
                 cursor += 2;
             }
-            b'{' | b'[' | b'(' => cursor = group_end(source, cursor, limit, protected)?,
+            b'{' | b'[' | b'(' => cursor = tikz_scan::group_end(source, cursor, limit, protected)?,
             b'$' => cursor = math_end(source, cursor, limit)?,
             b'\\' => {
                 let (command, end) = syntax::command_at(source, cursor)?;
-                if matches!(command, "begin" | "end") || path_command(command) {
+                if matches!(command, "begin" | "end") || tikz_scan::path_command(command) {
                     return None;
                 }
                 if matches!(command, "(" | "[") {
@@ -222,7 +221,7 @@ fn statement(
             }
             b'n' if keyword(source, cursor, limit, "node") => {
                 operation(cursor);
-                if let Some(body) = node_body(source, cursor + 4, limit, protected) {
+                if let Some(body) = tikz_scan::node_body(source, cursor + 4, limit, protected) {
                     cursor = body.end + 1;
                     text.push(body);
                 } else {
@@ -298,80 +297,83 @@ impl<N: BlockName> Scanner<'_, N> {
                 continue;
             }
             if name == "tikz" {
-                let mut cursor = crate::trivia::skip_until(self.source, command_end, scope.end);
-                if self.source.as_bytes().get(cursor) == Some(&b'[') {
-                    let Some(end) = group_end(self.source, cursor, scope.end, self.protected)
-                    else {
-                        continue;
-                    };
-                    cursor = crate::trivia::skip_until(self.source, end, scope.end);
-                }
-                if self.source.as_bytes().get(cursor) == Some(&b'{') {
-                    if let Some(end) = group_end(self.source, cursor, scope.end, self.protected) {
-                        self.output.push(Block {
-                            kind: BlockKind::TikzPath,
-                            name: "tikz-scope".into(),
-                            begin: pos..cursor + 1,
-                            body: cursor + 1..end - 1,
-                            end: end - 1..end,
-                            parent: None,
-                            branches: Vec::new(),
-                        });
-                        self.collect(cursor + 1..end - 1, true, depth + 1);
-                        skip = end;
-                    }
-                } else if let Some((path, path_end)) = syntax::command_at(self.source, cursor)
-                    && path_command(path)
-                    && !self.declared.contains(path)
-                    && !self.config.config.syntax.commands.contains_key(path)
-                {
-                    let mut text = Vec::new();
-                    if let Some(statement) = statement(
-                        self.source,
-                        path,
-                        path_end,
-                        scope.end,
-                        self.protected,
-                        &mut text,
-                        |_| {},
-                    ) {
-                        skip = statement.end;
-                        self.push_path("tikz-inline", pos..path_end, statement, text, depth);
-                    } else {
-                        skip = skip.max(self.preserve_text(text, depth));
-                    }
-                }
+                skip = self.collect_inline(pos..command_end, scope.end, depth);
             } else if matches!(name, "tikzset" | "pgfkeys" | "pgfqkeys") {
-                let mut cursor = crate::trivia::skip_until(self.source, command_end, scope.end);
+                let mut cursor = trivia::skip_until(self.source, command_end, scope.end);
                 let arguments = if name == "pgfqkeys" { 2 } else { 1 };
                 for _ in 0..arguments {
                     if self.source.as_bytes().get(cursor) != Some(&b'{') {
                         break;
                     }
-                    let Some(end) = group_end(self.source, cursor, scope.end, self.protected)
+                    let Some(end) =
+                        tikz_scan::group_end(self.source, cursor, scope.end, self.protected)
                     else {
                         break;
                     };
                     skip = end;
-                    cursor = crate::trivia::skip_until(self.source, end, scope.end);
+                    cursor = trivia::skip_until(self.source, end, scope.end);
                 }
-            } else if path_command(name) && (tikz || active > 0) {
-                let mut text = Vec::new();
-                if let Some(statement) = statement(
-                    self.source,
-                    name,
-                    command_end,
-                    scope.end,
-                    self.protected,
-                    &mut text,
-                    |_| {},
-                ) {
-                    skip = statement.end;
-                    self.push_path(name, pos..command_end, statement, text, depth);
-                } else {
-                    skip = skip.max(self.preserve_text(text, depth));
-                }
+            } else if tikz_scan::path_command(name) && (tikz || active > 0) {
+                skip = self.collect_path(name, name, pos..command_end, scope.end, depth);
             }
+        }
+    }
+
+    fn collect_inline(&mut self, command: Range<usize>, limit: usize, depth: usize) -> usize {
+        let mut cursor = trivia::skip_until(self.source, command.end, limit);
+        if self.source.as_bytes().get(cursor) == Some(&b'[') {
+            let Some(end) = tikz_scan::group_end(self.source, cursor, limit, self.protected) else {
+                return command.end;
+            };
+            cursor = trivia::skip_until(self.source, end, limit);
+        }
+        if self.source.as_bytes().get(cursor) == Some(&b'{') {
+            if let Some(end) = tikz_scan::group_end(self.source, cursor, limit, self.protected) {
+                self.output.push(Block {
+                    kind: BlockKind::TikzPath,
+                    name: "tikz-scope".into(),
+                    begin: command.start..cursor + 1,
+                    body: cursor + 1..end - 1,
+                    end: end - 1..end,
+                    parent: None,
+                    branches: Vec::new(),
+                });
+                self.collect(cursor + 1..end - 1, true, depth + 1);
+                return end;
+            }
+        } else if let Some((path, path_end)) = syntax::command_at(self.source, cursor)
+            && tikz_scan::path_command(path)
+            && !self.declared.contains(path)
+            && !self.config.config.syntax.commands.contains_key(path)
+        {
+            return self.collect_path(path, "tikz-inline", command.start..path_end, limit, depth);
+        }
+        command.end
+    }
+
+    fn collect_path(
+        &mut self,
+        path: &str,
+        block_name: &str,
+        begin: Range<usize>,
+        limit: usize,
+        depth: usize,
+    ) -> usize {
+        let mut text = Vec::new();
+        if let Some(statement) = statement(
+            self.source,
+            path,
+            begin.end,
+            limit,
+            self.protected,
+            &mut text,
+            |_| {},
+        ) {
+            let end = statement.end;
+            self.push_path(block_name, begin, statement, &text, depth);
+            end
+        } else {
+            self.preserve_text(text, depth)
         }
     }
 
@@ -389,7 +391,7 @@ impl<N: BlockName> Scanner<'_, N> {
         name: &str,
         begin: Range<usize>,
         statement: Statement,
-        text: Vec<Range<usize>>,
+        text: &[Range<usize>],
         depth: usize,
     ) {
         let mut body_start = begin.end;
@@ -452,7 +454,7 @@ impl<N: BlockName> Scanner<'_, N> {
     }
 }
 
-pub(crate) fn add_blocks<N: BlockName>(
+pub fn add_blocks<N: BlockName>(
     source: &str,
     tokens: &[Token],
     blocks: &mut Vec<Block<N>>,
@@ -464,7 +466,7 @@ pub(crate) fn add_blocks<N: BlockName>(
         && !tokens.iter().any(|token| {
             token.kind == TokenKind::Command
                 && syntax::command_at(source, token.span.start)
-                    .is_some_and(|(name, _)| path_command(name))
+                    .is_some_and(|(name, _)| tikz_scan::path_command(name))
         })
     {
         return;
@@ -475,7 +477,7 @@ pub(crate) fn add_blocks<N: BlockName>(
     let mut ends = Vec::new();
     for block in blocks.iter().filter(|block| {
         block.kind == BlockKind::Environment
-            && crate::tikz_scan::environment(&block.name)
+            && tikz_scan::environment(&block.name)
             && !declared_envs.contains(block.name.as_str())
             && !config
                 .config
@@ -551,11 +553,11 @@ fn coordinate_breaks(
 ) -> Option<Vec<usize>> {
     let open =
         crate::packages::circuits_timing::coordinate_list_open(&source[..limit], header_end)?;
-    let close = group_end(source, open, limit, protected)? - 1;
+    let close = tikz_scan::group_end(source, open, limit, protected)? - 1;
     if syntax::overlaps(&(open..close + 1), protected) {
         return None;
     }
-    let skip = |start| crate::trivia::skip_until(source, start, close);
+    let skip = |start| trivia::skip_until(source, start, close);
     let mut cursor = skip(open + 1);
     let mut breaks = Vec::new();
     while cursor < close {
@@ -563,7 +565,7 @@ fn coordinate_breaks(
             return None;
         }
         breaks.push(cursor);
-        cursor = skip(group_end(source, cursor, close, protected)?);
+        cursor = skip(tikz_scan::group_end(source, cursor, close, protected)?);
         while matches!(
             source.as_bytes().get(cursor..cursor + 2),
             Some(b"+-" | b"+=" | b"-=")
@@ -572,10 +574,10 @@ fn coordinate_breaks(
             if source.as_bytes().get(error) != Some(&b'(') {
                 return None;
             }
-            cursor = skip(group_end(source, error, close, protected)?);
+            cursor = skip(tikz_scan::group_end(source, error, close, protected)?);
         }
         if source.as_bytes()[cursor] == b'[' {
-            cursor = skip(group_end(source, cursor, close, protected)?);
+            cursor = skip(tikz_scan::group_end(source, cursor, close, protected)?);
         }
     }
     if !breaks.is_empty() {
@@ -584,7 +586,7 @@ fn coordinate_breaks(
     Some(breaks)
 }
 
-pub(crate) fn boundaries<N: BlockName>(
+pub fn boundaries<N: BlockName>(
     source: &str,
     blocks: &[Block<N>],
     config: &CompiledConfig,

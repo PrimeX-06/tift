@@ -2,9 +2,13 @@
 
 use std::ops::Range;
 
-use crate::{CompiledConfig, FileKind, FormatError, FormatOutput, code_layout};
+use crate::code_layout::{self, Opaque};
+use crate::config::{FinalNewline, SpecialRule};
+use crate::source_model::SourceModel;
+use crate::wrap::{self, Stage};
+use crate::{CompiledConfig, FileKind, FormatError, FormatOutput, Severity};
 
-pub(crate) fn format_docstrip(
+pub fn format_docstrip(
     source: &str,
     kind: FileKind,
     config: &CompiledConfig,
@@ -18,21 +22,21 @@ pub(crate) fn format_docstrip(
         &protection,
         Some(&config.syntax),
     )?;
-    let class = (kind == FileKind::Dtx)
-        .then(|| {
-            crate::source_model::SourceModel::with_ranges(source, &config.config, &ranges)
-                .document_class()
-                .map(str::to_owned)
-        })
-        .flatten();
+    let class = if kind == FileKind::Dtx {
+        SourceModel::with_ranges(source, &config.config, &ranges)
+            .document_class()
+            .map(str::to_owned)
+    } else {
+        None
+    };
     if kind == FileKind::Ins {
         ranges.extend(preamble_ranges(source, &ranges));
     }
-    let opaque = code_layout::Opaque::new(source, ranges);
-    let mut settings = config.config.clone();
+    let opaque = Opaque::new(source, ranges);
+    let mut settings = protection;
     // Documentation, macrocode and guard lines are parts of one physical
     // file. Only the enclosing document can apply its final-newline policy.
-    settings.output.final_newline = crate::config::FinalNewline::Preserve;
+    settings.output.final_newline = FinalNewline::Preserve;
     settings.code.algorithm2e = false;
     settings.code.expl3 = false;
     settings.math.enabled = false;
@@ -47,16 +51,16 @@ pub(crate) fn format_docstrip(
         .entry("generate".into())
         .or_default()
         .arguments = Some(1);
-    let structural =
-        CompiledConfig::new(settings).map_err(|error| FormatError::Syntax(error.to_string()))?;
+    let structural = CompiledConfig::try_new(settings)
+        .map_err(|error| FormatError::Syntax(error.to_string()))?;
     let input = opaque.source();
     let formatted = if kind == FileKind::Dtx {
         let documentation = documentation_config(class.as_deref(), &structural)?;
         let mut code = config.config.clone();
-        code.output.final_newline = crate::config::FinalNewline::Preserve;
+        code.output.final_newline = FinalNewline::Preserve;
         code.replacements.clear();
-        let code =
-            CompiledConfig::new(code).map_err(|error| FormatError::Syntax(error.to_string()))?;
+        let code = CompiledConfig::try_new(code)
+            .map_err(|error| FormatError::Syntax(error.to_string()))?;
         format_dtx_structure(input, documentation.as_ref().unwrap_or(&structural), &code)?
     } else {
         crate::format(input, FileKind::Style, &structural)?.text
@@ -70,7 +74,7 @@ pub(crate) fn format_docstrip(
         code_layout::format_code(&restored, kind, config)?.text
     };
     if !source.ends_with('\n') {
-        output = output.trim_end_matches(['\r', '\n']).to_owned();
+        output.truncate(output.trim_end_matches(['\r', '\n']).len());
     }
     Ok(FormatOutput {
         text: output,
@@ -78,7 +82,7 @@ pub(crate) fn format_docstrip(
     })
 }
 
-pub(crate) fn documentation_config(
+pub fn documentation_config(
     class: Option<&str>,
     config: &CompiledConfig,
 ) -> Result<Option<CompiledConfig>, FormatError> {
@@ -95,27 +99,33 @@ pub(crate) fn documentation_config(
         return Ok(None);
     }
     let mut settings = config.config.clone();
-    settings.syntax.special.push(crate::config::SpecialRule {
+    settings.syntax.special.push(SpecialRule {
         name: "ltxdocShortVerb".into(),
         begin: delimiter.into(),
         end: delimiter.into(),
         verbatim: true,
         ..Default::default()
     });
-    CompiledConfig::new(settings)
+    CompiledConfig::try_new(settings)
         .map(Some)
         .map_err(|error| FormatError::Syntax(error.to_string()))
 }
 
-pub(crate) fn macrocode_boundary(line: &str) -> Option<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MacrocodeBoundary {
+    Begin,
+    End,
+}
+
+pub fn macrocode_boundary(line: &str) -> Option<MacrocodeBoundary> {
     let body = line
         .trim_start_matches([' ', '\t'])
         .strip_prefix('%')?
         .trim_start();
     if body.starts_with("\\begin{macrocode}") || body.starts_with("\\begin{macrocode*}") {
-        Some(true)
+        Some(MacrocodeBoundary::Begin)
     } else if body.starts_with("\\end{macrocode}") || body.starts_with("\\end{macrocode*}") {
-        Some(false)
+        Some(MacrocodeBoundary::End)
     } else {
         None
     }
@@ -158,7 +168,7 @@ fn format_dtx_structure(
                     if !formatted
                         .diagnostics
                         .iter()
-                        .any(|d| d.severity == crate::Severity::Error) =>
+                        .any(|diagnostic| diagnostic.severity == Severity::Error) =>
                 {
                     for line in formatted.text.split_inclusive('\n') {
                         output.push('%');
@@ -176,11 +186,11 @@ fn format_dtx_structure(
         };
     let mut macrocode = false;
     for line in source.split_inclusive('\n') {
-        if let Some(open) = macrocode_boundary(line) {
+        if let Some(boundary) = macrocode_boundary(line) {
             flush_documentation(&mut output, &mut documentation)?;
             flush_code(&mut output, &mut code)?;
             output.push_str(line);
-            macrocode = open;
+            macrocode = boundary == MacrocodeBoundary::Begin;
             continue;
         }
         if macrocode {
@@ -210,17 +220,15 @@ fn format_dtx_structure(
     Ok(output)
 }
 
-pub(crate) fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range<usize>> {
+pub fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut open = None;
     let mut cursor = 0;
+    let mut protected = protected.iter().peekable();
     while cursor < source.len() {
-        if crate::syntax::is_protected(cursor, protected) {
-            cursor = protected
-                .iter()
-                .find(|range| range.contains(&cursor))
-                .expect("protected range")
-                .end;
+        while protected.next_if(|range| range.end <= cursor).is_some() {}
+        if let Some(range) = protected.next_if(|range| range.contains(&cursor)) {
+            cursor = range.end;
         } else if source.as_bytes()[cursor] == b'%' {
             cursor = source[cursor..]
                 .find('\n')
@@ -228,13 +236,12 @@ pub(crate) fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<R
         } else if let Some((name, end)) = crate::syntax::command_at(source, cursor) {
             match name {
                 "preamble" | "postamble" if open.is_none() => open = Some((cursor, name)),
-                "endpreamble" | "endpostamble"
-                    if open
-                        .as_ref()
-                        .is_some_and(|(_, begin)| name.strip_prefix("end") == Some(*begin)) =>
-                {
-                    let (start, _) = open.take().expect("matching installation preamble");
-                    ranges.push(start..end);
+                "endpreamble" | "endpostamble" => {
+                    if let Some((start, _)) =
+                        open.take_if(|(_, begin)| name.strip_prefix("end") == Some(*begin))
+                    {
+                        ranges.push(start..end);
+                    }
                 }
                 _ => (),
             }
@@ -243,7 +250,7 @@ pub(crate) fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<R
             cursor += source[cursor..]
                 .chars()
                 .next()
-                .expect("source character")
+                .expect("the cursor is before the end of the source")
                 .len_utf8();
         }
     }
@@ -253,18 +260,14 @@ pub(crate) fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<R
     ranges
 }
 
-pub(crate) fn documentation_is_active(config: &CompiledConfig) -> bool {
+pub fn documentation_is_active(config: &CompiledConfig) -> bool {
     config.config.wrap.mode != "preserve" || config.config.sentences.enabled
 }
 
-pub(crate) fn format_documentation(
-    source: &str,
-    config: &CompiledConfig,
-) -> Result<String, FormatError> {
+pub fn format_documentation(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {
     if !documentation_is_active(config) {
         return Ok(source.to_owned());
     }
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
     let merged = code_layout::merged(code_layout::protected_ranges(source, config, false)?);
     let mut prose_config = config.config.clone();
     prose_config.wrap.columns = prose_config.wrap.columns.saturating_sub(2).max(1);
@@ -276,82 +279,72 @@ pub(crate) fn format_documentation(
         text: config.text.clone(),
         syntax: config.syntax.clone(),
     };
-    let mut line_state = Vec::with_capacity(lines.len());
+    let mut protected = merged.iter().peekable();
+    let mut output = String::with_capacity(source.len());
+    let mut prose = String::new();
+    let mut group_start = 0;
     let mut offset = 0;
     let mut macrocode = false;
-    for line in &lines {
+    for line in source.split_inclusive('\n') {
+        let end = offset + line.len();
+        while protected.next_if(|range| range.end <= offset).is_some() {}
         let boundary = macrocode_boundary(line);
-        line_state.push((offset, !macrocode && boundary.is_none()));
-        if let Some(open) = boundary {
-            macrocode = open;
-        }
-        offset += line.len();
-    }
-    let mut output = String::with_capacity(source.len());
-    let mut position = 0;
-    let eligible = |index: usize| {
-        let line = lines[index];
-        let (start, documentation) = line_state[index];
-        if !documentation {
-            return false;
-        }
-        let next = merged.partition_point(|range| range.end <= start);
-        if merged
-            .get(next)
-            .is_some_and(|range| range.start < start + line.len())
+        if !macrocode
+            && boundary.is_none()
+            && protected.peek().is_none_or(|range| range.start >= end)
+            && let Some(body) = line.strip_prefix('%')
+            && !body.starts_with(['%', '<'])
         {
-            return false;
+            prose.push_str(body.strip_prefix(' ').unwrap_or(body));
+        } else {
+            append_prose_group(
+                &mut output,
+                &source[group_start..offset],
+                &prose,
+                &prose_config,
+            )?;
+            prose.clear();
+            output.push_str(line);
+            group_start = end;
+            if let Some(boundary) = boundary {
+                macrocode = boundary == MacrocodeBoundary::Begin;
+            }
         }
-        let Some(body) = line.strip_prefix('%') else {
-            return false;
-        };
-        !body.starts_with(['%', '<'])
-    };
-    while position < lines.len() {
-        if !eligible(position) {
-            output.push_str(lines[position]);
-            position += 1;
-            continue;
-        }
-        let first_line = position;
-        let mut virtual_source = String::new();
-        while position < lines.len() && eligible(position) {
-            let body = &lines[position][1..];
-            virtual_source.push_str(body.strip_prefix(' ').unwrap_or(body));
-            position += 1;
-        }
-        // Keep the complete structural indentation established by the
-        // docstrip printer. A nested table is not a standalone prose root.
-        if virtual_source.contains("\\begin{") || virtual_source.contains("\\end{") {
-            for line in &lines[first_line..position] {
+        offset = end;
+    }
+    append_prose_group(&mut output, &source[group_start..], &prose, &prose_config)?;
+    Ok(output)
+}
+
+fn append_prose_group(
+    output: &mut String,
+    original: &str,
+    prose: &str,
+    config: &CompiledConfig,
+) -> Result<(), FormatError> {
+    if original.is_empty() {
+        return Ok(());
+    }
+    // A nested table is not a standalone prose root.
+    if prose.contains("\\begin{") || prose.contains("\\end{") {
+        output.push_str(original);
+        return Ok(());
+    }
+    let formatted = wrap::format_text(prose, config, Stage::Before)
+        .and_then(|text| wrap::format_text(&text, config, Stage::After));
+    match formatted {
+        Ok(text) => {
+            for line in text.split_inclusive('\n') {
+                output.push('%');
+                if !line.trim_matches(['\r', '\n']).is_empty() {
+                    output.push(' ');
+                }
                 output.push_str(line);
             }
-            continue;
         }
-        let formatted =
-            crate::wrap::format_text(&virtual_source, &prose_config, crate::wrap::Stage::Before)
-                .and_then(|text| {
-                    crate::wrap::format_text(&text, &prose_config, crate::wrap::Stage::After)
-                });
-        let formatted = match formatted {
-            Ok(text) => text,
-            // Documentation environments can cross intervening macrocode or
-            // guard lines. A partial excerpt keeps its original margins.
-            Err(FormatError::Syntax(_)) => {
-                for line in &lines[first_line..position] {
-                    output.push_str(line);
-                }
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        for line in formatted.split_inclusive('\n') {
-            output.push('%');
-            if !line.trim_matches(['\r', '\n']).is_empty() {
-                output.push(' ');
-            }
-            output.push_str(line);
-        }
+        // An environment may continue beyond an intervening guard or macrocode block.
+        Err(FormatError::Syntax(_)) => output.push_str(original),
+        Err(error) => return Err(error),
     }
-    Ok(output)
+    Ok(())
 }

@@ -3,19 +3,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use crate::config::{EnvironmentAlias, EnvironmentArguments, ImportedCommand};
+use crate::config::{EnvironmentAlias, EnvironmentArguments, ImportedCommand, VerbatimTerminator};
+use crate::packages::context::ContextIndex;
+use crate::source_document::SourceChange;
 use crate::source_model::{Conditional, Declaration, EnvironmentDeclaration, SyntaxRule};
-use crate::syntax;
+use crate::syntax::xparse::ArgumentSlot;
 
+/// Semantic facts indexed by original byte offsets, alongside final exported bindings.
 #[derive(Debug, Clone)]
-pub(crate) struct SemanticIndex {
+pub struct SemanticIndex {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) environment_declarations: Vec<EnvironmentDeclaration>,
     pub(crate) environment_declaration_names: HashSet<String>,
     pub(crate) environment_arguments: HashMap<usize, EnvironmentArguments>,
     pub(crate) environment_header_starts: HashMap<usize, usize>,
     pub(crate) explicit_wrapper_ends: HashMap<usize, usize>,
-    pub(crate) context: crate::packages::context::ContextIndex,
+    pub(crate) context: ContextIndex,
     pub(crate) conditionals: Vec<Conditional>,
     pub(crate) rules: Vec<SyntaxRule>,
     /// Where each spanless builtin rule first entered the ordered registry.
@@ -26,12 +29,12 @@ pub(crate) struct SemanticIndex {
     pub(crate) exported: BTreeMap<String, EnvironmentAlias>,
     pub(crate) exported_unknown: HashSet<String>,
     pub(crate) exported_environments: BTreeMap<String, Option<EnvironmentArguments>>,
-    pub(crate) exported_verbatim: BTreeMap<String, Option<crate::config::VerbatimTerminator>>,
+    pub(crate) exported_verbatim: BTreeMap<String, Option<VerbatimTerminator>>,
     pub(crate) exported_commands: BTreeMap<String, ImportedCommand>,
     pub(crate) exported_columns: BTreeMap<String, Option<String>>,
     pub(crate) registry: HashMap<String, SyntaxRule>,
     pub(crate) invocations: HashMap<usize, SyntaxRule>,
-    pub(crate) invocation_arguments: HashMap<usize, Vec<syntax::xparse::ArgumentSlot>>,
+    pub(crate) invocation_arguments: HashMap<usize, Vec<ArgumentSlot>>,
     pub(crate) stored_arguments: Vec<Range<usize>>,
     pub(crate) inferred_math_signatures: HashMap<usize, (&'static str, &'static str)>,
     pub(crate) constructed: HashMap<usize, (String, usize)>,
@@ -44,15 +47,14 @@ impl SemanticIndex {
     /// Order-independent description of every positioned semantic fact.
     #[cfg(debug_assertions)]
     pub(crate) fn fingerprint(&self) -> Vec<String> {
-        fn map<K: std::fmt::Debug, V: std::fmt::Debug>(
-            name: &str,
-            entries: impl Iterator<Item = (K, V)>,
-        ) -> String {
+        use std::fmt::Debug;
+
+        fn map<K: Debug, V: Debug>(name: &str, entries: impl Iterator<Item = (K, V)>) -> String {
             let mut entries: Vec<_> = entries.map(|(k, v)| format!("{k:?}={v:?}")).collect();
             entries.sort_unstable();
             format!("{name}: {entries:?}")
         }
-        fn set<K: std::fmt::Debug>(name: &str, entries: impl Iterator<Item = K>) -> String {
+        fn set<K: Debug>(name: &str, entries: impl Iterator<Item = K>) -> String {
             map(name, entries.map(|k| (k, ())))
         }
         vec![
@@ -93,8 +95,8 @@ impl SemanticIndex {
     }
 
     /// Updates a settled index after a text reader emitted no semantic events.
-    pub(crate) fn project_text(&mut self, change: &crate::source_document::SourceChange) {
-        fn keys<T>(map: &mut HashMap<usize, T>, change: &crate::source_document::SourceChange) {
+    pub(crate) fn project_text(&mut self, change: &SourceChange) {
+        fn keys<T>(map: &mut HashMap<usize, T>, change: &SourceChange) {
             *map = map
                 .drain()
                 .map(|(at, value)| (change.position(at), value))
@@ -109,17 +111,15 @@ impl SemanticIndex {
         }
         for declaration in &mut self.environment_declarations {
             change.project(&mut declaration.span);
-            declaration
-                .bodies
-                .iter_mut()
-                .for_each(|body| change.project(body));
+            for body in &mut declaration.bodies {
+                change.project(body);
+            }
         }
         for conditional in &mut self.conditionals {
             change.project(&mut conditional.span);
-            conditional
-                .branches
-                .iter_mut()
-                .for_each(|r| change.project(r));
+            for branch in &mut conditional.branches {
+                change.project(branch);
+            }
         }
         for rule in self
             .rules

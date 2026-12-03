@@ -497,7 +497,13 @@ function setupPageEffects() {
     window.addEventListener("pagehide", () => {
       window.clearTimeout(scanTimer);
       window.clearTimeout(resetTimer);
-    }, { once: true });
+      codeCompare.classList.remove("is-formatting", "is-resetting");
+    });
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) {
+        runScan();
+      }
+    });
   }
 
   const reveals = [...document.querySelectorAll(".reveal")];

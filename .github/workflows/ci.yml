@@ -105,3 +105,24 @@ jobs:
         run: cargo +1.99.1 clippy --all-targets --all-features --locked -- -D warnings
       - name: Release build
         run: cargo +1.99.1 build --release --locked
+
+  quality:
+    name: Strict lints and API documentation
+    needs: public-tree
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: Strict Clippy
+        run: cargo +1.99.1 clippy --all-targets --all-features --locked -- -D warnings -D clippy::pedantic -D clippy::nursery -D unfulfilled_lint_expectations
+      - name: Strict Clippy for the browser library
+        run: cargo +1.99.1 clippy --lib --target wasm32-unknown-unknown --locked -- -D warnings -D clippy::pedantic -D clippy::nursery -D unfulfilled_lint_expectations
+      - name: Public API documentation
+        env:
+          RUSTDOCFLAGS: '-D warnings -D missing_docs'
+        run: cargo +1.99.1 doc --lib --no-deps --all-features --locked

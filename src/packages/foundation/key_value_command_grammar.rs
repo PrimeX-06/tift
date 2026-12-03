@@ -6,20 +6,28 @@ use std::ops::Range;
 use crate::config::CommandRule;
 use crate::{syntax, trivia};
 
-pub(crate) fn command_signature(name: &str) -> Option<&'static str> {
+pub fn command_signature(name: &str) -> Option<&'static str> {
     if matches!(name, "ProcessKeyvalOptions*" | "ProcessLocalKeyvalOptions*") {
         return Some("");
     }
     Some(match name.trim_end_matches('*') {
-        "keys_define:nn" | "keys_set:nn" | "keys_set:nV" | "keys_set:ne" | "keys_set:no" => "mm",
-        "keys_set_known:nnN" | "keys_set_filter:nnn" | "keys_set_groups:nnn" => "mmm",
+        "keys_set_known:nnN"
+        | "keys_set_filter:nnn"
+        | "keys_set_groups:nnn"
+        | "ifthenelse"
+        | "ifboolexpr" => "mmm",
         "SetupKeyvalOptions" => "m",
         "ProcessKeyvalOptions" | "ProcessLocalKeyvalOptions" => "o",
         "DeclareBoolOption" | "DeclareStringOption" => "om",
-        "DeclareComplementaryOption" | "DeclareVoidOption" => "mm",
         "define@key" => "mmom",
-        "setkeys" => "mm",
-        "ifthenelse" | "ifboolexpr" => "mmm",
+        "keys_define:nn"
+        | "keys_set:nn"
+        | "keys_set:nV"
+        | "keys_set:ne"
+        | "keys_set:no"
+        | "DeclareComplementaryOption"
+        | "DeclareVoidOption"
+        | "setkeys" => "mm",
         "ifboolKV" => "ommm",
         "newtest" => "mom",
         "RequirePDFTeX" | "RequireXeTeX" | "RequireLuaTeX" | "RequirepTeX" | "RequireupTeX"
@@ -29,7 +37,7 @@ pub(crate) fn command_signature(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn setting_command(name: &str) -> bool {
+pub fn setting_command(name: &str) -> bool {
     matches!(
         name,
         "keys_set:nn"
@@ -79,7 +87,7 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
         "RequireTUTeX",
     ] {
         let signature = command_signature(name).expect("registered key command");
-        commands.entry(name.into()).or_insert(CommandRule {
+        commands.entry(name.into()).or_insert_with(|| CommandRule {
             arguments: Some(signature.bytes().filter(|byte| *byte == b'm').count()),
             optional_arguments: signature.contains('o'),
             ..Default::default()
@@ -87,7 +95,7 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     }
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     command_signature(name).is_some()
 }
 
@@ -103,7 +111,7 @@ fn arguments(source: &str, end: usize, shape: &str) -> Option<Vec<Range<usize>>>
 
 /// Settings, defaults and expression tests are data; executable branches stay
 /// visible.
-pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
     let base = name.trim_end_matches('*');
     let ranges = arguments(source, end, command_signature(name)?)?;
     match base {
@@ -113,19 +121,18 @@ pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option
                 source.as_bytes()[ranges.first()?.start] == b'[',
             ))
             .map(|range| range.end),
-        "setkeys" => None,
+        "setkeys" | "RequirePDFTeX" | "RequireXeTeX" | "RequireLuaTeX" | "RequirepTeX"
+        | "RequireupTeX" | "RequirepTeXng" | "RequireVTeX" | "RequireAleph" | "RequireLuaHBTeX"
+        | "RequireHINT" | "RequireeTeX" | "RequireTUTeX" => None,
         "keys_set_known:nnN" => ranges.get(1).map(|range| range.end),
         "ProcessKeyvalOptions" if name.ends_with('*') => None,
-        "RequirePDFTeX" | "RequireXeTeX" | "RequireLuaTeX" | "RequirepTeX" | "RequireupTeX"
-        | "RequirepTeXng" | "RequireVTeX" | "RequireAleph" | "RequireLuaHBTeX" | "RequireHINT"
-        | "RequireeTeX" | "RequireTUTeX" => None,
         _ => ranges.last().map(|range| range.end),
     }
 }
 
 /// Split only top-level commas. Nested groups, control symbols and comments
 /// retain their exact bytes and do not become key boundaries.
-pub(crate) fn definition_entries(source: &str) -> Vec<Range<usize>> {
+pub fn definition_entries(source: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut cursor = 0;
@@ -134,11 +141,11 @@ pub(crate) fn definition_entries(source: &str) -> Vec<Range<usize>> {
             b'%' => {
                 cursor = source[cursor..]
                     .find('\n')
-                    .map_or(source.len(), |offset| cursor + offset + 1)
+                    .map_or(source.len(), |offset| cursor + offset + 1);
             }
             b'\\' => cursor = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, end)| end),
             b'{' => {
-                cursor = syntax::balanced_end(source, cursor, b'{', b'}').unwrap_or(source.len())
+                cursor = syntax::balanced_end(source, cursor, b'{', b'}').unwrap_or(source.len());
             }
             b',' => {
                 ranges.push(start..cursor + 1);
@@ -150,7 +157,7 @@ pub(crate) fn definition_entries(source: &str) -> Vec<Range<usize>> {
                     .chars()
                     .next()
                     .expect("source character")
-                    .len_utf8()
+                    .len_utf8();
             }
         }
     }
@@ -162,7 +169,7 @@ pub(crate) fn definition_entries(source: &str) -> Vec<Range<usize>> {
 
 /// Literal property values are delayed definition data. Their braces are
 /// included so arbitrary TeX bodies cannot alter the surrounding parser scope.
-pub(crate) fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>> {
+pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>> {
     // PGF stores the function body for later expansion. Its group can be
     // closed by a helper when the function runs. TikZ graph activations
     // likewise register literal tokens, including raw math shifts.

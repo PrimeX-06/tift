@@ -1,4 +1,4 @@
-//! WithArrows alignments and its repeated leading option arguments.
+//! `WithArrows` alignments and its repeated leading option arguments.
 
 use super::{ArgumentSlot, CommandSpec, InvocationContext, Range};
 

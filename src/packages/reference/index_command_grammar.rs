@@ -81,7 +81,7 @@ fn after_optional(source: &str, cursor: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let fixed = fixed_signature(name)?;
     let base = name.trim_end_matches('*');
     match base {
@@ -98,7 +98,7 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
     }
 }
 
-pub(crate) fn is_metadata_command(name: &str) -> bool {
+pub fn is_metadata_command(name: &str) -> bool {
     fixed_signature(name).is_some()
 }
 
@@ -186,7 +186,7 @@ fn entry_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     Some(finish)
 }
 
-pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
+pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     if matches!(name.trim_end_matches('*'), "index" | "sindex") {
         return entry_header_end(source, name, cursor);
     }
@@ -214,7 +214,7 @@ pub(crate) fn command_header_end(source: &str, name: &str, cursor: usize) -> Opt
 /// bounded view for indentation while its original range stays opaque to
 /// declaration inference, wrapping and alignment. Raw readers and dynamic
 /// tokenization keep the complete header unchanged.
-pub(crate) fn configuration_layout(
+pub fn configuration_layout(
     source: &str,
     name: &str,
     config: &crate::CompiledConfig,

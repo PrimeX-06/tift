@@ -2,7 +2,7 @@
 
 use super::InvocationContext;
 
-pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "codeview",
     "codeview*",
     "termcode",
@@ -10,7 +10,7 @@ pub(crate) const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "hllblock",
 ];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     match name {
         // codebox.sty:346,376 and terminalcode.sty:222.
         "codeview" | "codeview*" | "termcode" => Some("om"),
@@ -20,14 +20,14 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn is_terminal_listing(name: &str) -> bool {
+pub fn is_terminal_listing(name: &str) -> bool {
     matches!(
         name,
         "TermUnix" | "TermWin" | "TermMac" | "TerminalUnix" | "TerminalWin" | "TerminalMac"
     )
 }
 
-pub(crate) fn context_header_signature(
+pub fn context_header_signature(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<&'static str> {
@@ -71,7 +71,7 @@ pub(crate) fn context_header_signature(
     }
 }
 
-pub(crate) fn inline_end(
+pub fn inline_end(
     source: &str,
     name: &str,
     cursor: usize,

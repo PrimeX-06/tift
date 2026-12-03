@@ -5,40 +5,44 @@ use std::ops::Range;
 
 use crate::{syntax, trivia};
 
-pub(super) fn commands<'a>(
-    source: &'a str,
+pub(super) struct Command<'s> {
+    pub(super) start: usize,
+    pub(super) name: &'s str,
+    pub(super) end: usize,
+}
+
+pub(super) fn commands<'s>(
+    source: &'s str,
     protected: &[Range<usize>],
-) -> Vec<(usize, &'a str, usize)> {
-    let mut output = Vec::new();
+) -> impl Iterator<Item = Command<'s>> {
     let mut cursor = 0;
     let mut index = 0;
-    while cursor < source.len() {
-        while protected
-            .get(index)
-            .is_some_and(|range| range.end <= cursor)
-        {
-            index += 1;
+    std::iter::from_fn(move || {
+        while cursor < source.len() {
+            while protected
+                .get(index)
+                .is_some_and(|range| range.end <= cursor)
+            {
+                index += 1;
+            }
+            if let Some(range) = protected.get(index).filter(|range| range.start <= cursor) {
+                cursor = range.end;
+            } else if source.as_bytes()[cursor] == b'%' {
+                cursor = source[cursor..]
+                    .find('\n')
+                    .map_or(source.len(), |end| cursor + end + 1);
+            } else if let Some((name, end)) = syntax::command_at(source, cursor) {
+                let start = cursor;
+                cursor = syntax::primitive_data_end(source, name, end)
+                    .or_else(|| syntax::let_declaration_end(source, name, end))
+                    .unwrap_or(end);
+                return Some(Command { start, name, end });
+            } else {
+                cursor = source.ceil_char_boundary(cursor + 1);
+            }
         }
-        if let Some(range) = protected.get(index).filter(|range| range.start <= cursor) {
-            cursor = range.end;
-        } else if source.as_bytes()[cursor] == b'%' {
-            cursor = source[cursor..]
-                .find('\n')
-                .map_or(source.len(), |end| cursor + end + 1);
-        } else if let Some((name, end)) = syntax::command_at(source, cursor) {
-            output.push((cursor, name, end));
-            cursor = syntax::primitive_data_end(source, name, end)
-                .or_else(|| syntax::let_declaration_end(source, name, end))
-                .unwrap_or(end);
-        } else {
-            cursor += source[cursor..]
-                .chars()
-                .next()
-                .expect("source character")
-                .len_utf8();
-        }
-    }
-    output
+        None
+    })
 }
 
 pub(super) fn environment<'a>(source: &'a str, name: &str, end: usize) -> Option<(&'a str, usize)> {
@@ -65,7 +69,7 @@ pub(super) fn environments<'a>(
     let mut indexed_stack = None::<HashMap<&str, Vec<usize>>>;
     let mut output = Vec::new();
     let mut header_end = 0;
-    for (start, name, end) in commands(source, protected) {
+    for Command { start, name, end } in commands(source, protected) {
         if start < header_end {
             continue;
         }
@@ -82,7 +86,7 @@ pub(super) fn environments<'a>(
                 stack.push((environment, start));
                 if stack.len() > ENVIRONMENT_INDEX_DEPTH {
                     let mut index = HashMap::<&str, Vec<usize>>::new();
-                    for (open, begin) in stack.drain(..) {
+                    for (open, begin) in std::mem::take(&mut stack) {
                         index.entry(open).or_default().push(begin);
                     }
                     indexed_stack = Some(index);
@@ -92,8 +96,7 @@ pub(super) fn environments<'a>(
             if let Some(begin) = index.get_mut(environment).and_then(Vec::pop) {
                 output.push((environment, begin..finish));
             }
-        } else if stack.last().is_some_and(|(open, _)| *open == environment) {
-            let (_, begin) = stack.pop().expect("matching environment on stack");
+        } else if let Some((_, begin)) = stack.pop_if(|(open, _)| *open == environment) {
             output.push((environment, begin..finish));
         } else if let Some(index) = stack.iter().rposition(|(open, _)| *open == environment) {
             let (_, begin) = stack.remove(index);
@@ -107,7 +110,7 @@ pub(super) fn expl3_regions(source: &str, protected: &[Range<usize>]) -> Vec<Ran
     let mut output = Vec::new();
     let mut open = None;
     let mut delayed_end = 0;
-    for (start, name, mut end) in commands(source, protected) {
+    for Command { start, name, end } in commands(source, protected) {
         if start < delayed_end {
             continue;
         }
@@ -128,6 +131,7 @@ pub(super) fn expl3_regions(source: &str, protected: &[Range<usize>]) -> Vec<Ran
                 "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
             )
         {
+            let mut end = end;
             if name != "ExplSyntaxOn" {
                 for _ in 0..4 {
                     let begin = trivia::skip(source, end);
@@ -217,16 +221,17 @@ pub(super) fn math_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range
                     absent_closers[slot] = true;
                 }
             } else if super::mathematical_command(name) {
-                let shape = crate::packages::math::command(name)
-                    .map(|signature| signature.shape)
-                    .unwrap_or(match name {
+                let shape = crate::packages::math::command(name).map_or_else(
+                    || match name {
                         "sqrt" | "smash" => "om",
                         "frac" | "dfrac" | "tfrac" | "binom" | "dbinom" | "tbinom" | "overset"
                         | "underset" | "stackrel" | "sideset" => "mm",
                         "prescript" => "mmm",
                         "mathchoice" => "mmmm",
                         _ => "m",
-                    });
+                    },
+                    |signature| signature.shape,
+                );
                 let args = crate::layout::signature_argument_ranges(
                     source,
                     end..source.len(),
@@ -240,11 +245,7 @@ pub(super) fn math_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range
             }
             cursor = end;
         } else {
-            cursor += source[cursor..]
-                .chars()
-                .next()
-                .expect("source character")
-                .len_utf8();
+            cursor = source.ceil_char_boundary(cursor + 1);
         }
     }
     super::merged(ranges)

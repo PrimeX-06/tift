@@ -1,11 +1,13 @@
 //! Source alignment for the labelled items of each description environment.
 
-use crate::parse_context::ParseContext;
-use crate::syntax::{self, BlockKind, SharedBlock};
-use crate::wrap::{LabelMode, display_width};
-use crate::{CompiledConfig, FormatError};
 use std::collections::BTreeMap;
 use std::ops::Range;
+
+use crate::edit_plan::{EditPlan, RuleEdits};
+use crate::parse_context::ParseContext;
+use crate::syntax::{self, BlockKind, SharedBlock};
+use crate::wrap::{self, LabelMode};
+use crate::{CompiledConfig, FormatError};
 
 struct Item<'a> {
     indent: &'a str,
@@ -39,22 +41,22 @@ fn item<'a>(source: &'a str, block: &SharedBlock, tab_width: usize) -> Option<It
     }
     Some(Item {
         indent: line,
-        label_width: display_width(marker_text, 0, tab_width),
+        label_width: wrap::display_width(marker_text, 0, tab_width),
         gap,
         body_end: block.body.end,
     })
 }
 
-pub(crate) fn list_edits(
+pub fn list_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+) -> Result<RuleEdits, FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("description list blocks");
     let tab_width = config.config.indent.width;
     let mut lists = BTreeMap::<usize, Vec<Item<'_>>>::new();
-    let mut plan = crate::edit_plan::RuleEdits::default();
+    let mut plan = RuleEdits::default();
     let mut opaque = parsed.protected.clone();
     for block in blocks {
         if block.kind == BlockKind::Environment && block.name == "description" {
@@ -93,14 +95,11 @@ pub(crate) fn list_edits(
     let unit = config.config.indent.unit("item", "item");
     let mode = config.config.wrap.description_layout();
     let edits = &mut plan.edits;
+    let columns = config.config.wrap.columns;
     for items in lists.values() {
         let fits = |item: &Item<'_>| {
-            item.label_width
-                < config.config.wrap.columns.saturating_sub(display_width(
-                    item.indent,
-                    0,
-                    tab_width,
-                )) / 2
+            let indent = wrap::display_width(item.indent, 0, tab_width);
+            item.label_width < columns.saturating_sub(indent) / 2
         };
         let common = (mode == LabelMode::Auto)
             .then(|| {
@@ -112,61 +111,67 @@ pub(crate) fn list_edits(
             })
             .flatten();
         for item in items {
-            let mut hanging = if mode == LabelMode::Auto {
-                match common {
-                    Some(width) => format!("{}{}", item.indent, " ".repeat(width)),
-                    None => format!("{}{}", item.indent, unit),
-                }
-            } else {
-                format!("{}{}", item.indent, unit)
-            };
-            let mut use_common = fits(item);
+            let mut hanging = common.map_or_else(
+                || format!("{}{}", item.indent, unit),
+                |width| format!("{}{}", item.indent, " ".repeat(width)),
+            );
+            let mut inline_width = common.filter(|_| fits(item));
             if mode == LabelMode::Auto
                 && let Some(word) = source[item.gap.end..item.body_end]
                     .split_ascii_whitespace()
                     .next()
             {
-                let start = display_width(&hanging, 0, tab_width);
-                if start + display_width(word, start, tab_width) > config.config.wrap.columns {
+                let start = wrap::display_width(&hanging, 0, tab_width);
+                if start + wrap::display_width(word, start, tab_width) > columns {
                     hanging = format!("{}{}", item.indent, unit);
-                    use_common = false;
+                    inline_width = None;
                 }
             }
-            let gap = match mode {
-                LabelMode::Inline => " ".to_owned(),
-                LabelMode::Hanging => format!("{newline}{hanging}"),
-                LabelMode::Auto if use_common && !source[item.gap.clone()].contains('\n') => {
-                    " ".repeat(common.expect("short description label") - item.label_width)
+            let original_gap = &source[item.gap.clone()];
+            let gap = match (mode, inline_width) {
+                (LabelMode::Inline, _) => " ".to_owned(),
+                (LabelMode::Auto, Some(width)) if !original_gap.contains('\n') => {
+                    " ".repeat(width - item.label_width)
                 }
-                LabelMode::Auto => format!("{newline}{hanging}"),
+                (LabelMode::Hanging | LabelMode::Auto, _) => format!("{newline}{hanging}"),
             };
-            if gap != source[item.gap.clone()] {
+            if gap != original_gap {
                 edits.replace(item.gap.clone(), gap);
             }
-            let mut cursor = item.gap.end;
-            for (n, line) in source[cursor..item.body_end]
-                .split_inclusive('\n')
-                .enumerate()
-            {
-                let start = cursor;
-                cursor += line.len();
-                let text = line.trim_start_matches([' ', '\t']);
-                let pos = cursor - text.len();
-                if text.trim().is_empty()
-                    || text.starts_with('%')
-                    || text.starts_with(r"\begin")
-                    || (n > 0
-                        && !crate::wrap::allows_prose_start(text, &config.text)
-                            .map_err(FormatError::Syntax)?)
-                {
-                    break;
-                }
-                if n > 0 && !syntax::is_protected(start, &opaque) && line[..pos - start] != hanging
-                {
-                    edits.replace(start..pos, hanging.clone());
-                }
-            }
+            indent_body(source, item, config, &opaque, &hanging, edits)?;
         }
     }
     Ok(plan)
+}
+
+fn indent_body(
+    source: &str,
+    item: &Item<'_>,
+    config: &CompiledConfig,
+    opaque: &[Range<usize>],
+    hanging: &str,
+    edits: &mut EditPlan<'static>,
+) -> Result<(), FormatError> {
+    let mut cursor = item.gap.end;
+    for (n, line) in source[cursor..item.body_end]
+        .split_inclusive('\n')
+        .enumerate()
+    {
+        let start = cursor;
+        cursor += line.len();
+        let text = line.trim_start_matches([' ', '\t']);
+        let pos = cursor - text.len();
+        if text.trim().is_empty()
+            || text.starts_with('%')
+            || text.starts_with(r"\begin")
+            || (n > 0
+                && !wrap::allows_prose_start(text, &config.text).map_err(FormatError::Syntax)?)
+        {
+            break;
+        }
+        if n > 0 && !syntax::is_protected(start, opaque) && &line[..pos - start] != hanging {
+            edits.replace(start..pos, hanging.to_owned());
+        }
+    }
+    Ok(())
 }

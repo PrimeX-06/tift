@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 // empheq.sty:832; cases.sty:47,124. The display wrapper's options and
 // left-hand expression precede the alignment body.
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
+pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "empheq",
     "numcases",
     "subnumcases",
@@ -17,7 +17,7 @@ pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "IEEEeqnarrayboxt*",
 ];
 
-pub(crate) fn ieee_box(name: &str) -> bool {
+pub fn ieee_box(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "IEEEeqnarraybox" | "IEEEeqnarrayboxm" | "IEEEeqnarrayboxt"
@@ -26,9 +26,9 @@ pub(crate) fn ieee_box(name: &str) -> bool {
 
 // threeparttable.sty:258--274 and threeparttablex.sty:36--40,60--63.
 // TableNotes stores a tablenotes body for insertion into a longtable.
-pub(crate) const LIST_ENVIRONMENTS: &[&str] = &["tablenotes", "TableNotes"];
+pub const LIST_ENVIRONMENTS: &[&str] = &["tablenotes", "TableNotes"];
 
-pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
+pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         "empheq" => "om",
         name if ieee_box(name) => "ooom",
@@ -36,9 +36,9 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
         // threeparttable.sty:107,122 uses optional vertical placement.
         "threeparttable" | "measuredfigure" | "tablenotes" | "TableNotes" => "o",
         // threeparttablex.sty:70 is a scope wrapper for longtable notes.
-        "ThreePartTable" => "",
+        "ThreePartTable"
         // cuted.sty:229--270 places a full-width vbox in two-column output.
-        "strip" => "",
+        | "strip" => "",
         // thm-restate.sty:103,186--194: [title]{theorem environment}{macro name}.
         "restatable" | "restatable*" => "omm",
         _ => return None,
@@ -47,7 +47,7 @@ pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
 
 /// bicaption reads a short entry for each language. Its starred form
 /// takes just the two printed titles.
-pub(crate) fn bilingual_caption_signature(name: &str) -> Option<&'static str> {
+pub fn bilingual_caption_signature(name: &str) -> Option<&'static str> {
     matches!(
         name.trim_end_matches('*'),
         "bicaption" | "bisubcaption" | "subbicaption"
@@ -55,7 +55,7 @@ pub(crate) fn bilingual_caption_signature(name: &str) -> Option<&'static str> {
     .then_some(if name.ends_with('*') { "mm" } else { "omom" })
 }
 
-pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
+pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     if let Some(shape) = bilingual_caption_signature(name) {
         return Some(
             if !name.ends_with('*')
@@ -73,22 +73,21 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
         "newfloat" => "mmmo",
         "DeclareFloatingEnvironment" => "om",
         "SetupFloatingEnvironment" | "floatname" | "floatplacement" => "mm",
-        "floatstyle" => "m",
+        "floatstyle" | "subref" => "m",
         "restylefloat" => "s m",
         // subfig.sty: [list entry][caption]{subfloat body}.
         "subfloat" => "oom",
-        "subref" => "m",
         // bookcover.cls: component type, part, optional four margins, content.
         "bookcovercomponent" => "mmom",
         _ => return None,
     })
 }
 
-pub(crate) fn is_box(name: &str) -> bool {
+pub fn is_box(name: &str) -> bool {
     matches!(name, "threeparttable" | "measuredfigure")
 }
 
-pub(crate) fn is_block(name: &str) -> bool {
+pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some() && !is_box(name)
 }
 

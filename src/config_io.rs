@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use tift::config::merge_values;
+use tift::config;
 use tift::{CompiledConfig, Config};
 
 struct Document {
@@ -47,7 +47,7 @@ pub struct Loader {
     discovered: HashMap<PathBuf, Option<PathBuf>>,
     compiled: HashMap<(Option<PathBuf>, Vec<usize>), CachedConfig>,
     matching_parents: HashMap<PathBuf, Option<PathBuf>>,
-    global: Option<Option<PathBuf>>,
+    global: std::cell::OnceCell<Option<PathBuf>>,
 }
 
 impl Loader {
@@ -72,7 +72,7 @@ impl Loader {
             discovered: HashMap::new(),
             compiled: HashMap::new(),
             matching_parents: HashMap::new(),
-            global: None,
+            global: std::cell::OnceCell::new(),
         };
         if let Some(path) = loader.explicit.clone() {
             loader.load(&path)?;
@@ -88,15 +88,13 @@ impl Loader {
             self.explicit.clone()
         } else {
             let directory = absolute.parent().unwrap_or(&self.cwd).to_path_buf();
-            match self.discover(&directory)? {
-                Some(path) => Some(path),
-                None => {
-                    if self.global.is_none() {
-                        self.global =
-                            Some(discover_global(self.personal_path.as_deref(), &self.cwd)?);
-                    }
-                    self.global.clone().flatten()
-                }
+            if let Some(path) = self.discover(&directory)? {
+                Some(path)
+            } else if let Some(cached) = self.global.get() {
+                cached.clone()
+            } else {
+                let found = discover_global(self.personal_path.as_deref(), &self.cwd)?;
+                self.global.get_or_init(|| found).clone()
             }
         };
         let document = match &source {
@@ -129,18 +127,20 @@ impl Loader {
             });
         }
         {
-            let mut value = document
-                .as_ref()
-                .map(|doc| doc.value.clone())
-                .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+            let mut value = document.as_ref().map_or_else(
+                || toml::Value::Table(toml::Table::new()),
+                |doc| doc.value.clone(),
+            );
             if let Some(doc) = &document {
                 for index in matched {
-                    merge_values(&mut value, doc.overrides[index].value.clone());
+                    config::merge_values(&mut value, doc.overrides[index].value.clone());
                 }
             }
-            merge_values(&mut value, self.cli.clone());
+            config::merge_values(&mut value, self.cli.clone());
             normalize_cache_directory(
-                value.as_table_mut().expect("configuration table"),
+                value.as_table_mut().ok_or_else(|| {
+                    config_error(source.as_deref(), "expected configuration table")
+                })?,
                 &self.cwd,
                 source.as_deref(),
             )?;
@@ -152,7 +152,7 @@ impl Loader {
             let excludes = matcher(root, &config.files.exclude)
                 .map_err(|e| config_error(source.as_deref(), e))?;
             let config = Arc::new(
-                CompiledConfig::new(config).map_err(|e| config_error(source.as_deref(), e))?,
+                CompiledConfig::try_new(config).map_err(|e| config_error(source.as_deref(), e))?,
             );
             let effective = EffectiveConfig {
                 config: Arc::clone(&config),
@@ -288,59 +288,75 @@ impl Loader {
     }
 
     fn compile_document(
-        &mut self,
+        &self,
         path: &Path,
         local: toml::Value,
         inherited: Option<&Document>,
     ) -> Result<Arc<Document>, String> {
-        let root = path.parent().unwrap_or(&self.cwd).to_path_buf();
+        let root = path.parent().unwrap_or(&self.cwd);
         let local_excludes = local
             .get("files")
             .and_then(toml::Value::as_table)
             .is_some_and(|files| files.contains_key("exclude"));
         let local_overrides = local.get("overrides").is_some();
-        let exclude_root = if local_excludes {
-            root.clone()
-        } else {
-            inherited
-                .as_ref()
-                .map_or_else(|| root.clone(), |doc| doc.exclude_root.clone())
-        };
-        let overrides_root = if local_overrides {
-            root.clone()
-        } else {
-            inherited
-                .as_ref()
-                .map_or_else(|| root.clone(), |doc| doc.overrides_root.clone())
-        };
-        let mut value = inherited.as_ref().map_or_else(
+        let exclude_root = inherited
+            .filter(|_| !local_excludes)
+            .map_or(root, |doc| &doc.exclude_root);
+        let overrides_root = inherited
+            .filter(|_| !local_overrides)
+            .map_or(root, |doc| &doc.overrides_root);
+        let mut value = inherited.map_or_else(
             || toml::Value::Table(toml::Table::new()),
             |doc| doc.raw_value.clone(),
         );
-        merge_values(&mut value, local);
+        config::merge_values(&mut value, local);
         let raw_value = value.clone();
         let raw_overrides = value
             .as_table_mut()
-            .expect("TOML table")
+            .ok_or_else(|| config_error(Some(path), "expected configuration table"))?
             .remove("overrides");
+        let overrides = self.compile_overrides(path, overrides_root, &value, raw_overrides)?;
+        Config::from_value(value.clone()).map_err(|e| config_error(Some(path), e))?;
+        let mut sources = inherited.map_or_else(Vec::new, |doc| doc.sources.clone());
+        sources.push(path.to_path_buf());
+        Ok(Arc::new(Document {
+            value,
+            raw_value,
+            exclude_root: exclude_root.to_owned(),
+            overrides_root: overrides_root.to_owned(),
+            overrides,
+            sources,
+        }))
+    }
+
+    fn compile_overrides(
+        &self,
+        path: &Path,
+        overrides_root: &Path,
+        value: &toml::Value,
+        raw_overrides: Option<toml::Value>,
+    ) -> Result<Vec<Override>, String> {
         let mut overrides = Vec::new();
         if let Some(raw) = raw_overrides {
-            let array = raw
-                .as_array()
-                .ok_or_else(|| config_error(Some(path), "overrides must be an array of tables"))?;
-            for (index, rule_value) in array.iter().enumerate() {
-                let mut table = rule_value.as_table().cloned().ok_or_else(|| {
-                    config_error(Some(path), format!("overrides[{index}] must be a table"))
-                })?;
-                let patterns = table
-                    .remove("files")
-                    .and_then(|value| value.as_array().cloned())
-                    .ok_or_else(|| {
-                        config_error(
-                            Some(path),
-                            format!("overrides[{index}].files must be an array of patterns"),
-                        )
-                    })?;
+            let toml::Value::Array(array) = raw else {
+                return Err(config_error(
+                    Some(path),
+                    "overrides must be an array of tables",
+                ));
+            };
+            for (index, rule_value) in array.into_iter().enumerate() {
+                let toml::Value::Table(mut table) = rule_value else {
+                    return Err(config_error(
+                        Some(path),
+                        format!("overrides[{index}] must be a table"),
+                    ));
+                };
+                let Some(toml::Value::Array(patterns)) = table.remove("files") else {
+                    return Err(config_error(
+                        Some(path),
+                        format!("overrides[{index}].files must be an array of patterns"),
+                    ));
+                };
                 if patterns.is_empty() {
                     return Err(config_error(
                         Some(path),
@@ -378,38 +394,25 @@ impl Loader {
                         format!("overrides[{index}] cannot define project settings"),
                     ));
                 }
-                normalize_cache_directory(&mut table, &overrides_root, Some(path))?;
+                normalize_cache_directory(&mut table, overrides_root, Some(path))?;
                 let overlay = toml::Value::Table(table);
                 // Validate every override, including ones that do not match the
                 // current file, with the inherited base as its starting point.
                 let mut validation = value.clone();
-                merge_values(&mut validation, overlay.clone());
-                merge_values(&mut validation, self.cli.clone());
+                config::merge_values(&mut validation, overlay.clone());
+                config::merge_values(&mut validation, self.cli.clone());
                 let validation = Config::from_value(validation)
                     .map_err(|e| config_error(Some(path), format!("overrides[{index}]: {e}")))?;
-                CompiledConfig::new(validation)
+                CompiledConfig::try_new(validation)
                     .map_err(|e| config_error(Some(path), format!("overrides[{index}]: {e}")))?;
                 overrides.push(Override {
-                    matcher: matcher(&overrides_root, &patterns)
+                    matcher: matcher(overrides_root, &patterns)
                         .map_err(|e| config_error(Some(path), e))?,
                     value: overlay,
                 });
             }
         }
-        Config::from_value(value.clone()).map_err(|e| config_error(Some(path), e))?;
-        let mut sources = inherited
-            .as_ref()
-            .map_or_else(Vec::new, |doc| doc.sources.clone());
-        sources.push(path.to_path_buf());
-        let document = Arc::new(Document {
-            value,
-            raw_value,
-            exclude_root,
-            overrides_root,
-            overrides,
-            sources,
-        });
-        Ok(document)
+        Ok(overrides)
     }
 }
 
@@ -490,7 +493,7 @@ fn normalize_cache_directory(
 
 /// Personal defaults are a fallback when no project configuration is found.
 /// An explicit directory also makes discovery reproducible in editors and CI.
-pub(super) fn personal_config_path(cwd: &Path) -> Option<PathBuf> {
+pub fn personal_config_path(cwd: &Path) -> Option<PathBuf> {
     let directory = if let Some(directory) = std::env::var_os("TIFT_CONFIG_HOME") {
         if directory.is_empty() {
             return None;
@@ -500,17 +503,16 @@ pub(super) fn personal_config_path(cwd: &Path) -> Option<PathBuf> {
         platform_config_directory()
     };
     let candidate = absolute(&directory?.join("tift.toml"), cwd);
-    Some(
-        fs::canonicalize(&candidate)
-            .map(|path| absolute(&path, cwd))
-            .unwrap_or_else(|_| {
-                candidate
-                    .parent()
-                    .and_then(|dir| fs::canonicalize(dir).ok())
-                    .map(|dir| absolute(&dir, cwd).join("tift.toml"))
-                    .unwrap_or(candidate)
-            }),
-    )
+    Some(fs::canonicalize(&candidate).map_or_else(
+        |_| {
+            candidate
+                .parent()
+                .and_then(|dir| fs::canonicalize(dir).ok())
+                .map(|dir| absolute(&dir, cwd).join("tift.toml"))
+                .unwrap_or(candidate)
+        },
+        |path| absolute(&path, cwd),
+    ))
 }
 
 fn discover_global(candidate: Option<&Path>, cwd: &Path) -> Result<Option<PathBuf>, String> {
@@ -556,10 +558,10 @@ fn platform_config_directory() -> Option<PathBuf> {
 }
 
 fn config_error(path: Option<&Path>, error: impl std::fmt::Display) -> String {
-    match path {
-        Some(path) => format!("{}: {error}", path.display()),
-        None => format!("configuration: {error}"),
-    }
+    path.map_or_else(
+        || format!("configuration: {error}"),
+        |path| format!("{}: {error}", path.display()),
+    )
 }
 
 fn matcher(root: &Path, patterns: &[String]) -> Result<Gitignore, String> {
@@ -598,8 +600,7 @@ fn matches_path(
         parent
             .join(filename)
             .strip_prefix(matcher.path())
-            .ok()
-            .is_some_and(|relative| {
+            .is_ok_and(|relative| {
                 matcher
                     .matched_path_or_any_parents(relative, false)
                     .is_ignore()
@@ -623,7 +624,7 @@ pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
             #[cfg(windows)]
             Component::Prefix(prefix) => match prefix.kind() {
                 std::path::Prefix::VerbatimDisk(letter) => {
-                    result.push(format!("{}:", char::from(letter)))
+                    result.push(format!("{}:", char::from(letter)));
                 }
                 std::path::Prefix::VerbatimUNC(server, share) => {
                     let mut unc = std::ffi::OsString::from("\\\\");
