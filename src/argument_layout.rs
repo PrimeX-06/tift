@@ -37,6 +37,7 @@ impl Default for ArgumentLayoutConfig {
             commands: [
                 "pgfkeys",
                 "tikzset",
+                "ctexset",
                 "pgfplotsset",
                 "usetikzlibrary",
                 "usepgflibrary",
@@ -161,6 +162,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
             | "usepgfplotslibrary"
             | "pgfkeys"
             | "tikzset"
+            | "ctexset"
             | "pgfplotsset"
             | "setlist"
             | "begin{tblr}"
@@ -440,7 +442,8 @@ pub(crate) fn literal_argument_ranges(
         let signature = match base {
             "url" | "nolinkurl" | "path" | "hyperbaseurl" | "input" | "include" | "includeonly"
             | "bibliography" => "m",
-            "href" | "hyperimage" => "omm",
+            "href" => "omm",
+            "hyperimage" => "mm",
             "includegraphics" => crate::document_environments::command_signature(base)
                 .expect("includegraphics signature"),
             "addbibresource" | "addglobalbib" => "om",
@@ -714,6 +717,46 @@ fn copy_children(
     output.push_str(&source[copied..range.end]);
 }
 
+fn format_ctex_keys(
+    source: &str,
+    group: Range<usize>,
+    config: &CompiledConfig,
+    newline: &str,
+) -> Option<String> {
+    let body = &source[group.start + 1..group.end - 1];
+    let entries = crate::packages::keys::definition_entries(body);
+    let before = source[..group.start].rsplit('\n').next()?;
+    let base = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
+    let unit = config.config.indent.unit("mandatory-argument", "argument");
+    let mut output = String::from("{");
+    let mut keys = 0;
+    for entry in entries {
+        let start = crate::trivia::skip_until(body, entry.start, entry.end);
+        let leading = &body[entry.start..start];
+        if leading.contains('%') {
+            output.push_str(&leading[..=leading.rfind('\n')?]);
+        } else if start < entry.end {
+            output.push_str(newline);
+        }
+        if start < entry.end {
+            let trimmed = trim_region(body, start..entry.end);
+            output.push_str(base);
+            output.push_str(&unit);
+            output.push_str(&body[trimmed]);
+            keys += 1;
+        }
+    }
+    if keys == 0 {
+        return None;
+    }
+    if !output.ends_with('\n') {
+        output.push_str(newline);
+    }
+    output.push_str(base);
+    output.push('}');
+    Some(output)
+}
+
 fn format_group(
     source: &str,
     candidate: &Candidate<'_>,
@@ -726,6 +769,7 @@ fn format_group(
     let group = candidate.group.clone();
     let settings = &candidate.settings;
     let expand = settings.mode != "auto"
+        || candidate.ctex_keys && source[group.clone()].contains('\n')
         || settings.width.is_some_and(|width| {
             // Sibling or nested arguments on a line share its original width,
             // even when the commands have different expansion thresholds.
@@ -750,6 +794,11 @@ fn format_group(
             *measured_line = Some((lines, columns));
             columns > width
         });
+    if candidate.ctex_keys {
+        return (expand && settings.commas)
+            .then(|| format_ctex_keys(source, group, config, newline))
+            .flatten();
+    }
     let expanded = expand
         .then(|| {
             expand_group(
@@ -1076,6 +1125,7 @@ pub fn format_arguments(source: &str, config: &CompiledConfig) -> Result<String,
 
 struct Candidate<'a> {
     group: Range<usize>,
+    ctex_keys: bool,
     settings: Settings<'a>,
     children: Vec<usize>,
     resume: usize,
@@ -1278,7 +1328,20 @@ pub(crate) fn format_arguments_with_context(
                     continue;
                 }
                 let optional = syntax_rule.is_none_or(|rule| rule.optional_arguments);
-                let selected = if let Some(env) = base
+                let ctex_keys = name == "ctexset";
+                let selected = if ctex_keys {
+                    let start = crate::trivia::skip(source, command_end);
+                    protected_at(start, &protected)
+                        .filter(|span| {
+                            settings.argument == 0
+                                && settings.optional_argument.is_none()
+                                && !config.config.syntax.commands.contains_key(name)
+                                && span.start == command_end
+                                && source.as_bytes().get(start) == Some(&b'{')
+                                && syntax::balanced_end(source, start, b'{', b'}') == Some(span.end)
+                        })
+                        .map(|span| (start..span.end, span.end))
+                } else if let Some(env) = base
                     .strip_prefix("begin{")
                     .and_then(|s| s.strip_suffix('}'))
                     && settings.argument == 0
@@ -1373,6 +1436,7 @@ pub(crate) fn format_arguments_with_context(
                     token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
                     candidates.push(Candidate {
                         group,
+                        ctex_keys,
                         settings,
                         children: Vec::new(),
                         resume,
@@ -1408,8 +1472,8 @@ pub(crate) fn format_arguments_with_context(
             })
             .collect();
         let inner_protection;
-        let group_protection = if protected_at(candidate.group.start, &protected)
-            == Some(&candidate.group)
+        let group_protection = if !candidate.ctex_keys
+            && protected_at(candidate.group.start, &protected) == Some(&candidate.group)
         {
             let local = &source[candidate.group.clone()];
             let Ok(ranges) = syntax::protected_ranges(local, &config.config) else {

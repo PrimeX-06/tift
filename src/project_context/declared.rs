@@ -17,8 +17,12 @@ fn digest(sources: &Sources, path: &Path) -> Option<String> {
         .ok()
 }
 
-pub(super) fn restore(cache: &ProjectCache, sources: &Sources) -> Option<PreparedGraph> {
-    let manifest: Manifest = cache.get(&cache.key(230, &[]))?;
+pub(super) fn restore(
+    cache: &ProjectCache,
+    sources: &Sources,
+    selection: &[blake3::Hash],
+) -> Option<PreparedGraph> {
+    let manifest: Manifest = cache.get(&cache.key(230, selection))?;
     if let Some(path) = sources.buffer.get()
         && let Some(expected) = manifest.decoded.get(path)
     {
@@ -45,7 +49,7 @@ pub(super) fn restore(cache: &ProjectCache, sources: &Sources) -> Option<Prepare
             return None;
         }
     }
-    let mut graph: PreparedGraph = cache.get(&cache.key(231, &[]))?;
+    let mut graph: PreparedGraph = cache.get(&cache.key(231, selection))?;
     graph.fingerprint = Some(blake3::hash(graph.source.as_bytes()));
     graph.cache_status = "hit";
     Some(graph)
@@ -56,6 +60,7 @@ pub(super) fn store(
     context: &ProjectContext,
     graph: &PreparedGraph,
     decoded: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    selection: &[blake3::Hash],
 ) -> bool {
     let Some(hashes) = graph
         .files
@@ -77,8 +82,8 @@ pub(super) fn store(
         probes,
         decoded,
     };
-    let graph_key = cache.key(231, &[]);
-    let manifest_key = cache.key(230, &[]);
+    let graph_key = cache.key(231, selection);
+    let manifest_key = cache.key(230, selection);
     if !cache.replace(graph_key.clone(), graph)
         || !cache.replace(manifest_key, &manifest)
         || !cache.contains(&graph_key)

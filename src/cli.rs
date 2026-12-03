@@ -76,6 +76,9 @@ struct Args {
     /// Print changed text, source/output lines, structure and rules for each stage.
     #[arg(long, help_heading = "Performance and diagnostics")]
     trace_detail: bool,
+    /// Prepare only the context needed by one chapter; errors in later imports are outside this check.
+    #[arg(long, conflicts_with_all = ["changed_since", "show_config", "clear_cache"], help_heading = "Input and output")]
+    chapter_context: bool,
     /// Format selected source lines: e.g. 3,7-12,!9. Other lines retain their
     /// bytes.
     #[arg(
@@ -662,6 +665,16 @@ fn execute(args: &Args) -> Result<i32, String> {
     if stdin_count == 0 && args.stdin_filename.is_some() {
         return Err("--stdin-filename requires stdin '-'".into());
     }
+    if args.chapter_context
+        && (args.paths.len() != 1
+            || if stdin_count == 1 {
+                args.stdin_filename.is_none()
+            } else {
+                !args.paths[0].is_file()
+            })
+    {
+        return Err("--chapter-context requires one file or stdin with --stdin-filename".into());
+    }
     let mut loader =
         config_io::Loader::new(args.config.as_deref(), args.no_config, args.overrides())?;
     if args.clear_cache {
@@ -779,7 +792,8 @@ fn execute(args: &Args) -> Result<i32, String> {
     let mut cache = persistent_cache::PersistentCache::default();
     let cache_enabled = !args.trace && !args.trace_detail;
     let project =
-        project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail);
+        project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail)
+            .with_chapter_context(args.chapter_context);
     let read = |(selected, effective): (InputPath, config_io::EffectiveConfig)| {
         let path = selected.path.clone();
         let started = (args.trace || args.trace_detail).then(std::time::Instant::now);
@@ -802,7 +816,10 @@ fn execute(args: &Args) -> Result<i32, String> {
     for file in files {
         match file {
             Ok((dependency, mut file)) => {
-                if cache_enabled && file.effective.config.config.cache.enabled {
+                if cache_enabled
+                    && dependency != project_context::ProjectDependency::Chapter
+                    && file.effective.config.config.cache.enabled
+                {
                     let path = &file.selected.path;
                     file.slot = cache.slot(
                         path,
@@ -1070,11 +1087,17 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
             project_context::ProjectInputs::scan(path, source, &effective.config)?
         };
         let cache_enabled = !args.trace && !args.trace_detail;
-        let prepared =
+        let project =
             project_context::ProjectSnapshot::new(cache_enabled, args.trace || args.trace_detail)
-                .prepare_buffer(path, &input, effective.config, inputs)?;
+                .with_chapter_context(
+                    args.chapter_context
+                        || args.stdin_filename.is_some()
+                            && std::env::var_os("TIFT_CHAPTER_CONTEXT")
+                                .is_some_and(|value| value == "1"),
+                );
+        let prepared = project.prepare_buffer(path, &input, effective.config, inputs)?;
         let mut cache = persistent_cache::PersistentCache::default();
-        let request = if cache_enabled {
+        let request = if cache_enabled && !project.has_prepared_chapter() {
             let cwd = std::env::current_dir().map_err(|e| format!("stdin: {e}"))?;
             cache
                 .slot(&config_io::absolute(path, &cwd), kind, &prepared.config)
@@ -1183,6 +1206,19 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<InputPath>, String> {
                 if entry.file_type().is_some_and(|kind| kind.is_file())
                     && FileKind::from_path(entry.path()).is_some()
                 {
+                    if entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pgf"))
+                    {
+                        let mut header = Vec::with_capacity(16);
+                        fs::File::open(entry.path())
+                            .and_then(|file| file.take(16).read_to_end(&mut header))
+                            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+                        if source_encoding::SourceFile::pgf_image(entry.path(), &header) {
+                            continue;
+                        }
+                    }
                     insert(config_io::absolute(entry.path(), &cwd));
                 }
             }

@@ -6264,6 +6264,7 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut pos = 0usize;
     let mut translation_index = 0usize;
     let mut legacy_lines = Vec::new();
+    let mut skipped_environments = Vec::new();
     let mut directives = FormatDirectiveState::default();
     let mut noindent: Vec<(&str, usize)> = Vec::new();
     let noindent_markers: Vec<_> = config
@@ -6458,7 +6459,16 @@ fn protected_ranges_with_inferred_environments_inner(
                 pos += 1;
                 continue;
             }
-            let resume = directives.observe(source, pos, finish, &mut ranges);
+            let mut resume = directives.observe(source, pos, finish, &mut ranges);
+            if resume > finish {
+                let line = &source[finish..resume];
+                let opening = finish + line.len() - line.trim_start_matches([' ', '\t']).len();
+                if env_at(source, opening).is_some_and(|(_, begin, _)| begin) {
+                    let skipped = ranges.pop().expect("standalone skip range");
+                    skipped_environments.push((opening, skipped));
+                    resume = finish;
+                }
+            }
             for (name, begin_marker, end_marker) in &noindent_markers {
                 if comment.starts_with(begin_marker) {
                     noindent.push((name, line_start(source, pos)));
@@ -6535,6 +6545,21 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                 });
             if let Some((name, end)) = command {
+                if matches!(name, "(" | "[")
+                    && package_context.at(pos).has_package("axessibility")
+                    && !config.syntax.commands.contains_key(name)
+                    && !xparse_bindings.contains(false, name)
+                    && let Some(finish) = xparse::until_end(
+                        source,
+                        end,
+                        source.len(),
+                        if name == "(" { r"\)" } else { r"\]" },
+                    )
+                {
+                    ranges.push(pos..finish);
+                    pos = finish;
+                    continue;
+                }
                 match name {
                     "makeatletter" => at_delimits_verb = false,
                     "makeatother" | "documentclass" => {
@@ -6798,6 +6823,28 @@ fn protected_ranges_with_inferred_environments_inner(
                         !config.syntax.environment_arguments.contains_key(name)
                             && !visual_overrides.contains(name),
                     );
+                }
+                if begin
+                    && matches!(
+                        name.trim_end_matches('*'),
+                        "equation"
+                            | "align"
+                            | "alignat"
+                            | "xalignat"
+                            | "xxalignat"
+                            | "flalign"
+                            | "gather"
+                            | "multline"
+                    )
+                    && package_context.at(pos).has_package("axessibility")
+                    && !config.syntax.environment_arguments.contains_key(name)
+                    && !xparse_bindings.contains(true, name)
+                {
+                    let end = inferred_environment_end(source, finish, name, config);
+                    ranges.push(pos..end);
+                    package_context.skip_environment(name, end);
+                    pos = end;
+                    continue;
                 }
                 if begin
                     && inferred_environments
@@ -7403,7 +7450,9 @@ fn protected_ranges_with_inferred_environments_inner(
                     .protect
                     .commands
                     .iter()
-                    .any(|command| command == base || command == name);
+                    .any(|command| command == base || command == name)
+                    && !(matches!(base, "mint" | "mintinline")
+                        && xparse_bindings.contains(false, base));
                 if configured.is_none()
                     && let Some(finish) = xparse_bindings.delimited_end(source, end, base, || {
                         package_context.at(pos).has_package("tokcycle")
@@ -7784,6 +7833,20 @@ fn protected_ranges_with_inferred_environments_inner(
                     {
                         ranges.push(pos..finish);
                         pos = finish;
+                        continue;
+                    }
+                    if crate::packages::math::tabstack_matrix(name)
+                        && package_context.at(pos).has_package("tabstackengine")
+                        && let Some(arg) = crate::layout::signature_argument_ranges(
+                            source,
+                            end..source.len(),
+                            b"om".iter().copied(),
+                        )
+                        .last()
+                        && source.as_bytes()[arg.start] == b'{'
+                    {
+                        ranges.push(pos..arg.end);
+                        pos = arg.end;
                         continue;
                     }
                     delayed_key_ranges.extend(
@@ -8291,6 +8354,32 @@ fn protected_ranges_with_inferred_environments_inner(
     directives.finish(source.len(), &mut ranges);
     for (_, start) in noindent {
         ranges.push(start..source.len());
+    }
+    if !skipped_environments.is_empty() {
+        ranges = merge_reader_ranges(ranges);
+        let tokens = lex_with_ranges(source, config, compiled, &ranges)?;
+        let mut pending = skipped_environments.into_iter().peekable();
+        let mut opens = Vec::new();
+        for token in &tokens {
+            let skip = pending.next_if(|(at, _)| *at == token.span.start);
+            match token.kind {
+                TokenKind::BeginEnvironment => opens.push(skip),
+                TokenKind::EndEnvironment => {
+                    if let Some(Some((opening, skipped))) = opens.pop()
+                        && env_at(source, opening).map(|env| env.0)
+                            == token.environment_at(source).map(|env| env.0)
+                    {
+                        ranges.push(skipped.start..token.span.end.max(skipped.end));
+                    }
+                }
+                TokenKind::Protected => {
+                    if let Some((_, skipped)) = skip {
+                        ranges.push(skipped.start..skipped.end.max(token.span.end));
+                    }
+                }
+                _ => (),
+            }
+        }
     }
     if !legacy_lines.is_empty() {
         let protected = merge_reader_ranges(ranges);
@@ -9687,7 +9776,11 @@ fn parse_blocks_from_tokens<S: NameStore>(
                         .as_bytes()
                         .get(preceding.len().saturating_sub(word.len() + 1))
                         != Some(&b'\\')
-                    && !(in_math && token.kind == TokenKind::OpenBracket);
+                    && !(in_math
+                        && (token.kind == TokenKind::OpenBracket
+                            || word.bytes().all(|byte| {
+                                byte.is_ascii_digit() || matches!(byte, b'.' | b'<' | b'>')
+                            })));
                 let inside_bracket =
                     parent.is_some_and(|i| source.as_bytes()[blocks[i].begin.start] == b'[');
                 if token.kind == TokenKind::OpenBracket

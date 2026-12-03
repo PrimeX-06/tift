@@ -82,8 +82,8 @@ command_signatures! {
     "colseprulecolor" => "omo",
     // colortbl/xcolor: optional model, mandatory color, then left/right
     // overhangs. These trailing options belong to the color declaration.
-    "rowcolor" | "cellcolor" | "columncolor" => "omoo",
-    "arrayrulecolor" => "om",
+    "rowcolor" | "columncolor" => "omoo",
+    "cellcolor" | "arrayrulecolor" => "om",
     "rowcolors" => "ommm",
     // paracol.sty:2827--2884: {region}[column][model]{color}.
     "backgroundcolor" => "moom",
@@ -180,20 +180,22 @@ pub(crate) fn context_invocation_ranges(
     cursor: usize,
     _context: &crate::packages::InvocationContext<'_>,
 ) -> Option<Result<Vec<crate::syntax::xparse::ArgumentSlot>, Range<usize>>> {
-    href_invocation_ranges(source, name, cursor)
+    url_text_invocation_ranges(source, name, cursor)
 }
 
-fn href_invocation_ranges(
+fn url_text_invocation_ranges(
     source: &str,
     name: &str,
     cursor: usize,
 ) -> Option<Result<Vec<crate::syntax::xparse::ArgumentSlot>, Range<usize>>> {
-    if name.trim_end_matches('*') != "href" {
-        return None;
-    }
+    let url_slot = match name.trim_end_matches('*') {
+        "href" => 1,
+        "hyperimage" => 0,
+        _ => return None,
+    };
     let mut cursor = crate::trivia::skip(source, cursor);
     let mut ranges = Vec::new();
-    if source.as_bytes().get(cursor) == Some(&b'[') {
+    if url_slot == 1 && source.as_bytes().get(cursor) == Some(&b'[') {
         let Some(end) = crate::syntax::balanced_end(source, cursor, b'[', b']') else {
             return Some(Err(cursor..source.len()));
         };
@@ -213,7 +215,7 @@ fn href_invocation_ranges(
     ranges.push(crate::syntax::xparse::ArgumentSlot {
         range: cursor..end,
         body: cursor + 1..end - 1,
-        slot: 1,
+        slot: url_slot,
     });
     let text = crate::syntax::xparse::Signature::parse("m")?.slot_ranges(source, end..source.len());
     let Some(text) = text else {
@@ -221,7 +223,7 @@ fn href_invocation_ranges(
         return (source.as_bytes().get(start) == Some(&b'{')).then_some(Err(start..source.len()));
     };
     ranges.extend(text.into_iter().map(|mut argument| {
-        argument.slot = 2;
+        argument.slot = url_slot + 1;
         argument
     }));
     Some(Ok(ranges))
@@ -232,12 +234,12 @@ pub(crate) fn command_data_ranges(
     name: &str,
     cursor: usize,
 ) -> Option<Vec<Range<usize>>> {
-    href_invocation_ranges(source, name, cursor)?
+    url_text_invocation_ranges(source, name, cursor)?
         .ok()
-        .map(|arguments| {
+        .map(|mut arguments| {
+            arguments.pop();
             arguments
                 .into_iter()
-                .filter(|argument| argument.slot < 2)
                 .map(|argument| argument.range)
                 .collect()
         })

@@ -1,6 +1,8 @@
 //! Modular matrix commands from physics2.
 
 specifications! {
+    "slashed" => ("m", "M", ""),
+    "declareslashed" => ("mmmmm", "UUUUU", "mmmmm"),
     "usephysicsmodule" => ("omo", "UUU", "omo"),
     // physics3 uses its own module loader and namespaced double-stroke
     // identity commands, separate from physics2's package interface.

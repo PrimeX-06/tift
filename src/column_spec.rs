@@ -298,6 +298,10 @@ struct LiteralColumn {
 }
 
 impl DeclaredTypes {
+    pub(super) fn overrides_column(&self, column: u8) -> bool {
+        self.columns.contains(&column)
+    }
+
     fn for_rows(&self) -> Self {
         let mut result = self.clone();
         result.columns.clone_from(&self.rows);
@@ -518,7 +522,9 @@ pub(super) fn for_environment(
         }
         "split" => return equation_columns("rl"),
         "eqnarray" | "eqnarray*" => return equation_columns("rcl"),
-        "IEEEeqnarray" | "IEEEeqnarray*" => {
+        name if matches!(name, "IEEEeqnarray" | "IEEEeqnarray*")
+            || crate::packages::equation_floats::ieee_box(name) =>
+        {
             return equation_columns(equation_header_argument(header)?);
         }
         _ => {}
@@ -555,7 +561,7 @@ pub(super) fn empheq_environment(header: &str) -> Option<&str> {
 
 pub(super) fn equation_header_argument(header: &str) -> Option<&str> {
     let mut at = skip(header, 0);
-    if header.as_bytes().get(at) == Some(&b'[') {
+    while header.as_bytes().get(at) == Some(&b'[') {
         at = skip(header, group(header, at, b'[', b']')?.end + 1);
     }
     Some(header[group(header, at, b'{', b'}')?].trim())

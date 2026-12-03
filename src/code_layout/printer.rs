@@ -50,6 +50,7 @@ struct Printer<'a> {
     level: usize,
     expl3_scope_depth: usize,
     marker_prefix: &'a str,
+    algorithm_statements: bool,
 }
 
 impl Printer<'_> {
@@ -145,6 +146,10 @@ impl Printer<'_> {
         let mut cursor = 0;
         let mut text = 0;
         while cursor < source.len() {
+            if !expl3 && statements && source.as_bytes()[cursor] == b'{' {
+                cursor = syntax::balanced_end(source, cursor, b'{', b'}').unwrap_or(source.len());
+                continue;
+            }
             if source.as_bytes()[cursor] == b'%' {
                 self.text(&source[text..cursor], expl3);
                 if !self.output.is_empty() && !self.output.ends_with(['\n', ' ']) {
@@ -204,7 +209,12 @@ impl Printer<'_> {
                 self.append(&compact(&source[cursor..header]));
                 self.newline();
                 self.level += 1;
-                self.body(&source[header..closing], false, false, depth + 1);
+                self.body(
+                    &source[header..closing],
+                    false,
+                    self.algorithm_statements || environment.trim_end_matches('*') != "algorithm",
+                    depth + 1,
+                );
                 self.newline();
                 self.level -= 1;
                 self.append(&source[closing..fragment_end]);
@@ -243,6 +253,31 @@ impl Printer<'_> {
                 "Else" => Some((1, 0)),
                 _ => None,
             };
+            if !expl3 && statements && matches!(name, "KwIn" | "KwOut" | "caption") {
+                let signature = if name == "caption" { "om" } else { "m" };
+                let args = crate::layout::signature_argument_ranges(
+                    source,
+                    end..source.len(),
+                    signature.bytes(),
+                );
+                if let Some(last) = args
+                    .last()
+                    .filter(|arg| source.as_bytes()[arg.start] == b'{')
+                {
+                    self.text(&source[text..cursor], false);
+                    self.newline();
+                    self.append(&compact(&source[cursor..last.end]));
+                    if !source[last.end..]
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with('%')
+                    {
+                        self.newline();
+                    }
+                    cursor = last.end;
+                    text = cursor;
+                    continue;
+                }
+            }
             if !expl3 && let Some((count, first_body)) = shape {
                 let arguments = crate::layout::signature_argument_ranges(
                     source,
@@ -357,13 +392,19 @@ impl Printer<'_> {
     }
 }
 
-pub(super) fn format(opaque: &super::Opaque, expl3: bool, width: usize) -> String {
+pub(super) fn format(
+    opaque: &super::Opaque,
+    expl3: bool,
+    width: usize,
+    algorithm_statements: bool,
+) -> String {
     let mut printer = Printer {
         output: String::new(),
         width,
         level: 0,
         expl3_scope_depth: 0,
         marker_prefix: opaque.marker_prefix.trim_start_matches('\\'),
+        algorithm_statements,
     };
     printer.body(opaque.source(), expl3, false, 0);
     printer.newline();

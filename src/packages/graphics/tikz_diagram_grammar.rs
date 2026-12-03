@@ -11,6 +11,169 @@ use crate::trivia::skip;
 
 pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["deptext"];
 
+pub(crate) fn format_xy_matrices(
+    source: &str,
+    config: &crate::CompiledConfig,
+    parsing: &mut crate::parse_context::ParseContext<'_>,
+) -> Result<String, crate::FormatError> {
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(&config.config);
+    if config.config.syntax.commands.contains_key("xymatrix")
+        || analysis.declared_commands().contains("xymatrix")
+    {
+        return Ok(source.to_owned());
+    }
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut edits = crate::edit_plan::EditPlan::new();
+    for token in parsed.tokens.as_deref().expect("matrix tokens") {
+        if token.kind != syntax::TokenKind::Command || &source[token.span.clone()] != r"\xymatrix" {
+            continue;
+        }
+        let start = token.span.end;
+        let Some(literal) = parsed
+            .protected
+            .get(parsed.protected.partition_point(|r| r.end <= start))
+            .filter(|r| {
+                r.start == start && syntax::balanced_end(source, start, b'{', b'}') == Some(r.end)
+            })
+        else {
+            continue;
+        };
+        let Some(rendered) = render_matrix(
+            source,
+            token.span.start,
+            literal.clone(),
+            "xymatrix",
+            newline,
+            config,
+        ) else {
+            continue;
+        };
+        if rendered != source[literal.clone()] {
+            edits.replace(literal.clone(), rendered);
+        }
+    }
+    edits.apply_ordered(source)
+}
+
+pub(crate) fn render_matrix(
+    source: &str,
+    at: usize,
+    literal: Range<usize>,
+    name: &str,
+    newline: &str,
+    config: &crate::CompiledConfig,
+) -> Option<String> {
+    let settings = &config.config.alignment;
+    let unit = config.config.indent.unit("environment", name);
+    let rows = xy_rows(&source[literal.start + 1..literal.end - 1])?;
+    let mut widths = vec![0; rows.iter().map(Vec::len).max().unwrap_or(0)];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(crate::alignment::measure_width(cell, settings.width));
+        }
+    }
+    let prefix = source[..at].rsplit('\n').next().unwrap_or("");
+    let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
+    let mut rendered = source[literal.start..literal.start + 1].to_owned();
+    for (index, row) in rows.iter().enumerate() {
+        rendered.push_str(newline);
+        rendered.push_str(indent);
+        rendered.push_str(&unit);
+        for (col, cell) in row.iter().enumerate() {
+            rendered.push_str(cell);
+            if col + 1 < row.len() {
+                let gap = widths[col] - crate::alignment::measure_width(cell, settings.width)
+                    + if cell.is_empty() && col == 0 && widths[col] == 0 {
+                        0
+                    } else {
+                        settings.spaces_before
+                    };
+                rendered.extend(std::iter::repeat_n(' ', gap));
+                rendered.push('&');
+                rendered.extend(std::iter::repeat_n(' ', settings.spaces_after));
+            }
+        }
+        if index + 1 < rows.len() {
+            rendered.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
+            rendered.push_str(r"\\");
+        }
+    }
+    rendered.push_str(newline);
+    rendered.push_str(indent);
+    rendered.push_str(&source[literal.end - 1..literal.end]);
+    Some(rendered)
+}
+
+fn xy_rows(body: &str) -> Option<Vec<Vec<&str>>> {
+    if body.contains(['%', '#']) || body.contains("^^") {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut start = 0;
+    let mut cursor = 0;
+    let cell = |text: &'_ str| {
+        !text
+            .trim_matches([' ', '\t', '\r', '\n'])
+            .contains(['\r', '\n'])
+    };
+    while cursor < body.len() {
+        match body.as_bytes()[cursor] {
+            b'{' => {
+                cursor = syntax::balanced_end(body, cursor, b'{', b'}')?;
+                continue;
+            }
+            b'[' => {
+                cursor = syntax::balanced_end(body, cursor, b'[', b']')?;
+                continue;
+            }
+            b'\\' => {
+                let (name, end) = syntax::command_at(body, cursor)?;
+                if name != "\\" {
+                    if !matches!(
+                        name,
+                        "ar" | "&" | "text" | "textbf" | "mathrm" | "mathbf" | "mathcal"
+                    ) && !crate::math_layout::known_math_command(name)
+                    {
+                        return None;
+                    }
+                    cursor = end;
+                    continue;
+                }
+            }
+            b'&' => (),
+            _ => {
+                cursor += body[cursor..].chars().next()?.len_utf8();
+                continue;
+            }
+        }
+        let value = &body[start..cursor];
+        if !cell(value) {
+            return None;
+        }
+        row.push(value.trim_matches([' ', '\t', '\r', '\n']));
+        if body.as_bytes()[cursor] == b'\\' {
+            rows.push(std::mem::take(&mut row));
+            cursor += 2;
+        } else {
+            cursor += 1;
+        }
+        start = cursor;
+    }
+    let value = &body[start..];
+    if !cell(value) || value.trim().is_empty() && row.is_empty() {
+        return None;
+    }
+    row.push(value.trim_matches([' ', '\t', '\r', '\n']));
+    rows.push(row);
+    (rows.len() > 1 && rows.iter().any(|row| row.len() > 1)).then_some(rows)
+}
+
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     match name {
         // tikz-dependency.sty:142,150; the collected matrix body follows O{}.

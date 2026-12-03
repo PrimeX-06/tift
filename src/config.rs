@@ -24,7 +24,7 @@ impl FileKind {
             .any(|suffix| extension.eq_ignore_ascii_case(suffix))
         {
             Some(Self::Tex)
-        } else if extension.eq_ignore_ascii_case("tikz") {
+        } else if extension.eq_ignore_ascii_case("tikz") || extension.eq_ignore_ascii_case("pgf") {
             Some(Self::Tikz)
         } else if ["sty", "def", "cfg", "fd", "bbx", "cbx", "lbx", "dbx"]
             .iter()

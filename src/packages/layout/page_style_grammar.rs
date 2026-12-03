@@ -93,7 +93,7 @@ commands! {
     // nextpage.sty optionally fills a blank page while advancing parity.
     "cleartoevenpage" | "cleartooddpage" | "cleartoevenpage*" | "cleartooddpage*" => "o",
     // chngcntr.sty and the LaTeX kernel counter-within interface.
-    "counterwithin" | "counterwithout" => "mm",
+    "counterwithin" | "counterwithout" => "omm",
     "ihead" | "chead" | "ohead" | "ifoot" | "cfoot" | "ofoot"
         | "lehead" | "cehead" | "rehead" | "lohead" | "cohead" | "rohead"
         | "lefoot" | "cefoot" | "refoot" | "lofoot" | "cofoot" | "rofoot" => "om",
@@ -167,6 +167,7 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
     };
     let separated_star = !name.ends_with('*') && next_token(source, cursor) == Some(b'*');
     match base {
+        "counterwithin" | "counterwithout" if separated_star => Some("momm"),
         "titleformat" if name.ends_with('*') => Some("mm"),
         "titleformat" if separated_star => Some("mmm"),
         "titlerule" if name.ends_with('*') => Some("om"),

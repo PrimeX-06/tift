@@ -64,13 +64,26 @@ enum EncodingFallback {
 }
 
 impl SourceFile {
+    pub(super) fn pgf_image(path: &Path, bytes: &[u8]) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pgf"))
+            && bytes.starts_with(b"PGF")
+            && bytes
+                .iter()
+                .skip(3)
+                .take(13)
+                .any(|byte| byte.is_ascii_control() && !byte.is_ascii_whitespace())
+    }
     pub(super) fn buffer(
         path: &Path,
         bytes: Vec<u8>,
         project_label: Option<&str>,
     ) -> Result<Self, String> {
         if let Some(label) = project_label {
-            if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+            if !bytes.contains(&0)
+                && !Self::pgf_image(path, &bytes)
+                && std::str::from_utf8(&bytes).is_ok()
+            {
                 return Ok(Self {
                     text: Arc::new(String::from_utf8(bytes).expect("valid UTF-8")),
                     original: None,
@@ -146,6 +159,9 @@ impl SourceFile {
         bytes: &[u8],
         input_default: Option<&str>,
     ) -> Result<(Codec, EncodingFallback), String> {
+        if Self::pgf_image(path, bytes) {
+            return Err("binary PGF image".into());
+        }
         // A UTF-16 BOM lets us read its header. UTF-16 is accepted only when
         // that header explicitly selects it, just like other legacy encodings.
         let bootstrap = if bytes.starts_with(&[0xff, 0xfe]) {

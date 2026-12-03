@@ -931,7 +931,18 @@ pub(crate) fn format_code_with_context(
         // A conditional or catcode region is kept together with all of its bytes.
         opaque.retain(|range| !range.is_empty());
         let opaque = Opaque::new(original, opaque);
-        let formatted = printer::format(&opaque, expl3, config.config.indent.width);
+        let algorithm_statements = !expl3
+            && parsed
+                .analysis(&config.config)
+                .model()
+                .invocation_context_at(fragment.start)
+                .has_package("algorithm2e");
+        let formatted = printer::format(
+            &opaque,
+            expl3,
+            config.config.indent.width,
+            algorithm_statements,
+        );
         let line_start = source[..fragment.start]
             .rfind('\n')
             .map_or(0, |position| position + 1);

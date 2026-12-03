@@ -74,6 +74,10 @@ pub(crate) mod scientific_package_registry;
 pub(crate) use scientific_package_registry as scientific;
 #[path = "alignment/horizontal_rule_grammar.rs"]
 pub(crate) mod horizontal_rule_grammar;
+#[path = "graphics/placed_object_layout.rs"]
+pub(crate) mod placed_object_layout;
+#[path = "scientific/scheme_statement_layout.rs"]
+pub(crate) mod scheme_statement_layout;
 pub(crate) use horizontal_rule_grammar as table_rules;
 #[path = "alignment/table_environment_grammar.rs"]
 pub(crate) mod table_environment_grammar;

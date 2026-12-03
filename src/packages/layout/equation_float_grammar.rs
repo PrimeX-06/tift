@@ -5,7 +5,24 @@ use std::collections::BTreeMap;
 
 // empheq.sty:832; cases.sty:47,124. The display wrapper's options and
 // left-hand expression precede the alignment body.
-pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["empheq", "numcases", "subnumcases"];
+pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
+    "empheq",
+    "numcases",
+    "subnumcases",
+    "IEEEeqnarraybox",
+    "IEEEeqnarraybox*",
+    "IEEEeqnarrayboxm",
+    "IEEEeqnarrayboxm*",
+    "IEEEeqnarrayboxt",
+    "IEEEeqnarrayboxt*",
+];
+
+pub(crate) fn ieee_box(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('*'),
+        "IEEEeqnarraybox" | "IEEEeqnarrayboxm" | "IEEEeqnarrayboxt"
+    )
+}
 
 // threeparttable.sty:258--274 and threeparttablex.sty:36--40,60--63.
 // TableNotes stores a tablenotes body for insertion into a longtable.
@@ -14,6 +31,7 @@ pub(crate) const LIST_ENVIRONMENTS: &[&str] = &["tablenotes", "TableNotes"];
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         "empheq" => "om",
+        name if ieee_box(name) => "ooom",
         "numcases" | "subnumcases" => "m",
         // threeparttable.sty:107,122 uses optional vertical placement.
         "threeparttable" | "measuredfigure" | "tablenotes" | "TableNotes" => "o",
@@ -54,9 +72,9 @@ pub(crate) fn command_signature(source: &str, name: &str, cursor: usize) -> Opti
         // separate from the printable caption and body.
         "newfloat" => "mmmo",
         "DeclareFloatingEnvironment" => "om",
-        "SetupFloatingEnvironment" | "floatname" => "mm",
+        "SetupFloatingEnvironment" | "floatname" | "floatplacement" => "mm",
         "floatstyle" => "m",
-        "restylefloat" => "om",
+        "restylefloat" => "s m",
         // subfig.sty: [list entry][caption]{subfloat body}.
         "subfloat" => "oom",
         "subref" => "m",

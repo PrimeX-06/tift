@@ -68,6 +68,7 @@ macro_rules! specifications {
 #[path = "equation_arrow_grammar.rs"]
 mod equation_arrow_grammar;
 use equation_arrow_grammar as arrows;
+pub(crate) use proofs::{BUSSPROOFS_ABBREVIATIONS, proof_statement_break};
 #[path = "calculus_command_grammar.rs"]
 mod calculus_command_grammar;
 use calculus_command_grammar as calculus;

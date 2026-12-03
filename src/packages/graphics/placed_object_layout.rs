@@ -1,0 +1,77 @@
+use crate::packages::context::InvocationContext;
+use crate::{syntax, trivia};
+
+fn option_end(source: &str, start: usize) -> Option<usize> {
+    let mut cursor = start + 1;
+    while let Some(&byte) = source.as_bytes().get(cursor) {
+        match byte {
+            b']' => return Some(cursor + 1),
+            b'}' => return None,
+            b'{' => cursor = syntax::balanced_end(source, cursor, b'{', b'}')?,
+            b'\\' => cursor = syntax::command_at(source, cursor)?.1,
+            b'%' => cursor += source[cursor..].find('\n')? + 1,
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn decimal_tail(input: &str) -> Option<&str> {
+    let unsigned = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let digits = |ch: char| ch.is_ascii_digit();
+    let tail = unsigned.trim_start_matches(digits);
+    let fraction = tail.strip_prefix('.').unwrap_or(tail);
+    let rest = fraction.trim_start_matches(digits);
+    (tail.len() < unsigned.len() || rest.len() < fraction.len()).then_some(rest)
+}
+
+fn coordinate_end(source: &str, start: usize) -> Option<usize> {
+    let mut tail = source.get(start..)?.strip_prefix('(')?;
+    for delimiter in [',', ')'] {
+        tail = decimal_tail(tail.trim_start_matches([' ', '\t']))?
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix(delimiter)?;
+    }
+    Some(source.len() - tail.len())
+}
+
+pub(crate) fn sibling_end(
+    source: &str,
+    _at: usize,
+    end: usize,
+    env: &str,
+    name: &str,
+    context: &InvocationContext<'_>,
+) -> Option<usize> {
+    let (package, signature) = match (env, name) {
+        ("floatrow" | "subfloatrow" | "subfloatrow*", "floatbox") => ("floatrow", "omooomm"),
+        ("floatrow" | "subfloatrow" | "subfloatrow*", "ffigbox" | "ttabbox" | "fcapside") => {
+            ("floatrow", "ooomm")
+        }
+        ("dependency", "deproot") => ("tikz-dependency", "omm"),
+        ("dependency", "depedge") => ("tikz-dependency", "ommm"),
+        ("dependency", "wordgroup" | "groupedge") => ("tikz-dependency", "ommmm"),
+        ("overpic" | "Overpic", "put") => ("overpic", "pm"),
+        ("overpic" | "Overpic", "multiput") => ("overpic", "ppnm"),
+        _ => return None,
+    };
+    if !context.has_package(package) {
+        return None;
+    }
+    signature.bytes().try_fold(end, |cursor, slot| {
+        let start = trivia::header_trivia_end(source, cursor, source.len())?;
+        match slot {
+            b'o' if source.as_bytes().get(start) == Some(&b'[') => option_end(source, start),
+            b'o' => Some(cursor),
+            b'p' => coordinate_end(source, start),
+            b'm' => syntax::balanced_end(source, start, b'{', b'}'),
+            b'n' => {
+                let end = syntax::balanced_end(source, start, b'{', b'}')?;
+                let count = source[start + 1..end - 1].trim_matches([' ', '\t']);
+                (!count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then_some(end)
+            }
+            _ => None,
+        }
+    })
+}

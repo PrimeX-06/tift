@@ -46,6 +46,17 @@ pub(crate) fn known_command(name: &str) -> bool {
         || matches!(
             name,
             "alpha"
+                | "Gamma"
+                | "Delta"
+                | "Theta"
+                | "Lambda"
+                | "Xi"
+                | "Pi"
+                | "Sigma"
+                | "Upsilon"
+                | "Phi"
+                | "Psi"
+                | "Omega"
                 | "beta"
                 | "gamma"
                 | "delta"

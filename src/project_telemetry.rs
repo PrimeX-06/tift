@@ -110,7 +110,7 @@ impl ProjectReports {
         debug_assert!(trace.stack.is_empty());
         let mut metrics = graph.metrics.take().expect("traced graph metrics");
         metrics.graphs = 1;
-        metrics.files = graph.files.len();
+        metrics.files += graph.files.len();
         metrics.visits = trace.visits;
         metrics.elapsed = trace.started.elapsed();
         metrics.source_bytes = graph.source.len();

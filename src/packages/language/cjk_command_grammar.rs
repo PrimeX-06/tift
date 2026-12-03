@@ -52,9 +52,10 @@ commands! {
     "ctexset" | "zihao" | "ziju" => ("m", "m"),
     "CTEXsetup" => ("om", "om"),
     "CTEXoptions" => ("o", "o"),
+    "CTEXnumber" | "CTEXdigits" => ("mm", "mm"),
     "xeCJKsetup" | "normalspacedchars" | "defaultCJKfontfeatures"
         | "xeCJKsetemboldenfactor" | "xeCJKsetslantfactor" | "punctstyle"
-        | "CJKsetecglue" => ("m", "m"),
+        | "CJKsetecglue" | "xeCJKsetecglue" => ("m", "m"),
     "xeCJKDeclareCharClass" | "xeCJKDeclareSubCJKBlock" | "xeCJKsetwidth" => ("s m m", "s m m"),
     "xeCJKCancelSubCJKBlock" | "xeCJKRestoreSubCJKBlock" => ("s m", "s m"),
     "xeCJKsetkern" | "xeCJKsetcharclass" => ("mmm", "mmm"),
@@ -63,7 +64,7 @@ commands! {
         | "setCJKmathfont" | "CJKfontspec" => ("omo", "omo"),
     "setCJKfamilyfont" | "setCJKfallbackfamilyfont" => ("momo", "momo"),
     "newCJKfontfamily" => ("omomo", "omomo"),
-    "addCJKfontfeatures" => ("s o m", "s o m"),
+    "addCJKfontfeatures" | "addCJKfontfeature" => ("s o m", "s o m"),
     "CJKfamily" => ("t+ t- m", "t+ t- m"),
     "CJKunderline" | "CJKunderwave" | "CJKunderdblline" | "CJKsout" | "CJKxout"
         | "xeCJKfntefon" => ("s t- s o m", "s t- s o"),
@@ -89,7 +90,8 @@ commands! {
     "newzhlipsum" => ("mm", "mm"),
     "CJKchar" => ("omm", "omm"),
     "CJKenc" | "CJKshape" | "CJKcaption" | "CJKnumber" => ("m", "m"),
-    "CJKfontenc" | "CJKencfamily" | "CJKencshape" => ("mm", "mm"),
+    "CJKfontenc" => ("mm", "mm"),
+    "CJKencfamily" | "CJKencshape" => ("omm", "omm"),
     "CJKdigits" => ("s m", "s m"),
     "CJKspace" | "CJKnospace" | "CJKtilde" | "CJKCJKchar" | "CJKhangulchar"
         | "CJKlatinchar" | "CJKhwkatakana" | "CJKnohwkatakana"

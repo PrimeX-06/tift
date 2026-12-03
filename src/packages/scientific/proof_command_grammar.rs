@@ -49,6 +49,81 @@ fn ebproof_context(context: &InvocationContext<'_>) -> bool {
         && context.environment() == Some("prooftree")
 }
 
+pub(crate) const BUSSPROOFS_ABBREVIATIONS: &[(&str, &str)] = &[
+    ("AX", "Axiom"),
+    ("AXC", "AxiomC"),
+    ("UI", "UnaryInf"),
+    ("UIC", "UnaryInfC"),
+    ("BI", "BinaryInf"),
+    ("BIC", "BinaryInfC"),
+    ("TI", "TrinaryInf"),
+    ("TIC", "TrinaryInfC"),
+    ("QI", "QuaternaryInf"),
+    ("QIC", "QuaternaryInfC"),
+    ("QuI", "QuinaryInf"),
+    ("QuIC", "QuinaryInfC"),
+    ("LL", "LeftLabel"),
+    ("RL", "RightLabel"),
+    ("DP", "DisplayProof"),
+];
+
+pub(crate) fn proof_statement_break(
+    environment: &str,
+    name: &str,
+    context: &InvocationContext<'_>,
+    tight: bool,
+) -> Option<(crate::config::BreakMode, bool)> {
+    use crate::config::BreakMode;
+    if environment == "prooftree"
+        && context.environment() == Some("prooftree")
+        && context.has_package("bussproofs")
+        && !context.possibly_has_package("ebproof")
+        && !context.possibly_has_package("proof")
+        && matches!(
+            name,
+            "AxiomC"
+                | "UnaryInfC"
+                | "BinaryInfC"
+                | "TrinaryInfC"
+                | "QuaternaryInfC"
+                | "QuinaryInfC"
+                | "Axiom"
+                | "UnaryInf"
+                | "BinaryInf"
+                | "TrinaryInf"
+                | "QuaternaryInf"
+                | "QuinaryInf"
+                | "LeftLabel"
+                | "RightLabel"
+        )
+    {
+        return Some((
+            if tight {
+                BreakMode::CommentLine
+            } else {
+                BreakMode::Line
+            },
+            false,
+        ));
+    }
+    if environment == "prooftree"
+        && ebproof_context(context)
+        && matches!(
+            name,
+            "hypo" | "infer" | "ellipsis" | "ebproofhypo" | "ebproofinfer" | "ebproofellipsis"
+        )
+    {
+        Some((BreakMode::Line, false))
+    } else if mathpartir_environment(environment)
+        && context.has_package("mathpartir")
+        && name == "and"
+    {
+        Some((BreakMode::Line, true))
+    } else {
+        None
+    }
+}
+
 pub(super) fn context_ambiguous(
     name: &str,
     context: &InvocationContext<'_>,

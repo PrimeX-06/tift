@@ -11,6 +11,42 @@ use std::ops::Range;
 
 pub(crate) const ALIGNMENT_ENVIRONMENTS: &[&str] = &["quantikz", "tikztimingtable"];
 
+pub(crate) fn sibling_end(
+    source: &str,
+    end: usize,
+    env: &str,
+    name: &str,
+    context: &super::InvocationContext<'_>,
+    known_command: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let optional = |cursor| syntax::arguments::signature_end(source, cursor, "o");
+    let group =
+        |cursor, open, close| syntax::balanced_end(source, skip(source, cursor), open, close);
+    match (env, name) {
+        ("tikzpicture" | "scope" | "Layer", "Vertex") if context.has_package("tikz-network") => {
+            group(optional(end)?, b'{', b'}')
+        }
+        ("tikzpicture" | "scope" | "Layer", "Edge") if context.has_package("tikz-network") => {
+            group(group(optional(end)?, b'(', b')')?, b'(', b')')
+        }
+        (
+            "axis" | "semilogxaxis" | "semilogyaxis" | "loglogaxis" | "polaraxis" | "smithchart"
+            | "groupplot",
+            "addlegendimage",
+        ) if context.has_package("pgfplots") => {
+            let image_end = group(optional(end)?, b'{', b'}')?;
+            let (entry, cursor) = syntax::command_at(source, skip(source, image_end))?;
+            if !matches!(entry, "addlegendentry" | "addlegendentryexpanded")
+                || !known_command(entry)
+            {
+                return None;
+            }
+            group(optional(cursor)?, b'{', b'}')
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // pgfplots.code.tex:12702--12733; groupplots:460--478. The axis

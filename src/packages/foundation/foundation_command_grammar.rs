@@ -302,8 +302,25 @@ pub(crate) fn declaration_signature(source: &str, name: &str, end: usize) -> Opt
     }
 }
 
+fn string_arguments(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name.trim_end_matches('*') {
+        "StrLen" => ("mo", "mo"),
+        "StrChar" | "StrLeft" | "StrRight" | "StrCount" | "StrGobbleLeft" | "StrGobbleRight"
+        | "StrCompare" => ("mmo", "mmo"),
+        "StrMid" => ("mmmo", "mmmo"),
+        "StrBetween" | "StrSubstitute" => ("ommmo", "ommmo"),
+        "StrBefore" | "StrBehind" | "StrDel" | "StrPosition" => ("ommo", "ommo"),
+        "IfStrEq" | "IfBeginWith" | "IfEndWith" => ("mmmm", "mm"),
+        "IfSubStr" => ("ommmm", "omm"),
+        _ => return None,
+    })
+}
+
 /// Ordered citation notes and delayed macro-patching arguments.
 pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
+    if let Some((shape, _)) = string_arguments(name) {
+        return Some(shape);
+    }
     if name == "setbeamertemplate" {
         let after_name = syntax::arguments::signature_end(source, end, "m")?;
         return Some(
@@ -358,7 +375,8 @@ pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<
 }
 
 pub(crate) fn is_metadata_command(name: &str) -> bool {
-    matches!(name, "algblockdefx" | "algcblockdefx")
+    string_arguments(name).is_some()
+        || matches!(name, "algblockdefx" | "algcblockdefx")
         || stored_kernel_signature(name).is_some()
         || matches!(
             name.trim_end_matches('*'),
@@ -415,6 +433,9 @@ pub(crate) fn is_recording_command(name: &str) -> bool {
 /// Search/replacement tokens and appended code retain their source bytes.
 /// Immediate success/failure branches remain available for nested formatting.
 pub(crate) fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize> {
+    if let Some((_, data)) = string_arguments(name) {
+        return syntax::arguments::signature_end(source, end, data);
+    }
     if name == "setbeamertemplate" {
         return syntax::arguments::signature_end(
             source,
@@ -708,4 +729,29 @@ pub(crate) fn physics_matrix_end(source: &str, name: &str, end: usize) -> Option
         found = true;
     }
     found.then_some(cursor)
+}
+
+pub(crate) fn single_physics_matrix(
+    source: &str,
+    end: usize,
+    limit: usize,
+) -> Option<std::ops::Range<usize>> {
+    let mut start = trivia(source, end);
+    if source.as_bytes().get(start) == Some(&b'*') {
+        start = trivia(source, start + 1);
+    }
+    let close = match *source.as_bytes().get(start)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b'|' => b'|',
+        _ => return None,
+    };
+    let open = source.as_bytes()[start];
+    let finish = if matches!(open, b'{' | b'[') {
+        syntax::balanced_end(source, start, open, close)?
+    } else {
+        delimited_end(source, start, open, close)?
+    };
+    (finish == limit).then_some(start..finish)
 }

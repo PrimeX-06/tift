@@ -8,6 +8,72 @@ pub(crate) struct Signature {
     pub domains: &'static str,
 }
 
+pub(crate) fn tabstack_matrix(name: &str) -> bool {
+    matches!(
+        name,
+        "Matrixstack"
+            | "tabbedVectorstack"
+            | "parenMatrixstack"
+            | "braceMatrixstack"
+            | "bracketMatrixstack"
+            | "vertMatrixstack"
+    )
+}
+
+pub(crate) fn substack_breaks(
+    source: &str,
+    command: &crate::syntax::Token,
+    following: &[crate::syntax::Token],
+    config: &crate::CompiledConfig,
+) -> Option<Vec<usize>> {
+    use crate::syntax::TokenKind;
+    let start = crate::trivia::skip(source, command.span.end);
+    let end = crate::syntax::balanced_end(source, start, b'{', b'}')?;
+    let call = &source[command.span.start..end];
+    if !call.contains(r"\\")
+        || (!call.contains('\n')
+            && crate::wrap::display_width(call, 0, config.config.indent.width)
+                <= config.config.wrap.columns)
+    {
+        return None;
+    }
+    let mut breaks = Vec::new();
+    let mut depth = 0usize;
+    let mut row_start = start + 1;
+    for token in following
+        .iter()
+        .take_while(|token| token.span.start < end - 1)
+    {
+        if token.span.start <= start {
+            continue;
+        }
+        match token.kind {
+            TokenKind::Comment
+            | TokenKind::Protected
+            | TokenKind::BeginEnvironment
+            | TokenKind::EndEnvironment => return None,
+            TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseBrace => depth = depth.checked_sub(1)?,
+            TokenKind::Command if depth == 0 && &source[token.span.clone()] == r"\\" => {
+                if source[row_start..token.span.start].trim().is_empty()
+                    || source[token.span.end..end - 1]
+                        .trim_start()
+                        .starts_with(['*', '['])
+                {
+                    return None;
+                }
+                row_start = token.span.end;
+                breaks.push(row_start);
+            }
+            _ => (),
+        }
+    }
+    if breaks.is_empty() || source[row_start..end - 1].trim().is_empty() {
+        return None;
+    }
+    Some(breaks)
+}
+
 pub(crate) fn command(name: &str) -> Option<Signature> {
     let (shape, domains) = match name.trim_end_matches('*') {
         // mathtools: style selector followed by math; bracket dimensions stay data.
@@ -27,6 +93,7 @@ pub(crate) fn command(name: &str) -> Option<Signature> {
         "mathbb" | "mathfrak" | "mathcal" | "mathscr" | "mathbbm" | "mathds" | "bm" => ("m", "M"),
         // centernot measures and overlays one complete relation operand.
         "centernot" => ("m", "M"),
+        "stackrel" | "stackbin" => ("omm", "MMM"),
         // esvect vectors are a single math operand; the starred spelling
         // adds a second operand for an attached subscript.
         "vv" if name.ends_with('*') => ("mm", "MM"),

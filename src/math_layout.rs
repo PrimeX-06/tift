@@ -1575,7 +1575,11 @@ fn greedy_breaks(
         if candidate && atom.class == MathClass::Rel && first_relation.is_none() {
             first_relation = Some(atom);
         }
-        if candidate && atom.range.start > start {
+        if candidate
+            && atom.range.start > start
+            && !source[..preceding_end].ends_with("\\ ")
+            && !source[..preceding_end].ends_with("\\\t")
+        {
             pieces.push(start..preceding_end);
             start = atom.range.start
         }

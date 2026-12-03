@@ -2414,6 +2414,7 @@ fn table_rule_boundaries(
     let mut depth = 0usize;
     let mut skip_until = 0;
     let mut output = Vec::new();
+    let mut previous_object = None;
     for token in tokens {
         if token.span.start < skip_until {
             continue;
@@ -2449,13 +2450,204 @@ fn table_rule_boundaries(
                     continue;
                 };
                 let block = &blocks[i];
+                let name = &source[token.span.start + 1..token.span.end];
+                if matches!(name, "li" | "zi")
+                    && block.name.as_str() == "codebox"
+                    && depth == baseline
+                    && !index.filecontents_ancestors[i]
+                    && !declared_commands.contains(name)
+                    && !declared_environments.contains("codebox")
+                    && !config.config.syntax.commands.contains_key(name)
+                    && !config
+                        .config
+                        .syntax
+                        .environment_arguments
+                        .contains_key("codebox")
+                    && !config.config.breaks.rules.contains_key(name)
+                    && config
+                        .config
+                        .breaks
+                        .rule("environment", "codebox")
+                        .is_some_and(|rule| rule.row == BreakMode::Line)
+                {
+                    let context = index
+                        .analysis
+                        .model()
+                        .invocation_context_at(token.span.start);
+                    if context.has_package("clrscode3e") && !context.possibly_has_package("codebox")
+                    {
+                        let mode = if source.as_bytes()[token.span.start - 1].is_ascii_whitespace()
+                        {
+                            BreakMode::Line
+                        } else {
+                            BreakMode::CommentLine
+                        };
+                        output.push((token.span.start, mode, true, EditOrigin::TableRow));
+                    }
+                }
+                if depth == baseline
+                    && matches!(
+                        name,
+                        "ganttnewline"
+                            | "Vertex"
+                            | "Edge"
+                            | "addlegendimage"
+                            | "ffigbox"
+                            | "ttabbox"
+                            | "floatbox"
+                            | "fcapside"
+                            | "depedge"
+                            | "deproot"
+                            | "wordgroup"
+                            | "groupedge"
+                            | "put"
+                            | "multiput"
+                    )
+                    && token.span.end <= block.body.end
+                    && !index.filecontents_ancestors[i]
+                    && !declared_environments.contains(block.name.as_str())
+                    && !config
+                        .config
+                        .syntax
+                        .environment_arguments
+                        .contains_key(block.name.as_str())
+                    && config
+                        .config
+                        .breaks
+                        .rule("environment", &block.name)
+                        .is_some_and(|rule| rule.row == BreakMode::Line)
+                {
+                    let known = |name: &str| {
+                        !declared_commands.contains(name)
+                            && !config.config.syntax.commands.contains_key(name)
+                            && !config.config.breaks.rules.contains_key(name)
+                            && !config
+                                .config
+                                .protect
+                                .commands
+                                .iter()
+                                .any(|command| command == name)
+                    };
+                    if known(name) {
+                        let context = index
+                            .analysis
+                            .model()
+                            .invocation_context_at(token.span.start);
+                        let input = &source[..block.body.end];
+                        if name == "ganttnewline"
+                            && block.name.as_str() == "ganttchart"
+                            && context.has_package("pgfgantt")
+                            && let Some(end) =
+                                syntax::arguments::signature_end(input, token.span.end, "o")
+                            && let Some(next) = input[end..]
+                                .trim_start_matches([' ', '\t'])
+                                .as_bytes()
+                                .first()
+                            && !matches!(next, b'\r' | b'\n' | b'%')
+                        {
+                            let mode = if input.as_bytes()[end].is_ascii_whitespace() {
+                                BreakMode::Line
+                            } else {
+                                BreakMode::CommentLine
+                            };
+                            output.push((end, mode, false, EditOrigin::TableRow));
+                        } else if let Some(end) = crate::packages::circuits_timing::sibling_end(
+                            input,
+                            token.span.end,
+                            &block.name,
+                            name,
+                            &context,
+                            known,
+                        )
+                        .or_else(|| {
+                            crate::packages::placed_object_layout::sibling_end(
+                                input,
+                                token.span.start,
+                                token.span.end,
+                                &block.name,
+                                name,
+                                &context,
+                            )
+                        }) {
+                            if let Some((parent, last)) = previous_object
+                                && i == parent
+                                && last <= token.span.start
+                                && source[last..token.span.start]
+                                    .bytes()
+                                    .all(|byte| matches!(byte, b' ' | b'\t'))
+                            {
+                                let mode = if last == token.span.start {
+                                    BreakMode::CommentLine
+                                } else {
+                                    BreakMode::Line
+                                };
+                                output.push((token.span.start, mode, true, EditOrigin::TableRow));
+                            }
+                            previous_object = Some((i, end));
+                            skip_until = end;
+                        }
+                    }
+                }
+                if depth == baseline
+                    && matches!(
+                        block.name.as_str(),
+                        "prooftree" | "mathpar" | "mathparpagebreakable"
+                    )
+                    && !index.filecontents_ancestors[i]
+                    && !declared_environments.contains(block.name.as_str())
+                    && !config
+                        .config
+                        .syntax
+                        .environment_arguments
+                        .contains_key(block.name.as_str())
+                    && config
+                        .config
+                        .breaks
+                        .rule("environment", &block.name)
+                        .is_some_and(|rule| rule.row == BreakMode::Line)
+                {
+                    let name = &source[token.span.start + 1..token.span.end];
+                    let proof_name = index
+                        .analysis
+                        .model()
+                        .invocation_rule(token.span.start)
+                        .filter(|rule| {
+                            rule.origin == crate::source_model::RuleOrigin::Builtin
+                                && rule.name != name
+                        })
+                        .map(|rule| rule.name.as_str());
+                    let recognized = proof_name.is_some() || !declared_commands.contains(name);
+                    if recognized
+                        && !config.config.syntax.commands.contains_key(name)
+                        && let Some((before, after)) =
+                            crate::packages::scientific::proof_statement_break(
+                                &block.name,
+                                proof_name.unwrap_or(name),
+                                &index
+                                    .analysis
+                                    .model()
+                                    .invocation_context_at(token.span.start),
+                                !source.as_bytes()[token.span.start - 1].is_ascii_whitespace(),
+                            )
+                    {
+                        output.push((token.span.start, before, true, EditOrigin::TableRow));
+                        if after {
+                            output.push((
+                                token.span.end,
+                                BreakMode::Line,
+                                false,
+                                EditOrigin::TableRow,
+                            ));
+                        }
+                    }
+                }
                 if matches!(
                     &source[token.span.clone()],
                     "\\intertext" | "\\shortintertext"
                 ) && depth == baseline
                     && matches!(
                         block.name.trim_end_matches('*'),
-                        "align" | "alignat" | "flalign" | "xalignat"
+                        "align" | "alignat" | "flalign" | "xalignat" | "gather"
                     )
                     && !index.filecontents_ancestors[i]
                     && !declared_environments.contains(block.name.as_str())
@@ -2590,6 +2782,8 @@ fn apply_breaks(
         && !source.contains("\\begin")
         && !source.contains("\\foreach")
         && !source.contains("\\tikz")
+        && !source.contains("substack")
+        && !source.contains(r"\schemestart")
         && config.config.syntax.environment_aliases.is_empty()
         && config.config.syntax.inferred_environment_aliases.is_empty()
         && config.config.syntax.environment_alias_events.is_empty()
@@ -2632,6 +2826,18 @@ fn apply_breaks(
     let mut boundaries: BTreeMap<usize, Boundary> = BTreeMap::new();
     let mut edits = crate::edit_plan::EditPlan::new();
     let mut preserved_path_begins = std::collections::HashSet::new();
+    if config.config.indent.algpseudocode && source.contains("algorithmic") {
+        for block in blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Verbatim && block.name == "algorithmic")
+        {
+            for gap in
+                crate::packages::code_algorithms::statement_breaks(source, block, config, analysis)
+            {
+                edits.replace(gap, ending);
+            }
+        }
+    }
     let mut record = |pos, mode, before, origin: EditOrigin| {
         if mode == BreakMode::Preserve {
             return;
@@ -2861,6 +3067,42 @@ fn apply_breaks(
                     false,
                 );
             }
+        }
+    }
+    if config.config.math.enabled
+        && config.config.math.wrap == crate::math_layout::MathWrap::Break
+        && source.contains("substack")
+    {
+        for (index, token) in tokens.iter().enumerate() {
+            if token.kind == syntax::TokenKind::Command
+                && let name = &source[token.span.start + 1..token.span.end]
+                && (name == "substack"
+                    || name == "crampedsubstack"
+                        && analysis
+                            .model()
+                            .invocation_context_at(token.span.start)
+                            .has_package("mathtools"))
+                && !declared_commands.contains(name)
+                && !config.config.syntax.commands.contains_key(name)
+                && !config.config.breaks.rules.contains_key(name)
+                && let Some(breaks) = crate::packages::math::substack_breaks(
+                    source,
+                    token,
+                    &tokens[index + 1..],
+                    config,
+                )
+            {
+                for pos in breaks {
+                    record(pos, BreakMode::Line, false, EditOrigin::Layout);
+                }
+            }
+        }
+    }
+    if source.contains(r"\schemestart") {
+        for (pos, mode, before) in
+            crate::packages::scheme_statement_layout::boundaries(source, tokens, config, analysis)
+        {
+            record(pos, mode, before, EditOrigin::TableRow);
         }
     }
     for (pos, mode, origin) in row_boundaries(

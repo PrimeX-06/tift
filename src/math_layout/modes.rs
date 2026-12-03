@@ -175,7 +175,7 @@ impl MathModes {
                     || crate::tikz_scan::environment(&block.name)
                     || matches!(
                         block.name.as_str(),
-                        "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"
+                        "CD" | "tabular" | "tabular*" | "tabularx" | "tabulary" | "longtable"
                     ) && !config
                         .config
                         .syntax

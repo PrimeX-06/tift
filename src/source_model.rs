@@ -99,6 +99,7 @@ pub struct Conditional {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Replacement {
+    BussproofsAbbreviation(&'static str),
     Boundary(EnvironmentAlias),
     Column(String),
     VerbatimEnvironment(crate::config::VerbatimTerminator),
@@ -2077,8 +2078,41 @@ impl SemanticReader<'_> {
                 pos += 1;
                 continue;
             }
-            let current_binding = bindings.get(name);
             let configured_rule = config.syntax.commands.get(name);
+            if name == "EnableBpAbbreviations"
+                && configured_rule.is_none()
+                && !bindings.contains_key(name)
+                && certain
+                && self.semantic.context.at(start).has_package("bussproofs")
+            {
+                for &(short, full) in crate::packages::scientific::BUSSPROOFS_ABBREVIATIONS {
+                    let meaning = if !bindings.contains_key(full)
+                        && !config.syntax.commands.contains_key(full)
+                    {
+                        Replacement::BussproofsAbbreviation(full)
+                    } else {
+                        Replacement::Unknown
+                    };
+                    assign(
+                        &mut bindings,
+                        &mut scopes,
+                        short,
+                        Binding {
+                            replacement: meaning,
+                            candidate: false,
+                            signature: None,
+                            condition: None,
+                            literal_arguments: false,
+                            literal_slots: 0,
+                            stored_slots: 0,
+                            math_signature: None,
+                            global: false,
+                        },
+                        false,
+                    );
+                }
+            }
+            let current_binding = bindings.get(name);
             let unshadowed = current_binding.is_none() && configured_rule.is_none();
             if matches!(name, "newcolumntype" | "renewcolumntype")
                 && let Some((letter, body)) = crate::alignment::column_declaration(self.source, end)
@@ -2240,7 +2274,9 @@ impl SemanticReader<'_> {
                     origin: RuleOrigin::Configuration,
                     span: Some(start..end),
                 })
-            } else if let Some(binding) = current_binding {
+            } else if let Some(binding) = current_binding.filter(|binding| {
+                !matches!(binding.replacement, Replacement::BussproofsAbbreviation(_))
+            }) {
                 let meaning = binding_meaning(name, binding, &bindings);
                 Some(SyntaxRule {
                     name: name.to_owned(),
@@ -2249,14 +2285,23 @@ impl SemanticReader<'_> {
                     span: Some(start..end),
                 })
             } else {
+                let signature_name = match current_binding.map(|binding| &binding.replacement) {
+                    Some(Replacement::BussproofsAbbreviation(full)) => *full,
+                    _ => control,
+                };
                 crate::packages::command_signature_in_context(
                     self.source,
-                    control,
+                    signature_name,
                     end,
                     &self.semantic.context.at(start),
                 )
                 .map(|signature| SyntaxRule {
-                    name: name.to_owned(),
+                    name: if signature_name == control {
+                        name
+                    } else {
+                        signature_name
+                    }
+                    .to_owned(),
                     meaning: RuleMeaning::Arguments(EnvironmentArguments {
                         signature: Some(signature.into()),
                         ..Default::default()

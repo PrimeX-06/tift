@@ -16,11 +16,11 @@ specifications! {
     "tag" => ("m", "U", "m"),
     "eqref" => ("m", "U", "m"),
     "refeq" | "noeqref" => ("m", "U", "m"),
-    "numberwithin" => ("mm", "UU", "mm"),
+    "numberwithin" => ("somm", "UUUU", "somm"),
     "allowdisplaybreaks" | "displaybreak" => ("o", "U", "o"),
     "raisetag" => ("m", "U", "m"),
     // mathtools tag forms retain all delimiter and format tokens as data.
-    "newtagform" | "renewtagform" => ("mmm", "UUU", "mmm"),
+    "newtagform" | "renewtagform" => ("momm", "UUUU", "momm"),
     "usetagform" => ("m", "U", "m"),
     // nccmath medium-size math wrappers and fraction helpers.
     "medmath" | "medop" | "medint" => ("m", "M", ""),

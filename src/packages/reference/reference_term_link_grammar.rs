@@ -50,6 +50,11 @@ macro_rules! commands {
 }
 
 commands! {
+    "doi" => ("m", 0b1, None),
+    "orcidlink" | "orcidlinkf" | "orcidlinkc" => ("m", 0b1, None),
+    "orcidlinki" => ("mm", 0b10, None),
+    "orcidlinkX" => ("mmm", 0b010, None),
+    "orcidlogo" => ("", 0, None),
     // tools/varioref.sty:738--750,850--861,905--954. Optional arguments
     // are printed phrases; the following label operands are literal data.
     "vref" | "Vref" => ("om", 0b10, Star),
@@ -180,14 +185,17 @@ commands! {
     // natbib: alias definitions have one key followed by printable alias text.
     "defcitealias" => ("mm", 0b01, None),
     "citetalias" | "citepalias" => ("oom", 0b100, None),
+    "citealt" | "citealp" | "Citealt" | "Citealp" | "Citet" | "Citep" => ("oom", 0b100, Star),
+    "citefullauthor" => ("oom", 0b100, None),
+    "citetext" => ("m", 0, None),
     // natbib also exposes the same alias commands under biblatex's
     // natbib-compatibility module.
     "bibpunct" => ("ommmmmm", 0b1111111, None),
-    "setcitestyle" => ("m", 0b1, None),
+    "citestyle" | "setcitestyle" => ("m", 0b1, None),
     // bibentry.sty: bibliography entries are referenced by one key; the
     // bibliography file list is delayed metadata.
     "bibentry" => ("m", 0b1, None),
-    "nobibliography" => ("m", 0b1, None),
+    "nobibliography" => ("m", 0b1, Star),
     // nomencl.sty: the optional sort prefix and symbol are data, while the
     // description remains available for ordinary text and nested math.
     "nomenclature" => ("omm", 0b011, None),
@@ -356,6 +364,13 @@ fn modifier_at(source: &str, name: &str, cursor: usize, modifier: Modifier) -> b
 
 fn command(source: &str, name: &str, cursor: usize) -> Option<Command> {
     let mut command = fixed_command(name)?;
+    if name.trim_end_matches('*') == "nobibliography"
+        && (name.ends_with('*') || modifier_at(source, name, cursor, command.modifier))
+    {
+        command.shape = if name.ends_with('*') { "" } else { "s" };
+        command.modifier = Modifier::None;
+        command.data = 0;
+    }
     if name.trim_end_matches('*') == "newglossary"
         && (name.ends_with('*') || modifier_at(source, name, cursor, command.modifier))
     {

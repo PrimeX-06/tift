@@ -8,6 +8,41 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::config::CommandRule;
+use crate::syntax::xparse::{ArgumentSlot, Signature};
+
+pub(crate) fn psfrag_ranges(
+    source: &str,
+    name: &str,
+    cursor: usize,
+    _context: &super::InvocationContext<'_>,
+) -> Option<Result<Vec<ArgumentSlot>, std::ops::Range<usize>>> {
+    if name.trim_end_matches('*') != "psfrag" {
+        return None;
+    }
+    let star = Signature::parse("s")?;
+    let mut slots =
+        star.slot_ranges(source, star.invocation_cursor(source, cursor)..source.len())?;
+    let start = crate::trivia::skip(source, slots.last().map_or(cursor, |slot| slot.range.end));
+    if source.as_bytes().get(start) != Some(&b'{') {
+        return None;
+    }
+    let Some(end) = crate::code_package_syntax::raw_group_end(source, start) else {
+        return Some(Err(start..source.len()));
+    };
+    slots.push(ArgumentSlot {
+        range: start..end,
+        body: start + 1..end - 1,
+        slot: 1,
+    });
+    let Some(tail) = Signature::parse("oooom")?.slot_ranges(source, end..source.len()) else {
+        return Some(Err(end..source.len()));
+    };
+    slots.extend(tail.into_iter().map(|mut slot| {
+        slot.slot += 2;
+        slot
+    }));
+    Some(Ok(slots))
+}
 
 pub(crate) fn context_command_data_ranges(
     source: &str,
@@ -15,6 +50,16 @@ pub(crate) fn context_command_data_ranges(
     cursor: usize,
     context: &super::InvocationContext<'_>,
 ) -> Option<Vec<std::ops::Range<usize>>> {
+    if let Some(slots) = psfrag_ranges(source, name, cursor, context) {
+        return Some(
+            slots
+                .ok()?
+                .into_iter()
+                .filter(|slot| slot.slot < 6)
+                .map(|slot| slot.range)
+                .collect(),
+        );
+    }
     if name == "plot" && context.has_package("pictex") {
         // PiCTeX delimits each numeric coordinate with whitespace, including
         // the last coordinate before the closing slash.
@@ -127,6 +172,7 @@ pub(crate) fn is_metadata_command(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
         "switchocg"
+            | "psfrag"
             | "showocg"
             | "hideocg"
             | "actionsocg"
@@ -206,6 +252,9 @@ fn mandatory_argument_end(source: &str, start: usize) -> Option<usize> {
 /// Complete invocation ranges retain the printed argument after an opaque
 /// metadata prefix and bound ownership before the next document group.
 pub(crate) fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
+    if name.trim_end_matches('*') == "psfrag" {
+        return Some("smoooom");
+    }
     if matches!(name.trim_end_matches('*'), "includesvg" | "includeinkscape") {
         return Some("om");
     }

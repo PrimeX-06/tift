@@ -60,7 +60,10 @@ commands! {
     "addtocontents" | "immediateaddtocontents" => ("mm", "mm"),
     // Graphics driver options and the conversion command are stored data.
     "bmpsizesetup" | "epstopdfsetup" => ("m", "m"),
-    "epstopdfDeclareGraphicsRule" => ("mmmm", "mmmm"),
+    "DeclareGraphicsRule" | "epstopdfDeclareGraphicsRule" => ("mmmm", "mmmm"),
+    "DeclareGraphicsExtensions" => ("m", "m"),
+    "epsfig" | "psfig" => ("m", "m"),
+    "epsfbox" | "epsffile" => ("om", "om"),
     "bicaptionsetup" => ("somm", "somm"),
     // tocloft.sty entry names and dimension values are layout metadata.
     "cftsetindents" => ("mmm", "mmm"),
