@@ -6,8 +6,10 @@ use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
 use crate::{CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod breaks;
@@ -16,6 +18,74 @@ mod indentation;
 mod opening_line;
 mod table_breaks;
 mod tex_rules;
+
+#[derive(Clone)]
+enum StageText<'s> {
+    Borrowed(&'s str),
+    Shared(Arc<String>),
+}
+
+impl<'s> From<Cow<'s, str>> for StageText<'s> {
+    fn from(text: Cow<'s, str>) -> Self {
+        match text {
+            Cow::Borrowed(text) => Self::Borrowed(text),
+            Cow::Owned(text) => Self::owned(text),
+        }
+    }
+}
+
+impl AsRef<str> for StageText<'_> {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl std::ops::Deref for StageText<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Shared(text) => text.as_str(),
+        }
+    }
+}
+
+impl StageText<'_> {
+    fn owned(text: String) -> Self {
+        Self::Shared(Arc::new(text))
+    }
+
+    fn bind(&self, parsing: &mut ParseContext<'_>) {
+        parsing.bind_stage_text(match self {
+            Self::Borrowed(_) => None,
+            Self::Shared(text) => Some(text),
+        });
+    }
+
+    fn into_owned(self) -> String {
+        match self {
+            Self::Borrowed(text) => text.to_owned(),
+            Self::Shared(text) => Arc::unwrap_or_clone(text),
+        }
+    }
+}
+
+impl<'s> StageText<'s> {
+    fn after_whitespace(
+        before: &str,
+        output: Cow<'s, str>,
+        parsing: &mut ParseContext<'_>,
+        mappings: &[(Range<usize>, Range<usize>)],
+    ) -> Self {
+        let text = Self::from(output);
+        if let Self::Shared(_) = &text {
+            text.bind(parsing);
+            parsing.reuse_whitespace_snapshot(before, &text, mappings);
+        }
+        text
+    }
+}
 
 /// One pipeline stage, including its input and output byte lengths.
 /// Skipped optional stages report zero elapsed time and unchanged text.
@@ -33,39 +103,39 @@ pub struct StageTrace {
     pub elapsed: Duration,
 }
 
-fn stage(
+fn stage<T: AsRef<str>>(
     name: &'static str,
     source: &str,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
-    operation: impl FnOnce() -> Result<String, FormatError>,
-) -> Result<String, FormatError> {
+    operation: impl FnOnce() -> Result<T, FormatError>,
+) -> Result<T, FormatError> {
     stage_recording(name, source, trace, details, config, || {
         Ok((operation()?, None))
     })
 }
 
-fn stage_recording(
+fn stage_recording<T: AsRef<str>>(
     name: &'static str,
     source: &str,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
-    operation: impl FnOnce() -> Result<(String, Option<EditHistory>), FormatError>,
-) -> Result<String, FormatError> {
+    operation: impl FnOnce() -> Result<(T, Option<EditHistory>), FormatError>,
+) -> Result<T, FormatError> {
     let started = trace.is_some().then(Instant::now);
     let (text, exact) = operation()?;
     let elapsed = started.map(|started| started.elapsed());
     if let Some(details) = details.as_deref_mut() {
-        details.record(name, source, &text, config, exact);
+        details.record(name, source, text.as_ref(), config, exact);
     }
     if let Some((trace, elapsed)) = trace.as_deref_mut().zip(elapsed) {
         trace.push(StageTrace {
             name,
-            changed: text != source,
+            changed: text.as_ref() != source,
             input_bytes: source.len(),
-            output_bytes: text.len(),
+            output_bytes: text.as_ref().len(),
             elapsed,
         });
     }
@@ -74,28 +144,35 @@ fn stage_recording(
 
 fn planned_stage(
     name: &'static str,
-    source: &str,
+    text: &mut StageText<'_>,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
-    operation: impl FnOnce(Option<&mut EditHistory>) -> Result<String, FormatError>,
-) -> Result<String, FormatError> {
+    operation: impl for<'s> FnOnce(
+        &'s str,
+        Option<&mut EditHistory>,
+    ) -> Result<StageText<'s>, FormatError>,
+) -> Result<(), FormatError> {
     let detailed = details.is_some();
-    stage_recording(name, source, trace, details, config, || {
+    let output = stage_recording(name, text, trace, details, config, || {
         let mut history = detailed.then(crate::edit_plan::EditHistory::default);
-        let output = operation(history.as_mut())?;
+        let output = operation(text, history.as_mut())?;
         Ok((output, history))
-    })
+    })?;
+    if let StageText::Shared(output) = output {
+        *text = StageText::Shared(output);
+    }
+    Ok(())
 }
 
 fn optional_stage(
     name: &'static str,
-    text: &mut String,
+    text: &mut StageText<'_>,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
     enabled: bool,
-    operation: impl FnOnce(&str) -> Result<String, FormatError>,
+    operation: impl for<'s> FnOnce(&'s str) -> Result<StageText<'s>, FormatError>,
 ) -> Result<bool, FormatError> {
     if !enabled {
         if let Some(trace) = trace.as_deref_mut() {
@@ -110,9 +187,13 @@ fn optional_stage(
         return Ok(false);
     }
     let processed = stage(name, text, trace, details, config, || operation(text))?;
-    let changed = processed != *text;
-    *text = processed;
-    Ok(changed)
+    if let StageText::Shared(processed) = processed
+        && processed.as_str() != text.as_ref()
+    {
+        *text = StageText::Shared(processed);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Format a complete document using the configured pipeline for its file kind.
@@ -351,17 +432,17 @@ fn preferred_ending<'a>(source: &str, config: &CompiledConfig) -> &'a str {
     }
 }
 
-pub(crate) fn clean_whitespace(
-    source: &str,
+fn clean_whitespace<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<String, FormatError> {
+) -> Result<StageText<'s>, FormatError> {
     // Most layout stages leave trailing whitespace and blank-line runs clean.
     // Check the bytes before rebuilding semantic protection for a new snapshot.
     // Protected text can trigger this conservative check, but cannot hide work.
     if !whitespace_cleanup_needed(source, config) {
-        return Ok(source.into());
+        return Ok(StageText::Borrowed(source));
     }
     clean_whitespace_parsed(source, config, parsing, history)
 }
@@ -391,12 +472,12 @@ fn whitespace_cleanup_needed(source: &str, config: &CompiledConfig) -> bool {
     false
 }
 
-fn clean_whitespace_parsed(
-    source: &str,
+fn clean_whitespace_parsed<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<String, FormatError> {
+) -> Result<StageText<'s>, FormatError> {
     let protected = &parsing.snapshot(source, false, false)?.protected;
     let mut edits = crate::edit_plan::EditPlan::new();
     let mut offset = 0usize;
@@ -431,8 +512,8 @@ fn clean_whitespace_parsed(
         }
         offset += line.len();
     }
-    let (output, mappings) = edits.apply_ordered_with_mappings(source)?;
-    parsing.reuse_whitespace_snapshot(source, &output, &mappings);
+    let (output, mappings) = edits.apply_borrowing_mapped(source)?;
+    let output = StageText::after_whitespace(source, output, parsing, &mappings);
     if let Some(history) = history {
         history.record(mappings);
     }
@@ -611,6 +692,7 @@ pub(crate) fn indent_after_arguments(
     arguments: &[Range<usize>],
 ) -> Result<String, FormatError> {
     indentation::indent_with_argument_ranges(source, kind, config, parsing, arguments, None)
+        .map(StageText::into_owned)
 }
 
 fn has_filecontents_ancestor(block: &Block, blocks: &[Block], config: &CompiledConfig) -> bool {

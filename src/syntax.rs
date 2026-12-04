@@ -3400,16 +3400,16 @@ pub fn format_macro_definitions(
         return Ok(source.into());
     }
     let definitions = macro_definitions(source, &config.config)?;
-    format_macro_definitions_parsed(source, config, definitions)
+    format_macro_definitions_parsed(source, config, definitions).map(Cow::into_owned)
 }
 
-pub(crate) fn format_macro_definitions_with_context(
-    source: &str,
+pub(crate) fn format_macro_definitions_with_context<'s>(
+    source: &'s str,
     config: &crate::CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if !macro_layout_active(source, config) {
-        return Ok(source.into());
+        return Ok(Cow::Borrowed(source));
     }
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
@@ -3622,18 +3622,18 @@ fn collect_macro_indent_edits(
     }
 }
 
-fn format_macro_definitions_parsed(
-    source: &str,
+fn format_macro_definitions_parsed<'s>(
+    source: &'s str,
     config: &crate::CompiledConfig,
     definitions: Vec<MacroDefinition>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if !definitions.iter().any(|definition| {
         definition
             .bodies
             .iter()
             .any(|body| source[body.clone()].contains('\n'))
     }) {
-        return Ok(source.into());
+        return Ok(Cow::Borrowed(source));
     }
     let inner = macro_indent_config(config)?;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -3698,7 +3698,7 @@ fn format_macro_definitions_parsed(
     for (range, text) in edits {
         plan.replace(range, text);
     }
-    plan.apply_with_last_start_wins(source)
+    plan.apply_borrowing_with_last_start_wins(source)
 }
 
 fn protected_special_end(

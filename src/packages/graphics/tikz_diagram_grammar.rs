@@ -326,28 +326,6 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     );
 }
 
-fn mandatory_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' => None,
-        _ => source[start..]
-            .chars()
-            .next()
-            .map(|ch| start + ch.len_utf8()),
-    }
-}
-
-fn option_end(source: &str, cursor: usize) -> Option<usize> {
-    let start = trivia::skip(source, cursor);
-    if source.as_bytes().get(start) == Some(&b'[') {
-        syntax::balanced_end(source, start, b'[', b']')
-    } else {
-        Some(cursor)
-    }
-}
-
 /// qtree's final root label ends at a TeX space token, or at the semicolon of
 /// a literal node. Braced label text shields both delimiters. Control-word
 /// trailing whitespace and comment newlines do not produce TeX space tokens.
@@ -426,15 +404,19 @@ pub fn literal_data_range(
         _ => return None,
     };
     let mut end = if optional {
-        option_end(source, command_end)?
+        syntax::arguments::optional_bracket_end(
+            source,
+            trivia::skip(source, command_end),
+            command_end,
+        )?
     } else {
         command_end
     };
     for _ in 0..count {
-        end = mandatory_end(source, trivia::skip(source, end))?;
+        end = syntax::arguments::simple_mandatory_end(source, trivia::skip(source, end), b"")?;
     }
     if content {
-        mandatory_end(source, trivia::skip(source, end))?;
+        syntax::arguments::simple_mandatory_end(source, trivia::skip(source, end), b"")?;
     }
     Some(command_end..end)
 }

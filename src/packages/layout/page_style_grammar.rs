@@ -180,7 +180,11 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
         "DeclareMicrotypeVariants" if separated_star => Some("mm"),
         "defaultfontfeatures" if next_token(source, cursor) == Some(b'+') => Some("mom"),
         "titleclass" => {
-            let first = mandatory_end(source, crate::trivia::skip(source, cursor))?;
+            let first = crate::syntax::arguments::simple_mandatory_end(
+                source,
+                crate::trivia::skip(source, cursor),
+                b"]",
+            )?;
             Some(if next_token(source, first) == Some(b'[') {
                 "mom"
             } else {
@@ -188,16 +192,6 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
             })
         }
         _ => Some(fixed),
-    }
-}
-
-fn mandatory_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => crate::syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => crate::syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' | b']' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
     }
 }
 
@@ -235,7 +229,7 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
                 end = crate::syntax::balanced_end(source, start, b'[', b']')?;
             }
             b'o' => (),
-            b'm' => end = mandatory_end(source, start)?,
+            b'm' => end = crate::syntax::arguments::simple_mandatory_end(source, start, b"]")?,
             _ => return None,
         }
     }

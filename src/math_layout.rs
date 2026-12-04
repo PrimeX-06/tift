@@ -119,12 +119,12 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
             || crate::packages::math::has_extensions(source))
 }
 
-pub(crate) fn format_math_with_context(
-    source: &str,
+pub(crate) fn format_math_with_context<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     let formatted_bodies = if config.config.math.enabled
         && config.config.code.expl3
         && config.config.protect.format_macro_bodies
@@ -163,22 +163,23 @@ pub(crate) fn format_math_with_context(
     } else {
         None
     };
-    format_math_snapshot(
-        formatted_bodies.as_deref().unwrap_or(source),
-        kind,
-        config,
-        parsing,
-    )
+    let Some(formatted_bodies) = formatted_bodies else {
+        return format_math_snapshot(source, kind, config, parsing);
+    };
+    match format_math_snapshot(&formatted_bodies, kind, config, parsing)? {
+        Cow::Owned(output) => Ok(Cow::Owned(output)),
+        Cow::Borrowed(_) => Ok(Cow::Owned(formatted_bodies)),
+    }
 }
 
-fn format_math_snapshot(
-    source: &str,
+fn format_math_snapshot<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if !config.config.math.enabled || kind == FileKind::Bibtex {
-        return Ok(source.into());
+        return Ok(Cow::Borrowed(source));
     }
     if kind == FileKind::Dtx {
         return format_documented_math(source, config);
@@ -218,9 +219,15 @@ fn format_math_snapshot(
             .try_for_each(|range| positions.remap_range(range))
             .is_some()
     {
-        return layout_displays(&normalized, config, &modes, &protected);
+        return match layout_displays(&normalized, config, &modes, &protected)? {
+            Cow::Borrowed(_) => Ok(Cow::Owned(normalized)),
+            Cow::Owned(output) => Ok(Cow::Owned(output)),
+        };
     }
-    break_displays(&normalized, kind, config, parsing)
+    match break_displays(&normalized, kind, config, parsing)? {
+        Cow::Borrowed(_) => Ok(Cow::Owned(normalized)),
+        Cow::Owned(output) => Ok(Cow::Owned(output)),
+    }
 }
 
 /// Effective, nonoverlapping whitespace edits in source order. A boundary
@@ -271,7 +278,10 @@ impl PositionMap {
     }
 }
 
-fn format_documented_math(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {
+fn format_documented_math<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+) -> Result<Cow<'s, str>, FormatError> {
     // Executable code and documentation carry independent TeX state. A code
     // catcode assignment or open group cannot hide documentation environments.
     // Executable fragments were handled with their own scopes by docstrip.
@@ -281,7 +291,7 @@ fn format_documented_math(source: &str, config: &CompiledConfig) -> Result<Strin
     )?;
     let documentation_config = documentation_config.as_ref().unwrap_or(config);
     if !documentation_config.config.math.spacing {
-        return Ok(source.into());
+        return Ok(Cow::Borrowed(source));
     }
     let (documentation, margins) = documentation_source(source);
     let source_model = SourceModel::analyze(&documentation, documentation_config);
@@ -295,7 +305,7 @@ fn format_documented_math(source: &str, config: &CompiledConfig) -> Result<Strin
         &mut documentation_parsing,
     ) {
         Ok(modes) => modes,
-        Err(FormatError::Syntax(_)) => return Ok(source.into()),
+        Err(FormatError::Syntax(_)) => return Ok(Cow::Borrowed(source)),
         Err(error) => return Err(error),
     };
     protected.extend(margins);
@@ -1309,31 +1319,22 @@ impl<'document> Editor<'document> {
         }
     }
 
-    fn finish(self, original: &str) -> String {
-        self.finish_with_mapping::<false>(original).0
+    fn finish<'s>(self, original: &'s str) -> Cow<'s, str> {
+        self.edits
+            .apply_borrowing_with_last_start_wins(original)
+            .expect("math edits are valid source ranges")
     }
 
     fn finish_mapped(self, original: &str) -> (String, PositionMap) {
-        self.finish_with_mapping::<true>(original)
-    }
-
-    fn finish_with_mapping<const MAPPED: bool>(self, original: &str) -> (String, PositionMap) {
-        let plan = self.edits;
-        if MAPPED {
-            let (output, mappings) = plan
-                .apply_with_last_start_wins_and_mappings(original)
-                .expect("math edits are valid source ranges");
-            let edits = mappings
-                .into_iter()
-                .map(|(source, output)| (source, output.end))
-                .collect();
-            (output, PositionMap { edits })
-        } else {
-            let output = plan
-                .apply_with_last_start_wins(original)
-                .expect("math edits are valid source ranges");
-            (output, PositionMap { edits: Vec::new() })
-        }
+        let (output, mappings) = self
+            .edits
+            .apply_with_last_start_wins_and_mappings(original)
+            .expect("math edits are valid source ranges");
+        let edits = mappings
+            .into_iter()
+            .map(|(source, output)| (source, output.end))
+            .collect();
+        (output, PositionMap { edits })
     }
 }
 
@@ -1396,12 +1397,12 @@ pub(crate) fn break_alignment_cell(
     Some(result)
 }
 
-fn break_displays(
-    source: &str,
+fn break_displays<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     let mut protected = math_protection(source, config, parsing)?;
     if kind == FileKind::Ins {
         protected.extend(docstrip::preamble_ranges(source, &protected));
@@ -1485,14 +1486,14 @@ fn display_overflows(body: &str, first_prefix: &str, columns: usize) -> bool {
             > columns
     })
 }
-fn layout_displays(
-    source: &str,
+fn layout_displays<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     modes: &MathModes,
     protected: &[Range<usize>],
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if config.config.math.wrap == MathWrap::Preserve {
-        return Ok(source.into());
+        return Ok(Cow::Borrowed(source));
     }
     let mut editor = Editor::new(source, config, modes, protected);
     let mut replacements = Vec::new();
@@ -1579,7 +1580,7 @@ fn layout_displays(
         edits.replace(range.clone(), replacement);
         cursor = range.end;
     }
-    edits.apply_ordered(source)
+    edits.apply_borrowing(source)
 }
 
 fn indent_width(text: &str, tab_width: usize) -> usize {

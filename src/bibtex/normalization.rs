@@ -173,41 +173,23 @@ pub(super) fn parse_fields(
     cursor = comma + 1;
     let mut fields = Vec::new();
     loop {
-        let (next, comments) = layout::skip_trivia(source, cursor, end);
-        cursor = next;
-        before.extend(comments);
-        if cursor == end {
+        let mut after = Vec::new();
+        let Some(layout::FieldLocation { name, value, comma }) =
+            layout::next_field(source, &mut cursor, end, |comment, trailing| {
+                if trailing {
+                    after.push(comment)
+                } else {
+                    before.push(comment)
+                }
+            })?
+        else {
             return Ok(EntryBody {
                 key: Cow::Borrowed(key),
                 fields,
                 trailing: before,
             });
-        }
-        let name_start = cursor;
-        let (name, name_end) = layout::read_field_name(source, cursor, end)?;
-        let (next, comments) = layout::skip_trivia(source, name_end, end);
-        cursor = next;
-        before.extend(comments);
-        if source.as_bytes().get(cursor) != Some(&b'=') {
-            return Err(layout::syntax_error(
-                name_start,
-                "expected field assignment",
-            ));
-        }
-        let (next, comments) = layout::skip_trivia(source, cursor + 1, end);
-        cursor = next;
-        before.extend(comments);
-        let (value, next) = layout::read_expression(source, cursor, end)?;
-        let (next, mut after) = layout::skip_trivia(source, next, end);
-        cursor = next;
-        if cursor < end {
-            if source.as_bytes()[cursor] != b',' {
-                return Err(layout::syntax_error(
-                    cursor,
-                    "expected comma between fields",
-                ));
-            }
-            cursor += 1;
+        };
+        if comma {
             // A comment immediately following the comma binds to this field.
             let horizontal = cursor;
             while cursor < end && matches!(source.as_bytes()[cursor], b' ' | b'\t') {
@@ -700,6 +682,7 @@ pub(super) fn wrap_concat(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn format_fields(
+    output: &mut String,
     source: &str,
     start: usize,
     end: usize,
@@ -710,10 +693,11 @@ pub(super) fn format_fields(
     newline: &str,
     config: &BibtexConfig,
     columns: usize,
-    origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
-) -> Result<String, FormatError> {
+    sort: Option<&mut SortIndex>,
+) -> Result<(), FormatError> {
     let mut entry = parse_fields(source, start, end)?;
-    Ok(format_parsed_fields(
+    format_parsed_fields(
+        output,
         source,
         &mut entry,
         Some(start..end),
@@ -724,12 +708,14 @@ pub(super) fn format_fields(
         newline,
         config,
         columns,
-        origins,
-    ))
+        sort,
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn format_parsed_fields(
+    output: &mut String,
     source: &str,
     entry: &mut EntryBody<'_>,
     original_body: Option<Range<usize>>,
@@ -740,25 +726,26 @@ pub(super) fn format_parsed_fields(
     newline: &str,
     config: &BibtexConfig,
     columns: usize,
-    mut origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
-) -> String {
+    mut sort: Option<&mut SortIndex>,
+) {
     field_order(&mut entry.fields, &config.field_order);
-    let mut output = opening.to_owned();
+    output.push_str(opening);
+    let key_start = output.len();
     output.push_str(&entry.key);
     if entry.fields.is_empty() {
         if !entry.trailing.is_empty() || entry.key.is_empty() {
             if let Some(body) = original_body {
-                output.truncate(opening.len());
+                output.truncate(key_start);
                 output.push_str(&source[body]);
             } else {
                 output.push(',');
                 output.push_str(newline);
-                layout::write_comments(&mut output, &entry.trailing, indent, newline);
+                layout::write_comments(output, &entry.trailing, indent, newline);
                 output.push_str(base);
             }
         }
         output.push_str(closing);
-        return output;
+        return;
     }
     output.push(',');
     output.push_str(newline);
@@ -773,34 +760,42 @@ pub(super) fn format_parsed_fields(
         0
     };
     for field in &entry.fields {
-        layout::write_comments(&mut output, &field.before, indent, newline);
+        layout::write_comments(output, &field.before, indent, newline);
         output.push_str(indent);
         let name = config.name(field.name);
+        let name_start = output.len();
         output.push_str(&name);
+        let name_end = output.len();
         output.extend(std::iter::repeat_n(
             ' ',
             width.saturating_sub(UnicodeWidthStr::width(name.as_ref())),
         ));
         output.push_str(" = ");
         let printed_start = output.len();
-        write_value(&mut output, &field.value, field.name, config);
+        write_value(output, &field.value, field.name, config);
         if config.wrap_name_lists
             && (field.name.eq_ignore_ascii_case("author")
                 || field.name.eq_ignore_ascii_case("editor"))
         {
-            wrap_literal_list(&mut output, printed_start, indent, newline, columns, false);
+            wrap_literal_list(output, printed_start, indent, newline, columns, false);
         }
         if field.name.eq_ignore_ascii_case("keywords") && config.wrap_keyword_lists {
-            wrap_literal_list(&mut output, printed_start, indent, newline, columns, true);
+            wrap_literal_list(output, printed_start, indent, newline, columns, true);
         }
         if field.name.eq_ignore_ascii_case("related") && config.wrap_related_lists {
-            wrap_related(&mut output, printed_start, base, indent, newline, columns);
+            wrap_related(output, printed_start, base, indent, newline, columns);
         }
         if config.wrap_values {
-            wrap_concat(&mut output, printed_start, indent, newline, columns, true);
+            wrap_concat(output, printed_start, indent, newline, columns, true);
         }
-        if let Some(origins) = &mut origins {
-            origins.push((printed_start..output.len(), field.span.clone()));
+        if let Some(sort) = &mut sort {
+            sort.field(
+                output,
+                name_start..name_end,
+                printed_start..output.len(),
+                field.span.clone(),
+                false,
+            );
         }
         output.push(',');
         if let Some(comment) = field.after.first() {
@@ -809,21 +804,20 @@ pub(super) fn format_parsed_fields(
         }
         output.push_str(newline);
         if field.after.len() > 1 {
-            layout::write_comments(&mut output, &field.after[1..], indent, newline);
+            layout::write_comments(output, &field.after[1..], indent, newline);
         }
     }
-    layout::write_comments(&mut output, &entry.trailing, indent, newline);
+    layout::write_comments(output, &entry.trailing, indent, newline);
     output.push_str(base);
     output.push_str(closing);
-    output
 }
 
-struct Entry {
+struct Entry<'source> {
     range: Range<usize>,
-    key: String,
-    kind: String,
-    values: HashMap<String, String>,
-    indent: String,
+    key: &'source str,
+    kind: &'source str,
+    values: HashMap<&'source str, String>,
+    indent: &'source str,
     resolvable: bool,
 }
 
@@ -836,7 +830,7 @@ fn resolve_value(
     let mut result = String::new();
     let mut cursor = value.start;
     while cursor < value.end {
-        cursor = layout::skip_trivia(source, cursor, value.end).0;
+        cursor = layout::read_trivia(source, cursor, value.end, |_| {});
         if cursor == value.end {
             break;
         }
@@ -882,159 +876,174 @@ fn resolve_value(
     Some(result)
 }
 
-fn read_string_definitions(
-    source: &str,
-    mut cursor: usize,
-    end: usize,
-    macros: &mut HashMap<String, Option<String>>,
-    remaining: &mut usize,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(), FormatError> {
-    while cursor < end {
-        cursor = layout::skip_trivia(source, cursor, end).0;
-        if cursor == end {
-            break;
-        }
-        let start = cursor;
-        while cursor < end
-            && !source.as_bytes()[cursor].is_ascii_whitespace()
-            && source.as_bytes()[cursor] != b'='
-        {
-            cursor = source.ceil_char_boundary(cursor + 1);
-        }
-        let name = source[start..cursor].to_ascii_lowercase();
-        cursor = layout::skip_trivia(source, cursor, end).0;
-        if source.as_bytes().get(cursor) != Some(&b'=') {
-            return Err(layout::syntax_error(cursor, "expected string assignment"));
-        }
-        cursor = layout::skip_trivia(source, cursor + 1, end).0;
-        let (value, next) = layout::read_expression(source, cursor, end)?;
-        let resolved = resolve_value(source, value.clone(), macros, remaining);
-        if resolved.is_none() {
-            expansion_warning(diagnostics, value, &name);
-        }
-        macros.insert(name, resolved);
-        cursor = layout::skip_trivia(source, next, end).0;
-        if source.as_bytes().get(cursor) == Some(&b',') {
-            cursor += 1;
-        }
-    }
-    Ok(())
+struct PrintedField {
+    name: Range<usize>,
+    value: Range<usize>,
+    original: Range<usize>,
+    sort_name: usize,
 }
 
-fn sort_field_names(config: &BibtexConfig) -> HashSet<String> {
-    let mut needed: HashSet<_> = config
-        .sort_by
-        .iter()
-        .map(|criterion| {
-            criterion
-                .strip_prefix(['-', '+'])
-                .unwrap_or(criterion)
-                .to_ascii_lowercase()
-        })
-        .chain(["crossref".into(), "xref".into(), "xdata".into()])
-        .collect();
-    if needed.contains("year") {
-        needed.insert("date".into());
-    }
-    needed
+struct PrintedEntry {
+    range: Range<usize>,
+    kind: Range<usize>,
+    key: Option<Range<usize>>,
+    fields: Range<usize>,
 }
 
-pub(super) fn sort_entries(
-    source: &str,
-    config: &BibtexConfig,
-) -> Result<(String, Vec<Diagnostic>), FormatError> {
-    let protected = layout::protected_ranges(source);
-    let mut entries = Vec::new();
-    let mut macros = HashMap::new();
-    // Bound all materialized sort values together by the input size. Source
-    // order and raw expressions remain available when expansion cannot finish.
-    let mut remaining = source.len().saturating_mul(4);
-    let mut diagnostics = Vec::new();
-    let needed = sort_field_names(config);
-    let mut cursor = 0;
-    while cursor < source.len() {
-        let index = protected.partition_point(|range| range.end <= cursor);
-        if let Some(range) = protected.get(index).filter(|range| range.start <= cursor) {
-            cursor = range.end;
-            continue;
-        }
-        if source.as_bytes()[cursor] == b'%' {
-            cursor = layout::line_end(source, cursor, source.len());
-            continue;
-        }
-        if source.as_bytes()[cursor] != b'@' {
-            cursor = memchr::memchr2(b'@', b'%', &source.as_bytes()[cursor + 1..])
-                .map_or(source.len(), |offset| cursor + 1 + offset);
-            continue;
-        }
-        let start = cursor;
-        let Some((kind, type_end)) = layout::entry_type(source, cursor) else {
-            cursor += 1;
-            continue;
-        };
-        let kind = kind.to_ascii_lowercase();
-        cursor = type_end;
-        let open = layout::skip_whitespace(source, cursor, source.len());
-        if !matches!(source.as_bytes().get(open), Some(b'{' | b'(')) {
-            cursor = layout::line_end(source, cursor, source.len());
-            continue;
-        }
-        let close = if kind == "comment" {
-            layout::find_comment_end(source, open)?
-        } else {
-            layout::find_entry_end(source, open)?
-        };
-        cursor = close + 1;
-        if kind == "string" {
-            read_string_definitions(
-                source,
-                open + 1,
-                close,
-                &mut macros,
-                &mut remaining,
-                &mut diagnostics,
-            )?;
-            continue;
-        }
-        if matches!(kind.as_str(), "comment" | "preamble") {
-            continue;
-        }
-        let fields = parse_fields(source, open + 1, close)?;
-        // Without a citation key this record is a boundary, even if it is
-        // the only anonymous record in the bibliography.
-        if fields.key.is_empty() {
-            continue;
-        }
-        let mut values = HashMap::new();
-        let mut resolvable = true;
-        for field in fields.fields {
-            let name = field.name.to_ascii_lowercase();
-            if needed.contains(&name) {
-                values.entry(name).or_insert_with(|| {
-                    resolve_value(source, field.span.clone(), &macros, &mut remaining)
-                        .unwrap_or_else(|| {
-                            resolvable = false;
-                            expansion_warning(&mut diagnostics, field.span.clone(), field.name);
-                            field.value.into_owned()
-                        })
-                });
+pub(super) struct SortIndex {
+    criteria: Vec<SortCriterion>,
+    names: Vec<String>,
+    entries: Vec<PrintedEntry>,
+    fields: Vec<PrintedField>,
+}
+
+impl SortIndex {
+    pub(super) fn new(config: &BibtexConfig) -> Self {
+        let criteria: Vec<_> = config
+            .sort_by
+            .iter()
+            .map(|name| SortCriterion::parse(name))
+            .collect();
+        let mut names: Vec<_> = ["crossref", "xref", "xdata"].map(String::from).into();
+        for criterion in &criteria {
+            if !names.contains(&criterion.name) {
+                names.push(criterion.name.clone());
             }
         }
-        // A standalone source comment immediately above a record, or a note
-        // beside its closing delimiter, stays with that record during sorting.
-        let attached_comment =
-            config.separate_entries && has_attached_comment(source, start..cursor, &protected);
-        entries.push(Entry {
-            range: start..cursor,
-            key: fields.key.into(),
-            kind,
-            values,
-            indent: layout::entry_indent(source, start),
-            resolvable: resolvable && !attached_comment,
+        if names.iter().any(|name| name == "year") && !names.iter().any(|name| name == "date") {
+            names.push("date".into());
+        }
+        Self {
+            criteria,
+            names,
+            entries: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    pub(super) const fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub(super) fn field(
+        &mut self,
+        output: &str,
+        name: Range<usize>,
+        value: Range<usize>,
+        original: Range<usize>,
+        string_definition: bool,
+    ) {
+        let sort_name = if string_definition {
+            0
+        } else if let Some(index) = self
+            .names
+            .iter()
+            .position(|needed| needed.eq_ignore_ascii_case(&output[name.clone()]))
+        {
+            index
+        } else {
+            return;
+        };
+        self.fields.push(PrintedField {
+            name,
+            value,
+            original,
+            sort_name,
         });
     }
-    Ok((render_sorted_runs(source, &entries, config), diagnostics))
+
+    pub(super) fn entry(
+        &mut self,
+        output: &str,
+        start: usize,
+        opening_len: usize,
+        first_field: usize,
+        string_definition: bool,
+    ) {
+        let end = output.len();
+        let body = start + opening_len;
+        let key = if string_definition {
+            None
+        } else {
+            let key_start = layout::read_trivia(output, body, end - 1, |_| {});
+            let key = output[key_start..end - 1]
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if key.is_empty() {
+                self.fields.truncate(first_field);
+                return;
+            }
+            let key_start = key.as_ptr() as usize - output.as_ptr() as usize;
+            Some(key_start..key_start + key.len())
+        };
+        self.entries.push(PrintedEntry {
+            range: start..end,
+            kind: start + 1..body - 1,
+            key,
+            fields: first_field..self.fields.len(),
+        });
+    }
+
+    pub(super) fn render(
+        self,
+        source: &str,
+        config: &BibtexConfig,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<String> {
+        let protected = layout::protected_ranges(source);
+        let mut entries = Vec::new();
+        let mut macros = HashMap::new();
+        let mut remaining = source.len().saturating_mul(4);
+        for entry in self.entries {
+            if crate::syntax::is_protected(entry.range.start, &protected) {
+                continue;
+            }
+            let fields = &self.fields[entry.fields];
+            let Some(key) = entry.key else {
+                for field in fields {
+                    let name = source[field.name.clone()].to_ascii_lowercase();
+                    let resolved =
+                        resolve_value(source, field.value.clone(), &macros, &mut remaining);
+                    if resolved.is_none() {
+                        expansion_warning(diagnostics, field.original.clone(), &name);
+                    }
+                    macros.insert(name, resolved);
+                }
+                continue;
+            };
+            let mut values = HashMap::new();
+            let mut resolvable = true;
+            for field in fields {
+                values
+                    .entry(self.names[field.sort_name].as_str())
+                    .or_insert_with(|| {
+                        resolve_value(source, field.value.clone(), &macros, &mut remaining)
+                            .unwrap_or_else(|| {
+                                resolvable = false;
+                                expansion_warning(
+                                    diagnostics,
+                                    field.original.clone(),
+                                    &source[field.name.clone()],
+                                );
+                                source[field.value.clone()].to_owned()
+                            })
+                    });
+            }
+            let attached_comment = config.separate_entries
+                && has_attached_comment(source, entry.range.clone(), &protected);
+            entries.push(Entry {
+                indent: layout::entry_indent_prefix(source, entry.range.start),
+                range: entry.range,
+                key: &source[key],
+                kind: &source[entry.kind],
+                values,
+                resolvable: resolvable && !attached_comment,
+            });
+        }
+        render_sorted_runs(source, &entries, config, &self.criteria)
+    }
 }
 
 fn has_attached_comment(source: &str, entry: Range<usize>, protected: &[Range<usize>]) -> bool {
@@ -1050,19 +1059,24 @@ fn has_attached_comment(source: &str, entry: Range<usize>, protected: &[Range<us
             .starts_with('%')
 }
 
-fn render_sorted_runs(source: &str, entries: &[Entry], config: &BibtexConfig) -> String {
+fn render_sorted_runs(
+    source: &str,
+    entries: &[Entry<'_>],
+    config: &BibtexConfig,
+    criteria: &[SortCriterion],
+) -> Option<String> {
     let mut counts = HashMap::new();
     for entry in entries {
-        *counts.entry(entry.key.as_str()).or_insert(0usize) += 1;
+        *counts.entry(entry.key).or_insert(0usize) += 1;
     }
-    let mut output = String::with_capacity(source.len());
+    let mut output = None;
     let mut copied = 0;
     let mut begin = 0;
     while begin < entries.len() {
         let mut end = begin + 1;
-        if counts[entries[begin].key.as_str()] == 1 && entries[begin].resolvable {
+        if counts[entries[begin].key] == 1 && entries[begin].resolvable {
             while end < entries.len()
-                && counts[entries[end].key.as_str()] == 1
+                && counts[entries[end].key] == 1
                 && entries[end].resolvable
                 && source[entries[end - 1].range.end..entries[end].range.start]
                     .trim()
@@ -1072,19 +1086,26 @@ fn render_sorted_runs(source: &str, entries: &[Entry], config: &BibtexConfig) ->
                 end += 1;
             }
         }
-        output.push_str(&source[copied..entries[begin].range.start]);
         let run = &entries[begin..end];
-        let order = ordered_run(run, config);
-        for (slot, &entry_index) in order.iter().enumerate() {
-            if slot > 0 {
-                output.push_str(&source[run[slot - 1].range.end..run[slot].range.start]);
+        if run.len() > 1 {
+            let order = ordered_run(run, config, criteria);
+            if order.iter().copied().ne(0..run.len()) {
+                let output = output.get_or_insert_with(|| String::with_capacity(source.len()));
+                output.push_str(&source[copied..entries[begin].range.start]);
+                for (slot, &entry_index) in order.iter().enumerate() {
+                    if slot > 0 {
+                        output.push_str(&source[run[slot - 1].range.end..run[slot].range.start]);
+                    }
+                    output.push_str(&source[run[entry_index].range.clone()]);
+                }
+                copied = entries[end - 1].range.end;
             }
-            output.push_str(&source[run[entry_index].range.clone()]);
         }
-        copied = entries[end - 1].range.end;
         begin = end;
     }
-    output.push_str(&source[copied..]);
+    if let Some(output) = &mut output {
+        output.push_str(&source[copied..]);
+    }
     output
 }
 
@@ -1206,8 +1227,8 @@ fn author_key(value: &str) -> String {
 
 fn sort_value(entry: &Entry, criterion: &str, case_sensitive: bool) -> String {
     let value = match criterion {
-        "key" | "entry-key" => entry.key.clone(),
-        "entry-type" => entry.kind.clone(),
+        "key" | "entry-key" => entry.key.to_owned(),
+        "entry-type" => entry.kind.to_ascii_lowercase(),
         "author" | "editor" | "translator" | "sortname" => entry
             .values
             .get(criterion)
@@ -1285,12 +1306,11 @@ impl SortCriterion {
     }
 }
 
-fn ordered_run(entries: &[Entry], config: &BibtexConfig) -> Vec<usize> {
-    let criteria: Vec<SortCriterion> = config
-        .sort_by
-        .iter()
-        .map(|setting| SortCriterion::parse(setting))
-        .collect();
+fn ordered_run(
+    entries: &[Entry<'_>],
+    config: &BibtexConfig,
+    criteria: &[SortCriterion],
+) -> Vec<usize> {
     let values: Vec<Vec<String>> = entries
         .iter()
         .map(|entry| {
@@ -1310,12 +1330,19 @@ fn ordered_run(entries: &[Entry], config: &BibtexConfig) -> Vec<usize> {
         }
         Ordering::Equal
     });
+    if !entries.iter().any(|entry| {
+        ["crossref", "xref", "xdata"]
+            .iter()
+            .any(|name| entry.values.contains_key(name))
+    }) {
+        return priority;
+    }
     // Preserve every existing dependency's source-relative order. Independent
     // entries can still take their requested positions around that constraint.
     let keys: HashMap<_, _> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| (entry.key.as_str(), index))
+        .map(|(index, entry)| (entry.key, index))
         .collect();
     let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); entries.len()];
     let mut indegree = vec![0usize; entries.len()];

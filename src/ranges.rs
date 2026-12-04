@@ -1,7 +1,7 @@
 //! Physical-line selections with complete-document formatting context.
 
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Index, Range};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -331,39 +331,31 @@ fn project_selection(
     if selected.iter().all(|selected| *selected) || source == formatted.text {
         return None;
     }
-    let old: Vec<_> = source.split_inclusive('\n').collect();
-    let new: Vec<_> = formatted.text.split_inclusive('\n').collect();
     // Whitespace-normalized keys align indentation and cell-spacing edits even
     // when all neighboring source lines also change. Unicode spaces, comments,
     // escapes and control-space tokens retain their non-ASCII/token content.
-    let old_keys: Vec<_> = old.iter().map(|line| line_key(line)).collect();
-    let new_keys: Vec<_> = new.iter().map(|line| line_key(line)).collect();
-    let mut offsets = Vec::with_capacity(old.len() + 1);
-    let mut offset = 0;
-    for line in &old {
-        offsets.push(offset);
-        offset += line.len();
-    }
-    offsets.push(offset);
+    let old = LineKeys::new(source, selected.len());
+    let output = formatted.text.as_bytes();
+    let output_lines = memchr::memchr_iter(b'\n', output).count()
+        + usize::from(output.last().is_some_and(|&byte| byte != b'\n'));
+    let new = LineKeys::new(&formatted.text, output_lines);
     let mut projection = Projection {
         old: &old,
         new: &new,
-        old_keys: &old_keys,
-        new_keys: &new_keys,
         selected,
-        offsets: &offsets,
         selection: ranges,
         text: String::with_capacity(source.len().max(formatted.text.len())),
         diagnostics: &mut formatted.diagnostics,
     };
-    for operation in similar::capture_diff_slices(Algorithm::Myers, &old_keys, &new_keys) {
+    for operation in similar::capture_diff(Algorithm::Myers, &old, 0..old.len(), &new, 0..new.len())
+    {
         let (tag, old_range, new_range) = operation.as_tag_tuple();
         if tag == DiffTag::Equal {
             for (old_index, new_index) in old_range.zip(new_range) {
                 projection.text.push_str(if selected[old_index] {
-                    new[new_index]
+                    new.source_lines(new_index..new_index + 1)
                 } else {
-                    old[old_index]
+                    old.source_lines(old_index..old_index + 1)
                 });
             }
         } else {
@@ -503,12 +495,20 @@ fn append_selected_rows(
     selected: &[bool],
 ) -> bool {
     let mut new_lines = formatted.split_inclusive('\n');
+    let mut old_normalized = String::new();
+    let mut new_normalized = String::new();
     for (old, &apply) in source.split_inclusive('\n').zip(selected) {
         let Some(new) = new_lines.next() else {
             return false;
         };
-        if line_key(old) != line_key(new) {
-            return false;
+        if old != new {
+            old_normalized.clear();
+            new_normalized.clear();
+            let old_key = line_key(old, 0, &mut old_normalized);
+            let new_key = line_key(new, 0, &mut new_normalized);
+            if old_key.text(old, &old_normalized) != new_key.text(new, &new_normalized) {
+                return false;
+            }
         }
         output.push_str(if apply { new } else { old });
     }
@@ -659,7 +659,84 @@ fn local_fragment(fragment: &str, config: &CompiledConfig) -> bool {
     !text.contains(['%', '^', '\u{feff}', '\0'])
 }
 
-fn line_key(line: &str) -> String {
+enum KeyRange {
+    Borrowed(Range<usize>),
+    Normalized(Range<usize>),
+}
+
+impl KeyRange {
+    fn text<'text>(&self, source: &'text str, normalized: &'text str) -> &'text str {
+        match self {
+            Self::Borrowed(range) => &source[range.clone()],
+            Self::Normalized(range) => &normalized[range.clone()],
+        }
+    }
+}
+
+struct LineKeys<'source> {
+    source: &'source str,
+    normalized: String,
+    lines: Vec<LineKey>,
+}
+
+struct LineKey {
+    end: usize,
+    key: KeyRange,
+}
+
+impl<'source> LineKeys<'source> {
+    fn new(source: &'source str, capacity: usize) -> Self {
+        let mut lines = Vec::with_capacity(capacity);
+        let mut normalized = String::new();
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            let end = offset + line.len();
+            let key = line_key(line, offset, &mut normalized);
+            lines.push(LineKey { end, key });
+            offset = end;
+        }
+        Self {
+            source,
+            normalized,
+            lines,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn span(&self, lines: Range<usize>) -> Range<usize> {
+        let boundary = |index: usize| {
+            if index == 0 {
+                0
+            } else {
+                self.lines[index - 1].end
+            }
+        };
+        boundary(lines.start)..boundary(lines.end)
+    }
+
+    fn source_lines(&self, lines: Range<usize>) -> &'source str {
+        &self.source[self.span(lines)]
+    }
+
+    fn segments(&self, lines: Range<usize>) -> impl Iterator<Item = &[u8]> {
+        lines
+            .map(|index| self[index].as_bytes())
+            .filter(|key| !key.is_empty())
+    }
+}
+
+impl Index<usize> for LineKeys<'_> {
+    type Output = str;
+
+    fn index(&self, index: usize) -> &str {
+        self.lines[index].key.text(self.source, &self.normalized)
+    }
+}
+
+fn line_key(line: &str, offset: usize, normalized: &mut String) -> KeyRange {
     let line = line
         .strip_suffix("\r\n")
         .or_else(|| line.strip_suffix('\n'))
@@ -683,24 +760,55 @@ fn line_key(line: &str) -> String {
         }
         escaped = byte == b'\\' && !escaped;
     }
-    let mut key = String::with_capacity(body.len());
+    let normalized_start = normalized.len();
+    let mut start = 0;
+    let mut end = 0;
     escaped = false;
-    for character in body.chars() {
+    for (index, character) in body.char_indices() {
         if escaped || !matches!(character, ' ' | '\t' | '\r' | '\n') {
-            key.push(character);
+            if index > end {
+                normalized.push_str(&body[start..end]);
+                start = index;
+            }
+            end = index + character.len_utf8();
         }
         escaped = character == '\\' && !escaped;
     }
-    key
+    if normalized.len() == normalized_start {
+        KeyRange::Borrowed(offset + start..offset + end)
+    } else {
+        normalized.push_str(&body[start..end]);
+        KeyRange::Normalized(normalized_start..normalized.len())
+    }
+}
+
+fn equal_segments<'old, 'new>(
+    mut old: impl Iterator<Item = &'old [u8]>,
+    mut new: impl Iterator<Item = &'new [u8]>,
+) -> bool {
+    let mut old_segment = old.next().unwrap_or_default();
+    let mut new_segment = new.next().unwrap_or_default();
+    while !old_segment.is_empty() && !new_segment.is_empty() {
+        let length = old_segment.len().min(new_segment.len());
+        if old_segment[..length] != new_segment[..length] {
+            return false;
+        }
+        old_segment = &old_segment[length..];
+        new_segment = &new_segment[length..];
+        if old_segment.is_empty() {
+            old_segment = old.next().unwrap_or_default();
+        }
+        if new_segment.is_empty() {
+            new_segment = new.next().unwrap_or_default();
+        }
+    }
+    old_segment.is_empty() && new_segment.is_empty()
 }
 
 struct Projection<'lines, 'diagnostics> {
-    old: &'lines [&'lines str],
-    new: &'lines [&'lines str],
-    old_keys: &'lines [String],
-    new_keys: &'lines [String],
+    old: &'lines LineKeys<'lines>,
+    new: &'lines LineKeys<'lines>,
     selected: &'lines [bool],
-    offsets: &'lines [usize],
     selection: &'lines LineRanges,
     text: String,
     diagnostics: &'diagnostics mut Vec<Diagnostic>,
@@ -723,9 +831,10 @@ impl Projection<'_, '_> {
             self.append_old(old);
             return;
         }
-        let old_content: String = self.old_keys[old.clone()].concat();
-        let new_content: String = self.new_keys[new.clone()].concat();
-        if old_content != new_content {
+        if !equal_segments(
+            self.old.segments(old.clone()),
+            self.new.segments(new.clone()),
+        ) {
             self.preserve_boundary(
                 old,
                 "a transformation whose source and output content cannot be matched line by line",
@@ -740,14 +849,14 @@ impl Projection<'_, '_> {
         while old_start < old.end && new_start < new.end {
             let mut old_end = old_start + 1;
             let mut new_end = new_start + 1;
-            let mut old_bytes = self.old_keys[old_start].len();
-            let mut new_bytes = self.new_keys[new_start].len();
+            let mut old_bytes = self.old[old_start].len();
+            let mut new_bytes = self.new[new_start].len();
             while old_bytes != new_bytes {
                 if old_bytes < new_bytes && old_end < old.end {
-                    old_bytes += self.old_keys[old_end].len();
+                    old_bytes += self.old[old_end].len();
                     old_end += 1;
                 } else if new_bytes < old_bytes && new_end < new.end {
-                    new_bytes += self.new_keys[new_end].len();
+                    new_bytes += self.new[new_end].len();
                     new_end += 1;
                 } else {
                     self.preserve_boundary(
@@ -765,7 +874,7 @@ impl Projection<'_, '_> {
             // Equal concatenated contents imply these remaining lines are blank.
             for index in old_start..old.end {
                 if !self.selected[index] {
-                    self.text.push_str(self.old[index]);
+                    self.text.push_str(self.old.source_lines(index..index + 1));
                 }
             }
         }
@@ -788,19 +897,15 @@ impl Projection<'_, '_> {
     }
 
     fn append_old(&mut self, lines: Range<usize>) {
-        for line in &self.old[lines] {
-            self.text.push_str(line);
-        }
+        self.text.push_str(self.old.source_lines(lines));
     }
 
     fn append_new(&mut self, lines: Range<usize>) {
-        for line in &self.new[lines] {
-            self.text.push_str(line);
-        }
+        self.text.push_str(self.new.source_lines(lines));
     }
 
     fn preserve_boundary(&mut self, lines: Range<usize>, reason: &str) {
-        let span = self.offsets[lines.start]..self.offsets[lines.end];
+        let span = self.old.span(lines.clone());
         let source_lines = display_line_range(lines.clone());
         let selected_lines =
             display_selected_lines(&self.selected[lines.clone()], lines.start, true);

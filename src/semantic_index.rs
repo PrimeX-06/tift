@@ -2,12 +2,61 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::config::{EnvironmentAlias, EnvironmentArguments, ImportedCommand, VerbatimTerminator};
 use crate::packages::context::ContextIndex;
 use crate::source_document::SourceChange;
-use crate::source_model::{Conditional, Declaration, EnvironmentDeclaration, SyntaxRule};
+use crate::source_model::{
+    Conditional, Declaration, EnvironmentDeclaration, InvocationRule, MeaningRef, ResolvedRule,
+    RuleOrigin, SyntaxRule,
+};
 use crate::syntax::xparse::ArgumentSlot;
+
+#[derive(Default)]
+pub(crate) struct InvocationRules(HashMap<String, RuleVersions>);
+
+struct RuleVersions {
+    first: Arc<ResolvedRule>,
+    additional: Vec<Arc<ResolvedRule>>,
+}
+
+impl InvocationRules {
+    pub(crate) fn resolve(
+        &mut self,
+        name: &str,
+        meaning: MeaningRef<'_>,
+        origin: RuleOrigin,
+    ) -> Arc<ResolvedRule> {
+        let build = || {
+            Arc::new(ResolvedRule {
+                name: name.into(),
+                meaning: meaning.into(),
+                origin,
+            })
+        };
+        if let Some(versions) = self.0.get_mut(name) {
+            if let Some(rule) = std::iter::once(&versions.first)
+                .chain(&versions.additional)
+                .find(|rule| rule.origin == origin && MeaningRef::from(&rule.meaning) == meaning)
+            {
+                return Arc::clone(rule);
+            }
+            let rule = build();
+            versions.additional.push(Arc::clone(&rule));
+            return rule;
+        }
+        let rule = build();
+        self.0.insert(
+            name.into(),
+            RuleVersions {
+                first: Arc::clone(&rule),
+                additional: Vec::new(),
+            },
+        );
+        rule
+    }
+}
 
 /// Semantic facts indexed by original byte offsets, alongside final exported bindings.
 #[derive(Debug, Clone)]
@@ -33,7 +82,7 @@ pub struct SemanticIndex {
     pub(crate) exported_commands: BTreeMap<String, ImportedCommand>,
     pub(crate) exported_columns: BTreeMap<String, Option<String>>,
     pub(crate) registry: HashMap<String, SyntaxRule>,
-    pub(crate) invocations: HashMap<usize, SyntaxRule>,
+    pub(crate) invocations: Vec<InvocationRule>,
     pub(crate) invocation_arguments: HashMap<usize, Vec<ArgumentSlot>>,
     pub(crate) stored_arguments: Vec<Range<usize>>,
     pub(crate) inferred_math_signatures: HashMap<usize, (&'static str, &'static str)>,
@@ -83,7 +132,7 @@ impl SemanticIndex {
             format!("exported commands: {:?}", self.exported_commands),
             format!("exported columns: {:?}", self.exported_columns),
             map("registry", self.registry.iter()),
-            map("invocations", self.invocations.iter()),
+            format!("invocations: {:?}", self.invocations),
             map("invocation arguments", self.invocation_arguments.iter()),
             format!("stored arguments: {:?}", self.stored_arguments),
             map("math signatures", self.inferred_math_signatures.iter()),
@@ -121,16 +170,18 @@ impl SemanticIndex {
                 change.project(branch);
             }
         }
-        for rule in self
-            .rules
-            .iter_mut()
-            .chain(self.registry.values_mut())
-            .chain(self.invocations.values_mut())
-        {
+        for rule in self.rules.iter_mut().chain(self.registry.values_mut()) {
             if let Some(range) = &mut rule.span {
                 change.project(range);
             }
         }
+        for invocation in &mut self.invocations {
+            change.project(&mut invocation.span);
+        }
+        debug_assert!(
+            self.invocations
+                .is_sorted_by(|left, right| left.span.start < right.span.start)
+        );
         for at in self.builtin_first.values_mut() {
             *at = change.position(*at);
         }
@@ -162,7 +213,6 @@ impl SemanticIndex {
         keys(&mut self.environment_header_starts, change);
         keys(&mut self.explicit_wrapper_ends, change);
         keys(&mut self.boundaries, change);
-        keys(&mut self.invocations, change);
         keys(&mut self.invocation_arguments, change);
         keys(&mut self.inferred_math_signatures, change);
         keys(&mut self.constructed, change);

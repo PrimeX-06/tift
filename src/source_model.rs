@@ -8,13 +8,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::config::{EnvironmentAlias, EnvironmentArguments};
 use crate::lexical_index::{
     AppendLexicalIndex, AppendProtectedTokens, LexicalIndex, PrefixGroupPairs, RawTokenStream,
     SourceTokens,
 };
-use crate::semantic_index::SemanticIndex;
+use crate::semantic_index::{InvocationRules, SemanticIndex};
 use crate::source_document::SourceDocument;
 use crate::{CompiledConfig, Config, Diagnostic, Severity, syntax};
 
@@ -84,6 +85,79 @@ pub struct SyntaxRule {
     pub origin: RuleOrigin,
     /// Byte range of the declaration or use, when tied to a location in this source.
     pub span: Option<Range<usize>>,
+}
+
+/// The rule at a particular command occurrence.
+#[derive(Debug, Clone)]
+pub struct InvocationRule {
+    pub(crate) rule: Arc<ResolvedRule>,
+    /// Byte range of the invocation in this source.
+    pub span: Range<usize>,
+}
+
+/// Interpretation shared by occurrences with the same resolved meaning.
+#[derive(Debug)]
+pub struct ResolvedRule {
+    /// Control-sequence name used for lookup, without the leading backslash.
+    pub name: String,
+    /// How the reader interprets the control sequence.
+    pub meaning: RuleMeaning,
+    /// Where that interpretation came from.
+    pub origin: RuleOrigin,
+}
+
+impl std::ops::Deref for InvocationRule {
+    type Target = ResolvedRule;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rule
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeaningRef<'a> {
+    Environment(&'a EnvironmentAlias),
+    Arguments(usize, bool, Option<&'a str>),
+    Condition,
+    Unknown,
+}
+
+impl<'a> From<&'a RuleMeaning> for MeaningRef<'a> {
+    fn from(meaning: &'a RuleMeaning) -> Self {
+        match meaning {
+            RuleMeaning::Environment(alias) => Self::Environment(alias),
+            RuleMeaning::Arguments(arguments) => arguments.into(),
+            RuleMeaning::Condition => Self::Condition,
+            RuleMeaning::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl<'a> From<&'a EnvironmentArguments> for MeaningRef<'a> {
+    fn from(arguments: &'a EnvironmentArguments) -> Self {
+        Self::Arguments(
+            arguments.arguments,
+            arguments.optional_arguments,
+            arguments.signature.as_deref(),
+        )
+    }
+}
+
+impl From<MeaningRef<'_>> for RuleMeaning {
+    fn from(meaning: MeaningRef<'_>) -> Self {
+        match meaning {
+            MeaningRef::Environment(alias) => Self::Environment(alias.clone()),
+            MeaningRef::Arguments(arguments, optional_arguments, signature) => {
+                Self::Arguments(EnvironmentArguments {
+                    arguments,
+                    optional_arguments,
+                    signature: signature.map(str::to_owned),
+                })
+            }
+            MeaningRef::Condition => Self::Condition,
+            MeaningRef::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// A command declaration with its source span, replacement body and inferred arguments.
@@ -1334,6 +1408,18 @@ impl SourceModel {
         self.project_semantics(document, change, |_| {})
     }
 
+    pub(crate) fn advance_text(
+        &mut self,
+        document: SourceDocument,
+        change: &crate::source_document::SourceChange,
+    ) {
+        let (document, ranges) = self.projected_protection(document, change);
+        self.tokens
+            .relex_in_place(self.source.as_str(), document.as_str(), ranges);
+        self.source = document;
+        self.relocate_semantics(change);
+    }
+
     /// Everything a whitespace projection carries, in comparable form.
     #[cfg(debug_assertions)]
     pub(crate) fn projection_fingerprint(&self) -> Vec<String> {
@@ -1355,40 +1441,48 @@ impl SourceModel {
         change: &crate::source_document::SourceChange,
         remove_local: impl FnOnce(&mut SemanticIndex),
     ) -> Self {
+        let (document, ranges) = self.projected_protection(document, change);
+        let tokens = self.tokens.relex(self.source(), document.as_str(), &ranges);
+        let mut updated = Self {
+            source: document,
+            tokens,
+            reader_windows: self.reader_windows.clone(),
+            semantic: self.semantic.clone(),
+            diagnostics: self.diagnostics.clone(),
+            protection_diagnostics: self.protection_diagnostics,
+            mismatch: self.mismatch.clone(),
+            structure: None,
+        };
+        remove_local(&mut updated.semantic);
+        updated.relocate_semantics(change);
+        updated
+    }
+
+    fn projected_protection(
+        &self,
+        document: SourceDocument,
+        change: &crate::source_document::SourceChange,
+    ) -> (SourceDocument, Vec<Range<usize>>) {
         let mut ranges = self.lexical_protection().to_vec();
         for range in &mut ranges {
             change.project(range);
         }
         let document = syntax::preserve_literal_translations(document, &ranges);
-        let tokens = self.tokens.relex(self.source(), document.as_str(), &ranges);
-        let mut semantic = self.semantic.clone();
-        remove_local(&mut semantic);
-        semantic.project_text(change);
-        let mut diagnostics = self.diagnostics.clone();
-        for diagnostic in &mut diagnostics {
+        (document, ranges)
+    }
+
+    fn relocate_semantics(&mut self, change: &crate::source_document::SourceChange) {
+        self.semantic.project_text(change);
+        for diagnostic in &mut self.diagnostics {
             change.project(&mut diagnostic.span);
         }
-        Self {
-            source: document,
-            tokens,
-            reader_windows: self
-                .reader_windows
-                .iter()
-                .cloned()
-                .map(|mut window| {
-                    change.project(&mut window.span);
-                    window
-                })
-                .collect(),
-            semantic,
-            diagnostics,
-            protection_diagnostics: self.protection_diagnostics,
-            mismatch: self.mismatch.clone().map(|mut range| {
-                change.project(&mut range);
-                range
-            }),
-            structure: None,
+        for window in &mut self.reader_windows {
+            change.project(&mut window.span);
         }
+        if let Some(mismatch) = &mut self.mismatch {
+            change.project(mismatch);
+        }
+        self.structure = None;
     }
 
     fn printed_edit_context(
@@ -1555,7 +1649,9 @@ impl SourceModel {
             return None;
         }
         let mut updated = self.project_semantics(document, change, |semantic| {
-            semantic.invocations.retain(|at, _| !body.contains(at));
+            semantic
+                .invocations
+                .retain(|rule| !body.contains(&rule.span.start));
             semantic
                 .rules
                 .retain(|r| r.span.as_ref().is_none_or(|r| !body.contains(&r.start)));
@@ -1572,13 +1668,17 @@ impl SourceModel {
             *span = body.start + span.start..body.start + span.end;
             updated.semantic.rules.push(rule);
         }
-        for (&at, rule) in &new.semantic.invocations {
-            let mut rule = rule.clone();
-            if let Some(span) = &mut rule.span {
-                *span = body.start + span.start..body.start + span.end;
-            }
-            updated.semantic.invocations.insert(body.start + at, rule);
-        }
+        let at = updated
+            .semantic
+            .invocations
+            .partition_point(|rule| rule.span.start < body.start);
+        updated.semantic.invocations.splice(
+            at..at,
+            new.semantic.invocations.iter().map(|rule| InvocationRule {
+                rule: Arc::clone(&rule.rule),
+                span: body.start + rule.span.start..body.start + rule.span.end,
+            }),
+        );
         let affected: HashSet<_> = old
             .semantic
             .builtin_first
@@ -1602,7 +1702,7 @@ impl SourceModel {
                 .semantic
                 .invocations
                 .iter()
-                .filter_map(|(at, r)| (r.name == *name).then_some(*at))
+                .filter_map(|rule| (rule.name == *name).then_some(rule.span.start))
                 .min()
             {
                 updated.semantic.builtin_first.insert(name.clone(), first);
@@ -1743,8 +1843,13 @@ impl SourceModel {
     }
     /// Looks up the rule recorded for an invocation at this exact byte offset.
     #[must_use]
-    pub fn invocation_rule(&self, at: usize) -> Option<&SyntaxRule> {
-        self.semantic.invocations.get(&at)
+    pub fn invocation_rule(&self, at: usize) -> Option<&InvocationRule> {
+        let index = self
+            .semantic
+            .invocations
+            .binary_search_by_key(&at, |rule| rule.span.start)
+            .ok()?;
+        Some(&self.semantic.invocations[index])
     }
     pub(crate) fn invocation_argument_ranges_at(
         &self,
@@ -1853,7 +1958,7 @@ impl SemanticIndex {
             exported_columns: BTreeMap::new(),
             exported_commands: BTreeMap::new(),
             registry: HashMap::new(),
-            invocations: HashMap::new(),
+            invocations: Vec::new(),
             invocation_arguments: HashMap::new(),
             stored_arguments: Vec::new(),
             inferred_math_signatures: HashMap::new(),
@@ -2028,13 +2133,13 @@ impl SemanticReader<'_> {
         bindings
     }
 
-    fn builtin_invocation(
+    fn builtin_invocation<'a>(
         &self,
         config: &Config,
-        control: &str,
+        control: &'a str,
         binding: Option<&Binding>,
         span: Range<usize>,
-    ) -> Option<SyntaxRule> {
+    ) -> Option<(&'a str, MeaningRef<'a>)> {
         let name = control.trim_end_matches('*');
         let signature_name = match binding.map(|binding| &binding.replacement) {
             Some(Replacement::BussproofsAbbreviation(full)) => *full,
@@ -2053,10 +2158,7 @@ impl SemanticReader<'_> {
                 } else {
                     signature_name
                 },
-                EnvironmentArguments {
-                    signature: Some(signature.into()),
-                    ..Default::default()
-                },
+                MeaningRef::Arguments(0, false, Some(signature)),
             )
         } else {
             if !config.arguments.align_consecutive {
@@ -2065,26 +2167,18 @@ impl SemanticReader<'_> {
             let arguments = if let Some(signature) =
                 crate::package_commands::declaration_signature(self.source, control, span.end)
             {
-                EnvironmentArguments {
-                    signature: Some(signature.into()),
-                    ..Default::default()
-                }
+                MeaningRef::Arguments(0, false, Some(signature))
             } else {
                 let rule = crate::package_commands::builtin_command_rule(name)?;
-                EnvironmentArguments {
-                    arguments: rule.arguments?,
-                    optional_arguments: rule.optional_arguments,
-                    signature: rule.signature.clone(),
-                }
+                MeaningRef::Arguments(
+                    rule.arguments?,
+                    rule.optional_arguments,
+                    rule.signature.as_deref(),
+                )
             };
             (name, arguments)
         };
-        Some(SyntaxRule {
-            name: name.to_owned(),
-            meaning: RuleMeaning::Arguments(arguments),
-            origin: RuleOrigin::Builtin,
-            span: Some(span),
-        })
+        Some((name, arguments))
     }
 
     #[expect(
@@ -2098,6 +2192,7 @@ impl SemanticReader<'_> {
         purpose: IndexPurpose<'_>,
     ) {
         let record_invocations = matches!(purpose, IndexPurpose::Document | IndexPurpose::Exports);
+        let mut invocation_rules = InvocationRules::default();
         let stop_after = self.reader_limit(config, purpose);
         let transparent = self.transparent_groups(purpose);
         // Only foreach lookahead and grouped primitive definition targets need
@@ -2248,15 +2343,14 @@ impl SemanticReader<'_> {
                 .is_some_and(|&finish| start < finish)
             {
                 if record_invocations {
-                    self.semantic.invocations.insert(
-                        start,
-                        SyntaxRule {
-                            name: name.to_owned(),
-                            meaning: RuleMeaning::Unknown,
-                            origin: RuleOrigin::Source,
-                            span: Some(start..end),
-                        },
-                    );
+                    self.semantic.invocations.push(InvocationRule {
+                        rule: invocation_rules.resolve(
+                            name,
+                            MeaningRef::Unknown,
+                            RuleOrigin::Source,
+                        ),
+                        span: start..end,
+                    });
                 }
                 pos += 1;
                 continue;
@@ -2447,28 +2541,28 @@ impl SemanticReader<'_> {
             let invocation = if !record_invocations {
                 None
             } else if let Some(rule) = configured_rule {
-                Some(SyntaxRule {
-                    name: name.to_owned(),
-                    meaning: RuleMeaning::Arguments(EnvironmentArguments {
-                        arguments: rule.arguments.unwrap_or(0),
-                        optional_arguments: rule.optional_arguments,
-                        signature: rule.signature.clone(),
-                    }),
-                    origin: RuleOrigin::Configuration,
-                    span: Some(start..end),
-                })
+                Some(invocation_rules.resolve(
+                    name,
+                    MeaningRef::Arguments(
+                        rule.arguments.unwrap_or(0),
+                        rule.optional_arguments,
+                        rule.signature.as_deref(),
+                    ),
+                    RuleOrigin::Configuration,
+                ))
             } else if let Some(binding) = current_binding.filter(|binding| {
                 !matches!(binding.replacement, Replacement::BussproofsAbbreviation(_))
             }) {
-                let meaning = binding_meaning(name, binding, &bindings);
-                Some(SyntaxRule {
-                    name: name.to_owned(),
-                    meaning,
-                    origin: RuleOrigin::Source,
-                    span: Some(start..end),
-                })
+                Some(invocation_rules.resolve(
+                    name,
+                    binding_meaning(name, binding, &bindings),
+                    RuleOrigin::Source,
+                ))
             } else {
                 self.builtin_invocation(config, control, current_binding, start..end)
+                    .map(|(name, meaning)| {
+                        invocation_rules.resolve(name, meaning, RuleOrigin::Builtin)
+                    })
             };
             if let Some(rule) = invocation {
                 if rule.origin == RuleOrigin::Source
@@ -2529,7 +2623,10 @@ impl SemanticReader<'_> {
                         span,
                     });
                 }
-                self.semantic.invocations.insert(start, rule);
+                self.semantic.invocations.push(InvocationRule {
+                    rule,
+                    span: start..end,
+                });
             }
             if matches!(name, "begin" | "end") {
                 let argument = skip(self.source, end);
@@ -3485,7 +3582,7 @@ impl SemanticReader<'_> {
             if name.starts_with("environment:") {
                 continue;
             }
-            let meaning = binding_meaning(name, binding, &bindings);
+            let meaning = binding_meaning(name, binding, &bindings).into();
             register(
                 &mut self.semantic.registry,
                 SyntaxRule {
@@ -3531,20 +3628,25 @@ fn forwarded_literal_signature(
     })
 }
 
-fn binding_meaning(
+fn binding_meaning<'a>(
     name: &str,
-    binding: &Binding,
-    bindings: &HashMap<String, Binding>,
-) -> RuleMeaning {
+    binding: &'a Binding,
+    bindings: &'a HashMap<String, Binding>,
+) -> MeaningRef<'a> {
     if binding.condition.is_some() {
-        RuleMeaning::Condition
+        MeaningRef::Condition
     } else {
         binding
             .signature
             .as_ref()
-            .map(|s| RuleMeaning::Arguments(s.clone()))
-            .or_else(|| resolve(name, bindings).map(RuleMeaning::Environment))
-            .unwrap_or(RuleMeaning::Unknown)
+            .map(MeaningRef::from)
+            .or_else(|| {
+                resolve_with(name, |key| {
+                    bindings.get(key).map(|binding| &binding.replacement)
+                })
+                .map(MeaningRef::Environment)
+            })
+            .unwrap_or(MeaningRef::Unknown)
     }
 }
 

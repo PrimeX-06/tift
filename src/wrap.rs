@@ -574,40 +574,41 @@ pub fn format_text(
     stage: Stage,
 ) -> Result<String, FormatError> {
     format_text_with_context(source, config, stage, &mut ParseContext::new(config))
+        .map(Cow::into_owned)
 }
 
-pub(crate) fn format_text_with_context(
-    source: &str,
+pub(crate) fn format_text_with_context<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     stage: Stage,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     format_text_with_arguments(source, config, stage, parsing, true)
 }
 
-fn format_text_with_arguments(
-    source: &str,
+fn format_text_with_arguments<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     stage: Stage,
     parsing: &mut ParseContext<'_>,
     arguments: bool,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     let wrap_here = config.config.wrap.mode != "preserve" && config.config.wrap.when == stage;
     let headings_here =
         config.config.wrap.paragraph_mode != LabelMode::Inline && config.config.wrap.when == stage;
     let sentences_here = config.config.sentences.enabled && config.config.sentences.when == stage;
     if !wrap_here && !sentences_here && !headings_here {
-        return Ok(source.to_owned());
+        return Ok(Cow::Borrowed(source));
     }
-    let heading_output = if headings_here {
-        format_heading_arguments(source, config, parsing)?
+    let mut output = if headings_here {
+        format_heading_arguments(source, config, parsing)?.map_or(Cow::Borrowed(source), Cow::Owned)
     } else {
-        None
+        Cow::Borrowed(source)
     };
     if !wrap_here && !sentences_here {
-        return Ok(heading_output.unwrap_or_else(|| source.to_owned()));
+        return Ok(output);
     }
-    let source = heading_output.as_deref().unwrap_or(source);
+    let source = output.as_ref();
     // The final text stage retains the layout requested by the earlier stage.
     let wrap_active = wrap_here
         || (stage == Stage::After
@@ -630,7 +631,7 @@ fn format_text_with_arguments(
         .filter(|range| source[(*range).clone()].contains('\n'))
         .cloned()
         .collect();
-    let output = ParagraphPass {
+    if let Cow::Owned(formatted) = (ParagraphPass {
         source,
         config,
         opaque,
@@ -641,8 +642,11 @@ fn format_text_with_arguments(
         edits: EditPlan::new(),
         paragraph: None,
         blocked_item: None,
+    })
+    .run()?
+    {
+        output = Cow::Owned(formatted);
     }
-    .run()?;
     if arguments
         && wrap_active
         && matches!(
@@ -652,17 +656,21 @@ fn format_text_with_arguments(
         && !config.text.text_commands.is_empty()
     {
         let (formatted, unblocked) = format_text_arguments(&output, config, parsing)?;
+        if let Cow::Owned(formatted) = formatted {
+            output = Cow::Owned(formatted);
+        }
         if unblocked && config.config.wrap.mode == "rewrap" {
             // A formerly multiline inline atom no longer blocks its paragraph.
             // Reflow that newly available prose with the final argument text;
             // argument layout is already complete for this stage.
-            format_text_with_arguments(&formatted, config, stage, parsing, false)
-        } else {
-            Ok(formatted)
+            if let Cow::Owned(formatted) =
+                format_text_with_arguments(&output, config, stage, parsing, false)?
+            {
+                output = Cow::Owned(formatted);
+            }
         }
-    } else {
-        Ok(output)
     }
+    Ok(output)
 }
 
 fn paragraph_opaque(
@@ -753,8 +761,8 @@ impl<'a> ProseLine<'a> {
     }
 }
 
-impl ParagraphPass<'_> {
-    fn run(mut self) -> Result<String, FormatError> {
+impl<'a> ParagraphPass<'a> {
+    fn run(mut self) -> Result<Cow<'a, str>, FormatError> {
         let source = self.source;
         let config = self.config;
         let mut offset = 0;
@@ -795,7 +803,7 @@ impl ParagraphPass<'_> {
             }
         }
         self.flush()?;
-        self.edits.apply_ordered(source)
+        self.edits.apply_borrowing(source)
     }
 
     fn blocked_line(&mut self, line: &ProseLine<'_>) -> Result<(), FormatError> {
@@ -1471,17 +1479,17 @@ fn can_wrap_text_arguments(source: &str, config: &CompiledConfig) -> bool {
     })
 }
 
-fn format_text_arguments(
-    source: &str,
+fn format_text_arguments<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<(String, bool), FormatError> {
+) -> Result<(Cow<'s, str>, bool), FormatError> {
     if !can_wrap_text_arguments(source, config) {
-        return Ok((source.to_owned(), false));
+        return Ok((Cow::Borrowed(source), false));
     }
     let mut protected = parsing.snapshot(source, false, false)?.protected.clone();
     let Ok(parsed) = parsing.snapshot(source, true, true) else {
-        return Ok((source.to_owned(), false));
+        return Ok((Cow::Borrowed(source), false));
     };
     let blocks = parsed.blocks.as_deref().expect("text argument structure");
     for block in blocks {
@@ -1568,7 +1576,7 @@ fn format_text_arguments(
             }
         }
     }
-    Ok((layout.edits.apply_ordered(source)?, layout.unblocked))
+    Ok((layout.edits.apply_borrowing(source)?, layout.unblocked))
 }
 
 fn is_wrappable_command(name: &str, config: &CompiledConfig, declared: &HashSet<String>) -> bool {
@@ -3210,14 +3218,14 @@ fn has_comment(source: &str, range: Range<usize>, opaque: &[Range<usize>]) -> bo
     comment_start(source, range, opaque).is_some()
 }
 
-pub(crate) fn align_comments_after_edits(
-    source: &str,
+pub(crate) fn align_comments_after_edits<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     mut edits: EditPlan<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if !source.contains('%') {
-        return edits.apply_ordered(source);
+        return edits.apply_borrowing(source);
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let mut groups = Vec::new();
@@ -3250,7 +3258,7 @@ pub(crate) fn align_comments_after_edits(
         groups.push((line, next_line, indent, gap, width));
     }
     collect_comment_edits(source, &groups, &mut edits);
-    edits.apply_first_wins(source)
+    edits.resolve_first_wins().apply_borrowing(source)
 }
 
 pub(crate) fn align_comment_groups(

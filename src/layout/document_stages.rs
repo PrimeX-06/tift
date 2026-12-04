@@ -1,4 +1,4 @@
-use super::{StageTrace, breaks, indentation, tex_rules};
+use super::{StageText, StageTrace, breaks, indentation, tex_rules};
 use crate::config::{FinalNewline, LineEnding};
 use crate::edit_plan::EditHistory;
 use crate::parse_context::ParseContext;
@@ -42,6 +42,13 @@ pub(super) fn format_document_stages(
     let diagnostics = model
         .as_ref()
         .map_or_else(Vec::new, |model| model.diagnostics().to_vec());
+    let initial_text = model.as_ref().and_then(|model| {
+        let document = model.document();
+        document
+            .matches(source)
+            .then(|| document.shared_text().clone())
+    });
+    let mut text = initial_text.map_or(StageText::Borrowed(source), StageText::Shared);
     let parsing = ParseContext::with_model(config, model);
     let record_positions = !config.config.replacement_only
         && matches!(
@@ -59,17 +66,22 @@ pub(super) fn format_document_stages(
         trace,
         details,
     };
-    let source = stages.embedded_bibtex(source)?;
-    if matches!(source, Cow::Owned(_)) && stages.has_errors() {
-        return Ok(FormatOutput {
-            text: original_source.into(),
-            diagnostics: stages.diagnostics,
-        });
+    text.bind(&mut stages.parsing);
+    if let Cow::Owned(embedded) = stages.embedded_bibtex(&text)? {
+        if stages.has_errors() {
+            return Ok(FormatOutput {
+                text: original_source.into(),
+                diagnostics: stages.diagnostics,
+            });
+        }
+        text = StageText::owned(embedded);
     }
-    let mut text = stages.replacements_before(&source)?;
+    if let Cow::Owned(replaced) = stages.replacements_before(&text)? {
+        text = StageText::owned(replaced);
+    }
     if !config.config.replacement_only {
         if let Some((name, formatter)) = independent_formatter(kind) {
-            text = stages.independent_style(&text, name, formatter)?;
+            text = StageText::owned(stages.independent_style(&text, name, formatter)?);
             if stages.has_errors() {
                 return Ok(FormatOutput {
                     text: original_source.into(),
@@ -77,19 +89,19 @@ pub(super) fn format_document_stages(
                 });
             }
         } else if matches!(kind, FileKind::Dtx | FileKind::Ins) {
-            let Some(formatted) = stages.docstrip(text)? else {
+            let Some(formatted) = stages.docstrip(&text)? else {
                 return Ok(FormatOutput {
                     text: original_source.into(),
                     diagnostics: stages.diagnostics,
                 });
             };
-            text = formatted;
+            text = StageText::owned(formatted);
         } else {
             text = stages.tex(text)?;
         }
     }
     text = stages.replacements_after(text)?;
-    text = stages.file_boundaries(text, &source, final_newline)?;
+    let text = stages.file_boundaries(text, source, final_newline)?;
     Ok(FormatOutput {
         text,
         diagnostics: stages.diagnostics,
@@ -185,7 +197,7 @@ impl DocumentStages<'_, '_, '_> {
         }
     }
 
-    fn replacements_before(&mut self, source: &str) -> Result<String, FormatError> {
+    fn replacements_before<'s>(&mut self, source: &'s str) -> Result<Cow<'s, str>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         let detailed = self.details.is_some();
@@ -240,18 +252,18 @@ impl DocumentStages<'_, '_, '_> {
         )
     }
 
-    fn docstrip(&mut self, mut text: String) -> Result<Option<String>, FormatError> {
+    fn docstrip(&mut self, text: &str) -> Result<Option<String>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         let mut syntax_error = false;
-        text = super::stage(
+        let formatted = super::stage(
             "docstrip",
-            &text,
+            text,
             &mut self.trace,
             &mut self.details,
             config,
             || {
-                let output = match crate::docstrip::format_docstrip(&text, kind, config) {
+                let output = match crate::docstrip::format_docstrip(text, kind, config) {
                     Ok(output) => output,
                     Err(error) => {
                         let Some(at) = error.byte_offset().filter(|&at| text.is_char_boundary(at))
@@ -275,7 +287,7 @@ impl DocumentStages<'_, '_, '_> {
                             },
                         ));
                         syntax_error = true;
-                        return Ok(text.clone());
+                        return Ok(Cow::Borrowed(text));
                     }
                 };
                 self.diagnostics.extend(
@@ -284,12 +296,14 @@ impl DocumentStages<'_, '_, '_> {
                         .into_iter()
                         .map(|diagnostic| original_diagnostic(&self.history, self.bom, diagnostic)),
                 );
-                Ok(output.text)
+                Ok(Cow::Owned(output.text))
             },
         )?;
         if syntax_error {
             return Ok(None);
         }
+        let mut text = StageText::from(formatted);
+        text.bind(&mut self.parsing);
         let math_active = crate::math_layout::is_active(&text, config);
         super::optional_stage(
             "math",
@@ -300,6 +314,7 @@ impl DocumentStages<'_, '_, '_> {
             math_active,
             |text| {
                 crate::math_layout::format_math_with_context(text, kind, config, &mut self.parsing)
+                    .map(StageText::from)
             },
         )?;
         super::optional_stage(
@@ -309,43 +324,51 @@ impl DocumentStages<'_, '_, '_> {
             &mut self.details,
             config,
             kind == FileKind::Dtx && crate::docstrip::documentation_is_active(config),
-            |text| crate::docstrip::format_documentation(text, config),
+            |text| crate::docstrip::format_documentation(text, config).map(StageText::owned),
         )?;
-        Ok(Some(text))
+        Ok(Some(text.into_owned()))
     }
 
-    fn tex(&mut self, mut text: String) -> Result<String, FormatError> {
+    fn tex<'s>(&mut self, mut text: StageText<'s>) -> Result<StageText<'s>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         if config.config.whitespace.before_processing {
-            text = super::planned_stage(
+            text.bind(&mut self.parsing);
+            super::planned_stage(
                 "whitespace-before",
-                &text,
+                &mut text,
                 &mut self.trace,
                 &mut self.details,
                 config,
-                |history| super::clean_whitespace(&text, config, &mut self.parsing, history),
+                |source, history| {
+                    super::clean_whitespace(source, config, &mut self.parsing, history)
+                },
             )?;
         }
         if config.config.breaks.enabled {
-            text = super::planned_stage(
+            text.bind(&mut self.parsing);
+            super::planned_stage(
                 "structure",
-                &text,
+                &mut text,
                 &mut self.trace,
                 &mut self.details,
                 config,
-                |history| breaks::apply_breaks(&text, config, &mut self.parsing, history),
+                |source, history| {
+                    breaks::apply_breaks(source, config, &mut self.parsing, history)
+                        .map(StageText::from)
+                },
             )?;
         }
-        text = super::planned_stage(
+        text.bind(&mut self.parsing);
+        super::planned_stage(
             "indentation",
-            &text,
+            &mut text,
             &mut self.trace,
             &mut self.details,
             config,
-            |history| {
+            |source, history| {
                 indentation::indent_with_argument_ranges(
-                    &text,
+                    source,
                     kind,
                     config,
                     &mut self.parsing,
@@ -365,24 +388,29 @@ impl DocumentStages<'_, '_, '_> {
         Ok(text)
     }
 
-    fn replacements_after(&mut self, mut text: String) -> Result<String, FormatError> {
+    fn replacements_after<'s>(
+        &mut self,
+        mut text: StageText<'s>,
+    ) -> Result<StageText<'s>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         if crate::replacements::is_active(config, crate::replacements::When::After) {
-            text = super::planned_stage(
+            text.bind(&mut self.parsing);
+            super::planned_stage(
                 "replacements-after",
-                &text,
+                &mut text,
                 &mut self.trace,
                 &mut self.details,
                 config,
-                |history| {
+                |source, history| {
                     crate::replacements::apply_recording(
-                        &text,
+                        source,
                         kind,
                         config,
                         crate::replacements::When::After,
                         history,
                     )
+                    .map(StageText::from)
                 },
             )?;
         } else if let Some(trace) = self.trace.as_deref_mut() {
@@ -399,7 +427,7 @@ impl DocumentStages<'_, '_, '_> {
 
     fn file_boundaries(
         &mut self,
-        mut text: String,
+        mut text: StageText<'_>,
         source: &str,
         final_newline: FinalNewline,
     ) -> Result<String, FormatError> {
@@ -410,6 +438,7 @@ impl DocumentStages<'_, '_, '_> {
         let before_final = self.details.is_some().then(|| text.clone());
         let input_bytes = text.len();
         let ending = super::preferred_ending(source, config);
+        text.bind(&mut self.parsing);
         let needs_boundary_protection = config.config.output.line_ending != LineEnding::Preserve
             || final_newline == FinalNewline::Never && text.ends_with('\n')
             || final_newline == FinalNewline::Always && !text.is_empty() && !text.ends_with('\n');
@@ -434,7 +463,9 @@ impl DocumentStages<'_, '_, '_> {
         let changed = !edits.is_empty();
         let mut boundaries = crate::edit_plan::EditHistory::default();
         if changed {
-            text = edits.apply_recording(&text, detailed.then_some(&mut boundaries))?;
+            text = StageText::owned(
+                edits.apply_recording(&text, detailed.then_some(&mut boundaries))?,
+            );
         }
         if let Some((trace, started)) = self.trace.as_deref_mut().zip(final_started) {
             if let Some((details, before)) =
@@ -450,7 +481,9 @@ impl DocumentStages<'_, '_, '_> {
                 elapsed: started.elapsed(),
             });
         }
-        Ok(text)
+        drop(before_final);
+        self.parsing = ParseContext::new(config);
+        Ok(text.into_owned())
     }
 }
 

@@ -45,12 +45,12 @@ struct BreakLayout<'a, 's> {
     paragraph_ends: HashSet<usize>,
 }
 
-pub(super) fn apply_breaks(
-    source: &str,
+pub(super) fn apply_breaks<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if config.config.breaks.rules.is_empty()
         && config.config.breaks.categories.is_empty()
         && !source.contains("\\begin")
@@ -123,7 +123,7 @@ pub(super) fn apply_breaks(
     layout.package_boundaries(&mut plan);
     plan.render(source, protected, ending, local_newlines)
         .resolve_priorities()
-        .apply_recording(source, history)
+        .apply_borrowing_recorded(source, history)
 }
 
 impl<'a> Boundaries<'a> {

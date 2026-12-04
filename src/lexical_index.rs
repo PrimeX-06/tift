@@ -200,6 +200,53 @@ impl LexicalIndex {
     /// touching the first changed byte, since a command, comment, space run or
     /// CRLF can consume text appended at its end.
     pub(crate) fn relex(&self, old: &str, new: &str, protected: &[Range<usize>]) -> Self {
+        let (prefix, suffix) = self.reusable_bytes(old, new, protected);
+        if prefix == 0 && suffix == 0 {
+            return Self::new(new, protected);
+        }
+        let first = self.tokens.partition_point(|token| token.span.end < prefix);
+        let mut tokens = Vec::with_capacity(self.tokens.len().min(new.len()));
+        tokens.extend_from_slice(&self.tokens[..first]);
+        let last = self.relex_run(
+            new,
+            protected,
+            first,
+            old.len() - suffix,
+            new.len() - suffix,
+            &mut tokens,
+        );
+        tokens.extend(self.tokens[last..].iter().cloned());
+        Self::relocate_tail(
+            &mut tokens,
+            self.tokens.len() - last,
+            old.len() - suffix,
+            new.len() - suffix,
+        );
+        Self {
+            tokens,
+            protected: protected.into(),
+        }
+    }
+
+    pub(crate) fn relex_in_place(&mut self, old: &str, new: &str, protected: Vec<Range<usize>>) {
+        let (prefix, suffix) = self.reusable_bytes(old, new, &protected);
+        if prefix == 0 && suffix == 0 {
+            self.tokens.clear();
+            self.tokens.extend(SourceTokens::new(new, &protected));
+        } else {
+            let first = self.tokens.partition_point(|token| token.span.end < prefix);
+            let mut replacement = Vec::new();
+            let old_tail = old.len() - suffix;
+            let new_tail = new.len() - suffix;
+            let last = self.relex_run(new, &protected, first, old_tail, new_tail, &mut replacement);
+            let tail_len = self.tokens.len() - last;
+            self.tokens.splice(first..last, replacement);
+            Self::relocate_tail(&mut self.tokens, tail_len, old_tail, new_tail);
+        }
+        self.protected = protected.into_boxed_slice();
+    }
+
+    fn reusable_bytes(&self, old: &str, new: &str, protected: &[Range<usize>]) -> (usize, usize) {
         let mut prefix = old
             .bytes()
             .zip(new.bytes())
@@ -243,22 +290,25 @@ impl LexicalIndex {
         if let Some(range) = protected.iter().rev().nth(aligned_ranges) {
             suffix = suffix.min(new.len() - range.end);
         }
-        if prefix == 0 && suffix == 0 {
-            return Self::new(new, protected);
-        }
+        (prefix, suffix)
+    }
 
-        let prefix_tokens = self.tokens.partition_point(|token| token.span.end < prefix);
-        let restart = self.tokens.get(prefix_tokens).map_or(0, |t| t.span.start);
-        let mut tokens = Vec::with_capacity(self.tokens.len().min(new.len()));
-        tokens.extend_from_slice(&self.tokens[..prefix_tokens]);
+    fn relex_run(
+        &self,
+        new: &str,
+        protected: &[Range<usize>],
+        first: usize,
+        old_tail: usize,
+        new_tail: usize,
+        tokens: &mut Vec<SourceToken>,
+    ) -> usize {
+        let restart = self.tokens.get(first).map_or(0, |token| token.span.start);
         let mut reader = SourceTokens {
             source: new,
             ranges: protected,
             position: restart,
             protected_index: protected.partition_point(|range| range.end <= restart),
         };
-        let old_tail = old.len() - suffix;
-        let new_tail = new.len() - suffix;
         let mut next_old = self
             .tokens
             .partition_point(|token| token.span.start < old_tail);
@@ -277,23 +327,26 @@ impl LexicalIndex {
                     .get(next_old)
                     .is_some_and(|t| t.span.start == aligned)
                 {
-                    if old.len() == new.len() {
-                        tokens.extend_from_slice(&self.tokens[next_old..]);
-                    } else {
-                        tokens.extend(self.tokens[next_old..].iter().map(|t| SourceToken {
-                            kind: t.kind,
-                            span: new_tail + (t.span.start - old_tail)
-                                ..new_tail + (t.span.end - old_tail),
-                        }));
-                    }
-                    break;
+                    return next_old;
                 }
             }
             tokens.push(reader.next().expect("remaining source"));
         }
-        Self {
-            tokens,
-            protected: protected.into(),
+        self.tokens.len()
+    }
+
+    fn relocate_tail(
+        tokens: &mut [SourceToken],
+        tail_len: usize,
+        old_tail: usize,
+        new_tail: usize,
+    ) {
+        if old_tail != new_tail {
+            let first = tokens.len() - tail_len;
+            for token in &mut tokens[first..] {
+                token.span = new_tail + (token.span.start - old_tail)
+                    ..new_tail + (token.span.end - old_tail);
+            }
         }
     }
 

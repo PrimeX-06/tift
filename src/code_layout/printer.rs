@@ -101,7 +101,8 @@ impl Printer<'_> {
             return;
         }
         if self.output.is_empty() || self.output.ends_with('\n') {
-            self.output.push_str(&" ".repeat(self.level * self.width));
+            self.output
+                .extend(std::iter::repeat_n(' ', self.level * self.width));
         }
         self.output.push_str(source);
     }
@@ -361,9 +362,10 @@ impl Printer<'_> {
                 continue;
             };
             let pending = &source[text..cursor];
-            cursor = if name
-                .strip_prefix(self.marker_prefix)
-                .is_some_and(|suffix| suffix.starts_with("DISPLAY"))
+            cursor = if !self.marker_prefix.is_empty()
+                && name
+                    .strip_prefix(self.marker_prefix)
+                    .is_some_and(|suffix| suffix.starts_with("DISPLAY"))
             {
                 self.text(pending, expl3);
                 self.newline();

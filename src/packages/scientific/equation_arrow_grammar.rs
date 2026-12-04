@@ -48,16 +48,21 @@ pub(super) fn command_data_ranges(
     context: &InvocationContext<'_>,
 ) -> Option<Vec<Range<usize>>> {
     let specification = context_specification(name, context)?;
-    Some(match invocation_ranges(source, name, cursor, context)? {
-        Ok(arguments) => arguments
-            .into_iter()
-            .filter_map(|argument| {
-                (specification.domains.as_bytes().get(argument.slot) == Some(&b'U'))
-                    .then_some(argument.range)
-            })
-            .collect(),
-        Err(range) => vec![range],
-    })
+    let mut ranges = Vec::new();
+    Some(
+        match scan_invocation(source, name, cursor, context, |argument| {
+            if specification.domains.as_bytes().get(argument.slot) == Some(&b'U') {
+                ranges.push(argument.range);
+            }
+        })? {
+            Ok(()) => ranges,
+            Err(range) => {
+                ranges.clear();
+                ranges.push(range);
+                ranges
+            }
+        },
+    )
 }
 
 /// Logical indices account for absent optional arguments in every consumer.
@@ -67,22 +72,32 @@ pub(super) fn invocation_ranges(
     cursor: usize,
     context: &InvocationContext<'_>,
 ) -> Option<Result<Vec<ArgumentSlot>, Range<usize>>> {
+    let mut ranges = Vec::new();
+    Some(
+        scan_invocation(source, name, cursor, context, |argument| {
+            ranges.push(argument)
+        })?
+        .map(|()| ranges),
+    )
+}
+
+fn scan_invocation(
+    source: &str,
+    name: &str,
+    cursor: usize,
+    context: &InvocationContext<'_>,
+    mut visit: impl FnMut(ArgumentSlot),
+) -> Option<Result<(), Range<usize>>> {
     if name != "Arrow" || !ALIGNMENT_ENVIRONMENTS.contains(&context.environment()?) {
         return None;
     }
     Some((|| {
         let option = crate::syntax::xparse::Signature::parse("o").expect("valid package grammar");
         let mut next = crate::trivia::skip(source, cursor);
-        let mut ranges = Vec::new();
         while source.as_bytes().get(next) == Some(&b'[') {
-            let mut arguments = option
-                .slot_ranges(source, next..source.len())
+            next = option
+                .scan(source, next..source.len(), |argument, _| visit(argument))
                 .ok_or(next..source.len())?;
-            let argument = arguments
-                .pop()
-                .expect("opening optional delimiter was present");
-            next = argument.range.end;
-            ranges.push(argument);
         }
         for (index, shape) in [(1, "d<>"), (2, "m"), (3, "!o")] {
             let signature =
@@ -92,15 +107,13 @@ pub(super) fn invocation_ranges(
             } else {
                 crate::trivia::skip(source, next)
             };
-            let arguments = signature
-                .slot_ranges(source, next..source.len())
+            next = signature
+                .scan(source, next..source.len(), |mut argument, _| {
+                    argument.slot = index;
+                    visit(argument);
+                })
                 .ok_or(start..source.len())?;
-            for mut argument in arguments {
-                next = argument.range.end;
-                argument.slot = index;
-                ranges.push(argument);
-            }
         }
-        Ok(ranges)
+        Ok(())
     })())
 }

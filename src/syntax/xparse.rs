@@ -464,7 +464,7 @@ impl Signature {
         self.scan(source, body, |_, _| {})
     }
 
-    fn scan(
+    pub(crate) fn scan(
         &self,
         source: &str,
         body: Range<usize>,

@@ -417,13 +417,9 @@ fn optional_group(
 }
 
 fn mandatory_end(source: &str, start: usize, protected: &[Range<usize>]) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => group_end(source, start, protected),
-        b'\\' => syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' | b']' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
-    }
+    syntax::arguments::mandatory_argument_end(source, start, b"]", || {
+        group_end(source, start, protected)
+    })
 }
 
 fn signature_groups(
@@ -1214,31 +1210,28 @@ pub(crate) fn format_arguments_for_kind(
     kind: FileKind,
 ) -> Result<String, FormatError> {
     format_arguments_with_context(source, config, kind, &mut ParseContext::new(config))
+        .map(std::borrow::Cow::into_owned)
 }
 
-pub(crate) fn format_arguments_with_context(
-    source: &str,
+pub(crate) fn format_arguments_with_context<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     kind: FileKind,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
-    let normalized;
-    let source = if load_arguments_present(source, config) {
-        normalized = normalize_load_arguments(source, config, parsing)?;
-        &normalized
-    } else {
-        source
-    };
-    let declarations;
-    let source = if declaration_lists::is_active(source, config) {
-        declarations = declaration_lists::format(source, config, parsing)?;
-        &declarations
-    } else {
-        source
-    };
-    if !width_layout_is_active(config) {
-        return Ok(source.into());
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    use std::borrow::Cow;
+
+    let mut text = Cow::Borrowed(source);
+    if load_arguments_present(source, config) {
+        text = Cow::Owned(normalize_load_arguments(source, config, parsing)?);
     }
+    if declaration_lists::is_active(&text, config) {
+        text = Cow::Owned(declaration_lists::format(&text, config, parsing)?);
+    }
+    if !width_layout_is_active(config) {
+        return Ok(text);
+    }
+    let source = text.as_ref();
     // Raw command candidates are a superset of executable invocations. A name
     // inside a comment or literal may request extra work, but cannot hide one.
     let selected: HashSet<&str> = config
@@ -1269,7 +1262,7 @@ pub(crate) fn format_arguments_with_context(
                     .iter()
                     .any(|name| source[at + 1..].starts_with(name.trim_end_matches('*')))
     }) {
-        return Ok(source.into());
+        return Ok(text);
     }
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
@@ -1282,10 +1275,12 @@ pub(crate) fn format_arguments_with_context(
     let (candidates, roots) = scan_candidates(source, config, &analysis, &protected, &selected);
     let (output, changed_groups) =
         render_candidate_tree(source, config, &protected, &candidates, roots)?;
-    if changed_groups.is_empty() {
-        Ok(output)
-    } else {
-        crate::layout::indent_after_arguments(&output, config, kind, parsing, &changed_groups)
+    match output {
+        Cow::Borrowed(_) => Ok(text),
+        Cow::Owned(output) => {
+            crate::layout::indent_after_arguments(&output, config, kind, parsing, &changed_groups)
+                .map(Cow::Owned)
+        }
     }
 }
 
@@ -1592,13 +1587,13 @@ fn scan_candidates<'a>(
     }
     (tree.candidates, tree.roots)
 }
-fn render_candidate_tree(
-    source: &str,
+fn render_candidate_tree<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     candidates: &[Candidate],
     roots: Vec<usize>,
-) -> Result<(String, Vec<Range<usize>>), FormatError> {
+) -> Result<(std::borrow::Cow<'s, str>, Vec<Range<usize>>), FormatError> {
     let mut rendered: Vec<Option<String>> = (0..candidates.len()).map(|_| None).collect();
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -1649,6 +1644,9 @@ fn render_candidate_tree(
             result = Some(text);
         }
         rendered[index] = result.filter(|text| text != &source[candidate.group.clone()]);
+        for &child in &candidate.children {
+            rendered[child] = None;
+        }
     }
     let mut edits = EditPlan::new();
     for index in roots {

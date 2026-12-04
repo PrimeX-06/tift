@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
@@ -59,28 +59,58 @@ struct Group {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GroupFile {
+struct GroupFile<Entries> {
     schema: u32,
-    entries: BTreeMap<String, Box<RawValue>>,
+    entries: Entries,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+struct Entry<Text, Diagnostics> {
     schema: u32,
-    key: String,
-    text: String,
-    diagnostics: Vec<StoredDiagnostic>,
-    checksum: String,
+    key: Text,
+    text: Text,
+    diagnostics: Diagnostics,
+    checksum: Text,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredDiagnostic {
+struct StoredDiagnostic<Message> {
     severity: u8,
-    message: String,
+    message: Message,
     start: usize,
     end: usize,
+}
+
+impl<Message: AsRef<str>> StoredDiagnostic<Message> {
+    fn borrowed(&self) -> StoredDiagnostic<&str> {
+        StoredDiagnostic {
+            severity: self.severity,
+            message: self.message.as_ref(),
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+struct Warnings<'a>(&'a [Diagnostic]);
+
+impl<'a> Warnings<'a> {
+    fn iter(&self) -> impl ExactSizeIterator<Item = StoredDiagnostic<&'a str>> {
+        self.0.iter().map(|diagnostic| StoredDiagnostic {
+            severity: 0,
+            message: diagnostic.message.as_str(),
+            start: diagnostic.span.start,
+            end: diagnostic.span.end,
+        })
+    }
+}
+
+impl Serialize for Warnings<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
 }
 
 impl PersistentCache {
@@ -237,8 +267,18 @@ impl Request {
 
     pub fn load(&self, source: &str) -> Option<FormatOutput> {
         let raw = self.slot.group.entries().get(&self.slot.name)?;
-        let entry: Entry = serde_json::from_str(raw.get()).ok()?;
-        if entry.schema != SCHEMA || entry.key != self.key || entry.checksum != entry.checksum() {
+        let entry: Entry<String, Vec<StoredDiagnostic<String>>> =
+            serde_json::from_str(raw.get()).ok()?;
+        if entry.schema != SCHEMA
+            || entry.key != self.key
+            || entry.checksum
+                != checksum(
+                    &entry.text,
+                    entry.diagnostics.iter().map(StoredDiagnostic::borrowed),
+                )
+                .to_hex()
+                .as_str()
+        {
             return None;
         }
         let mut diagnostics = Vec::with_capacity(entry.diagnostics.len());
@@ -272,23 +312,15 @@ impl Request {
         {
             return;
         }
-        let mut entry = Entry {
+        let warnings = Warnings(&output.diagnostics);
+        let digest = checksum(&output.text, warnings.iter()).to_hex();
+        let entry = Entry {
             schema: SCHEMA,
-            key: self.key.clone(),
-            text: output.text.clone(),
-            diagnostics: output
-                .diagnostics
-                .iter()
-                .map(|diagnostic| StoredDiagnostic {
-                    severity: 0,
-                    message: diagnostic.message.clone(),
-                    start: diagnostic.span.start,
-                    end: diagnostic.span.end,
-                })
-                .collect(),
-            checksum: String::new(),
+            key: self.key.as_str(),
+            text: output.text.as_str(),
+            diagnostics: warnings,
+            checksum: digest.as_str(),
         };
-        entry.checksum = entry.checksum();
         if let Ok(entry) = serde_json::value::to_raw_value(&entry)
             && let Ok(mut pending) = self.slot.group.pending.lock()
         {
@@ -339,18 +371,20 @@ impl Group {
         ) else {
             return;
         };
-        let mut merged = read_group(&self.path).unwrap_or_default();
-        merged.append(&mut pending);
-        if let Some(previous) = self.entries.get() {
-            for (slot, entry) in previous {
-                if !merged.contains_key(slot) {
-                    merged.insert(slot.clone(), entry.clone());
-                }
-            }
-        }
+        let current = read_group(&self.path).unwrap_or_default();
+        let updates = std::mem::take(&mut *pending);
+        let entries: BTreeMap<_, _> = self
+            .entries
+            .get()
+            .into_iter()
+            .flatten()
+            .chain(&current)
+            .chain(&updates)
+            .map(|(slot, entry)| (slot.as_str(), entry.as_ref()))
+            .collect();
         let file = GroupFile {
             schema: SCHEMA,
-            entries: merged,
+            entries,
         };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;
@@ -392,22 +426,23 @@ fn read_group(path: &Path) -> Option<BTreeMap<String, Box<RawValue>>> {
     if bytes.len() as u64 > MAX_ENTRY_BYTES {
         return None;
     }
-    let file: GroupFile = serde_json::from_slice(&bytes).ok()?;
+    let file: GroupFile<BTreeMap<String, Box<RawValue>>> = serde_json::from_slice(&bytes).ok()?;
     (file.schema == SCHEMA).then_some(file.entries)
 }
 
-impl Entry {
-    fn checksum(&self) -> String {
-        let mut hash = blake3::Hasher::new();
-        field(&mut hash, self.text.as_bytes());
-        for diagnostic in &self.diagnostics {
-            hash.update(&[diagnostic.severity]);
-            hash.update(&(diagnostic.start as u64).to_le_bytes());
-            hash.update(&(diagnostic.end as u64).to_le_bytes());
-            field(&mut hash, diagnostic.message.as_bytes());
-        }
-        hash.finalize().to_hex().to_string()
+fn checksum<'a>(
+    text: &str,
+    diagnostics: impl IntoIterator<Item = StoredDiagnostic<&'a str>>,
+) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    field(&mut hash, text.as_bytes());
+    for diagnostic in diagnostics {
+        hash.update(&[diagnostic.severity]);
+        hash.update(&(diagnostic.start as u64).to_le_bytes());
+        hash.update(&(diagnostic.end as u64).to_le_bytes());
+        field(&mut hash, diagnostic.message.as_bytes());
     }
+    hash.finalize()
 }
 
 fn field(hash: &mut blake3::Hasher, value: &[u8]) {

@@ -1,3 +1,4 @@
+use super::StageText;
 use super::StageTrace;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FileKind, FormatError, syntax};
@@ -186,15 +187,15 @@ impl RuleState {
         }
     }
 
-    fn apply(
+    fn apply<'s>(
         &mut self,
         rule: TexRule,
-        source: &str,
+        source: &'s str,
         kind: FileKind,
         config: &CompiledConfig,
         parsing: &mut ParseContext<'_>,
-    ) -> Result<String, FormatError> {
-        match rule {
+    ) -> Result<StageText<'s>, FormatError> {
+        let result = match rule {
             Macros | MacrosFinal => {
                 syntax::format_macro_definitions_with_context(source, config, parsing)
             }
@@ -220,7 +221,7 @@ impl RuleState {
                 parsing,
             ),
             WhitespaceAfter | WhitespaceFinal => {
-                super::clean_whitespace_parsed(source, config, parsing, None)
+                return super::clean_whitespace_parsed(source, config, parsing, None);
             }
             Code => {
                 let output = crate::code_layout::format_code_with_context(
@@ -236,7 +237,8 @@ impl RuleState {
             ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach => rule
                 .local_edits(source, config, parsing)?
                 .edits
-                .apply_first_wins(source),
+                .resolve_first_wins()
+                .apply_borrowing(source),
             Consecutive => crate::argument_layout::consecutive::format(source, config, parsing),
             TrailingComments => crate::wrap::align_comments_after_edits(
                 source,
@@ -244,12 +246,13 @@ impl RuleState {
                 parsing,
                 self.column_edits.take().unwrap_or_default(),
             ),
-        }
+        };
+        result.map(StageText::from)
     }
 }
 
 pub(super) fn format_tex_rules(
-    text: &mut String,
+    text: &mut StageText<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
@@ -264,9 +267,12 @@ pub(super) fn format_tex_rules(
             rule,
             ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach
         );
-        if !local || batch.requires_snapshot() {
-            batch.flush(text)?;
+        if (!local || batch.requires_snapshot())
+            && let Some(output) = batch.flush(text)?
+        {
+            *text = StageText::owned(output);
         }
+        text.bind(parsing);
         // The two horizontal alignment passes share token positions. When
         // individual trace stages are requested, materialize each stage for
         // its own timing, coordinates and diff.
@@ -287,7 +293,10 @@ pub(super) fn format_tex_rules(
         if local && enabled && trace.is_none() {
             let mut proposals = rule.local_edits(text, config, parsing)?;
             if batch.affects(&proposals.reads) {
-                batch.flush(text)?;
+                if let Some(output) = batch.flush(text)? {
+                    *text = StageText::owned(output);
+                    text.bind(parsing);
+                }
                 proposals = rule.local_edits(text, config, parsing)?;
             }
             batch.queue(text, proposals);
@@ -306,6 +315,8 @@ pub(super) fn format_tex_rules(
             state.changed |= rule.bit();
         }
     }
-    batch.flush(text)?;
+    if let Some(output) = batch.flush(text)? {
+        *text = StageText::owned(output);
+    }
     Ok(())
 }

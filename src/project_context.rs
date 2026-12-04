@@ -13,7 +13,7 @@ use tift::{CompiledConfig, Config, FileKind};
 
 use super::config_io::absolute;
 use super::project_cache::ProjectCache;
-use super::source_encoding::SourceFile;
+use super::source_encoding::{Codec, EncodingProbe, OriginalBytes, SourceFile};
 #[path = "project_telemetry.rs"]
 mod telemetry;
 use telemetry::{ProjectMetrics, ProjectReports, ProjectTrace};
@@ -34,35 +34,130 @@ const MAX_SIBLING_LIST_BYTES: u64 = 4 * 1024 * 1024;
 
 enum StoredSource {
     Decoded(Arc<SourceFile>),
-    Undecodable { error: String, bytes: Vec<u8> },
+    Undecodable { error: String, bytes: OriginalBytes },
 }
 
 impl StoredSource {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Decoded(file) => file.original_bytes(),
-            Self::Undecodable { bytes, .. } => bytes,
+            Self::Undecodable { bytes, .. } => bytes.as_slice(),
         }
     }
-    fn load(path: &Path, sources: &Sources) -> Result<Self, String> {
+
+    fn file(&self) -> Result<&Arc<SourceFile>, &String> {
+        match self {
+            Self::Decoded(source) => Ok(source),
+            Self::Undecodable { error, .. } => Err(error),
+        }
+    }
+
+    fn shared_bytes(&self) -> OriginalBytes {
+        match self {
+            Self::Decoded(source) => source.shared_bytes(),
+            Self::Undecodable { bytes, .. } => bytes.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EncodingSlots {
+    inherited: OnceLock<Result<Arc<SourceFile>, String>>,
+    import: OnceLock<Arc<ImportSource>>,
+}
+
+#[derive(Default)]
+struct SourceSlot {
+    primary: OnceLock<Result<StoredSource, String>>,
+    probe: OnceLock<EncodingProbe>,
+    encodings: Mutex<HashMap<Codec, Arc<EncodingSlots>>>,
+}
+
+impl SourceSlot {
+    fn get(&self) -> Option<&Result<StoredSource, String>> {
+        self.primary.get()
+    }
+
+    fn load(&self, path: &Path, sources: &Sources) -> Result<&StoredSource, String> {
+        self.primary
+            .get_or_init(|| self.read_disk(path, sources))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn read_disk(&self, path: &Path, sources: &Sources) -> Result<StoredSource, String> {
         if sources.trace {
             eprintln!("trace: project-read: {}", path.display());
         }
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let explicit = sources.explicit_encoding(path);
+        let probe = self
+            .probe
+            .get_or_init(|| EncodingProbe::new(path, &bytes, explicit.is_none()));
         Ok(
-            match SourceFile::decode_snapshot(path, bytes, None, sources.explicit_encoding(path)) {
-                Ok(source) => Self::Decoded(Arc::new(source)),
-                Err((error, bytes)) => Self::Undecodable {
+            match SourceFile::decode_probed(path, bytes, None, explicit, probe) {
+                Ok(source) => StoredSource::Decoded(Arc::new(source)),
+                Err((error, bytes)) => StoredSource::Undecodable {
                     error: format!("{}: {error}", path.display()),
-                    bytes,
+                    bytes: OriginalBytes::Encoded(Arc::new(bytes)),
                 },
             },
         )
     }
+
+    fn decode(
+        &self,
+        path: &Path,
+        sources: &Sources,
+        inherited: Option<&str>,
+    ) -> Result<Arc<SourceFile>, String> {
+        let stored = self.load(path, sources)?;
+        let primary = || stored.file().map(Arc::clone).map_err(Clone::clone);
+        let Some(label) = inherited.filter(|_| {
+            sources.explicit_encoding(path).is_none()
+                && !sources.buffer.get().is_some_and(|buffer| buffer == path)
+        }) else {
+            return primary();
+        };
+        let Some(probe) = self.probe.get() else {
+            return primary();
+        };
+        let path_error = |error| format!("{}: {error}", path.display());
+        let Some(codec) = probe.inherited(stored.bytes(), label).map_err(path_error)? else {
+            return primary();
+        };
+        self.encoding_slots(codec)?
+            .inherited
+            .get_or_init(|| {
+                SourceFile::decode_inherited(stored.shared_bytes(), codec, stored.file().ok())
+                    .map_err(path_error)
+            })
+            .clone()
+    }
+
+    fn encoding_slots(&self, codec: Codec) -> Result<Arc<EncodingSlots>, String> {
+        Ok(Arc::clone(
+            self.encodings
+                .lock()
+                .map_err(|_| "source encoding index poisoned")?
+                .entry(codec)
+                .or_default(),
+        ))
+    }
+
+    fn import(&self, source: &SourceFile) -> Result<Arc<ImportSource>, String> {
+        Ok(Arc::clone(
+            self.encoding_slots(source.codec())?.import.get_or_init(|| {
+                Arc::new(ImportSource {
+                    text: Arc::clone(&source.text),
+                    candidates: input_candidates(&source.text).collect(),
+                    loaders: OnceLock::new(),
+                })
+            }),
+        ))
+    }
 }
 
-type SourceSlot = OnceLock<Result<StoredSource, String>>;
-type ImportKey = (PathBuf, Option<String>);
 type RootSlot = Arc<OnceLock<Result<Arc<PreparedGraph>, String>>>;
 
 /// A selected file and all of its importers see the same input, even when
@@ -73,10 +168,7 @@ struct Sources {
     explicit: Option<(String, HashSet<PathBuf>)>,
     buffer: OnceLock<PathBuf>,
     files: Mutex<HashMap<PathBuf, Arc<SourceSlot>>>,
-    imports: Mutex<HashMap<ImportKey, Arc<ImportSlot>>>,
 }
-
-type ImportSlot = OnceLock<Result<Arc<ImportSource>, String>>;
 
 /// These inputs depend on the decoded bytes only. Executed declarations and
 /// active loader decisions still belong to the ordered root expansion.
@@ -100,11 +192,9 @@ impl Sources {
         paths.contains(path).then_some(label)
     }
     fn with_bytes<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
-        let slot = self.slot(path)?;
-        slot.get_or_init(|| StoredSource::load(path, self))
-            .as_ref()
+        self.slot(path)?
+            .load(path, self)
             .map(|stored| read(stored.bytes()))
-            .map_err(Clone::clone)
     }
     fn slot(&self, path: &Path) -> Result<Arc<SourceSlot>, String> {
         let mut slots = self
@@ -118,14 +208,7 @@ impl Sources {
     }
 
     fn read(&self, path: &Path) -> Result<Arc<SourceFile>, String> {
-        let slot = self.slot(path)?;
-        match slot
-            .get_or_init(|| StoredSource::load(path, self))
-            .as_ref()?
-        {
-            StoredSource::Decoded(source) => Ok(Arc::clone(source)),
-            StoredSource::Undecodable { error, .. } => Err(error.clone()),
-        }
+        self.slot(path)?.decode(path, self, None)
     }
 
     fn read_with_codec(&self, path: &Path, label: &str) -> Result<Arc<String>, String> {
@@ -134,55 +217,13 @@ impl Sources {
     }
 
     fn decoded(&self, path: &Path, label: &str) -> Result<Arc<SourceFile>, String> {
-        if self.buffer.get().is_some_and(|buffer| buffer == path)
-            || self.explicit_encoding(path).is_some()
-        {
-            return self.read(path);
-        }
-        let slot = self.slot(path)?;
-        let bytes = match slot
-            .get_or_init(|| StoredSource::load(path, self))
-            .as_ref()?
-        {
-            StoredSource::Decoded(source) => source.original_bytes(),
-            StoredSource::Undecodable { bytes, .. } => bytes.as_slice(),
-        };
-        SourceFile::decode_snapshot(path, bytes.to_vec(), Some(label), None)
-            .map(Arc::new)
-            .map_err(|(error, _)| format!("{}: {error}", path.display()))
+        self.slot(path)?.decode(path, self, Some(label))
     }
 
     fn import(&self, path: &Path, codec: Option<&str>) -> Result<Arc<ImportSource>, String> {
-        self.import_with(path, codec, || match codec {
-            Some(label) => self.read_with_codec(path, label),
-            None => Ok(Arc::clone(&self.read(path)?.text)),
-        })
-    }
-
-    fn import_with(
-        &self,
-        path: &Path,
-        codec: Option<&str>,
-        read: impl FnOnce() -> Result<Arc<String>, String>,
-    ) -> Result<Arc<ImportSource>, String> {
-        let key = (path.to_path_buf(), codec.map(str::to_owned));
-        let slot = Arc::clone(
-            self.imports
-                .lock()
-                .map_err(|_| "import slot index poisoned")?
-                .entry(key)
-                .or_default(),
-        );
-        slot.get_or_init(|| {
-            let text = read()?;
-            let candidates: Vec<_> = input_candidates(&text).collect();
-            Ok(Arc::new(ImportSource {
-                text,
-                candidates,
-                loaders: OnceLock::new(),
-            }))
-        })
-        .clone()
+        let slot = self.slot(path)?;
+        let source = slot.decode(path, self, codec)?;
+        slot.import(&source)
     }
 
     fn contains(&self, path: &Path) -> Result<bool, String> {
@@ -289,12 +330,7 @@ impl ProjectSnapshot {
             })??,
             Err(error) => return Err(error.clone()),
         };
-        let dependency = self.dependency(
-            path,
-            input.as_ref().ok().map(|input| &input.text),
-            config,
-            inputs,
-        )?;
+        let dependency = self.dependency(path, input.as_deref().ok(), config, inputs)?;
         if let Some((_, Some(label))) = self.chapter.get()
             && declared
             && config.config.project.codec(path, None) != Some(label)
@@ -315,14 +351,14 @@ impl ProjectSnapshot {
     pub(super) fn dependency(
         &self,
         path: &Path,
-        decoded: Option<&Arc<String>>,
+        decoded: Option<&SourceFile>,
         config: &Arc<CompiledConfig>,
         inputs: Option<ProjectInputs>,
     ) -> Result<ProjectDependency, String> {
         let Some(inputs) = inputs else {
             return Ok(ProjectDependency::Standalone);
         };
-        let source = decoded.map_or("", |text| text.as_str());
+        let source = decoded.map_or("", |source| source.text.as_str());
         let mut resolver = self.context();
         resolver.project = config.config.project.clone();
         let root = resolver.resolve_root(path, inputs.root.as_deref(), config)?;
@@ -366,10 +402,8 @@ impl ProjectSnapshot {
             }
             return Ok(ProjectDependency::Root(root));
         }
-        if let Some(text) = decoded {
-            let file = self
-                .sources
-                .import_with(path, codec, || Ok(Arc::clone(text)))?;
+        if let Some(decoded) = decoded {
+            let file = self.sources.slot(path)?.import(decoded)?;
             if resolver.has_inputs(path, &root, &file, config) {
                 return Ok(ProjectDependency::Root(root));
             }
@@ -860,8 +894,9 @@ impl ProjectSnapshot {
         let _ = self
             .sources
             .slot(&path)?
+            .primary
             .set(Ok(StoredSource::Decoded(Arc::clone(input))));
-        let dependency = self.dependency(&path, Some(&input.text), &config, inputs)?;
+        let dependency = self.dependency(&path, Some(input), &config, inputs)?;
         let prepared = self.build(&dependency, config, HashSet::from([path.clone()]))?;
         self.report();
         prepared.for_source(&path, &input.text)
@@ -968,8 +1003,13 @@ fn preceding_xetex_encoding(prefix: &str) -> Option<&str> {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SourceTape {
     full: String,
-    compact: Option<String>,
-    compacted: Vec<(usize, usize)>,
+    compacted: Vec<Compaction>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Compaction {
+    source: Range<usize>,
+    inference_end: usize,
 }
 
 impl std::ops::Deref for SourceTape {
@@ -981,33 +1021,86 @@ impl std::ops::Deref for SourceTape {
 }
 
 impl SourceTape {
-    fn inference(&self) -> &str {
-        self.compact.as_deref().unwrap_or(&self.full)
-    }
-
-    fn inference_mut(&mut self) -> &mut String {
-        self.compact.as_mut().unwrap_or(&mut self.full)
+    fn has_compactions(&self) -> bool {
+        !self.compacted.is_empty()
     }
 
     fn append(&mut self, source: &str) {
         self.full.push_str(source);
-        if let Some(compact) = &mut self.compact {
-            compact.push_str(source);
-        }
     }
 
     fn append_compacted(&mut self, source: &str) {
-        let compact = self.compact.get_or_insert_with(|| self.full.clone());
-        compact.push('\n');
+        let start = self.full.len();
+        let inference_end = self.inference_len() + 1;
         self.full.push_str(source);
-        self.compacted.push((self.full.len(), compact.len()));
+        self.compacted.push(Compaction {
+            source: start..self.full.len(),
+            inference_end,
+        });
     }
 
     fn inference_boundary(&self, end: usize) -> usize {
-        let count = self.compacted.partition_point(|(full, _)| *full <= end);
+        let count = self
+            .compacted
+            .partition_point(|entry| entry.source.end <= end);
         match self.compacted[..count].last() {
-            Some(&(full, compact)) => compact + (end - full),
+            Some(entry) => entry.inference_end + (end - entry.source.end),
             None => end,
+        }
+    }
+
+    fn inference_len(&self) -> usize {
+        self.compacted.last().map_or(self.full.len(), |entry| {
+            entry.inference_end + (self.full.len() - entry.source.end)
+        })
+    }
+
+    fn inference_chunks(&self, mut start: usize, end: usize, mut visit: impl FnMut(&str)) {
+        let index = self
+            .compacted
+            .partition_point(|entry| entry.source.end <= start);
+        for entry in self.compacted[index..]
+            .iter()
+            .take_while(|entry| entry.source.end <= end)
+        {
+            visit(&self.full[start..entry.source.start]);
+            visit("\n");
+            start = entry.source.end;
+        }
+        visit(&self.full[start..end]);
+    }
+
+    fn inference_prefix(&self, end: usize) -> Cow<'_, str> {
+        let length = self.inference_boundary(end);
+        if length == end {
+            return Cow::Borrowed(&self.full[..end]);
+        }
+        let mut text = String::with_capacity(length);
+        self.inference_chunks(0, end, |chunk| text.push_str(chunk));
+        Cow::Owned(text)
+    }
+}
+
+#[derive(Default)]
+struct InferenceBuffer {
+    source_end: usize,
+    text: String,
+}
+
+impl InferenceBuffer {
+    fn prefix<'a>(&'a mut self, tape: &'a SourceTape, end: usize) -> &'a str {
+        if !tape.has_compactions() {
+            return &tape[..end];
+        }
+        tape.inference_chunks(self.source_end, end, |chunk| self.text.push_str(chunk));
+        self.source_end = end;
+        &self.text
+    }
+
+    fn restore(&mut self, source_end: usize, inferred_end: usize) {
+        if source_end < self.source_end {
+            self.source_end = source_end;
+            self.text.truncate(inferred_end);
         }
     }
 }
@@ -1033,6 +1126,7 @@ struct InputGraph {
     index_history: blake3::Hasher,
     deferred_scans: Vec<usize>,
     source: SourceTape,
+    inference: InferenceBuffer,
     declaration_index: syntax::DeclarationIndex,
     alias_index: tift::source_model::ProjectAliasIndex,
     protection_run: Option<Arc<ProtectionRun>>,
@@ -1167,6 +1261,14 @@ struct PrefixHash {
 impl PrefixHash {
     fn of(&mut self, source: &str) -> blake3::Hash {
         self.hash.update(&source.as_bytes()[self.end..]);
+        self.end = source.len();
+        self.hash.finalize()
+    }
+
+    fn of_inference(&mut self, source: &SourceTape) -> blake3::Hash {
+        source.inference_chunks(self.end, source.len(), |chunk| {
+            self.hash.update(chunk.as_bytes());
+        });
         self.end = source.len();
         self.hash.finalize()
     }
@@ -1530,11 +1632,11 @@ impl InputGraph {
         if kind == 0 {
             return Some(cache.key(kind, &[full]));
         }
-        let inferred = self
-            .source
-            .compact
-            .as_ref()
-            .map_or(full, |source| self.inference_hash.of(source));
+        let inferred = if self.source.has_compactions() {
+            self.inference_hash.of_inference(&self.source)
+        } else {
+            full
+        };
         Some(cache.key(
             kind,
             &[
@@ -1550,7 +1652,7 @@ impl InputGraph {
         for end in std::mem::take(&mut self.deferred_scans) {
             let started = self.metrics.as_ref().map(|_| Instant::now());
             let _ = syntax::infer_declaration_config_indexed(
-                &self.source.inference()[..end],
+                &self.inference.prefix(&self.source, self.source.len())[..end],
                 config,
                 &mut self.declaration_index,
             );
@@ -1609,7 +1711,7 @@ impl InputGraph {
                     exports.clone()
                 }
                 _ => {
-                    let protection = if self.source.compact.is_none() {
+                    let protection = if !self.source.has_compactions() {
                         preview
                             .unwrap_or(&self.declaration_index)
                             .protected_prefix(&self.source)
@@ -1931,7 +2033,7 @@ impl InputGraph {
 
     fn append_line(&mut self, source: &str) {
         if source.len() >= 256
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && self
                 .protection_run
                 .as_ref()
@@ -2014,7 +2116,7 @@ impl InputGraph {
         let key = self.checkpoint(key_kind, "", config);
         if self.cache.is_some() || self.cache_root.is_some() {
             self.index_history
-                .update(&(self.source.inference().len() as u64).to_le_bytes());
+                .update(&(self.source.inference_len() as u64).to_le_bytes());
         }
         let cached: Option<(InferredSyntax, bool, bool, bool, bool)> =
             key.as_ref().and_then(|key| self.cache.as_ref()?.get(key));
@@ -2025,13 +2127,13 @@ impl InputGraph {
         }
         let (inferred, independent_append_safe, safe, refused, reader_settled) =
             if let Some((options, append, safe, refused, reader)) = cached {
-                self.deferred_scans.push(self.source.inference().len());
+                self.deferred_scans.push(self.source.inference_len());
                 (options.apply(config), append, safe, refused, reader)
             } else {
                 let result = self.scan_boundary(config, location);
                 let (inferred, independent_append_safe, inferred_boundary) = result
                     .or_else(|error| {
-                        if self.source.compact.is_some() {
+                        if self.source.has_compactions() {
                             syntax::infer_declaration_config_with_reuse(&self.source, config)
                         } else {
                             Err(error)
@@ -2042,7 +2144,7 @@ impl InputGraph {
                     })?;
                 let boundary = if self.boundary_policy_refused {
                     syntax::DeclarationReuseBoundary::PolicyRefused
-                } else if self.source.compact.is_none() {
+                } else if !self.source.has_compactions() {
                     inferred_boundary
                 } else {
                     syntax::declaration_reuse_boundary_status(&self.source, config)
@@ -2097,10 +2199,7 @@ impl InputGraph {
         self.restore_index(config);
         let started = self.metrics.as_ref().map(|_| Instant::now());
         let mut reader_elapsed = None;
-        let predicted = self
-            .source
-            .compact
-            .is_none()
+        let predicted = (!self.source.has_compactions())
             .then(|| {
                 self.protection_run.as_ref()?.infer_at(
                     &self.source,
@@ -2110,7 +2209,7 @@ impl InputGraph {
             })
             .flatten();
         if predicted.is_none()
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && let Some(ranges) = self
                 .protection_run
                 .as_ref()
@@ -2119,7 +2218,7 @@ impl InputGraph {
             self.declaration_index
                 .supply_protection(&self.source, config, Arc::clone(ranges));
         } else if predicted.is_none()
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && let Some(ranges) = self.export_index.settled_protection(&self.source, config)
         {
             // The export snapshot already scanned these exact bytes
@@ -2148,9 +2247,11 @@ impl InputGraph {
             }
             Ok((options, state.independent, state.boundary))
         } else if location == DeclarationBoundary::RootEnd {
-            self.declaration_index
-                .infer_without_exported_aliases(self.source.inference(), config)
-        } else if (self.source.compact.is_some() || self.protection_run.is_none())
+            self.declaration_index.infer_without_exported_aliases(
+                self.inference.prefix(&self.source, self.source.len()),
+                config,
+            )
+        } else if (self.source.has_compactions() || self.protection_run.is_none())
             && location == DeclarationBoundary::BeforeSeparator
             && self.declarations.is_none()
             && self.source.len() >= LARGE_PROJECT_PREFIX
@@ -2168,7 +2269,7 @@ impl InputGraph {
         let work = self.declaration_index.scan_work();
         let protection_bytes = self.declaration_index.protection_scan_bytes();
         self.record_declaration_work(
-            self.source.inference().len(),
+            self.source.inference_len(),
             reader_elapsed.or_else(|| started.map(|start| start.elapsed())),
             protection_bytes,
             work,
@@ -2184,11 +2285,7 @@ impl InputGraph {
     ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
         let end = self.source.len();
         self.source.full.push('\n');
-        let inferred_source = self
-            .source
-            .compact
-            .as_deref()
-            .unwrap_or(&self.source[..end]);
+        let inferred_source = self.inference.prefix(&self.source, end);
         let (result, (exports, export_elapsed, ahead)) = rayon::join(
             || {
                 let result = self.declaration_index.infer_with_alias_index(
@@ -2230,7 +2327,7 @@ impl InputGraph {
         &mut self,
         config: &Config,
     ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
-        if self.source.compact.is_none()
+        if !self.source.has_compactions()
             && let Some((end, exports)) = &self.exact_exports
             && *end == self.source.len()
         {
@@ -2239,7 +2336,7 @@ impl InputGraph {
             }
             self.declaration_index
                 .infer_with_known_exports(&self.source, config, exports)
-        } else if self.source.compact.is_none() {
+        } else if !self.source.has_compactions() {
             let mut exports = None;
             let result = self.declaration_index.infer_with_export_index(
                 &self.source,
@@ -2256,7 +2353,7 @@ impl InputGraph {
             result
         } else {
             self.declaration_index.infer_with_alias_index(
-                self.source.inference(),
+                self.inference.prefix(&self.source, self.source.len()),
                 config,
                 &mut self.alias_index,
             )
@@ -2274,7 +2371,7 @@ impl InputGraph {
             metrics.prefix_calls += 1;
         }
         if suffix.len() >= 256
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && let Some(state) = self
                 .protection_run
                 .as_ref()
@@ -2338,18 +2435,16 @@ impl InputGraph {
             });
         }
         self.restore_index(config);
-        let length = self.source.inference().len();
-        self.source.inference_mut().push_str(suffix);
+        let full_length = self.source.len();
+        let inferred_length = self.source.inference_len();
+        self.source.full.push_str(suffix);
 
         let mut preview_index = self.declaration_index.clone();
-        let predicted = self
-            .source
-            .compact
-            .is_none()
+        let predicted = (!self.source.has_compactions())
             .then(|| self.protection_run.as_ref()?.inference(&self.source))
             .flatten();
         if predicted.is_none()
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && let Some(ranges) = self
                 .protection_run
                 .as_ref()
@@ -2369,27 +2464,27 @@ impl InputGraph {
             Ok((options, state.independent, state.boundary))
         } else if dynamic {
             syntax::infer_declaration_config_indexed(
-                self.source.inference(),
+                self.inference.prefix(&self.source, self.source.len()),
                 config,
                 &mut preview_index,
             )
         } else {
-            preview_index.infer_without_exported_aliases(self.source.inference(), config)
+            preview_index.infer_without_exported_aliases(
+                self.inference.prefix(&self.source, self.source.len()),
+                config,
+            )
         }
         .map(|(options, _, _)| options)
         .or_else(|error| {
-            if self.source.compact.is_some() {
-                let full_length = self.source.len();
-                self.source.full.push_str(suffix);
-                let result = syntax::infer_declaration_config(&self.source, config);
-                self.source.full.truncate(full_length);
-                result
+            if self.source.has_compactions() {
+                syntax::infer_declaration_config(&self.source, config)
             } else {
                 Err(error)
             }
         });
 
-        self.source.inference_mut().truncate(length);
+        self.source.full.truncate(full_length);
+        self.inference.restore(full_length, inferred_length);
         if let (Some(cache), Some(key), Ok(options)) = (&mut self.cache, key, &inferred) {
             cache.put(key, &InferredSyntax::from_config(options));
         }
@@ -2400,7 +2495,7 @@ impl InputGraph {
             .map(|options| PreparedPrefix {
                 options: Arc::new(options),
                 reusable: false,
-                preview: self.source.compact.is_none().then_some(preview_index),
+                preview: (!self.source.has_compactions()).then_some(preview_index),
             })
             .map_err(|error| format!("{}: project declarations: {error}", path.display()))
     }
@@ -2415,7 +2510,7 @@ impl InputGraph {
     ) -> Result<PreparedPrefix, String> {
         if !dynamic
             && suffix.len() >= 64
-            && self.source.compact.is_none()
+            && !self.source.has_compactions()
             && let Some(run) = &self.protection_run
         {
             let previous = self.source.len();
@@ -3055,7 +3150,7 @@ impl InputFrame {
         };
         if self.capture
             && self.next < self.file.candidates.len()
-            && graph.source.compact.is_none()
+            && !graph.source.has_compactions()
             && graph.source.len() >= LARGE_PROJECT_PREFIX
             && graph.declarations.is_none()
             && graph.pending_snapshot.is_none()
@@ -3387,19 +3482,16 @@ impl PreparedProject {
         let (syntax, protect) = if let Some(options) = file.and_then(|file| file.options.as_ref()) {
             (options.syntax.clone(), options.protect.clone())
         } else if let Some(file) = file {
-            let inference_end = graph.source.inference_boundary(file.end);
-            let options = syntax::infer_declaration_config(
-                &graph.source.inference()[..inference_end],
-                &config.config,
-            )
-            .or_else(|error| {
-                if inference_end == file.end {
-                    Err(error)
-                } else {
-                    syntax::infer_declaration_config(&graph.source[..file.end], &config.config)
-                }
-            })
-            .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
+            let inference = graph.source.inference_prefix(file.end);
+            let options = syntax::infer_declaration_config(&inference, &config.config)
+                .or_else(|error| {
+                    if matches!(inference, Cow::Borrowed(_)) {
+                        Err(error)
+                    } else {
+                        syntax::infer_declaration_config(&graph.source[..file.end], &config.config)
+                    }
+                })
+                .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
             (options.syntax, options.protect)
         } else {
             // A not-yet-included chapter can use the explicit root's

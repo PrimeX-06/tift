@@ -7,8 +7,8 @@ use std::sync::{Arc, LazyLock};
 
 use encoding_rs::Encoding;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Codec {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Codec {
     Utf8,
     Latin1,
     Viscii,
@@ -53,18 +53,87 @@ static VISCII: LazyLock<[char; 256]> = LazyLock::new(|| {
 /// Unicode text for the formatter and the exact bytes used for write guards.
 pub struct SourceFile {
     pub text: Arc<String>,
-    original: Option<Vec<u8>>,
+    original: Option<OriginalBytes>,
     codec: Codec,
     fallback: EncodingFallback,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(super) enum OriginalBytes {
+    Text(Arc<String>),
+    Encoded(Arc<Vec<u8>>),
+}
+
+impl OriginalBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Encoded(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EncodingFallback {
     UnicodeBuffer,
     Explicit,
     Utf8,
     TexDeclaration,
     Default(Codec),
+}
+
+pub(super) struct EncodingProbe {
+    bom: Option<Codec>,
+    declared: Result<Option<Codec>, String>,
+    binary_pgf: bool,
+}
+
+impl EncodingProbe {
+    pub(super) fn new(path: &Path, bytes: &[u8], inspect_header: bool) -> Self {
+        let bom = if bytes.starts_with(&[0xff, 0xfe]) {
+            Some(Codec::Utf16Le)
+        } else if bytes.starts_with(&[0xfe, 0xff]) {
+            Some(Codec::Utf16Be)
+        } else {
+            None
+        };
+        let binary_pgf = SourceFile::pgf_image(path, bytes);
+        let declared = if inspect_header && !binary_pgf {
+            bom.map(|codec| codec.decode(bytes))
+                .transpose()
+                .and_then(|header| {
+                    declared_codec(header.as_deref().map_or(bytes, str::as_bytes), bom)
+                })
+        } else {
+            Ok(None)
+        };
+        Self {
+            bom,
+            declared,
+            binary_pgf,
+        }
+    }
+
+    pub(super) fn inherited(&self, bytes: &[u8], label: &str) -> Result<Option<Codec>, String> {
+        if self.binary_pgf || !matches!(self.declared, Ok(None)) {
+            return Ok(None);
+        }
+        let codec = Codec::for_label(label, self.bom)?;
+        self.check_bom(bytes, codec)?;
+        Ok(Some(codec))
+    }
+
+    fn check_bom(&self, bytes: &[u8], codec: Codec) -> Result<(), String> {
+        if self.bom.is_some_and(|bom| bom != codec)
+            || bytes.starts_with(b"\xef\xbb\xbf") && codec != Codec::Utf8
+        {
+            return Err(format!(
+                "{} encoding conflicts with the file BOM",
+                codec.name()
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl SourceFile {
@@ -124,10 +193,22 @@ impl SourceFile {
         input_default: Option<&str>,
         explicit: Option<&str>,
     ) -> Result<Self, (String, Vec<u8>)> {
-        let (codec, fallback) = match Self::select_codec(path, &bytes, input_default, explicit) {
-            Ok(codec) => codec,
-            Err(error) => return Err((error, bytes)),
-        };
+        let probe = EncodingProbe::new(path, &bytes, explicit.is_none());
+        Self::decode_probed(path, bytes, input_default, explicit, &probe)
+    }
+
+    pub(super) fn decode_probed(
+        path: &Path,
+        bytes: Vec<u8>,
+        input_default: Option<&str>,
+        explicit: Option<&str>,
+        probe: &EncodingProbe,
+    ) -> Result<Self, (String, Vec<u8>)> {
+        let (codec, fallback) =
+            match Self::select_codec(path, &bytes, input_default, explicit, probe) {
+                Ok(codec) => codec,
+                Err(error) => return Err((error, bytes)),
+            };
         if codec == Codec::Utf8 {
             return String::from_utf8(bytes)
                 .map(|text| Self {
@@ -136,37 +217,57 @@ impl SourceFile {
                     codec,
                     fallback,
                 })
-                .map_err(|error| {
-                    (
-                        format!(
-                            "invalid UTF-8 at byte {}; \
-                        declare a different encoding with a \
-                        header magic comment",
-                            error.utf8_error().valid_up_to()
-                        ),
-                        error.into_bytes(),
-                    )
-                });
+                .map_err(|error| (invalid_utf8(error.utf8_error()), error.into_bytes()));
         }
-        let text = match codec.decode(&bytes).and_then(|text| {
-            if codec.encode(&text)? == bytes {
-                Ok(text)
-            } else {
-                Err(format!(
-                    "{} input cannot be decoded and re-encoded without changing its bytes",
-                    codec.name()
-                ))
-            }
-        }) {
+        let text = match codec.decode_lossless(&bytes) {
             Ok(text) => text,
             Err(error) => return Err((error, bytes)),
         };
         Ok(Self {
             text: Arc::new(text),
-            original: Some(bytes),
+            original: Some(OriginalBytes::Encoded(Arc::new(bytes))),
             codec,
             fallback,
         })
+    }
+
+    pub(super) fn decode_inherited(
+        original: OriginalBytes,
+        codec: Codec,
+        primary: Option<&Arc<Self>>,
+    ) -> Result<Arc<Self>, String> {
+        let fallback = EncodingFallback::Default(codec);
+        if let Some(primary) = primary.filter(|source| source.codec == codec) {
+            if primary.fallback == fallback {
+                return Ok(Arc::clone(primary));
+            }
+            return Ok(Arc::new(Self {
+                text: Arc::clone(&primary.text),
+                original: primary.original.clone(),
+                codec,
+                fallback,
+            }));
+        }
+        let (text, original) = if codec == Codec::Utf8 {
+            let text = match original {
+                OriginalBytes::Text(text) => text,
+                OriginalBytes::Encoded(bytes) => Arc::new(
+                    std::str::from_utf8(&bytes)
+                        .map_err(invalid_utf8)?
+                        .to_owned(),
+                ),
+            };
+            (text, None)
+        } else {
+            let text = codec.decode_lossless(original.as_slice())?;
+            (Arc::new(text), Some(original))
+        };
+        Ok(Arc::new(Self {
+            text,
+            original,
+            codec,
+            fallback,
+        }))
     }
 
     fn select_codec(
@@ -174,29 +275,18 @@ impl SourceFile {
         bytes: &[u8],
         input_default: Option<&str>,
         explicit: Option<&str>,
+        probe: &EncodingProbe,
     ) -> Result<(Codec, EncodingFallback), String> {
-        if Self::pgf_image(path, bytes) {
+        if probe.binary_pgf {
             return Err("binary PGF image".into());
         }
-        // A UTF-16 BOM lets us read its header. UTF-16 is accepted only when
-        // that header explicitly selects it, just like other legacy encodings.
-        let bootstrap = if bytes.starts_with(&[0xff, 0xfe]) {
-            Some(Codec::Utf16Le)
-        } else if bytes.starts_with(&[0xfe, 0xff]) {
-            Some(Codec::Utf16Be)
-        } else {
-            None
-        };
-        let declared = || {
-            let header = bootstrap.map(|codec| codec.decode(bytes)).transpose()?;
-            declared_codec(header.as_deref().map_or(bytes, str::as_bytes), bootstrap)
-        };
+        let bootstrap = probe.bom;
         let (codec, fallback) = if let Some(label) = explicit {
             (
                 Codec::for_label(label, bootstrap)?,
                 EncodingFallback::Explicit,
             )
-        } else if let Some(codec) = declared()? {
+        } else if let Some(codec) = *probe.declared.as_ref().map_err(Clone::clone)? {
             (codec, EncodingFallback::Utf8)
         } else if let Some(label) = input_default {
             let codec = Codec::for_label(label, bootstrap)?;
@@ -230,19 +320,24 @@ impl SourceFile {
         } else {
             (Codec::Utf8, EncodingFallback::Utf8)
         };
-        if bootstrap.is_some_and(|bom| bom != codec)
-            || bytes.starts_with(b"\xef\xbb\xbf") && codec != Codec::Utf8
-        {
-            return Err(format!(
-                "{} encoding conflicts with the file BOM",
-                codec.name()
-            ));
-        }
+        probe.check_bom(bytes, codec)?;
         Ok((codec, fallback))
     }
 
+    pub(super) fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    pub(super) fn shared_bytes(&self) -> OriginalBytes {
+        self.original
+            .clone()
+            .unwrap_or_else(|| OriginalBytes::Text(Arc::clone(&self.text)))
+    }
+
     pub fn original_bytes(&self) -> &[u8] {
-        self.original.as_deref().unwrap_or(self.text.as_bytes())
+        self.original
+            .as_ref()
+            .map_or_else(|| self.text.as_bytes(), OriginalBytes::as_slice)
     }
 
     pub fn is_utf8(&self) -> bool {
@@ -329,6 +424,13 @@ impl SourceFile {
         };
         offset(range.start)..offset(range.end)
     }
+}
+
+fn invalid_utf8(error: std::str::Utf8Error) -> String {
+    format!(
+        "invalid UTF-8 at byte {}; declare a different encoding with a header magic comment",
+        error.valid_up_to()
+    )
 }
 
 fn declared_codec(bytes: &[u8], bom: Option<Codec>) -> Result<Option<Codec>, String> {
@@ -506,6 +608,17 @@ fn cjk_document_codec(source: &str) -> Option<Codec> {
 }
 
 impl Codec {
+    fn decode_lossless(self, bytes: &[u8]) -> Result<String, String> {
+        let text = self.decode(bytes)?;
+        if self.encode(&text)? != bytes {
+            return Err(format!(
+                "{} input cannot be decoded and re-encoded without changing its bytes",
+                self.name()
+            ));
+        }
+        Ok(text)
+    }
+
     fn for_label(label: &str, bom: Option<Self>) -> Result<Self, String> {
         let normalized = label.to_ascii_lowercase().replace(['-', '_', ' '], "");
         let codec = match normalized.as_str() {

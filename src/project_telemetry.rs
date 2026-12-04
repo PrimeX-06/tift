@@ -179,7 +179,7 @@ impl InputGraph {
                 started: Instant::now(),
                 children: Duration::ZERO,
                 source: self.source.len(),
-                inference: self.source.inference().len(),
+                inference: self.source.inference_len(),
             });
         }
     }
@@ -198,7 +198,7 @@ impl InputGraph {
                     source={:?}, inference={:?}, own-ms={:.3}, inclusive-ms={:.3}",
                 path.display(),
                 visit.source..self.source.len(),
-                visit.inference..self.source.inference().len(),
+                visit.inference..self.source.inference_len(),
                 inclusive.saturating_sub(visit.children).as_secs_f64() * 1000.0,
                 inclusive.as_secs_f64() * 1000.0,
             );

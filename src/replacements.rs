@@ -230,17 +230,17 @@ pub fn apply_for_kind(
     config: &CompiledConfig,
     when: When,
 ) -> Result<String, FormatError> {
-    apply_recording(source, kind, config, when, None)
+    apply_recording(source, kind, config, when, None).map(std::borrow::Cow::into_owned)
 }
 
-pub(crate) fn apply_recording(
-    source: &str,
+pub(crate) fn apply_recording<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     when: When,
     mut history: Option<&mut EditHistory>,
-) -> Result<String, FormatError> {
-    let mut text = source.to_owned();
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    let mut text = std::borrow::Cow::Borrowed(source);
     let stage_rules = config.replacements.iter().filter(|rule| rule.when == when);
     for rule in stage_rules {
         let mut remaining = rule.count.unwrap_or(usize::MAX);
@@ -262,7 +262,7 @@ pub(crate) fn apply_recording(
             rule.propose_edits(&text[pos..], pos, &mut remaining, &mut edits)?;
         }
         if !edits.is_empty() {
-            text = edits.apply_recording(&text, history.as_deref_mut())?;
+            text = std::borrow::Cow::Owned(edits.apply_recording(&text, history.as_deref_mut())?);
         }
     }
     Ok(text)

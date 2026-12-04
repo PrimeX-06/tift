@@ -3,7 +3,7 @@ use super::{
     AnalysisMemo, Block, CompiledConfig, ParseContext, ParsedText, SourceAnalysis, SourceChange,
     SourceDocument, Token, syntax,
 };
-use crate::source_model::{paragraph_environment, printed_command};
+use crate::source_model::{SourceModel, paragraph_environment, printed_command};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -143,6 +143,19 @@ fn prose_block(block: &Block, config: &CompiledConfig) -> bool {
 }
 
 impl ParsedText {
+    fn project_model(&mut self, document: &SourceDocument, change: &SourceChange) -> SourceModel {
+        if let Some(mut model) = Rc::get_mut(&mut self.metadata).and_then(AnalysisMemo::take_model)
+        {
+            model.advance_text(document.clone(), change);
+            model
+        } else {
+            self.metadata
+                .existing_model()
+                .expect("semantic snapshot")
+                .project_text(document.clone(), change)
+        }
+    }
+
     /// Intersect structural text tokens with the protection scanner's observed
     /// reader state. Independent readers can resume after a protected region.
     pub(super) fn text_checkpoints(&self, config: &CompiledConfig) -> &[TextCheckpoint] {
@@ -279,9 +292,11 @@ impl ParseContext<'_> {
 
     fn project_inert_text(&mut self, document: &SourceDocument, change: &SourceChange) {
         let parsed = self.parsed.as_mut().expect("validated reader");
-        let model = parsed.metadata.existing_model().expect("semantic snapshot");
-        let updated = model.project_text(document.clone(), change);
-        parsed.protected = updated.protected_ranges().to_vec();
+        let updated = parsed.project_model(document, change);
+        parsed.protected.clear();
+        parsed
+            .protected
+            .extend_from_slice(updated.protected_ranges());
         parsed.metadata = Rc::new(AnalysisMemo::with_model(updated));
         for token in parsed.tokens.iter_mut().flatten() {
             change.project(&mut token.span);
@@ -386,7 +401,11 @@ impl ParseContext<'_> {
         }) {
             return false;
         }
-        let updated = model.project_text(document.clone(), change);
+        let updated = self
+            .parsed
+            .as_mut()
+            .expect("source snapshot")
+            .project_model(document, change);
         self.splice_structure(
             change,
             body,
@@ -533,7 +552,10 @@ impl ParseContext<'_> {
             }
         }
         blocks.splice(children, local_blocks);
-        parsed.protected = updated.protected_ranges().to_vec();
+        parsed.protected.clear();
+        parsed
+            .protected
+            .extend_from_slice(updated.protected_ranges());
         parsed.document = updated.document().clone();
         parsed.metadata = Rc::new(AnalysisMemo::with_model(updated));
         parsed.text_readers.take();

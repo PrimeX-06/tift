@@ -69,12 +69,12 @@ impl LayoutBatch {
             .sort_by_key(|edit| (edit.range.start, edit.range.end));
     }
 
-    pub(crate) fn flush(&mut self, text: &mut String) -> Result<(), FormatError> {
+    pub(crate) fn flush(&mut self, text: &str) -> Result<Option<String>, FormatError> {
         let batch = std::mem::take(self);
-        if !batch.edits.is_empty() {
-            *text = batch.edits.apply_ordered(text)?;
+        if batch.edits.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        batch.edits.apply_ordered(text).map(Some)
     }
 }
 
@@ -285,6 +285,10 @@ impl<'replacement> EditPlan<'replacement> {
     }
 
     pub(crate) fn apply_ordered(self, source: &str) -> Result<String, FormatError> {
+        self.apply_borrowing(source).map(Cow::into_owned)
+    }
+
+    pub(crate) fn apply_borrowing(self, source: &str) -> Result<Cow<'_, str>, FormatError> {
         self.apply_ordered_inner::<false>(source)
             .map(|(output, _)| output)
     }
@@ -292,8 +296,8 @@ impl<'replacement> EditPlan<'replacement> {
     pub(crate) fn apply_ordered_with_ranges(
         self,
         source: &str,
-    ) -> Result<(String, Vec<Range<usize>>), FormatError> {
-        self.apply_ordered_with_mappings(source)
+    ) -> Result<(Cow<'_, str>, Vec<Range<usize>>), FormatError> {
+        self.apply_borrowing_mapped(source)
             .map(|(output, mappings)| {
                 (
                     output,
@@ -308,8 +312,11 @@ impl<'replacement> EditPlan<'replacement> {
     /// Keep the last edit at each start, then skip edits overlapping earlier
     /// ranges.
     /// The accepted edits retain source order for one-pass application.
-    pub(crate) fn apply_with_last_start_wins(self, source: &str) -> Result<String, FormatError> {
-        self.resolve_last_start_wins().apply_ordered(source)
+    pub(crate) fn apply_borrowing_with_last_start_wins(
+        self,
+        source: &str,
+    ) -> Result<Cow<'_, str>, FormatError> {
+        self.resolve_last_start_wins().apply_borrowing(source)
     }
 
     pub(crate) fn apply_with_last_start_wins_and_mappings(self, source: &str) -> AppliedMappings {
@@ -340,27 +347,47 @@ impl<'replacement> EditPlan<'replacement> {
     }
 
     pub(crate) fn apply_ordered_with_mappings(self, source: &str) -> AppliedMappings {
+        self.apply_borrowing_mapped(source)
+            .map(|(output, mappings)| (output.into_owned(), mappings))
+    }
+
+    pub(crate) fn apply_borrowing_mapped(
+        self,
+        source: &str,
+    ) -> Result<(Cow<'_, str>, Vec<EditMapping>), FormatError> {
         self.apply_ordered_inner::<true>(source)
     }
 
     pub(crate) fn apply_recording(
-        mut self,
+        self,
         source: &str,
         history: Option<&mut EditHistory>,
     ) -> Result<String, FormatError> {
+        self.apply_borrowing_recorded(source, history)
+            .map(Cow::into_owned)
+    }
+
+    pub(crate) fn apply_borrowing_recorded<'s>(
+        mut self,
+        source: &'s str,
+        history: Option<&mut EditHistory>,
+    ) -> Result<Cow<'s, str>, FormatError> {
         self.edits
             .sort_by_key(|edit| (edit.range.start, edit.range.end));
         let Some(history) = history else {
-            return self.apply_ordered(source);
+            return self.apply_borrowing(source);
         };
-        let (output, edits) = self.apply_ordered_with_mappings(source)?;
+        let (output, edits) = self.apply_borrowing_mapped(source)?;
         history.record(edits);
         Ok(output)
     }
 
-    fn apply_ordered_inner<const MAPPED: bool>(self, source: &str) -> AppliedMappings {
+    fn apply_ordered_inner<const MAPPED: bool>(
+        self,
+        source: &str,
+    ) -> Result<(Cow<'_, str>, Vec<EditMapping>), FormatError> {
         if self.edits.is_empty() {
-            return Ok((source.to_owned(), Vec::new()));
+            return Ok((Cow::Borrowed(source), Vec::new()));
         }
         let mut capacity = source.len();
         let mut previous_end = 0;
@@ -400,6 +427,6 @@ impl<'replacement> EditPlan<'replacement> {
             cursor = edit.range.end;
         }
         output.push_str(&source[cursor..]);
-        Ok((output, changed_ranges))
+        Ok((Cow::Owned(output), changed_ranges))
     }
 }

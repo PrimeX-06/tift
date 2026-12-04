@@ -25,12 +25,12 @@ impl Row<'_> {
     }
 }
 
-pub fn format(
-    source: &str,
+pub fn format<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
-    collect_edits(source, config, parsing)?.apply_ordered(source)
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    collect_edits(source, config, parsing)?.apply_borrowing(source)
 }
 
 pub fn collect_edits(

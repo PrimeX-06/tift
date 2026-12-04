@@ -434,16 +434,6 @@ fn stored_kernel_signature(name: &str) -> Option<&'static str> {
     }
 }
 
-fn mandatory_argument_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
-    }
-}
-
 /// Caption metadata stays opaque while the final content argument remains
 /// available for ordinary group and nested-environment formatting.
 pub fn subcaption_command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
@@ -489,7 +479,8 @@ pub fn subcaption_command_header_end(source: &str, name: &str, end: usize) -> Op
             if !starred && source.as_bytes().get(start) == Some(&b'[') {
                 cursor = syntax::balanced_end(source, start, b'[', b']')?;
             }
-            cursor = mandatory_argument_end(source, trivia::skip(source, cursor))?;
+            cursor =
+                syntax::arguments::simple_mandatory_end(source, trivia::skip(source, cursor), b"")?;
             for _ in 0..2 {
                 let start = trivia::skip(source, cursor);
                 if source.as_bytes().get(start) != Some(&b'[') {
@@ -500,7 +491,7 @@ pub fn subcaption_command_header_end(source: &str, name: &str, end: usize) -> Op
         }
         _ => return None,
     }
-    mandatory_argument_end(source, trivia::skip(source, cursor))?;
+    syntax::arguments::simple_mandatory_end(source, trivia::skip(source, cursor), b"")?;
     Some(cursor)
 }
 

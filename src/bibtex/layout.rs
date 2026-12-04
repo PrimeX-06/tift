@@ -199,7 +199,11 @@ fn format_bibtex_prepared(
     let protected = protected.unwrap_or_else(|| protected_ranges(source));
     let mut layout = PrintedBibliography {
         output: String::with_capacity(source.len()),
-        source_map: Vec::new(),
+        sort: config
+            .config
+            .bibtex
+            .sort
+            .then(|| normalization::SortIndex::new(&config.config.bibtex)),
         strings: Vec::new(),
     };
     let mut outside_blanks = 0;
@@ -327,7 +331,7 @@ impl<'source> EntryLocation<'source> {
 struct PrintedBibliography {
     output: String,
     strings: Vec<compact_strings::Candidate>,
-    source_map: Vec<(Range<usize>, Range<usize>)>,
+    sort: Option<normalization::SortIndex>,
 }
 
 impl PrintedBibliography {
@@ -353,9 +357,15 @@ impl PrintedBibliography {
         let closing = &source[close..=close];
         let output = &mut self.output;
         let printed_start = output.len();
-        let mut origins = Vec::new();
+        let first_field = self
+            .sort
+            .as_ref()
+            .map_or(0, normalization::SortIndex::field_count);
+        let string_definition = kind.eq_ignore_ascii_case("string");
+        let preamble = kind.eq_ignore_ascii_case("preamble");
         if let Some(entry) = prepared_entry {
-            output.push_str(&entry.format(
+            entry.format(
+                output,
                 source,
                 &opening,
                 closing,
@@ -364,9 +374,9 @@ impl PrintedBibliography {
                 newline,
                 &config.config.bibtex,
                 config.config.wrap.columns,
-                config.config.bibtex.sort.then_some(&mut origins),
-            ));
-        } else if kind.eq_ignore_ascii_case("preamble") {
+                self.sort.as_mut(),
+            );
+        } else if preamble {
             output.push_str(&format_preamble(
                 source,
                 body_start,
@@ -380,7 +390,8 @@ impl PrintedBibliography {
                 config.config.wrap.columns,
             )?);
         } else {
-            output.push_str(&format_fields(
+            format_fields(
+                output,
                 source,
                 body_start,
                 close,
@@ -389,20 +400,20 @@ impl PrintedBibliography {
                 &base,
                 &indent,
                 newline,
-                kind.eq_ignore_ascii_case("string"),
+                string_definition,
                 &config.config.bibtex,
                 config.config.wrap.columns,
-                config.config.bibtex.sort.then_some(&mut origins),
-            )?);
+                self.sort.as_mut(),
+            )?;
         }
-        if config.config.bibtex.sort {
-            self.source_map
-                .extend(origins.into_iter().map(|(printed, original)| {
-                    (
-                        printed.start + printed_start..printed.end + printed_start,
-                        original,
-                    )
-                }));
+        if !preamble && let Some(sort) = &mut self.sort {
+            sort.entry(
+                output,
+                printed_start,
+                opening.len(),
+                first_field,
+                string_definition,
+            );
         }
         if config.config.bibtex.compact_strings
             && kind.eq_ignore_ascii_case("string")
@@ -435,28 +446,13 @@ impl PrintedBibliography {
     ) -> Result<String, FormatError> {
         let Self {
             output,
-            source_map,
+            sort,
             strings,
         } = self;
-        let text = if config.config.bibtex.sort {
-            let (text, mut warnings) = normalization::sort_entries(&output, &config.config.bibtex)?;
-            for warning in &mut warnings {
-                let entry =
-                    source_map.partition_point(|(printed, _)| printed.end <= warning.span.start);
-                if let Some((_, original)) = source_map.get(entry).filter(|(printed, _)| {
-                    printed.start <= warning.span.start && warning.span.end <= printed.end
-                }) {
-                    warning.span = original.clone();
-                }
-            }
-            diagnostics.extend(warnings);
-            text
-        } else {
-            output
-        };
+        let text = sort.and_then(|sort| sort.render(&output, &config.config.bibtex, diagnostics));
         // Sorting only permutes runs of regular entries; every string declaration
         // still occupies its measured range. Resolve diagnostics before shrinking it.
-        compact_strings::render(text, &strings, config.config.wrap.columns)
+        compact_strings::render(text.unwrap_or(output), &strings, config.config.wrap.columns)
     }
 }
 
@@ -655,12 +651,16 @@ pub(super) fn syntax_error(offset: usize, message: &str) -> FormatError {
 }
 
 pub(super) fn entry_indent(source: &str, offset: usize) -> String {
+    entry_indent_prefix(source, offset).into()
+}
+
+pub(super) fn entry_indent_prefix(source: &str, offset: usize) -> &str {
     let start = source[..offset].rfind('\n').map_or(0, |n| n + 1);
     let prefix = &source[start..offset];
     if prefix.chars().all(|c| c == ' ' || c == '\t') {
-        prefix.into()
+        prefix
     } else {
-        String::new()
+        ""
     }
 }
 
@@ -677,16 +677,26 @@ pub(super) fn line_end(source: &str, cursor: usize, end: usize) -> usize {
         .map_or(end, |n| cursor + n + 1)
 }
 
-pub(super) fn skip_trivia(source: &str, mut cursor: usize, end: usize) -> (usize, Vec<&str>) {
+pub(super) fn skip_trivia(source: &str, cursor: usize, end: usize) -> (usize, Vec<&str>) {
     let mut comments = Vec::new();
+    let cursor = read_trivia(source, cursor, end, |comment| comments.push(comment));
+    (cursor, comments)
+}
+
+pub(super) fn read_trivia<'source>(
+    source: &'source str,
+    mut cursor: usize,
+    end: usize,
+    mut observe: impl FnMut(&'source str),
+) -> usize {
     loop {
         cursor = skip_whitespace(source, cursor, end);
         if cursor < end && source.as_bytes()[cursor] == b'%' {
             let next = line_end(source, cursor, end);
-            comments.push(source[cursor..next].trim_end_matches(['\r', '\n']));
+            observe(source[cursor..next].trim_end_matches(['\r', '\n']));
             cursor = next;
         } else {
-            return (cursor, comments);
+            return cursor;
         }
     }
 }
@@ -873,8 +883,44 @@ pub(super) fn read_field_name(
     Ok((&source[start..cursor], cursor))
 }
 
+pub(super) struct FieldLocation<'source> {
+    pub(super) name: &'source str,
+    pub(super) value: Range<usize>,
+    pub(super) comma: bool,
+}
+
+pub(super) fn next_field<'source>(
+    source: &'source str,
+    cursor: &mut usize,
+    end: usize,
+    mut comment: impl FnMut(&'source str, bool),
+) -> Result<Option<FieldLocation<'source>>, FormatError> {
+    *cursor = read_trivia(source, *cursor, end, |text| comment(text, false));
+    if *cursor == end {
+        return Ok(None);
+    }
+    let start = *cursor;
+    let (name, name_end) = read_field_name(source, start, end)?;
+    *cursor = read_trivia(source, name_end, end, |text| comment(text, false));
+    if *cursor == end || source.as_bytes()[*cursor] != b'=' {
+        return Err(syntax_error(start, "expected field assignment"));
+    }
+    *cursor = read_trivia(source, *cursor + 1, end, |text| comment(text, false));
+    let (value, next) = read_expression(source, *cursor, end)?;
+    *cursor = read_trivia(source, next, end, |text| comment(text, true));
+    let comma = *cursor < end;
+    if comma {
+        if source.as_bytes()[*cursor] != b',' {
+            return Err(syntax_error(*cursor, "expected comma between fields"));
+        }
+        *cursor += 1;
+    }
+    Ok(Some(FieldLocation { name, value, comma }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_fields(
+    output: &mut String,
     source: &str,
     start: usize,
     end: usize,
@@ -886,8 +932,8 @@ fn format_fields(
     string_definition: bool,
     config: &BibtexConfig,
     columns: usize,
-    mut origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
-) -> Result<String, FormatError> {
+    mut sort: Option<&mut normalization::SortIndex>,
+) -> Result<(), FormatError> {
     if !string_definition
         && (config.normalize
             || config.wrap_name_lists
@@ -898,10 +944,11 @@ fn format_fields(
             || config.value_delimiters != "preserve")
     {
         return normalization::format_fields(
-            source, start, end, opening, closing, base, indent, newline, config, columns, origins,
+            output, source, start, end, opening, closing, base, indent, newline, config, columns,
+            sort,
         );
     }
-    let mut output = opening.to_string();
+    output.push_str(opening);
     let mut cursor = start;
     let mut initial_comments = Vec::new();
     if !string_definition {
@@ -913,7 +960,7 @@ fn format_fields(
             let key = source[cursor..end].trim();
             if key.is_empty() {
                 output.push_str(closing);
-                return Ok(output);
+                return Ok(());
             }
             if !valid_citation_key(key, opening.ends_with('{')) {
                 return Err(syntax_error(
@@ -923,7 +970,7 @@ fn format_fields(
             }
             output.push_str(key);
             output.push_str(closing);
-            return Ok(output);
+            return Ok(());
         };
         let key = source[cursor..comma].trim();
         if !valid_citation_key(key, opening.ends_with('{')) {
@@ -934,43 +981,39 @@ fn format_fields(
         cursor = comma + 1;
     }
     output.push_str(newline);
-    write_comments(&mut output, &initial_comments, indent, newline);
-    loop {
-        let (next, comments) = skip_trivia(source, cursor, end);
-        cursor = next;
-        write_comments(&mut output, &comments, indent, newline);
-        if cursor == end {
-            break;
-        }
-        let name_start = cursor;
-        let (name, name_end) = read_field_name(source, cursor, end)?;
-        let (next, comments) = skip_trivia(source, name_end, end);
-        cursor = next;
-        write_comments(&mut output, &comments, indent, newline);
-        if cursor >= end || source.as_bytes()[cursor] != b'=' {
-            return Err(syntax_error(name_start, "expected field assignment"));
-        }
-        cursor += 1;
-        let (next, comments) = skip_trivia(source, cursor, end);
-        cursor = next;
-        write_comments(&mut output, &comments, indent, newline);
-        let (value, next) = read_expression(source, cursor, end)?;
-        let (next, comments) = skip_trivia(source, next, end);
+    write_comments(output, &initial_comments, indent, newline);
+    let mut trailing_comments = Vec::new();
+    while let Some(FieldLocation { name, value, comma }) =
+        next_field(source, &mut cursor, end, |comment, trailing| {
+            if trailing {
+                trailing_comments.push(comment);
+            } else {
+                write_comments(output, &[comment], indent, newline);
+            }
+        })?
+    {
         output.push_str(indent);
+        let printed_name = output.len()..output.len() + name.len();
         output.push_str(name);
         output.push_str(" = ");
         let printed_start = output.len();
         if string_definition {
             output.push_str(&source[value.clone()]);
         } else {
-            normalization::write_value(&mut output, &source[value.clone()], name, config);
+            normalization::write_value(output, &source[value.clone()], name, config);
         }
-        let comma = !string_definition || source.as_bytes().get(next) == Some(&b',');
+        let comma = !string_definition || comma;
         if config.wrap_values {
-            normalization::wrap_concat(&mut output, printed_start, indent, newline, columns, comma);
+            normalization::wrap_concat(output, printed_start, indent, newline, columns, comma);
         }
-        if let Some(origins) = &mut origins {
-            origins.push((printed_start..output.len(), value));
+        if let Some(sort) = &mut sort {
+            sort.field(
+                output,
+                printed_name,
+                printed_start..output.len(),
+                value,
+                string_definition,
+            );
         }
         // BibTeX string commands accept no automatically added trailing comma.
         // Preserve an authored comma, including separators between assignments.
@@ -978,18 +1021,12 @@ fn format_fields(
             output.push(',');
         }
         output.push_str(newline);
-        cursor = next;
-        write_comments(&mut output, &comments, indent, newline);
-        if cursor < end {
-            if source.as_bytes()[cursor] != b',' {
-                return Err(syntax_error(cursor, "expected comma between fields"));
-            }
-            cursor += 1;
-        }
+        write_comments(output, &trailing_comments, indent, newline);
+        trailing_comments.clear();
     }
     output.push_str(base);
     output.push_str(closing);
-    Ok(output)
+    Ok(())
 }
 
 pub(super) fn write_comments(output: &mut String, comments: &[&str], indent: &str, newline: &str) {
@@ -1053,13 +1090,13 @@ pub(super) fn read_expression(
     let mut cursor = start;
     let mut last_token_end;
     loop {
-        cursor = skip_trivia(source, cursor, end).0;
+        cursor = read_trivia(source, cursor, end, |_| {});
         if cursor == end {
             return Err(syntax_error(cursor, "missing value"));
         }
         cursor = value_token_end(source, cursor, end)?;
         last_token_end = cursor;
-        let next = skip_trivia(source, cursor, end).0;
+        let next = read_trivia(source, cursor, end, |_| {});
         if next < end && source.as_bytes()[next] == b'#' {
             cursor = next + 1;
             continue;

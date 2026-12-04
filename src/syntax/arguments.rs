@@ -3,6 +3,42 @@
 use crate::syntax::{self, xparse};
 use std::ops::Range;
 
+pub(crate) fn mandatory_argument_end(
+    source: &str,
+    start: usize,
+    extra_terminators: &[u8],
+    group_end: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    match *source.as_bytes().get(start)? {
+        b'{' => group_end(),
+        b'\\' => syntax::command_at(source, start)
+            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
+        byte if byte == b'}' || extra_terminators.contains(&byte) => None,
+        _ => source[start..]
+            .chars()
+            .next()
+            .map(|character| start + character.len_utf8()),
+    }
+}
+
+pub(crate) fn simple_mandatory_end(
+    source: &str,
+    start: usize,
+    extra_terminators: &[u8],
+) -> Option<usize> {
+    mandatory_argument_end(source, start, extra_terminators, || {
+        syntax::balanced_end(source, start, b'{', b'}')
+    })
+}
+
+pub(crate) fn optional_bracket_end(source: &str, start: usize, absent: usize) -> Option<usize> {
+    if source.as_bytes().get(start) == Some(&b'[') {
+        syntax::balanced_end(source, start, b'[', b']')
+    } else {
+        Some(absent)
+    }
+}
+
 /// A literal pgffor loop binds each slash-separated control sequence until the
 /// end of its braced body. Unknown list/body syntax supplies no inferred scope.
 pub struct ForeachBinding<'a> {

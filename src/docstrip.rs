@@ -68,11 +68,16 @@ pub fn format_docstrip(
     let restored = opaque.restore(&formatted).ok_or_else(|| {
         FormatError::Syntax("docstrip layout could not retain an opaque source region".into())
     })?;
-    let mut output = if kind == FileKind::Dtx {
-        restored
-    } else {
-        code_layout::format_code(&restored, kind, config)?.text
+    let mut output = match restored {
+        std::borrow::Cow::Owned(restored) => restored,
+        std::borrow::Cow::Borrowed(_) => formatted,
     };
+    if kind != FileKind::Dtx
+        && let std::borrow::Cow::Owned(formatted) =
+            code_layout::format_code(&output, kind, config)?.text
+    {
+        output = formatted;
+    }
     if !source.ends_with('\n') {
         output.truncate(output.trim_end_matches(['\r', '\n']).len());
     }

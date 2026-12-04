@@ -83,16 +83,6 @@ pub fn is_metadata_command(name: &str) -> bool {
     )
 }
 
-fn mandatory_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => crate::syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => crate::syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' | b']' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
-    }
-}
-
 fn header_end(source: &str, cursor: usize, signature: &str) -> Option<usize> {
     let mut end = cursor;
     for slot in signature.bytes() {
@@ -108,7 +98,7 @@ fn header_end(source: &str, cursor: usize, signature: &str) -> Option<usize> {
                     end = crate::syntax::balanced_end(source, start, open, close)?;
                 }
             }
-            b'm' => end = mandatory_end(source, start)?,
+            b'm' => end = crate::syntax::arguments::simple_mandatory_end(source, start, b"]")?,
             _ => return None,
         }
     }

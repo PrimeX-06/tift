@@ -198,14 +198,21 @@ fn math_environment(name: &str) -> bool {
         )
 }
 
-pub(crate) struct Opaque {
-    source: String,
+pub(crate) struct Opaque<'s> {
+    source: std::borrow::Cow<'s, str>,
     marker_prefix: String,
-    entries: Vec<(String, String, bool, bool)>,
+    entries: Vec<(String, &'s str, bool, bool)>,
 }
 
-impl Opaque {
-    pub(crate) fn new(source: &str, ranges: Vec<Range<usize>>) -> Self {
+impl<'s> Opaque<'s> {
+    pub(crate) fn new(source: &'s str, ranges: Vec<Range<usize>>) -> Self {
+        if ranges.is_empty() {
+            return Self {
+                source: std::borrow::Cow::Borrowed(source),
+                marker_prefix: String::new(),
+                entries: Vec::new(),
+            };
+        }
         let mut prefix = "TiftOpaque".to_owned();
         while source.contains(&prefix) {
             prefix.push('X');
@@ -264,12 +271,12 @@ impl Opaque {
                 output.push('\n');
             }
             let newline_before = source[..range.start].ends_with('\n');
-            entries.push((marker, original.to_owned(), starts_line, newline_before));
+            entries.push((marker, original, starts_line, newline_before));
             cursor = range.end;
         }
         output.push_str(&source[cursor..]);
         Self {
-            source: output,
+            source: std::borrow::Cow::Owned(output),
             marker_prefix,
             entries,
         }
@@ -279,9 +286,9 @@ impl Opaque {
         &self.source
     }
 
-    pub(crate) fn restore(&self, formatted: &str) -> Option<String> {
+    pub(crate) fn restore<'f>(&self, formatted: &'f str) -> Option<std::borrow::Cow<'f, str>> {
         if self.entries.is_empty() {
-            return Some(formatted.to_owned());
+            return Some(std::borrow::Cow::Borrowed(formatted));
         }
         let positions = self.marker_positions(formatted)?;
         // A printer normally preserves marker order. Retain the original
@@ -293,7 +300,9 @@ impl Opaque {
                 edits.replace(start..end, self.entries[index].0.as_str());
             }
             let normalized = edits.apply_ordered(formatted).ok()?;
-            return self.restore_reordered(&normalized);
+            return self
+                .restore_reordered(&normalized)
+                .map(std::borrow::Cow::Owned);
         }
         let mut edits = EditPlan::new();
         let mut replacement = String::new();
@@ -316,7 +325,7 @@ impl Opaque {
                 replacement.push_str(gap);
             }
             end = opaque_marker_end(formatted, end, original);
-            let mut original = original.as_str();
+            let mut original = *original;
             if replacement[line_start..]
                 .bytes()
                 .all(|b| matches!(b, b' ' | b'\t'))
@@ -343,7 +352,7 @@ impl Opaque {
             cursor = end;
         }
         edits.replace(edit_start..cursor, replacement);
-        edits.apply_ordered(formatted).ok()
+        edits.apply_borrowing(formatted).ok()
     }
 
     fn marker_positions(&self, formatted: &str) -> Option<Vec<(usize, usize, usize)>> {
@@ -557,16 +566,16 @@ fn indent_fragment(formatted: &str, original: &str, prefix: &str) -> String {
     output
 }
 
-pub(crate) struct CodeOutput {
-    pub text: String,
+pub(crate) struct CodeOutput<'s> {
+    pub text: std::borrow::Cow<'s, str>,
     pub math_recheck: bool,
 }
 
-pub(crate) fn format_code(
-    source: &str,
+pub(crate) fn format_code<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
-) -> Result<CodeOutput, FormatError> {
+) -> Result<CodeOutput<'s>, FormatError> {
     let activity = activity(source, config);
     format_code_with_context(
         source,
@@ -577,16 +586,16 @@ pub(crate) fn format_code(
     )
 }
 
-pub(crate) fn format_code_with_context(
-    source: &str,
+pub(crate) fn format_code_with_context<'s>(
+    source: &'s str,
     _kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
     activity: Activity,
-) -> Result<CodeOutput, FormatError> {
+) -> Result<CodeOutput<'s>, FormatError> {
     if !activity.active() {
         return Ok(CodeOutput {
-            text: source.to_owned(),
+            text: source.into(),
             math_recheck: false,
         });
     }
@@ -623,7 +632,7 @@ pub(crate) fn format_code_with_context(
     );
     if fragments.is_empty() {
         return Ok(CodeOutput {
-            text: source.to_owned(),
+            text: source.into(),
             math_recheck: false,
         });
     }
@@ -919,13 +928,13 @@ fn math_recheck_ranges(
     ranges
 }
 
-fn render_fragments(
-    source: &str,
+fn render_fragments<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsed: &crate::parse_context::ParsedText,
     protected: &[Range<usize>],
     fragments: Vec<(Range<usize>, bool)>,
-) -> Result<CodeOutput, FormatError> {
+) -> Result<CodeOutput<'s>, FormatError> {
     let mathematics = math_ranges(source, protected);
     let recheck_ranges = if config.config.math.enabled {
         math_recheck_ranges(source, protected, &mathematics)
@@ -985,8 +994,10 @@ fn render_fragments(
         let formatted = indent_fragment(&formatted, original, prefix);
         // Restore only after adding enclosing indentation so multiline literal
         // and mathematical regions retain their original internal bytes.
-        let Some(formatted) = opaque.restore(&formatted) else {
-            continue;
+        let formatted = match opaque.restore(&formatted) {
+            Some(std::borrow::Cow::Owned(restored)) => restored,
+            Some(std::borrow::Cow::Borrowed(_)) => formatted,
+            None => continue,
         };
         // A successfully printed enclosing fragment owns its nested fragments
         // even when its bytes already match the printer's output.
@@ -997,7 +1008,7 @@ fn render_fragments(
         }
     }
     Ok(CodeOutput {
-        text: edits.apply_ordered(source)?,
+        text: edits.apply_borrowing(source)?,
         math_recheck,
     })
 }

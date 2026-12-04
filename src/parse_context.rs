@@ -120,6 +120,7 @@ pub struct ParseContext<'a> {
     config: &'a CompiledConfig,
     parsed: Option<ParsedText>,
     initial: Option<Rc<AnalysisMemo>>,
+    stage_text: Option<std::sync::Weak<String>>,
 }
 
 /// Holds one source snapshot and the token, block and metadata caches derived from it.
@@ -194,6 +195,7 @@ impl<'a> ParseContext<'a> {
             config,
             parsed,
             initial,
+            stage_text: None,
         }
     }
     pub(crate) const fn new(config: &'a CompiledConfig) -> Self {
@@ -201,7 +203,20 @@ impl<'a> ParseContext<'a> {
             config,
             parsed: None,
             initial: None,
+            stage_text: None,
         }
+    }
+
+    pub(crate) fn bind_stage_text(&mut self, text: Option<&std::sync::Arc<String>>) {
+        self.stage_text = text.map(std::sync::Arc::downgrade);
+    }
+
+    fn source_document(&self, source: &str) -> SourceDocument {
+        self.stage_text
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|text| std::ptr::eq(text.as_str(), source))
+            .map_or_else(|| SourceDocument::new(source), SourceDocument::from_shared)
     }
 
     /// Project structural spans through line-margin edits from this snapshot's edit
@@ -281,7 +296,7 @@ impl<'a> ParseContext<'a> {
             *span = position(span.start).expect("validated boundary")
                 ..position(span.end).expect("validated boundary");
         }
-        parsed.document = SourceDocument::new(after);
+        parsed.document = self.source_document(after);
         parsed.tokens = None;
         parsed.metadata = Rc::new(AnalysisMemo::with_document(
             parsed.document.clone(),
@@ -313,7 +328,7 @@ impl<'a> ParseContext<'a> {
             }) {
                 self.parsed = Some(ParsedText::from_analysis(Rc::clone(metadata)));
             } else {
-                let document = SourceDocument::new(source);
+                let document = self.source_document(source);
                 if !self.project_whitespace(&document) && !self.project_plain_text(&document) {
                     let model = crate::source_model::SourceModel::rescan_document(
                         document.clone(),

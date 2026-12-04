@@ -102,16 +102,6 @@ pub fn is_metadata_command(name: &str) -> bool {
     fixed_signature(name).is_some()
 }
 
-fn mandatory_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => crate::syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => crate::syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' | b']' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
-    }
-}
-
 /// @sanitize changes backslash and percent to ordinary characters while braces
 /// retain their group catcodes. Escaped braces and percent comments
 /// consequently
@@ -192,7 +182,11 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
     }
     if name.trim_end_matches('*') == "indexentry" {
         let entry = entry_header_end(source, name, cursor)?;
-        return mandatory_end(source, crate::trivia::skip(source, entry));
+        return crate::syntax::arguments::simple_mandatory_end(
+            source,
+            crate::trivia::skip(source, entry),
+            b"]",
+        );
     }
     let signature = command_signature(source, name, cursor)?;
     let mut end = cursor;
@@ -203,7 +197,7 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
                 end = crate::syntax::balanced_end(source, start, b'[', b']')?;
             }
             b'o' => (),
-            b'm' => end = mandatory_end(source, start)?,
+            b'm' => end = crate::syntax::arguments::simple_mandatory_end(source, start, b"]")?,
             _ => return None,
         }
     }

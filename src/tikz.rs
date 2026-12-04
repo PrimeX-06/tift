@@ -508,15 +508,7 @@ pub fn add_blocks<N: BlockName>(
             }
         })
         .collect();
-    headers.sort_unstable_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(headers.len());
-    for range in headers {
-        if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end) {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
+    crate::ranges::merge_ranges(&mut headers);
     let mut scanner = Scanner {
         source,
         tokens,
@@ -525,7 +517,7 @@ pub fn add_blocks<N: BlockName>(
         config,
         starts,
         ends,
-        headers: merged,
+        headers,
         output: Vec::new(),
     };
     scanner.collect(0..source.len(), false, 0);

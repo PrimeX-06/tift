@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 /// Immutable UTF-8 source with shared, lazily computed line and translation indexes.
 #[derive(Debug, Clone)]
 pub struct SourceDocument {
-    text: Arc<str>,
+    text: Arc<String>,
     newlines: Arc<OnceLock<Vec<usize>>>,
     translated: Arc<OnceLock<Option<TranslatedSource>>>,
 }
@@ -196,11 +196,19 @@ impl WhitespaceEdits {
 
 impl SourceDocument {
     pub(crate) fn new(source: &str) -> Self {
+        Self::from_shared(Arc::new(source.to_owned()))
+    }
+
+    pub(crate) fn from_shared(text: Arc<String>) -> Self {
         Self {
-            text: Arc::from(source),
+            text,
             newlines: Arc::default(),
             translated: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub(crate) fn shared_text(&self) -> &Arc<String> {
+        &self.text
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -274,7 +282,7 @@ impl SourceDocument {
         if self.text.as_ptr() == source.as_ptr() && self.text.len() == source.len() {
             return true;
         }
-        self.text.as_ref() == source
+        self.text.as_str() == source
     }
 
     pub(crate) fn newlines(&self) -> &[usize] {

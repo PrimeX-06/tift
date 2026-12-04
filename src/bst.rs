@@ -377,6 +377,7 @@ fn render(
     mut tokens: &[Token<'_>],
     opaque: &[Range<usize>],
     config: &CompiledConfig,
+    mut comment_rows: Option<&mut Vec<CommentRow>>,
 ) -> String {
     let mut out = String::with_capacity(source.len());
     let unit = config.config.indent.unit("bst", "bst");
@@ -415,6 +416,8 @@ fn render(
         };
         blanks = 0;
         let mut after = Gap::Tight;
+        let mut row_start = out.len();
+        let mut comment_start = None;
         for (i, token) in row.iter().enumerate() {
             let comment = token.text.starts_with('%');
             if i == 0 || !comment && (after == Gap::Line || token.before == Gap::Line) {
@@ -424,10 +427,14 @@ fn render(
                     } else {
                         ending
                     });
+                    row_start = out.len();
                 }
                 write_indent(&mut out, &unit, token.depth, config);
             } else if comment || after != Gap::Tight && token.before != Gap::Tight {
                 out.push(' ');
+            }
+            if comment && i != 0 {
+                comment_start = Some(out.len());
             }
             if comment && whitespace.remove_trailing {
                 out.push_str(token.text.trim_end_matches([' ', '\t']));
@@ -440,6 +447,15 @@ fn render(
             out.push_str(&source[last.offset + last.text.len()..start + body.len()]);
         }
         out.push_str(ending);
+        if let Some(rows) = &mut comment_rows
+            && let Some(comment_start) = comment_start
+        {
+            rows.push(CommentRow {
+                start: row_start,
+                end: out.len(),
+                comment_start,
+            });
+        }
     }
     out
 }
@@ -469,9 +485,20 @@ pub fn format_style(source: &str, config: &CompiledConfig) -> Result<FormatOutpu
         }
     };
     layout_functions(&mut tokens, config);
-    let mut text = render(source, &tokens, &opaque, config);
-    if config.config.comments.align_trailing {
-        text = align_comments(&text, config)?;
+    let mut comment_rows = Vec::new();
+    let mut text = render(
+        source,
+        &tokens,
+        &opaque,
+        config,
+        config
+            .config
+            .comments
+            .align_trailing
+            .then_some(&mut comment_rows),
+    );
+    if !comment_rows.is_empty() {
+        text = align_comments(&text, &comment_rows, config)?;
     }
     Ok(FormatOutput {
         text,
@@ -479,24 +506,39 @@ pub fn format_style(source: &str, config: &CompiledConfig) -> Result<FormatOutpu
     })
 }
 
-fn align_comments(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {
+struct CommentRow {
+    start: usize,
+    end: usize,
+    comment_start: usize,
+}
+
+fn align_comments(
+    source: &str,
+    rows: &[CommentRow],
+    config: &CompiledConfig,
+) -> Result<String, FormatError> {
     let opaque = protected_ranges(source, false);
     let mut groups = Vec::new();
-    let mut start = 0;
-    for line in source.split_inclusive('\n') {
-        let next = start + line.len();
-        if !crate::syntax::is_protected(start, &opaque)
-            && let Some((at, comment)) =
-                lexemes(split_line(line).0).find(|(_, word)| word.starts_with('%'))
+    for &CommentRow {
+        start,
+        end,
+        comment_start,
+    } in rows
+    {
+        if crate::syntax::is_protected(start, &opaque)
+            || source[comment_start..end]
+                .trim_start_matches('%')
+                .trim()
+                .is_empty()
         {
-            let code = line[..at].trim_end_matches([' ', '\t']);
-            if !code.is_empty() && !comment.trim_start_matches('%').trim().is_empty() {
-                let indent = &code[..code.len() - code.trim_start_matches([' ', '\t']).len()];
-                let width = crate::wrap::display_width(code, 0, config.config.indent.width);
-                groups.push((start, next, indent, start + code.len()..start + at, width));
-            }
+            continue;
         }
-        start = next;
+        let code = source[start..comment_start].trim_end_matches([' ', '\t']);
+        if !code.is_empty() {
+            let indent = &code[..code.len() - code.trim_start_matches([' ', '\t']).len()];
+            let width = crate::wrap::display_width(code, 0, config.config.indent.width);
+            groups.push((start, end, indent, start + code.len()..comment_start, width));
+        }
     }
     crate::wrap::align_comment_groups(source, &groups)
 }

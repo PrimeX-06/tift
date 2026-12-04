@@ -44,6 +44,12 @@ impl AnalysisMemo {
         self.model.get().map(Rc::as_ref)
     }
 
+    pub(crate) fn take_model(&mut self) -> Option<SourceModel> {
+        let model = self.model.get_mut()?;
+        Rc::get_mut(model)?;
+        Rc::try_unwrap(self.model.take()?).ok()
+    }
+
     pub(crate) fn with_document(
         document: SourceDocument,
         lexical_protection: Vec<Range<usize>>,

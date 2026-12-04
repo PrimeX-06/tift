@@ -239,16 +239,6 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     );
 }
 
-fn mandatory_argument_end(source: &str, start: usize) -> Option<usize> {
-    match source.as_bytes().get(start)? {
-        b'{' => crate::syntax::balanced_end(source, start, b'{', b'}'),
-        b'\\' => crate::syntax::command_at(source, start)
-            .map(|(name, end)| end - usize::from(name.len() > 1 && name.ends_with('*'))),
-        b'}' => None,
-        _ => source[start..].chars().next().map(|c| start + c.len_utf8()),
-    }
-}
-
 /// Complete invocation ranges retain the printed argument after an opaque
 /// metadata prefix and bound ownership before the next document group.
 pub fn command_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
@@ -355,10 +345,18 @@ pub fn command_header_end(source: &str, name: &str, end: usize) -> Option<usize>
         }
     }
     for _ in 0..metadata {
-        cursor = mandatory_argument_end(source, crate::trivia::skip(source, cursor))?;
+        cursor = crate::syntax::arguments::simple_mandatory_end(
+            source,
+            crate::trivia::skip(source, cursor),
+            b"",
+        )?;
     }
     if content {
-        mandatory_argument_end(source, crate::trivia::skip(source, cursor))?;
+        crate::syntax::arguments::simple_mandatory_end(
+            source,
+            crate::trivia::skip(source, cursor),
+            b"",
+        )?;
     }
     (cursor > end).then_some(cursor)
 }

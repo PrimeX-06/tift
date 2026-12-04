@@ -82,6 +82,7 @@ impl Entry<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn format(
         self,
+        output: &mut String,
         source: &str,
         opening: &str,
         closing: &str,
@@ -90,8 +91,8 @@ impl Entry<'_> {
         newline: &str,
         config: &BibtexConfig,
         columns: usize,
-        origins: Option<&mut Vec<(Range<usize>, Range<usize>)>>,
-    ) -> String {
+        sort: Option<&mut normalization::SortIndex>,
+    ) {
         let original_body = (!self.changed).then_some(self.body);
         let mut fields = EntryBody {
             key: self.key,
@@ -99,6 +100,7 @@ impl Entry<'_> {
             trailing: self.trailing,
         };
         normalization::format_parsed_fields(
+            output,
             source,
             &mut fields,
             original_body,
@@ -109,8 +111,8 @@ impl Entry<'_> {
             newline,
             config,
             columns,
-            origins,
-        )
+            sort,
+        );
     }
 }
 

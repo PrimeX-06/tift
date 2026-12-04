@@ -107,11 +107,7 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
 
 fn option_end(source: &str, cursor: usize) -> Option<usize> {
     let cursor = trivia::skip(source, cursor);
-    if source.as_bytes().get(cursor) == Some(&b'[') {
-        syntax::balanced_end(source, cursor, b'[', b']')
-    } else {
-        Some(cursor)
-    }
+    syntax::arguments::optional_bracket_end(source, cursor, cursor)
 }
 
 fn keyword_end(source: &str, cursor: usize, keyword: &str) -> Option<usize> {

@@ -1,4 +1,4 @@
-use super::{Event, IndentMarker};
+use super::{Event, IndentMarker, StageText};
 use crate::edit_plan::EditPlan;
 use crate::parse_context::{ParseContext, ParsedText};
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
@@ -6,14 +6,14 @@ use crate::{CompiledConfig, FileKind, FormatError};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(super) fn indent_with_argument_ranges(
-    source: &str,
+pub(super) fn indent_with_argument_ranges<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     arguments: &[Range<usize>],
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<String, FormatError> {
+) -> Result<StageText<'s>, FormatError> {
     let parsed = parsing.snapshot(source, true, true)?;
     let protected = &parsed.protected;
     let argument_literals = if arguments.is_empty() {
@@ -71,8 +71,8 @@ pub(super) fn indent_with_argument_ranges(
         branches: &branches,
     };
     let edits = layout.line_edits(parsed, &scope, &events);
-    let (output, mappings) = edits.apply_ordered_with_mappings(source)?;
-    parsing.reuse_whitespace_snapshot(source, &output, &mappings);
+    let (output, mappings) = edits.apply_borrowing_mapped(source)?;
+    let output = StageText::after_whitespace(source, output, parsing, &mappings);
     if let Some(history) = history {
         history.record(mappings);
     }

@@ -669,56 +669,62 @@ pub fn format_alignment(source: &str, config: &CompiledConfig) -> Result<String,
         &mut parsing,
         &mut false,
     )
+    .map(Cow::into_owned)
 }
 
-pub(crate) fn format_alignment_after_indent(
-    source: &str,
+pub(crate) fn format_alignment_after_indent<'s>(
+    source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
-    let heads;
-    let source = if config.config.alignment.enabled && source.contains(r"\tablehead") {
-        heads = repeated_heads::format(source, config, parsing)?;
-        heads.as_str()
-    } else {
-        source
-    };
+) -> Result<Cow<'s, str>, FormatError> {
+    let mut text = Cow::Borrowed(source);
+    if config.config.alignment.enabled && source.contains(r"\tablehead") {
+        text = Cow::Owned(repeated_heads::format(source, config, parsing)?);
+    }
     let mut joined = false;
-    let matrices;
-    let source = if source.contains("mqty")
-        || source.contains("matrixquantity")
-        || source.contains("Matrixstack")
-        || source.contains(r"\tabbedVectorstack")
+    if text.contains("mqty")
+        || text.contains("matrixquantity")
+        || text.contains("Matrixstack")
+        || text.contains(r"\tabbedVectorstack")
     {
-        matrices = command_matrices(source, config, parsing)?;
-        &matrices
-    } else {
-        source
-    };
-    let aligned = format_alignment_with_context(
-        source,
+        text = Cow::Owned(command_matrices(&text, config, parsing)?);
+    }
+    if let Cow::Owned(aligned) = format_alignment_with_context(
+        &text,
         config,
         AlignmentInput::Indented,
         parsing,
         &mut joined,
-    )?;
-    let formatted = if joined {
-        let text = if crate::math_layout::is_active(&aligned, config) {
-            crate::math_layout::format_math_with_context(&aligned, kind, config, parsing)?
-        } else {
-            aligned
-        };
-        format_alignment_with_context(&text, config, AlignmentInput::Aligned, parsing, &mut false)
-    } else {
-        Ok(aligned)
-    }?;
-    let formatted = hanging_nested_alignment_indentation(&formatted, config, parsing)?;
-    if formatted.contains(r"\xymatrix") {
-        packages::tikz_diagrams::format_xy_matrices(&formatted, config, parsing)
-    } else {
-        Ok(formatted)
+    )? {
+        text = Cow::Owned(aligned);
     }
+    if joined {
+        if crate::math_layout::is_active(&text, config)
+            && let Cow::Owned(formatted) =
+                crate::math_layout::format_math_with_context(&text, kind, config, parsing)?
+        {
+            text = Cow::Owned(formatted);
+        }
+        if let Cow::Owned(aligned) = format_alignment_with_context(
+            &text,
+            config,
+            AlignmentInput::Aligned,
+            parsing,
+            &mut false,
+        )? {
+            text = Cow::Owned(aligned);
+        }
+    }
+    if let Cow::Owned(formatted) = hanging_nested_alignment_indentation(&text, config, parsing)? {
+        text = Cow::Owned(formatted);
+    }
+    if text.contains(r"\xymatrix") {
+        text = Cow::Owned(packages::tikz_diagrams::format_xy_matrices(
+            &text, config, parsing,
+        )?);
+    }
+    Ok(text)
 }
 
 #[path = "packages/alignment/repeated_heads.rs"]
@@ -840,11 +846,11 @@ fn command_matrices(
     edits.apply_ordered(source)
 }
 
-fn hanging_nested_alignment_indentation(
-    source: &str,
+fn hanging_nested_alignment_indentation<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     if !config.alignment.rules.values().any(|rule| {
         rule.settings.enabled
             && rule.settings.nested_environment_indent == NestedEnvironmentIndent::Hanging
@@ -932,7 +938,7 @@ fn hanging_nested_alignment_indentation(
         }
         output.push_str(ending);
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1025,13 +1031,13 @@ struct AlignmentTree<'tree> {
     input: AlignmentInput,
 }
 
-fn format_alignment_with_context(
-    source: &str,
+fn format_alignment_with_context<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     input: AlignmentInput,
     parsing: &mut ParseContext<'_>,
     joined_cells: &mut bool,
-) -> Result<String, FormatError> {
+) -> Result<Cow<'s, str>, FormatError> {
     let Some(syntax) = AlignmentSyntax::detect(source, config) else {
         return Ok(source.into());
     };
@@ -1055,6 +1061,9 @@ fn format_alignment_with_context(
     };
     for index in (0..blocks.len()).rev() {
         rendered[index] = doc.render(&tree, index, &rendered, joined_cells)?;
+        for &child in &blocks[index].children {
+            rendered[child] = String::new();
+        }
     }
     let mut edits = EditPlan::new();
     let mut cursor = 0;
@@ -1068,7 +1077,7 @@ fn format_alignment_with_context(
             edits.replace(body, std::mem::take(&mut rendered[root]));
         }
     }
-    edits.apply_ordered(source)
+    edits.apply_borrowing(source)
 }
 
 fn data_ends(
