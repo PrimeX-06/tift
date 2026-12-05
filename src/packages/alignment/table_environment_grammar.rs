@@ -6,6 +6,7 @@
 
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "tabular",
+    "spreadtab",
     "tabu",
     "longtabu",
     "tabular*",
@@ -41,6 +42,8 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         | "mpsupertabular*" => "mom",
         // xltabular consumes placement, then forwards width/columns to tabularx.
         "xltabular" => "omm",
+        // spreadtab.sty takes settings and one group containing the backend header.
+        "spreadtab" => "om",
         // array.sty: \@array[#1]#2; longtable.sty: \LT@array[#1]#2.
         // xtab/supertabular likewise read a placement option before columns.
         "tabular" | "tabu" | "longtabu" | "array" | "longtable" | "xtabular" | "mpxtabular"
@@ -90,8 +93,11 @@ pub fn is_box(name: &str) -> bool {
 
 /// Zero-based position in the header signature of the column preamble.
 /// For tabularray this is the entire inner-option argument containing colspec.
-/// In these table signatures it is always the last mandatory argument.
 pub fn column_spec_slot(name: &str) -> Option<usize> {
+    if name == "spreadtab" {
+        // The backend name, width, placement and columns can share this group.
+        return None;
+    }
     header_signature(name)?.rfind('m')
 }
 

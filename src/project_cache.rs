@@ -104,6 +104,13 @@ impl ProjectCache {
     fn read(path: &Path) -> Option<Slots> {
         use std::io::Read;
 
+        // Windows can defer replacement while a reader has the previous file open.
+        #[cfg(windows)]
+        let _lock = super::cache_retention::lock(
+            &super::cache_retention::lock_path(path),
+            super::cache_retention::LockMode::Shared,
+        )
+        .ok()?;
         let metadata = fs::symlink_metadata(path).ok()?;
         if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
             return None;

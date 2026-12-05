@@ -19,6 +19,7 @@ const DEPTH_LIMIT: usize = 16;
 #[derive(Clone, Debug)]
 pub struct NamedWrapper {
     arity: usize,
+    default: Option<u16>,
     literals: u16,
     uses_item: bool,
 }
@@ -76,6 +77,7 @@ impl NamedWrapper {
         command: &str,
         body: &str,
         signature: Option<&EnvironmentArguments>,
+        default: Option<&str>,
     ) -> Option<Self> {
         if body.len() > BODY_LIMIT
             || !body.contains('#')
@@ -88,11 +90,17 @@ impl NamedWrapper {
             return None;
         }
         let shape = signature?.signature.as_deref()?;
-        if !(1..=9).contains(&shape.len()) || !shape.bytes().all(|slot| slot == b'm') {
+        let required = shape.strip_prefix('o').unwrap_or(shape);
+        if !(1..=9).contains(&shape.len()) || !required.bytes().all(|slot| slot == b'm') {
             return None;
         }
         let mut proof = Self {
             arity: shape.len(),
+            default: if shape.starts_with('o') {
+                Some(environment_bit(default?)?)
+            } else {
+                None
+            },
             literals: 0,
             uses_item: false,
         };
@@ -155,7 +163,24 @@ impl NamedWrapper {
         let tail = &tail[..tail.floor_char_boundary(CALL_LIMIT.min(tail.len()))];
         let mut cursor = 0;
         let mut used = self.literals;
-        for _ in 0..self.arity {
+        if let Some(default) = self.default {
+            let Some(start) = trivia(tail, cursor) else {
+                return false;
+            };
+            if let Some(rest) = tail[start..].strip_prefix('[') {
+                let Some((name, _)) = rest.split_once(']') else {
+                    return false;
+                };
+                let Some(bit) = environment_bit(name) else {
+                    return false;
+                };
+                used |= bit;
+                cursor = start + name.len() + 2;
+            } else {
+                used |= default;
+            }
+        }
+        for _ in usize::from(self.default.is_some())..self.arity {
             let Some((name, finish)) = name_group(tail, cursor) else {
                 return false;
             };

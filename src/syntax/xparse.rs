@@ -22,6 +22,7 @@ enum Kind {
     Until(String),
     Verbatim,
     Body,
+    VerbatimBody,
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +274,7 @@ fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
             b'u' => Kind::Until(source[group(source, &mut cursor)?].to_owned()),
             b'v' => Kind::Verbatim,
             b'b' => Kind::Body,
+            b'c' if trivia::skip(source, cursor) == source.len() => Kind::VerbatimBody,
             _ => return None,
         };
         if modifiers && matches!(kind, Kind::Body) && !skip_space {
@@ -288,6 +290,48 @@ fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
 }
 
 impl Signature {
+    pub(crate) fn has_verbatim_body(&self) -> bool {
+        self.slots
+            .as_slice()
+            .last()
+            .is_some_and(|slot| matches!(slot.kind, Kind::VerbatimBody))
+    }
+
+    /// The kernel drops the rest of the header line, then reads other-character
+    /// tokens until a matching end marker. It consumes the closing line's tail.
+    pub(super) fn verbatim_body_end(
+        &self,
+        source: &str,
+        start: usize,
+        name: &str,
+    ) -> Option<usize> {
+        let header = self.end(source, start..source.len())?;
+        let mut offset = super::line_end(source, header);
+        let group = format!("{{{name}}}");
+        for line in source[offset..].split_inclusive('\n') {
+            let mut rest = line.trim_end_matches(['\r', '\n']);
+            while let Some((_, tail)) = rest.split_once(r"\end") {
+                let tail = tail.trim_start_matches(' ');
+                if tail.starts_with(&group) {
+                    return Some(offset + line.trim_end_matches(['\r', '\n']).len());
+                }
+                if let Some(inner) = tail.strip_prefix('{') {
+                    // A backslash in a mismatched name starts a fresh search.
+                    let Some(next) = inner.find(['}', '\\']) else {
+                        break;
+                    };
+                    rest = inner[next..].strip_prefix('}').unwrap_or(&inner[next..]);
+                } else if let Some(first) = tail.chars().next() {
+                    rest = &tail[first.len_utf8()..];
+                } else {
+                    break;
+                }
+            }
+            offset += line.len();
+        }
+        None
+    }
+
     /// Whitespace policy for signatures that can form source columns.
     /// Opaque readers and delimited TeX parameter text require their own layout.
     pub(crate) fn alignment_slots(&self) -> Option<Vec<bool>> {
@@ -406,6 +450,23 @@ impl Signature {
             } else {
                 body.start
             };
+            if source.as_bytes().get(start) == Some(&b'{') {
+                // A macro receives the token without the argument braces. A
+                // primitive such as \\show cannot take the closing brace as
+                // its operand while the formatter scans that argument.
+                let token = trivia::skip_until(source, start + 1, body.end);
+                if let Some(("show" | "string" | "meaning" | "noexpand", end)) =
+                    command_at(source, token)
+                    && end <= body.end
+                    && source
+                        .as_bytes()
+                        .get(trivia::skip_until(source, end, body.end))
+                        == Some(&b'}')
+                {
+                    return std::iter::once(token..end).collect();
+                }
+                return Vec::new();
+            }
             if source.as_bytes().get(start) != Some(&b'\\') {
                 return Vec::new();
             }
@@ -561,7 +622,7 @@ impl Signature {
                     );
                     cursor = end;
                 }
-                Kind::Body => (),
+                Kind::Body | Kind::VerbatimBody => (),
             }
             argument_slot += match &slot.kind {
                 Kind::Embellishments(tokens) => tokens.len(),

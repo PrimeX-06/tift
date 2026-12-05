@@ -139,8 +139,11 @@ impl ProtectionRun {
                 break;
             }
             let mut child = directory.join(&input.name);
-            if child.extension().is_none() {
-                child.set_extension("tex");
+            let (command, _) = syntax::command_at(&parent.text, input.span.start)?;
+            if matches!(command, "input" | "include")
+                && child.extension().is_none_or(|ext| ext != "tex")
+            {
+                child = child.with_added_extension("tex");
             }
             let file = sources.files.lock().ok()?.get(&child).cloned();
             let Some(Ok(StoredSource::Decoded(leaf))) = file.as_deref().and_then(|file| file.get())

@@ -247,27 +247,35 @@ pub fn format_document_detailed(
     Ok((output, trace, details.records))
 }
 
+fn root_document(model: &crate::source_model::SourceModel) -> Option<&syntax::SharedBlock> {
+    model.document_class()?;
+    if model.has_errors() {
+        return None;
+    }
+    model
+        .structure
+        .as_ref()?
+        .1
+        .iter()
+        .find(|b| b.kind == BlockKind::Environment && b.name == "document" && b.parent.is_none())
+}
+/// Match the literal document environment in an expanded stream of project inputs.
+pub fn project_document_close(
+    source: &str,
+    opener: usize,
+    config: &CompiledConfig,
+) -> Option<usize> {
+    let (_, model) = document_prefix(source, config)?;
+    let block = root_document(&model)?;
+    (block.begin.start == opener && !block.end.is_empty()).then_some(block.end.end)
+}
+
 /// A document terminator inside a macro, example or verbatim block cannot
 /// close the root environment. Validate the candidate with the normal parser.
 fn document_prefix(
     source: &str,
     config: &CompiledConfig,
 ) -> Option<(usize, crate::source_model::SourceModel)> {
-    fn root_end(model: &crate::source_model::SourceModel) -> Option<&std::ops::Range<usize>> {
-        model.document_class()?;
-        if model.has_errors() {
-            return None;
-        }
-        model
-            .structure
-            .as_ref()?
-            .1
-            .iter()
-            .find(|b| {
-                b.kind == BlockKind::Environment && b.name == "document" && b.parent.is_none()
-            })
-            .map(|b| &b.end)
-    }
     if !source.contains(r"\documentclass") {
         return None;
     }
@@ -294,7 +302,7 @@ fn document_prefix(
         syntax::line_end(source, last)
     };
     let model = crate::source_model::SourceModel::analyze(&source[..limit], config);
-    if let Some(close) = root_end(&model)
+    if let Some(close) = root_document(&model).map(|block| &block.end)
         && source[close.clone()].starts_with(r"\end")
         && matches!(syntax::env_after_command(source, "end", close.start + 4),
             Some(("document", false, end)) if end == close.end)
@@ -308,7 +316,7 @@ fn document_prefix(
             return Some((limit, model));
         }
         let prefix = crate::source_model::SourceModel::analyze(&source[..tail], config);
-        if root_end(&prefix) == Some(close) {
+        if root_document(&prefix).map(|block| &block.end) == Some(close) {
             return Some((tail, prefix));
         }
     }
@@ -330,7 +338,7 @@ fn document_prefix(
         }
         let tail = prefix_end(end);
         let prefix = crate::source_model::SourceModel::analyze(&source[..tail], config);
-        if root_end(&prefix) == Some(&(at..end)) {
+        if root_document(&prefix).map(|block| &block.end) == Some(&(at..end)) {
             return Some((tail, prefix));
         }
     }
@@ -349,6 +357,21 @@ fn format_document_inner(
             kind,
             FileKind::Tex | FileKind::Tikz | FileKind::Style | FileKind::Class
         ) {
+        use crate::config::ProjectDocumentEnd::{Child, Loader, Root};
+        let source = match config.config.syntax.project_document_end {
+            Some(Child(end) | Loader(end) | Root(end)) if kind == FileKind::Tex => {
+                let suffix = source.get(end..).ok_or_else(|| {
+                    FormatError::Syntax("invalid project document boundary".into())
+                })?;
+                let newline = if suffix.starts_with("\r\n") {
+                    2
+                } else {
+                    usize::from(suffix.starts_with('\n'))
+                };
+                &source[..end + newline]
+            }
+            _ => source,
+        };
         let (end, model) = (kind == FileKind::Tex)
             .then(|| document_prefix(source, config))
             .flatten()

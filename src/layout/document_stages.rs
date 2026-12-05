@@ -180,10 +180,24 @@ impl DocumentStages<'_, '_, '_> {
                 &mut self.details,
                 config,
                 || {
+                    let mut dtx_parsing;
+                    let parsing = if kind == FileKind::Dtx {
+                        let (ranges, _) =
+                            crate::docstrip::dtx_protection(source, &config.config, config)?;
+                        let model = crate::source_model::SourceModel::with_ranges(
+                            source,
+                            &config.config,
+                            &ranges,
+                        );
+                        dtx_parsing = ParseContext::with_model(config, Some(model));
+                        &mut dtx_parsing
+                    } else {
+                        &mut self.parsing
+                    };
                     let text = crate::bibtex::format_embedded(
                         source,
                         config,
-                        &mut self.parsing,
+                        parsing,
                         usize::from(self.bom) * 3,
                         &mut self.diagnostics,
                         (self.record_positions || detailed).then_some(&mut self.history),
@@ -444,6 +458,9 @@ impl DocumentStages<'_, '_, '_> {
             || final_newline == FinalNewline::Always && !text.is_empty() && !text.ends_with('\n');
         let protected: Cow<'_, [Range<usize>]> = if needs_boundary_protection {
             match kind {
+                FileKind::Dtx => {
+                    Cow::Owned(crate::docstrip::dtx_protection(&text, &config.config, config)?.0)
+                }
                 FileKind::Ist => Cow::Owned(crate::ist::protected_ranges(&text, false)),
                 FileKind::Bst => Cow::Owned(crate::bst::protected_ranges(&text, false)),
                 FileKind::Bibtex => Cow::Owned(crate::bibtex::protected_ranges(&text)),

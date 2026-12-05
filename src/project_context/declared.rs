@@ -22,7 +22,7 @@ pub(super) fn restore(
     sources: &Sources,
     selection: &[blake3::Hash],
 ) -> Option<PreparedGraph> {
-    let manifest: Manifest = cache.get(&cache.key(230, selection))?;
+    let manifest: Manifest = cache.get(&cache.key(232, selection))?;
     if let Some(path) = sources.buffer.get()
         && let Some(expected) = manifest.decoded.get(path)
     {
@@ -49,7 +49,7 @@ pub(super) fn restore(
             return None;
         }
     }
-    let mut graph: PreparedGraph = cache.get(&cache.key(231, selection))?;
+    let mut graph: PreparedGraph = cache.get(&cache.key(233, selection))?;
     graph.fingerprint = Some(blake3::hash(graph.source.as_bytes()));
     graph.cache_status = "hit";
     Some(graph)
@@ -83,8 +83,8 @@ pub(super) fn store(
         hashes,
         probes,
     };
-    let graph_key = cache.key(231, selection);
-    let manifest_key = cache.key(230, selection);
+    let graph_key = cache.key(233, selection);
+    let manifest_key = cache.key(232, selection);
     if !cache.replace(graph_key.clone(), graph)
         || !cache.replace(manifest_key, &manifest)
         || !cache.contains(&graph_key)

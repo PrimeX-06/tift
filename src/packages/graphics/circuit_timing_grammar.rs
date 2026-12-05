@@ -9,7 +9,38 @@ use crate::trivia;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+// pgf-go reads SGF records as physical input lines via a Lua callback.
+pub const VERBATIM_ENVIRONMENTS: &[&str] = &["pgfgosgf"];
+
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &["quantikz", "tikztimingtable"];
+
+/// An empty math label is a complete PGF option value. Its shifts cannot
+/// delimit display math across subsequent path statements.
+pub fn empty_option_math(source: &str, start: usize) -> bool {
+    let Some(tail) = source[start..].strip_prefix("$$") else {
+        return false;
+    };
+    let before = source[..start].trim_end();
+    let (before, after) = if let Some(prefix) = before.strip_suffix('{') {
+        let Some(rest) = tail.trim_start().strip_prefix('}') else {
+            return false;
+        };
+        (prefix.trim_end(), rest)
+    } else {
+        (before, tail)
+    };
+    before.ends_with('=') && after.trim_start().starts_with([',', ']'])
+}
+
+/// Component descriptions in ctikzmanutils.sty build their own pictures.
+pub fn manual_signature(name: &str) -> Option<&'static str> {
+    match name {
+        "circuitdesc" => Some("s O{1} m m m d() d[]"),
+        "circuitdescbip" => Some("s o m d<> m m d() d[]"),
+        "showanchors" => Some("O{} m m d()"),
+        _ => None,
+    }
+}
 
 pub fn sibling_end(
     source: &str,
@@ -52,6 +83,7 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // pgfgantt.sty:312 and tikz-network.sty:1127.
         "ganttchart" => "omm",
+        "pgfgosgf" => "om",
         // pgfplots.code.tex:12702--12733; groupplots:460--478. The axis
         // factory used by polar/smithchart retains the same leading option.
         "axis" | "semilogxaxis" | "semilogyaxis" | "loglogaxis" | "polaraxis" | "smithchart"

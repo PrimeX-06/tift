@@ -207,9 +207,25 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         "wrap" | "stable" | "rewrap"
     ))
     .then_some(config.config.wrap.columns);
-    let align_equals = rule
-        .and_then(|r| r.align_equals)
-        .unwrap_or(base.align_equals);
+    let optional_argument = rule
+        .and_then(|r| r.optional_argument)
+        .or_else(|| default_optional.then_some(0))
+        .or_else(|| {
+            (unstarred == "begin{tcolorbox}")
+                .then_some(0)
+                .filter(|_| base.commands.iter().any(|command| command == unstarred))
+        });
+    // Loader options can be reparsed as a comma list. Padding after `=` can
+    // expose commas inside a braced value during option processing.
+    let loader_options = optional_argument == Some(0)
+        && matches!(
+            unstarred,
+            "usepackage" | "RequirePackage" | "documentclass" | "LoadClass"
+        );
+    let align_equals = !loader_options
+        && rule
+            .and_then(|r| r.align_equals)
+            .unwrap_or(base.align_equals);
     (mode != "preserve" && (mode == "expand" || width.is_some() || align_equals)).then_some(
         Settings {
             mode,
@@ -223,14 +239,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
                 },
                 |r| r.argument,
             ),
-            optional_argument: rule
-                .and_then(|r| r.optional_argument)
-                .or_else(|| default_optional.then_some(0))
-                .or_else(|| {
-                    (unstarred == "begin{tcolorbox}")
-                        .then_some(0)
-                        .filter(|_| base.commands.iter().any(|command| command == unstarred))
-                }),
+            optional_argument,
             commas: rule
                 .and_then(|r| r.split_commas)
                 .unwrap_or(base.split_commas),

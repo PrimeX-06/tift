@@ -61,6 +61,35 @@ pub fn context_command_data_ranges(
     end: usize,
     context: &super::InvocationContext<'_>,
 ) -> Option<Vec<std::ops::Range<usize>>> {
+    if matches!(name, "lstset" | "lstdefinestyle") && context.has_package("listings") {
+        let shape = if name == "lstset" { "m" } else { "omom" };
+        let groups =
+            crate::layout::signature_argument_ranges(source, end..source.len(), shape.bytes());
+        let group = groups.last()?;
+        if source.as_bytes()[group.start] != b'{' {
+            return None;
+        }
+        let offset = group.start + 1;
+        let body = &source[offset..group.end - 1];
+        let mut ranges = Vec::new();
+        for entry in crate::packages::keys::definition_entries(body) {
+            let start = crate::trivia::skip_until(body, entry.start, entry.end);
+            let Some((key, _)) = body[start..entry.end].split_once('=') else {
+                continue;
+            };
+            if !matches!(
+                key.trim(),
+                "morekeywords" | "deletekeywords" | "otherkeywords" | "moretexcs" | "deletetexcs"
+            ) {
+                continue;
+            }
+            let value = crate::trivia::skip(source, offset + start + key.len() + 1);
+            if let Some(finish) = crate::syntax::balanced_end(source, value, b'{', b'}') {
+                ranges.push(value..finish);
+            }
+        }
+        return (!ranges.is_empty()).then_some(ranges);
+    }
     if matches!(name, "beginverse" | "beginchorus")
         && context.environment() == Some("songs")
         && context.has_package("songs")
@@ -147,11 +176,7 @@ pub fn context_command_data_ranges(
         };
         return Some(std::iter::once(start..finish).collect());
     }
-    if matches!(name, "filename" | "dirname") && context.has_package("tex-live")
-        || name == "path"
-            && (context.has_package("url") || context.has_package("hyperref"))
-            && !context.possibly_has_package("tikz")
-    {
+    if matches!(name, "filename" | "dirname") && context.has_package("tex-live") {
         let start = crate::trivia::skip(source, end);
         let finish = crate::code_package_syntax::raw_group_end(source, start)?;
         return Some(std::iter::once(start..finish).collect());

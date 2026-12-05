@@ -366,6 +366,8 @@ fn stored_kernel_signature(name: &str) -> Option<&'static str> {
         | "newbookcoverpart"
         | "renewbookcoverpart"
         | "newnamebookcoverpart"
+        // inputenc stores the replacement tokens for the declared code point.
+        | "DeclareUnicodeCharacter"
         | "DeclareOption"
         | "PassOptionsToPackage" | "PassOptionsToClass"
         | "defbibfilter" | "defbibcheck" | "defbibnote"

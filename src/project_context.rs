@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
-use tift::config::{ProjectConfig, ProtectConfig, SyntaxConfig};
+use tift::config::{ProjectConfig, ProjectDocumentEnd, ProtectConfig, SyntaxConfig};
 use tift::syntax::{self, TokenKind};
 use tift::{CompiledConfig, Config, FileKind};
 
@@ -732,6 +732,7 @@ impl ProjectSnapshot {
             reports.finish(root, &mut graph);
         }
         let mut prepared = PreparedGraph {
+            root: root.to_owned(),
             figures: graph.figures,
             input_labels: graph.input_labels,
             source: graph.source,
@@ -950,6 +951,7 @@ pub struct PreparedProject {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PreparedGraph {
+    root: PathBuf,
     figures: HashSet<PathBuf>,
     input_labels: HashMap<PathBuf, Option<String>>,
     source: SourceTape,
@@ -1111,6 +1113,9 @@ impl InferenceBuffer {
     reason = "Lazy child reads, image mode, member collection, and boundary reuse track independent graph state."
 )]
 struct InputGraph {
+    has_short_verbs: bool,
+    // An executed inputenc load survives return from the included file.
+    inputenc: Option<&'static str>,
     lazy_children: bool,
     figures: HashSet<PathBuf>,
     image_mode: bool,
@@ -1156,6 +1161,8 @@ struct InputGraph {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FileState {
+    document_end: Option<ProjectDocumentEnd>,
+    short_verbs: Option<Vec<char>>,
     end: usize,
     #[serde(with = "declared::options")]
     options: Option<Arc<Config>>,
@@ -1189,12 +1196,18 @@ fn changed_bindings<T: Clone + PartialEq>(
 
 impl FileState {
     fn apply_imports(&self, syntax: &mut SyntaxConfig, base: &SyntaxConfig) {
+        syntax.project_document_end = self.document_end;
+        if let Some(active) = &self.short_verbs {
+            syntax.entry_short_verbs.clone_from(active);
+        }
         syntax.commands.clone_from(&base.commands);
         syntax.inferred_environment_aliases.clear();
         syntax.environment_alias_events.clear();
         syntax.environment_argument_events.clear();
         syntax.verbatim_environment_events.clear();
-        syntax.package_load_events.clear();
+        syntax
+            .package_load_events
+            .clone_from(&base.package_load_events);
         syntax.command_import_events.clear();
         syntax.column_import_events.clear();
         let updates = self
@@ -1393,20 +1406,15 @@ struct ParsedInputs {
     protected_end: usize,
 }
 
-type ChildInput = (PathBuf, Result<Arc<ImportSource>, String>);
-
 struct PendingLoader {
-    children: PendingChildren,
+    children: std::vec::IntoIter<PathBuf>,
     before: Option<Arc<DeclarationSnapshot>>,
     options: Arc<Config>,
 }
 
-enum PendingChildren {
-    Loaded(std::vec::IntoIter<ChildInput>),
-    Paths(std::vec::IntoIter<PathBuf>),
-}
-
 struct InputFrame {
+    document_end: Option<ProjectDocumentEnd>,
+    short_verbs: Option<Vec<char>>,
     path: PathBuf,
     file: Arc<ImportSource>,
     capture: bool,
@@ -1612,6 +1620,12 @@ impl ProjectInputs {
 type DeclarationSnapshot = tift::source_model::ProjectExports;
 
 impl InputGraph {
+    fn observe_inputenc(&mut self, preamble: &str) {
+        if let Some(label) = super::source_encoding::inputenc_at_loader(preamble) {
+            self.inputenc = Some(label);
+        }
+    }
+
     fn take_forecast(&mut self) {
         if let Some(plan) = self.forecast.as_ref().and_then(|forecast| forecast.get()) {
             if let Some(run) = plan {
@@ -1842,6 +1856,7 @@ impl InputGraph {
             metrics.append_calls += 1;
             metrics.appended_bytes += source.len();
         }
+        self.has_short_verbs |= mentions_short_verbs(source);
         self.record_binding_targets(source);
         self.source.append(source);
         self.revision = self.revision.wrapping_add(1);
@@ -1894,6 +1909,7 @@ impl InputGraph {
                 metrics.append_calls += 1;
                 metrics.appended_bytes += source.len();
             }
+            self.has_short_verbs |= mentions_short_verbs(source);
             self.source.append_compacted(source);
             self.revision = self.revision.wrapping_add(1);
         } else {
@@ -2630,10 +2646,12 @@ impl ProjectContext {
                 return false;
             };
             matches!(loader, "input" | "include")
-                || input
-                    .name
-                    .split(',')
-                    .any(|name| self.input_path(name, path, root).ok().flatten().is_some())
+                || input.name.split(',').any(|name| {
+                    self.input_path(name, path, root, false)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
         };
         file.candidates.iter().any(&mut viable)
             && literal_inputs_with_syntax(source, &config.config, config.compiled_syntax())
@@ -2694,24 +2712,17 @@ impl ProjectContext {
             graph.take_forecast();
             if let Some(pending) = &mut frame.pending {
                 let options = Arc::clone(&pending.options);
-                let child = match &mut pending.children {
-                    PendingChildren::Loaded(children) => {
-                        children.next().map(|child| (child, children.len() == 0))
+                if let Some(child) = pending.children.next() {
+                    let last = pending.children.len() == 0;
+                    let at = frame.file.candidates[frame.next - 1].span.start;
+                    let (input, label) =
+                        self.read_child(&child, &frame.file.text[..at], config, graph.inputenc);
+                    if graph.all_members {
+                        graph
+                            .input_labels
+                            .entry(child.clone())
+                            .or_insert_with(|| label.map(str::to_owned));
                     }
-                    PendingChildren::Paths(paths) => paths.next().map(|child| {
-                        let at = frame.file.candidates[frame.next - 1].span.start;
-                        let (input, label) =
-                            self.read_child(&child, &frame.file.text[..at], config);
-                        if graph.all_members {
-                            graph
-                                .input_labels
-                                .entry(child.clone())
-                                .or_insert_with(|| label.map(str::to_owned));
-                        }
-                        ((child, input), paths.len() == 0)
-                    }),
-                };
-                if let Some(((child, input), last)) = child {
                     let before_separator = frame.capture && last;
                     active.insert(child.clone());
                     stack.push(InputFrame::new(
@@ -2732,6 +2743,27 @@ impl ProjectContext {
             {
                 frame.pending = Some(pending);
             } else {
+                if frame.path != root && frame.document_end.is_none() {
+                    frame.find_document_end(
+                        frame.file_endinput.unwrap_or(frame.file.text.len()),
+                        config,
+                        graph,
+                    );
+                }
+                if matches!(frame.document_end, Some(ProjectDocumentEnd::Child(_))) {
+                    for parent in stack.iter_mut().rev().skip(1) {
+                        let end = parent.file.candidates[parent.next - 1].span.end;
+                        parent.document_end = Some(if parent.path == root {
+                            ProjectDocumentEnd::Root(end)
+                        } else {
+                            ProjectDocumentEnd::Loader(end)
+                        });
+                        parent.file_endinput = Some(end);
+                        if let Some(pending) = &mut parent.pending {
+                            pending.children = Vec::new().into_iter();
+                        }
+                    }
+                }
                 let frame = stack
                     .pop()
                     .expect("the current frame remains on the stack until finished");
@@ -2739,10 +2771,7 @@ impl ProjectContext {
                 let next_sibling = stack
                     .last()
                     .and_then(|parent| parent.pending.as_ref())
-                    .is_some_and(|pending| match &pending.children {
-                        PendingChildren::Loaded(children) => children.len() != 0,
-                        PendingChildren::Paths(paths) => paths.len() != 0,
-                    });
+                    .is_some_and(|pending| pending.children.len() != 0);
                 if frame.finish(root, config, graph, ready, next_sibling)? {
                     if graph.trace.is_some() {
                         for ancestor in stack.iter().rev() {
@@ -2800,6 +2829,11 @@ impl InputFrame {
             .ok()
             .flatten();
         Self {
+            document_end: None,
+            short_verbs: graph
+                .has_short_verbs
+                .then(|| short_verbs(&graph.source, config))
+                .flatten(),
             path,
             file,
             capture,
@@ -2841,14 +2875,14 @@ impl ProjectContext {
         child: &Path,
         prefix: &'a str,
         config: &'a Config,
+        inputenc: Option<&'static str>,
     ) -> (Result<Arc<ImportSource>, String>, Option<&'a str>) {
-        let fallback = || super::source_encoding::inputenc_at_loader(prefix);
         let codec = preceding_xetex_encoding(prefix)
-            .or_else(|| config.project.codec(child, None).and_then(|_| fallback()));
+            .or_else(|| config.project.codec(child, None).and(inputenc));
         let mut label = config.project.codec(child, codec);
         let input = self.sources.import(child, label).or_else(|error| {
             if codec.is_none()
-                && let Some(inherited) = fallback()
+                && let Some(inherited) = inputenc
             {
                 label = config.project.codec(child, Some(inherited));
                 self.sources.import(child, label)
@@ -2868,8 +2902,7 @@ impl ProjectContext {
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
     ) -> Result<Option<PendingLoader>, String> {
-        let path = frame.path.as_path();
-        let input_source = &frame.file;
+        let input_source = Arc::clone(&frame.file);
         let source = input_source.text.as_str();
         let cursor = frame.cursor;
         while let Some(input) = input_source.candidates.get(frame.next) {
@@ -2879,6 +2912,13 @@ impl ProjectContext {
             {
                 break;
             }
+            if frame.path != root && frame.document_end.is_none() {
+                frame.find_document_end(input.span.start, config, graph);
+                if frame.document_end.is_some() {
+                    break;
+                }
+            }
+            let path = frame.path.as_path();
             let index = frame.next;
             frame.next += 1;
             let Some(command) = input.loader_command(source, &config.syntax) else {
@@ -2911,7 +2951,7 @@ impl ProjectContext {
             let Some(LoaderPosition { document_start }) =
                 frame
                     .loaders
-                    .locate_with_prediction(graph, input_source, index, &options)
+                    .locate_with_prediction(graph, &input_source, index, &options)
             else {
                 continue;
             };
@@ -2946,7 +2986,7 @@ impl ProjectContext {
                     &source[cursor..input.span.start],
                     config,
                     &prefix.options,
-                    input_source,
+                    &input_source,
                     index,
                 );
                 self.loader_paths(
@@ -2963,11 +3003,13 @@ impl ProjectContext {
                 graph.preamble_end =
                     document_start.map(|start| graph.source.len() + start.saturating_sub(cursor));
             }
+            if cursor == 0 {
+                graph.observe_inputenc(&source[..input.span.start]);
+            }
             let before = frame.append_loader(graph, input, config, &prefix, command);
-            let children =
-                self.pending_children(children, active, graph, &source[..input.span.start], config);
+            let children = self.pending_children(children, active, graph.lazy_children);
             return Ok(Some(PendingLoader {
-                children,
+                children: children.into_iter(),
                 before,
                 options,
             }));
@@ -2979,54 +3021,26 @@ impl ProjectContext {
         &self,
         children: Vec<PathBuf>,
         active: &HashSet<PathBuf>,
-        graph: &mut InputGraph,
-        prefix: &str,
-        config: &Config,
-    ) -> PendingChildren {
-        let children = if active.len() < MAX_INPUT_DEPTH {
-            let children: Vec<_> = children
-                .into_iter()
-                .filter(|child| !active.contains(child))
-                .collect();
-            if graph.lazy_children {
-                if graph.all_members && children.len() > 1 {
-                    for target in children
-                        .iter()
-                        .filter(|child| graph.selected.contains(*child))
-                    {
-                        graph.input_labels.entry(target.clone()).or_insert_with(|| {
-                            self.read_child(target, prefix, config).1.map(str::to_owned)
-                        });
-                    }
+        lazy: bool,
+    ) -> Vec<PathBuf> {
+        if active.len() >= MAX_INPUT_DEPTH {
+            return Vec::new();
+        }
+        let children: Vec<_> = children
+            .into_iter()
+            .filter(|child| !active.contains(child))
+            .collect();
+        // Prefetch independent bytes, but select the decoder only when the child
+        // executes: the preceding member of a loader list can load inputenc.
+        if !lazy && children.len() > 1 && rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            children.par_iter().for_each(|child| {
+                if let Ok(slot) = self.sources.slot(child) {
+                    let _ = slot.load(child, &self.sources);
                 }
-                return PendingChildren::Paths(children.into_iter());
-            }
-            let read = |child: PathBuf| {
-                let (input, label) = self.read_child(&child, prefix, config);
-                (child, input, label)
-            };
-            let loaded: Vec<_> = if children.len() > 1 && rayon::current_thread_index().is_some() {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                children.into_par_iter().map(read).collect()
-            } else {
-                children.into_iter().map(read).collect()
-            };
-            loaded
-                .into_iter()
-                .map(|(child, input, label)| {
-                    if graph.all_members {
-                        graph
-                            .input_labels
-                            .entry(child.clone())
-                            .or_insert_with(|| label.map(str::to_owned));
-                    }
-                    (child, input)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        PendingChildren::Loaded(children.into_iter())
+            });
+        }
+        children
     }
 }
 
@@ -3136,6 +3150,29 @@ impl InputFrame {
 }
 
 impl InputFrame {
+    fn find_document_end(&mut self, limit: usize, config: &Config, graph: &InputGraph) {
+        let Some(opener) = graph.preamble_end else {
+            return;
+        };
+        let Some(segment) = self.file.text.get(self.cursor..limit) else {
+            return;
+        };
+        if !segment.contains("document") || !segment.contains(r"\end") {
+            return;
+        }
+        let mut expanded = graph.source.to_string();
+        let offset = expanded.len();
+        expanded.push_str(segment);
+        if let Ok(compiled) = CompiledConfig::new(config.clone())
+            && let Some(close) = tift::layout::project_document_close(&expanded, opener, &compiled)
+            && close > offset
+        {
+            let local_end = self.cursor + close - offset;
+            self.document_end = Some(ProjectDocumentEnd::Child(local_end));
+            self.file_endinput = Some(local_end);
+        }
+    }
+
     fn finish_loader(
         &mut self,
         before: Option<Arc<DeclarationSnapshot>>,
@@ -3229,6 +3266,9 @@ impl InputFrame {
                 .map(|start| graph.source.len() + start.saturating_sub(cursor));
         }
         let tail = project_file_segment(&source[cursor..], cursor, self.file_endinput);
+        if cursor == 0 {
+            graph.observe_inputenc(&tail);
+        }
         graph.append_line(&tail);
         let mut stop = false;
         if !graph.files.contains_key(path) {
@@ -3253,8 +3293,10 @@ impl InputFrame {
                 .filter(|memo| memo.revision == graph.revision);
             let options = memo.map(|memo| Arc::clone(&memo.options));
             let state = FileState {
+                document_end: self.document_end,
                 end: graph.source.len(),
                 options,
+                short_verbs: self.short_verbs,
                 entry: self.entry,
                 imports: self.imports,
             };
@@ -3282,19 +3324,22 @@ impl ProjectContext {
         }
         if command == "includestandalone" {
             return Ok(self
-                .input_path(&format!("{names}.tex"), input, root)?
+                .input_path(&format!("{names}.tex"), input, root, false)?
                 .into_iter()
                 .collect());
         }
         let file = matches!(command, "input" | "include");
         if command == "LoadLetterOption" {
-            return Ok(self.input_path(names, input, root)?.into_iter().collect());
+            return Ok(self
+                .input_path(names, input, root, false)?
+                .into_iter()
+                .collect());
         }
         // TeX reads a comma in an existing filename literally. When no such
         // file exists, retain per-member lookup for configured input lists.
         if file
             && names.contains(',')
-            && let Some(path) = self.input_path(names, input, root)?
+            && let Some(path) = self.input_path(names, input, root, true)?
         {
             return Ok(if ignored_input_extension(names, config) {
                 Vec::new()
@@ -3309,7 +3354,7 @@ impl ProjectContext {
             .filter(|name| !name.is_empty())
         {
             if (!file || !ignored_input_extension(name, config))
-                && let Some(path) = self.input_path(name, input, root)?
+                && let Some(path) = self.input_path(name, input, root, file)?
             {
                 targets.push(path);
             }
@@ -3322,6 +3367,7 @@ impl ProjectContext {
         name: &str,
         input: &Path,
         root: &Path,
+        tex_input: bool,
     ) -> Result<Option<PathBuf>, String> {
         // Standard input paths are normally relative to the main document's
         // working directory. A sibling fallback supports nested local settings.
@@ -3331,10 +3377,9 @@ impl ProjectContext {
             .filter(|directory| Some(*directory) != root_directory);
         for directory in [root_directory, input_directory].into_iter().flatten() {
             let candidate = directory.join(name);
-            let tex_candidate = candidate
-                .extension()
-                .is_none()
-                .then(|| candidate.with_extension("tex"));
+            // TeX also tries section.one.tex for \input{section.one}.
+            let tex_candidate = (tex_input && !name.ends_with(".tex"))
+                .then(|| candidate.with_added_extension("tex"));
             for candidate in tex_candidate.into_iter().chain(std::iter::once(candidate)) {
                 // An explicitly supplied in-memory source is already part of
                 // this invocation's snapshot, even if a prior probe missed it.
@@ -3503,7 +3548,19 @@ impl PreparedProject {
 
             let options = syntax::infer_declaration_config(&declarations, &config.config)
                 .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
-            (options.syntax, options.protect)
+            let mut syntax = options.syntax;
+            // Chapters outside the traversed include set still inherit readers
+            // installed by the root class and its preamble.
+            if let Some(active) = short_verbs(&graph.source[..end], &config.config) {
+                syntax.entry_short_verbs = active;
+            }
+            if mentions_short_verbs(&graph.source)
+                && let Some(at) = wrapper_chapter_call(graph, path, &config.config)
+                && let Some(active) = short_verbs(&graph.source[..at], &config.config)
+            {
+                syntax.entry_short_verbs = active;
+            }
+            (syntax, options.protect)
         };
         let config = self
             .compiled_states
@@ -3513,6 +3570,119 @@ impl PreparedProject {
             input_graph: self.input_graph(),
         })
     }
+}
+
+// Resolve a document-level call whose entire replacement is one file loader.
+// A filename operand may contain zero-argument macros with literal replacements.
+fn wrapper_chapter_call(graph: &PreparedGraph, path: &Path, config: &Config) -> Option<usize> {
+    let source = &*graph.source;
+    let body = graph.preamble_end?;
+    let config = macro_protected_config(config);
+    let protected = syntax::protected_ranges(source, &config).ok()?;
+    let model = tift::source_model::SourceModel::with_ranges(source, &config, &protected);
+    let declarations = model.declarations();
+    let mut group_depth = 0usize;
+    for token in model
+        .tokens()
+        .iter()
+        .filter(|token| token.span.start >= body)
+    {
+        use tift::source_model::SourceTokenKind;
+        match token.kind {
+            SourceTokenKind::OpenGroup => group_depth += 1,
+            SourceTokenKind::CloseGroup => group_depth = group_depth.saturating_sub(1),
+            _ => (),
+        }
+        let at = token.span.start;
+        let Some((name, _)) = token.control(source) else {
+            continue;
+        };
+        if name == "end" && syntax::env_at(source, at).is_some_and(|(env, _, _)| env == "document")
+        {
+            break;
+        }
+        if group_depth != 0
+            || !source[..at]
+                .rsplit_once('\n')
+                .map_or(&source[..at], |(_, line)| line)
+                .trim()
+                .is_empty()
+            || !source[token.span.end..]
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split('%')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            || model
+                .conditionals()
+                .iter()
+                .any(|condition| condition.span.contains(&at))
+        {
+            continue;
+        }
+        let replacement = |name: &str| {
+            let declaration = declarations
+                .iter()
+                .rev()
+                .find(|d| d.span.start < at && d.name == name)?;
+            let signature = declaration.signature.as_ref()?;
+            (signature.arguments == 0
+                && !signature.optional_arguments
+                && signature
+                    .signature
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty())
+            .then(|| source[declaration.body.clone()].trim())
+        };
+        let Some(text) = replacement(name) else {
+            continue;
+        };
+        let Some(loader) = input_at(text, 0) else {
+            continue;
+        };
+        if loader.span.end != text.len()
+            || !matches!(syntax::command_at(text, 0)?.0, "input" | "include")
+        {
+            continue;
+        }
+        let mut operand = loader.name.as_str();
+        let mut filename = String::new();
+        while let Some(slash) = operand.find('\\') {
+            filename.push_str(&operand[..slash]);
+            let (symbol, end) = syntax::command_at(operand, slash)?;
+            let Some(value) =
+                replacement(symbol).filter(|v| !v.contains(['\\', '{', '}', '#', '%']))
+            else {
+                break;
+            };
+            filename.push_str(value);
+            operand = &operand[end..];
+        }
+        if operand.contains('\\') {
+            continue;
+        }
+        filename.push_str(operand);
+        let candidate = graph.root.parent()?.join(filename);
+        if [candidate.with_added_extension("tex"), candidate]
+            .iter()
+            .any(|p| absolute(p, Path::new("")) == path)
+        {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn mentions_short_verbs(source: &str) -> bool {
+    source.contains("ShortVerb") || source.contains("ShortInline")
+}
+
+fn short_verbs(prefix: &str, config: &Config) -> Option<Vec<char>> {
+    syntax::final_short_verbs(prefix, &macro_protected_config(config))
 }
 
 fn root_marker(source: &str, config: &CompiledConfig) -> Result<Option<String>, String> {
@@ -3793,7 +3963,11 @@ fn input_at(source: &str, start: usize) -> Option<Input> {
                 .map(str::trim)
                 .filter(|part| !part.is_empty())
                 .map(|part| {
-                    if extension == "lco" || Path::new(part).extension().is_none() {
+                    if extension == "lco"
+                        || !Path::new(part)
+                            .extension()
+                            .is_some_and(|ext| ext == extension)
+                    {
                         format!("{part}.{extension}")
                     } else {
                         part.to_owned()

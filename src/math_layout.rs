@@ -293,21 +293,26 @@ fn format_documented_math<'s>(
     if !documentation_config.config.math.spacing {
         return Ok(Cow::Borrowed(source));
     }
-    let (documentation, margins) = documentation_source(source);
+    let (documentation, margins) = documentation_source(
+        source,
+        &docstrip::literal_regions(source, config.config.docinput_listing)?,
+    );
     let source_model = SourceModel::analyze(&documentation, documentation_config);
+    // Each contiguous documentation fragment already received normal layout. A
+    // shared math pass can additionally resolve scopes spanning a listing when
+    // the complete documentation view has a validated token and block tree.
+    if source_model.structure.is_none() || source_model.has_errors() {
+        return Ok(Cow::Borrowed(source));
+    }
     let mut protected = source_model.protected_ranges().to_vec();
     let mut documentation_parsing =
         ParseContext::with_model(documentation_config, Some(source_model));
-    let math_modes = match MathModes::build(
+    let math_modes = MathModes::build(
         &documentation,
         documentation_config,
         &protected,
         &mut documentation_parsing,
-    ) {
-        Ok(modes) => modes,
-        Err(FormatError::Syntax(_)) => return Ok(Cow::Borrowed(source)),
-        Err(error) => return Err(error),
-    };
+    )?;
     protected.extend(margins);
     protected = code_layout::merged(protected);
     let mut editor = Editor::new(
@@ -514,7 +519,7 @@ fn opaque_arguments(
 
 /// Replace documentation margins in a same-length scan buffer, then keep their
 /// original byte ranges protected when projecting whitespace edits.
-fn documentation_source(source: &str) -> (String, Vec<Range<usize>>) {
+fn documentation_source(source: &str, literals: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let mut documentation_bytes: Vec<u8> = source
         .bytes()
         .map(|byte| {
@@ -528,7 +533,13 @@ fn documentation_source(source: &str) -> (String, Vec<Range<usize>>) {
     let mut margins = Vec::new();
     let mut offset = 0;
     let mut macrocode = false;
+    let mut literals = literals.iter().peekable();
     for line in source.split_inclusive('\n') {
+        while literals.next_if(|range| range.end <= offset).is_some() {}
+        if literals.peek().is_some_and(|range| range.contains(&offset)) {
+            offset += line.len();
+            continue;
+        }
         let trimmed = line.trim_start_matches([' ', '\t']);
         let documentation = trimmed.strip_prefix('%');
         if let Some(boundary) = docstrip::macrocode_boundary(line) {

@@ -152,6 +152,13 @@ fn matrix_option(source: &str, start: usize, limit: usize, protected: &[Range<us
     matrix
 }
 
+/// TikZ restores the outer commands while typesetting node and matrix text.
+pub(crate) fn node_text_openings(source: &str, name: &str, end: usize) -> Vec<usize> {
+    let mut text = Vec::new();
+    statement(source, name, end, source.len(), &[], &mut text, |_| {});
+    text.into_iter().map(|body| body.start - 1).collect()
+}
+
 fn statement(
     source: &str,
     name: &str,
@@ -311,10 +318,35 @@ impl<N: BlockName> Scanner<'_, N> {
                         break;
                     };
                     skip = end;
+                    if name == "tikzset" && self.config.config.breaks.tikz_paths {
+                        self.collect_pic_values(cursor + 1..end - 1, depth);
+                    }
                     cursor = trivia::skip_until(self.source, end, scope.end);
                 }
             } else if tikz_scan::path_command(name) && (tikz || active > 0) {
                 skip = self.collect_path(name, name, pos..command_end, scope.end, depth);
+            }
+        }
+    }
+
+    fn collect_pic_values(&mut self, keys: Range<usize>, depth: usize) {
+        let list = &self.source[keys.clone()];
+        for entry in crate::packages::keys::definition_entries(list) {
+            let start = trivia::skip_until(list, entry.start, entry.end);
+            let value = list[start..entry.end].trim_end_matches(',');
+            let Some((key, _)) = value.split_once('=') else {
+                continue;
+            };
+            if !key.trim_end().ends_with("/.pic") || key.contains(['%', '{', '\\']) {
+                continue;
+            }
+            let limit = keys.start + start + value.len();
+            let open = trivia::skip_until(self.source, keys.start + start + key.len() + 1, limit);
+            if self.source.as_bytes().get(open) == Some(&b'{')
+                && let Some(end) = tikz_scan::group_end(self.source, open, limit, self.protected)
+                && trivia::skip_until(self.source, end, limit) == limit
+            {
+                self.collect(open + 1..end - 1, true, depth + 1);
             }
         }
     }
@@ -403,6 +435,30 @@ impl<N: BlockName> Scanner<'_, N> {
             .enumerate()
         {
             let body_end = text.map_or(statement.end - 1, |text| text.start - 1);
+            // The coordinate group's braces already indent its records. Resume
+            // path indentation for any trailing plot operations after the group.
+            let mut indent_end = body_end;
+            if first
+                && name == "addplot"
+                && let Some(open) = crate::packages::circuits_timing::coordinate_list_open(
+                    &self.source[..body_end],
+                    begin.end,
+                )
+                && let Some(end) = tikz_scan::group_end(self.source, open, body_end, self.protected)
+            {
+                indent_end = open;
+                if end < body_end {
+                    self.output.push(Block {
+                        kind: BlockKind::TikzPath,
+                        name: name.into(),
+                        begin: end..end,
+                        body: end..body_end,
+                        end: body_end..body_end,
+                        parent: None,
+                        branches: Vec::new(),
+                    });
+                }
+            }
             self.output.push(Block {
                 kind: BlockKind::TikzPath,
                 name: name.into(),
@@ -411,7 +467,7 @@ impl<N: BlockName> Scanner<'_, N> {
                 } else {
                     body_start..body_start
                 },
-                body: body_start..body_end,
+                body: body_start..indent_end,
                 end: if first {
                     statement.end - 1..statement.end
                 } else {

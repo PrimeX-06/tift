@@ -438,7 +438,7 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
     }
     if matches!(
         base,
-        "char" | "mathchar" | "number" | "romannumeral" | "numexpr"
+        "char" | "mathchar" | "number" | "romannumeral" | "numexpr" | "xspcode" | "inhibitxspcode"
     ) {
         return literal_integer(source, end).map(|(_, finish)| finish);
     }
@@ -2031,9 +2031,16 @@ fn context_argument(source: &str, cursor: &mut usize, open: u8, close: u8) -> Op
     Some(start + 1..finish - 1)
 }
 
-fn context_signature(source: &str, specification: Range<usize>) -> Option<String> {
+fn context_signature(
+    source: &str,
+    specification: Range<usize>,
+    environment: bool,
+) -> Option<String> {
     let text = &source[specification];
     let signature = xparse::Signature::parse(text)?;
+    if signature.has_verbatim_body() && !environment {
+        return None;
+    }
     Some(signature.compact().unwrap_or_else(|| text.to_owned()))
 }
 
@@ -2135,7 +2142,7 @@ fn context_macro_declaration_with_body(
         Some(signature.to_owned())
     } else if command.contains("Document") || command.ends_with("AcroCommand") {
         context_argument(source, &mut cursor, b'{', b'}').and_then(|range| {
-            let signature = context_signature(source, range)?;
+            let signature = context_signature(source, range, environment)?;
             Some(if command.ends_with("AcroCommand") {
                 format!("s o {signature}")
             } else {
@@ -2722,6 +2729,10 @@ pub(crate) fn context_builtin_command(name: &str) -> bool {
                 | "ProvideTColorBox"
                 | "newminted"
                 | "lstnewenvironment"
+                | "newtcbexternalizetcolorbox"
+                | "renewtcbexternalizetcolorbox"
+                | "newtcbexternalizeenvironment"
+                | "renewtcbexternalizeenvironment"
                 | "newtcblisting"
                 | "renewtcblisting"
                 | "NewTCBListing"
@@ -2824,6 +2835,10 @@ fn context_declaration_command(command: &str) -> bool {
                 | "CustomVerbatimEnvironment"
                 | "RecustomVerbatimEnvironment"
                 | "lstnewenvironment"
+                | "newtcbexternalizetcolorbox"
+                | "renewtcbexternalizetcolorbox"
+                | "newtcbexternalizeenvironment"
+                | "renewtcbexternalizeenvironment"
                 | "newtcblisting"
                 | "renewtcblisting"
                 | "NewTCBListing"
@@ -2841,8 +2856,16 @@ fn context_declaration_command(command: &str) -> bool {
 #[must_use]
 pub fn input_package(operand: &str) -> Option<&'static str> {
     match operand {
+        "webquiz-doc.code"
+        | "webquiz-doc.code.tex"
+        | "{webquiz-doc.code}"
+        | "{webquiz-doc.code.tex}" => Some("webquiz-doc"),
         "pitex" | "pitex.tex" | "{pitex}" | "{pitex.tex}" => Some("pitex"),
         "pdfToolbox" | "pdfToolbox.tex" | "{pdfToolbox}" | "{pdfToolbox.tex}" => Some("pdfToolbox"),
+        "beamerug-macros"
+        | "beamerug-macros.tex"
+        | "{beamerug-macros}"
+        | "{beamerug-macros.tex}" => Some("beamerug-macros"),
         _ if matches!(
             operand.trim_matches(['{', '}']),
             "pgfmanual-en-macros" | "pgfmanual-en-macros.tex"
@@ -4243,6 +4266,7 @@ struct ReaderScan<'a, 's> {
     raw: Option<RawReaderFacts<'a, 's>>,
     tape: Option<&'a protection_tape::TapeFacts>,
     passive: Option<&'a passive_runs::PassiveRuns>,
+    final_short_verbs: Option<&'a Cell<Vec<char>>>,
     file_endinput: Option<&'a Cell<Option<usize>>>,
     expl3: bool,
     windows: Option<&'a mut Vec<ReaderWindow>>,
@@ -4268,6 +4292,23 @@ pub fn protected_ranges_with_syntax(
     compiled: &CompiledSyntax,
 ) -> Result<Vec<Range<usize>>, FormatError> {
     protected_ranges_impl(source, config, Some(compiled), None, ReaderScan::default())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn final_short_verbs(source: &str, config: &Config) -> Option<Vec<char>> {
+    let active = Cell::new(config.syntax.entry_short_verbs.clone());
+    protected_ranges_impl(
+        source,
+        config,
+        None,
+        None,
+        ReaderScan {
+            final_short_verbs: Some(&active),
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    Some(active.into_inner())
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -4424,6 +4465,7 @@ pub(crate) fn protection_snapshot(
             expl3: false,
             tape: None,
             passive: None,
+            final_short_verbs: None,
             file_endinput: None,
             windows,
         },
@@ -4448,6 +4490,7 @@ pub(crate) fn protected_ranges_for_expl3_outer(
             expl3: true,
             tape: None,
             passive: None,
+            final_short_verbs: None,
             file_endinput: None,
             windows: None,
         },
@@ -4501,6 +4544,7 @@ fn protected_ranges_indexed(
             expl3: scan.expl3,
             tape: scan.tape,
             passive,
+            final_short_verbs: scan.final_short_verbs,
             file_endinput: scan.file_endinput,
             windows: scan.windows.as_deref_mut(),
         },
@@ -5242,6 +5286,23 @@ const fn default_catcode(character: u32) -> u8 {
     }
 }
 
+// A previous use can assign to this dimension. In that case keep the
+// conservative dynamic-catcode path instead of assuming its current value.
+fn kernel_zero_dimension(prefix: &str) -> bool {
+    let mut latex = false;
+    let mut internal_names = false;
+    for token in SourceTokens::new(prefix, &[]) {
+        match token.control(prefix).map(|(name, _)| name) {
+            Some("documentclass") => latex = true,
+            Some("makeatletter") => internal_names = true,
+            Some("makeatother") => internal_names = false,
+            Some("z@") => return false,
+            _ => {}
+        }
+    }
+    latex && internal_names
+}
+
 fn literal_catcode_assignment(
     source: &str,
     end: usize,
@@ -5259,6 +5320,11 @@ fn literal_catcode_assignment(
         && let Some(("active", finish)) = command_at(source, skip_trivia(source, cursor))
     {
         (13, finish, true)
+    } else if let Some(("z@", finish)) = command_at(source, skip_trivia(source, cursor))
+        && kernel_zero_dimension(&source[..end])
+    {
+        // LaTeX defines this dimension to be zero; a prior use could have assigned to it.
+        (0, finish, true)
     } else {
         let (value, finish) = literal_integer(source, cursor).or_else(|| {
             // A comment immediately after the decimal code is the usual
@@ -5767,6 +5833,56 @@ fn catcode_group_end(source: &str, start: usize, codes: &HashMap<u32, u8>) -> Op
     None
 }
 
+// Read the argument under the temporary catcodes, before @firstofone
+// executes its leading endgroup and restores ordinary tokenization.
+fn retokenized_firstofone_end(source: &str, after_begin: usize) -> Option<usize> {
+    let mut cursor = skip_trivia(source, after_begin);
+    let mut codes = HashMap::new();
+    while let Some(("@makeother", end)) = command_at(source, cursor) {
+        let operand = skip_space(source, end);
+        let symbol = source[operand..].strip_prefix('\\')?;
+        let (character, width) = if let Some(rest) = symbol.strip_prefix("^^") {
+            let byte = *rest.as_bytes().first()?;
+            if !byte.is_ascii_uppercase() {
+                return None;
+            }
+            (char::from(byte - 64), 3)
+        } else {
+            let ch = symbol.chars().next()?;
+            if ch.is_alphabetic() {
+                return None;
+            }
+            (ch, ch.len_utf8())
+        };
+        codes.insert(character as u32, 12);
+        cursor = operand + 1 + width;
+        cursor = if codes.contains_key(&u32::from('%')) {
+            skip_space(source, cursor)
+        } else {
+            skip_trivia(source, cursor)
+        };
+    }
+    if codes.is_empty() {
+        return None;
+    }
+    let ("@firstofone", end) = command_at(source, cursor)? else {
+        return None;
+    };
+    let open = skip_space(source, end);
+    if source.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let first = if codes.contains_key(&u32::from('%')) {
+        skip_space(source, open + 1)
+    } else {
+        skip_trivia(source, open + 1)
+    };
+    let ("endgroup", _) = command_at(source, first)? else {
+        return None;
+    };
+    catcode_group_end(source, open, &codes)
+}
+
 fn protected_ranges_with_inferred_environments(
     source: &str,
     config: &Config,
@@ -5897,6 +6013,7 @@ fn protection_document(
                 expl3: scan.expl3,
                 tape: scan.tape,
                 passive: scan.passive,
+                final_short_verbs: scan.final_short_verbs,
                 file_endinput: scan.file_endinput,
                 windows: None,
             },
@@ -5961,6 +6078,7 @@ fn translated_protected_ranges(
             expl3: scan.expl3,
             tape: None,
             passive: None,
+            final_short_verbs: scan.final_short_verbs,
             file_endinput: scan.file_endinput,
             windows: scan.windows.is_some().then_some(&mut analysis_windows),
         },
@@ -6424,6 +6542,14 @@ fn inline_reader_end(
     let base = unstarred(name);
     if let Some(kind) = bindings.inline_code(base) {
         let position = end - usize::from(kind.accepts_star_delimiter() && name.ends_with('*'));
+        // A reader passed as a single token (e.g. \link{\sample}) does
+        // not take its enclosing argument's closing brace as a delimiter.
+        if source.as_bytes().get(skip_space(source, position)) == Some(&b'}')
+            && let Some(prefix) = source[..pos].trim_end().strip_suffix('{')
+            && !is_escaped(source, prefix.len())
+        {
+            return None;
+        }
         return crate::code_package_syntax::generated_inline_end(source, kind, position);
     }
     if crate::code_package_syntax::is_pythontex_inline(base)
@@ -6446,7 +6572,20 @@ fn inline_reader_end(
             base,
             end - usize::from(name.ends_with('*')),
         )
-    } else if matches!(base, "hll" | "pyth" | "KKverb") && !bindings.contains(false, base) {
+    } else if matches!(
+        base,
+        "hll"
+            | "pyth"
+            | "KKverb"
+            | "LatexCode"
+            | "BashCode"
+            | "PythonCode"
+            | "HTMLCode"
+            | "PDInline"
+            | "tdoclatexin"
+            | "tdoccodein"
+    ) && !bindings.contains(false, base)
+    {
         crate::packages::listing_wrappers::inline_end(
             source,
             base,
@@ -6649,6 +6788,7 @@ fn protected_ranges_with_inferred_environments_inner(
         windows.clear();
     }
     if memchr::memchr2(b'\\', b'%', source.as_bytes()).is_none()
+        && config.syntax.entry_short_verbs.is_empty()
         && !source.contains("^^")
         && !config.syntax.special.iter().any(|r| r.verbatim)
     {
@@ -6699,7 +6839,8 @@ fn protected_ranges_with_inferred_environments_inner(
         })
         .collect();
     let mut macro_ranges = Vec::new();
-    let mut short_verbatim = HashSet::<char>::new();
+    let mut short_verbatim: HashSet<char> =
+        config.syntax.entry_short_verbs.iter().copied().collect();
     let mut document_short_verbatim = Vec::new();
     let mut delayed_key_ranges = std::collections::BTreeMap::new();
     let owned_positions = (scan.raw.is_none()
@@ -6710,9 +6851,15 @@ fn protected_ranges_with_inferred_environments_inner(
         .and_then(|raw| raw.loaders)
         .or(owned_positions.as_ref());
     let mut package_context = crate::packages::ContextIndex::with_config(config, loader_positions);
-    if ["ltxdoc", "l3doc", "ltxguide"]
-        .iter()
-        .any(|name| package_context.at(0).has_package(name))
+    if [
+        "ltxdoc",
+        "l3doc",
+        "ltxguide",
+        "pgfmanual-en-macros",
+        "compsci-shortverb",
+    ]
+    .iter()
+    .any(|name| package_context.at(0).has_package(name))
     {
         short_verbatim.insert('|');
     }
@@ -6722,6 +6869,21 @@ fn protected_ranges_with_inferred_environments_inner(
     let command_imports =
         crate::source_model::SourceModel::command_imports(source, config, loader_positions);
     let mut command_imports = command_imports.iter().peekable();
+    let mut environment_imports = config
+        .syntax
+        .environment_argument_events
+        .iter()
+        .filter(|event| !event.arguments.is_empty())
+        .filter_map(|event| {
+            let at = crate::source_model::SourceModel::import_offset(
+                source,
+                event.at,
+                event.loader.as_ref(),
+                loader_positions,
+            )?;
+            Some((at, &event.arguments))
+        })
+        .peekable();
     let mut package_verbatim = HashMap::new();
     let mut verbatim_imports = config
         .syntax
@@ -6742,7 +6904,10 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut visual_overrides = crate::packages::visual_languages::Overrides::default();
     let mut conditional_bindings = ConditionalBindings::default();
     let mut catcode_scopes: Vec<(CatcodeTerminator<'_>, bool, usize)> = Vec::new();
+    let has_double_shift = source.contains("$$");
     let mut inline_tikz_start = None;
+    let mut tikz_text_openings = HashSet::new();
+    let has_path_command = source.contains(r"\path");
     let mut pitex_verbatim = HashSet::new();
     let context_document = context_verbatim::document(source);
     let mut kkverb_delimiters = ("|".to_owned(), "|".to_owned());
@@ -6764,6 +6929,15 @@ fn protected_ranges_with_inferred_environments_inner(
         .or(scan.passive)
         .filter(|_| scan.windows.is_none() && config.syntax.special.is_empty());
     while pos < input_end {
+        while let Some((_, arguments)) = environment_imports.next_if(|(at, _)| *at <= pos) {
+            for (name, rule) in arguments {
+                let signature = rule
+                    .as_ref()
+                    .and_then(|rule| rule.signature.as_deref())
+                    .and_then(xparse::Signature::parse);
+                xparse_bindings.assign(true, name.clone(), signature, None, false);
+            }
+        }
         while let Some((_, environments)) = verbatim_imports.next_if(|(at, _)| *at <= pos) {
             for (name, terminator) in environments {
                 if let Some(terminator) = terminator {
@@ -6815,7 +6989,18 @@ fn protected_ranges_with_inferred_environments_inner(
             continue;
         }
         let c = source.as_bytes()[pos];
+        let scan_drawing_math =
+            has_double_shift && catcode_scopes.last().is_some_and(|scope| scope.1);
+        if c == b'$'
+            && scan_drawing_math
+            && crate::packages::circuits_timing::empty_option_math(source, pos)
+        {
+            ranges.push(pos..pos + 2);
+            pos += 2;
+            continue;
+        }
         if c != b'\\'
+            && !scan_drawing_math
             && let Some(finish) = passive.and_then(|runs| runs.end(pos, input_end))
             && short_verbatim.is_empty()
             && !pending_unless
@@ -6831,6 +7016,9 @@ fn protected_ranges_with_inferred_environments_inner(
                 .peek()
                 .is_none_or(|event| event.at >= finish)
             && verbatim_imports.peek().is_none_or(|(at, _)| *at >= finish)
+            && environment_imports
+                .peek()
+                .is_none_or(|(at, _)| *at >= finish)
         {
             pos = finish;
             continue;
@@ -6846,7 +7034,22 @@ fn protected_ranges_with_inferred_environments_inner(
         }
         if short_verbatim.contains(&character) && !directives.is_disabled() && noindent.is_empty() {
             let body = pos + character.len_utf8();
-            if let Some(relative) = source[body..line_end(source, body)].find(character) {
+            let mut limit = line_end(source, body);
+            if character == '|'
+                && package_context.at(pos).has_package("compsci-shortverb")
+                && package_context.at(pos).environment() == Some("command")
+            {
+                // In a collected manual entry the inline example can span
+                // physical lines. Its continuation indentation is visible.
+                while !source[body..limit].contains(character) && limit < source.len() {
+                    let next = line_end(source, limit + 1);
+                    if source[limit..next].trim().is_empty() {
+                        break;
+                    }
+                    limit = next;
+                }
+            }
+            if let Some(relative) = source[body..limit].find(character) {
                 let finish = body + relative + character.len_utf8();
                 ranges.push(pos..finish);
                 pos = finish;
@@ -6962,6 +7165,14 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                 });
             if let Some((name, end)) = command {
+                if name == "begingroup"
+                    && config.protect.dynamic_catcodes
+                    && let Some(finish) = retokenized_firstofone_end(source, end)
+                {
+                    ranges.push(pos..finish);
+                    pos = finish;
+                    continue;
+                }
                 if matches!(name, "(" | "[")
                     && package_context.at(pos).has_package("axessibility")
                     && !config.syntax.commands.contains_key(name)
@@ -6986,6 +7197,31 @@ fn protected_ranges_with_inferred_environments_inner(
                             && !xparse_bindings.contains(false, name);
                     }
                     _ => {}
+                }
+                let base = unstarred(name);
+                // The worldflags manual redefines \show to take a country and
+                // a flag code. Its groups are ordinary TeX arguments.
+                if base == "show"
+                    && package_context.at(pos).has_package("worldflags")
+                    && !config.syntax.commands.contains_key(base)
+                    && xparse_bindings.get(false, base).is_some()
+                {
+                    let finish = pos + 1 + base.len();
+                    ranges.push(pos..finish);
+                    pos = finish;
+                    continue;
+                }
+                if let Some(shape) = crate::packages::circuits_timing::manual_signature(base)
+                    && package_context.at(pos).has_package("ctikzmanutils")
+                    && !config.syntax.commands.contains_key(base)
+                    && !package_commands_redefined.contains(base)
+                    && let Some(finish) = xparse::Signature::parse(shape).and_then(|signature| {
+                        signature.end(source, pos + 1 + base.len()..source.len())
+                    })
+                {
+                    ranges.push(pos..finish);
+                    pos = finish;
+                    continue;
                 }
                 if context_document
                     && !config.syntax.commands.contains_key(name)
@@ -7197,6 +7433,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     pos = selected.start;
                     continue;
                 }
+                let had_compsci_reader = package_context.at(pos).has_package("compsci-shortverb");
                 if let Some(finish) = package_context.observe_reader(
                     source,
                     name,
@@ -7214,7 +7451,11 @@ fn protected_ranges_with_inferred_environments_inner(
                     short_verbatim.insert('™');
                 }
                 if matches!(name, "usepackage" | "RequirePackage")
-                    && package_context.at(source.len()).has_package("tex-live")
+                    && (package_context.at(source.len()).has_package("tex-live")
+                        || (!had_compsci_reader
+                            && package_context
+                                .at(source.len())
+                                .has_package("compsci-shortverb")))
                 {
                     short_verbatim.insert('|');
                 }
@@ -7222,11 +7463,66 @@ fn protected_ranges_with_inferred_environments_inner(
             if let Some((name, begin, finish)) =
                 command.and_then(|(name, end)| env_after_command(source, name, end))
             {
+                if begin
+                    && (package_context.at(pos).has_package("pgfmanual-en-macros")
+                        || (name == "command"
+                            && package_context.at(pos).has_package("beamerug-macros")))
+                {
+                    if name == "document" {
+                        short_verbatim.insert('|');
+                    }
+                    // These headers display command spellings and register lists.
+                    let signature = match name {
+                        "command" | "commandlist" => Some("m"),
+                        "internallist" => Some("om"),
+                        _ => None,
+                    };
+                    if let Some(header) = signature.and_then(xparse::Signature::parse)
+                        && !config.syntax.environment_arguments.contains_key(name)
+                        && let Some(end) = header.end(source, finish..source.len())
+                    {
+                        delayed_key_ranges.insert(finish, end);
+                    }
+                }
                 if begin && name == "document" {
                     apply_short_verbatim_declarations(
                         &mut document_short_verbatim,
                         &mut short_verbatim,
                     );
+                }
+                if begin {
+                    let configured = config.syntax.environment_arguments.get(name).filter(|_| {
+                        !config
+                            .syntax
+                            .inferred_environment_arguments
+                            .contains_key(name)
+                    });
+                    let explicit = configured
+                        .and_then(|rule| rule.signature.as_deref())
+                        .filter(|shape| shape.trim_end().ends_with('c'))
+                        .and_then(xparse::Signature::parse);
+                    if let Some(signature) = explicit
+                        .as_ref()
+                        .or_else(|| {
+                            configured
+                                .is_none()
+                                .then(|| xparse_bindings.get(true, name))
+                                .flatten()
+                        })
+                        .filter(|signature| signature.has_verbatim_body())
+                    {
+                        let end = signature
+                            .verbatim_body_end(source, finish, name)
+                            .ok_or_else(|| {
+                                FormatError::Syntax(format!(
+                                    "unclosed verbatim environment {name:?} at byte {pos}"
+                                ))
+                            })?;
+                        ranges.push(pos..end);
+                        package_context.skip_environment(name, end);
+                        pos = end;
+                        continue;
+                    }
                 }
                 if begin
                     && let Some(headers) = visual_headers.as_deref_mut()
@@ -7799,14 +8095,35 @@ fn protected_ranges_with_inferred_environments_inner(
                     pos = finish;
                     continue;
                 }
-                if matches!(base, "url" | "nolinkurl")
+                // TikZ installs its path command locally in pictures and in the
+                // body of the inline form. Loading TikZ alone leaves url's reader active.
+                let in_drawing = catcode_scopes.last().is_some_and(|scope| scope.1)
+                    || inline_tikz_start == Some(pos);
+                if has_path_command
+                    && in_drawing
+                    && crate::tikz_scan::path_command(base)
+                    && configured.is_none()
+                    && !xparse_bindings.contains(false, base)
+                    && (package_context.at(pos).has_package("url")
+                        || package_context.at(pos).has_package("hyperref"))
+                {
+                    tikz_text_openings.extend(crate::tikz::node_text_openings(source, base, end));
+                }
+                let url_path = base == "path"
+                    && !in_drawing
+                    && !(source.as_bytes().get(skip_space(source, end)) == Some(&b'}')
+                        && source[..pos].trim_end().ends_with('{'))
+                    && !crate::tikz_scan::path_option_operand(source, end)
+                    && (package_context.at(pos).has_package("url")
+                        || package_context.at(pos).has_package("hyperref"));
+                if (matches!(base, "url" | "nolinkurl") || url_path)
                     && configured.is_none()
                     && !xparse_bindings.contains(false, base)
                 {
                     // url's catcode reader consumes percent signs as URL
                     // characters. A subsequent source definition must only
                     // shadow this reader after its own declaration/import.
-                    let start = skip_trivia(source, end);
+                    let start = skip_space(source, pos + 1 + base.len());
                     let finish = if source.as_bytes().get(start) == Some(&b'{') {
                         crate::code_package_syntax::raw_group_end(source, start)
                     } else {
@@ -7815,13 +8132,13 @@ fn protected_ranges_with_inferred_environments_inner(
                             .next()
                             .filter(|c| !c.is_whitespace())
                             .and_then(|delimiter| {
-                                source[start + delimiter.len_utf8()..line_end(source, start)]
+                                source[start + delimiter.len_utf8()..]
                                     .find(delimiter)
                                     .map(|offset| start + offset + 2 * delimiter.len_utf8())
                             })
                     };
                     if let Some(finish) = finish {
-                        ranges.push(start..finish);
+                        ranges.push(pos..finish);
                         pos = finish;
                         continue;
                     }
@@ -8082,8 +8399,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         } else {
                             Some(start)
                         };
-                        inline_tikz_start =
-                            body.filter(|&start| source.as_bytes().get(start) == Some(&b'{'));
+                        inline_tikz_start = body;
                     }
                     if crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&base)
                         || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base)
@@ -8488,7 +8804,38 @@ fn protected_ranges_with_inferred_environments_inner(
                             if source.as_bytes()[cursor] == b'%' {
                                 cursor = line_end(source, cursor);
                             } else if let Some((command, after)) = command_at(source, cursor) {
-                                if !package_commands_redefined.contains(command)
+                                if matches!(
+                                    command,
+                                    "NewDocumentEnvironment"
+                                        | "RenewDocumentEnvironment"
+                                        | "DeclareDocumentEnvironment"
+                                        | "ProvideDocumentEnvironment"
+                                        | "newenvironment"
+                                        | "renewenvironment"
+                                        | "provideenvironment"
+                                ) && let Some(declaration) =
+                                    context_macro_declaration(source, cursor, command, after)
+                                    && declaration.span.end <= finish
+                                {
+                                    if !command.starts_with("Provide")
+                                        && !command.starts_with("provide")
+                                        || !xparse_bindings.contains(true, &declaration.name)
+                                    {
+                                        let signature = declaration
+                                            .arguments
+                                            .as_ref()
+                                            .and_then(|args| args.signature.as_deref())
+                                            .and_then(xparse::Signature::parse);
+                                        xparse_bindings.assign(
+                                            true,
+                                            declaration.name,
+                                            signature,
+                                            None,
+                                            global_catcode,
+                                        );
+                                    }
+                                    cursor = declaration.span.end;
+                                } else if !package_commands_redefined.contains(command)
                                     && let Some(declaration) =
                                         crate::package_environments::verbatim_declaration(
                                             source, command, after,
@@ -8587,8 +8934,9 @@ fn protected_ranges_with_inferred_environments_inner(
                 conditional_bindings.enter();
                 xparse_bindings.enter();
                 visual_overrides.enter();
-                let drawing = catcode_scopes.last().is_some_and(|scope| scope.1)
-                    || inline_tikz_start == Some(pos);
+                let drawing = !tikz_text_openings.remove(&pos)
+                    && (catcode_scopes.last().is_some_and(|scope| scope.1)
+                        || inline_tikz_start == Some(pos));
                 if inline_tikz_start == Some(pos) {
                     visual_overrides.restore_default("pie");
                 }
@@ -8615,6 +8963,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 let code_punctuation = package_context.at(pos).has_package("codedescribe");
                 let structural = |byte| {
                     matches!(byte, b'\\' | b'%' | b'{' | b'}' | b'`')
+                        || byte == b'$' && scan_drawing_math
                         || byte == b'!' && code_punctuation
                 };
                 // Stop at the first active delimiter in a single forward scan.
@@ -8660,6 +9009,11 @@ fn protected_ranges_with_inferred_environments_inner(
                 }
             }
         }
+    }
+    if let Some(result) = scan.final_short_verbs {
+        let mut active: Vec<_> = short_verbatim.into_iter().collect();
+        active.sort_unstable();
+        result.set(active);
     }
     directives.finish(source.len(), &mut ranges);
     for (_, start) in noindent {
@@ -9178,6 +9532,15 @@ pub(crate) fn environment_ranges_with_tokens(
             }
             TokenKind::EndEnvironment => {
                 let (name, _, _) = token.environment_at(source).expect("environment token");
+                if stack.is_empty()
+                    && name == "document"
+                    && matches!(
+                        config.syntax.project_document_end,
+                        Some(crate::config::ProjectDocumentEnd::Child(_))
+                    )
+                {
+                    continue;
+                }
                 let (open, begin) = stack.pop().ok_or_else(|| {
                     FormatError::Syntax(format!(
                         "unexpected \\end{{{name}}} at byte {}",
@@ -9201,7 +9564,20 @@ pub(crate) fn environment_ranges_with_tokens(
         }
     }
     if let Some((name, begin)) = stack.last() {
-        if let Some(suffix) = opaque_suffix(source, protected, config) {
+        if stack.len() == 1
+            && name == "document"
+            && matches!(
+                config.syntax.project_document_end,
+                Some(crate::config::ProjectDocumentEnd::Root(_))
+            )
+        {
+            output.push(Environment {
+                name: name.clone(),
+                begin: begin.clone(),
+                body: begin.end..source.len(),
+                end: source.len()..source.len(),
+            });
+        } else if let Some(suffix) = opaque_suffix(source, protected, config) {
             for (name, begin) in stack {
                 output.push(Environment {
                     name,
@@ -9590,7 +9966,7 @@ struct BlockBoundaryPairs {
 #[derive(Default)]
 struct BlockBoundaryScan {
     pairs: BlockBoundaryPairs,
-    environment_headers: Vec<usize>,
+    environment_headers: Vec<(usize, usize)>,
     brace_groups: Vec<usize>,
     enclosing_environments: Vec<usize>,
     simple_group_environments: HashMap<usize, Option<usize>>,
@@ -9632,7 +10008,7 @@ impl BlockBoundaryScan {
         while self
             .environment_headers
             .last()
-            .is_some_and(|&end| token.span.start >= end)
+            .is_some_and(|&(end, _)| token.span.start >= end)
         {
             self.environment_headers.pop();
         }
@@ -9652,12 +10028,17 @@ impl BlockBoundaryScan {
                     && crate::packages::header_signature(name)
                         .is_some_and(|shape| shape.starts_with('o'))
                 {
-                    self.environment_headers.push(end);
+                    self.environment_headers
+                        .push((end, self.enclosing_environments.len()));
                 }
             }
             TokenKind::EndEnvironment => {
                 let (name, _, _) = token.environment_at(source).expect("environment token");
-                if !self.environment_headers.is_empty() {
+                if self
+                    .environment_headers
+                    .last()
+                    .is_some_and(|&(_, depth)| self.enclosing_environments.len() == depth)
+                {
                     self.pairs
                         .cross_argument_environments
                         .insert(token.span.start);
@@ -9687,6 +10068,8 @@ impl BlockBoundaryScan {
                 if let Some((name, _)) = command_at(source, token.span.start) {
                     match if model.opens_group_at(token.span.start) {
                         "begingroup"
+                    } else if model.closes_group_at(token.span.start) {
+                        "endgroup"
                     } else {
                         conditions::canonical_condition_control(name.trim_end_matches('*'))
                     } {
@@ -10115,6 +10498,15 @@ fn parse_blocks_from_tokens<S: NameStore>(
                     pending = None;
                     continue;
                 }
+                if stack.is_empty()
+                    && name == "document"
+                    && matches!(
+                        config.config.syntax.project_document_end,
+                        Some(crate::config::ProjectDocumentEnd::Child(_))
+                    )
+                {
+                    continue;
+                }
                 let position = stack
                     .iter()
                     .rposition(|&i| blocks[i].kind != BlockKind::Condition)
@@ -10410,6 +10802,8 @@ fn parse_blocks_from_tokens<S: NameStore>(
                 let name = constructed.map_or(raw_name, |(name, _)| name.as_str());
                 let base = if analysis.model().opens_group_at(token.span.start) {
                     "begingroup"
+                } else if analysis.model().closes_group_at(token.span.start) {
+                    "endgroup"
                 } else {
                     conditions::canonical_condition_control(name.trim_end_matches('*'))
                 };
@@ -10943,7 +11337,17 @@ fn parse_blocks_from_tokens<S: NameStore>(
         blocks[condition].end = end..end;
     }
     if let Some(&i) = stack.last() {
-        if let Some(suffix) = opaque_suffix(source, protected, &config.config) {
+        if stack.len() == 1
+            && blocks[i].kind == BlockKind::Environment
+            && blocks[i].name == "document"
+            && matches!(
+                config.config.syntax.project_document_end,
+                Some(crate::config::ProjectDocumentEnd::Root(_))
+            )
+        {
+            blocks[i].body.end = source.len();
+            blocks[i].end = source.len()..source.len();
+        } else if let Some(suffix) = opaque_suffix(source, protected, &config.config) {
             // An opaque suffix can contain the closing tokens of the already
             // parsed prefix. Stop its formatting scopes at the protected boundary.
             for &open in &stack {

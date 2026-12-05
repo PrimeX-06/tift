@@ -24,6 +24,24 @@ pub fn path_command(name: &str) -> bool {
     )
 }
 
+/// Drawing callbacks and quoted command examples may use a path outside a
+/// literal picture. Recognize the option list followed by its operand or by
+/// the end of a quoted example before trying url's delimited reader.
+pub fn path_option_operand(source: &str, end: usize) -> bool {
+    let start = trivia::skip_until(source, end, source.len());
+    if source.as_bytes().get(start) != Some(&b'[') {
+        return false;
+    }
+    let Some(after) = syntax::balanced_end(source, start, b'[', b']') else {
+        return false;
+    };
+    let operand = trivia::skip_until(source, after, source.len());
+    matches!(
+        source.as_bytes().get(operand),
+        Some(b'(' | b'{' | b'}' | b';')
+    )
+}
+
 pub fn environment(name: &str) -> bool {
     if crate::packages::tikz_diagrams::is_tikz_environment(name) {
         return true;
@@ -99,6 +117,46 @@ pub fn group_end(
         }
     }
     None
+}
+
+/// The initial `$` inside a path coordinate selects TikZ's calc parser.
+/// Braced text and option values can contain ordinary parenthesized TeX math.
+pub fn calc_openings(
+    source: &str,
+    body: Range<usize>,
+    protected: &[Range<usize>],
+    openings: &mut std::collections::HashSet<usize>,
+) {
+    if !source[body.clone()].contains('$') {
+        return;
+    }
+    let mut cursor = body.start;
+    while cursor < body.end {
+        if let Some(range) = protected
+            .get(protected.partition_point(|range| range.end <= cursor))
+            .filter(|range| range.start <= cursor)
+        {
+            cursor = range.end;
+            continue;
+        }
+        match source.as_bytes()[cursor] {
+            b'%' => cursor = comment_end(source, cursor, body.end),
+            b'\\' => cursor = syntax::command_at(source, cursor).map_or(cursor + 1, |(_, end)| end),
+            open @ (b'(' | b'[' | b'{') => {
+                let Some(end) = group_end(source, cursor, body.end, protected) else {
+                    return;
+                };
+                if open == b'(' {
+                    let first = trivia::skip_until(source, cursor + 1, end - 1);
+                    if source.as_bytes()[first] == b'$' {
+                        openings.insert(first);
+                    }
+                }
+                cursor = end;
+            }
+            _ => cursor += 1,
+        }
+    }
 }
 
 /// Node/matrix text follows literal options, names and `at (coordinate)`.

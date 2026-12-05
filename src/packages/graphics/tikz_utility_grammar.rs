@@ -7,6 +7,8 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     super::extend_commands(
         commands,
         &[
+            // tikzcodeblocks.sty aliases this to the five-argument \wenndannsonst.
+            ("ifthenelseblocks", 4, true),
             // tkz-tab.sty:129,197,264,479,776,814,841,856,888,905,922,930.
             ("tkzTabColors", 0, true),
             ("tkzTabSetup", 0, true),
@@ -64,6 +66,7 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
         "pgfmark" => Some("dm"),
         "tikzmarkalias" => Some("mm"),
         "iftikzmark" => Some("mmm"),
+        "ifthenelseblocks" => Some("ommmm"),
         "subnode" | "tikzmarknode" => Some("omm"),
         "SaveNode" => Some("om"),
         _ => None,
@@ -115,6 +118,7 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
         // available to ordinary nested formatting.
         "subnode" | "tikzmarknode" => "om",
         "iftikzmark" => "m",
+        "ifthenelseblocks" => "o",
         _ => command_signature(source, name, cursor)?,
     };
     let end = header_end(source, cursor, signature)?;

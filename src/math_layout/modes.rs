@@ -171,13 +171,41 @@ impl MathModes {
             declared: analysis.declared_commands().clone(),
             ..Self::default()
         };
-        result.collect_blocks(source, config, blocks);
+        result.collect_blocks(source, config, blocks, protected);
         result.collect_invocations(source, config, analysis.model(), tokens);
         result.index_environments();
         Ok(result)
     }
-    fn collect_blocks(&mut self, source: &str, config: &CompiledConfig, blocks: &[SharedBlock]) {
+    fn collect_blocks(
+        &mut self,
+        source: &str,
+        config: &CompiledConfig,
+        blocks: &[SharedBlock],
+        protected: &[Range<usize>],
+    ) {
+        let mut calc_openings = HashSet::new();
+        for path in blocks.iter().filter(|block| {
+            block.kind == BlockKind::TikzPath
+                && (crate::tikz_scan::path_command(&block.name) || block.name == "tikz-inline")
+        }) {
+            crate::tikz_scan::calc_openings(
+                source,
+                path.body.clone(),
+                protected,
+                &mut calc_openings,
+            );
+        }
         for block in blocks {
+            // A surrounding formula must also skip the path of an inline picture.
+            // Math in its node text still has independently collected regions.
+            if block.kind == BlockKind::TikzPath
+                && !block.begin.is_empty()
+                && matches!(block.name.as_str(), "tikz-inline" | "tikz-scope")
+            {
+                self.literal_environments
+                    .insert(block.begin.start, block.begin.start..block.end.end);
+                continue;
+            }
             // Tabular cells start in text mode even inside a display. Their
             // explicit inner math shifts are independent regions below.
             if block.kind == BlockKind::Environment
@@ -197,6 +225,18 @@ impl MathModes {
                 continue;
             }
             let special = block.kind == BlockKind::Special
+                && !calc_openings.contains(&block.begin.start)
+                // Coordinate arguments forwarded by macros may sit outside any
+                // visible path. Keep their projection operator as one token pair.
+                && !(block.name == "inlineMath"
+                    && source[..block.begin.start].ends_with("{(")
+                    && source[block.end.end..].starts_with(")}")
+                    && source[block.body.clone()].trim_start().starts_with('(')
+                    && (source[block.body.clone()].contains("-|")
+                        || source[block.body.clone()].contains("|-")
+                        || source[block.body.clone()].split_once(')').is_some_and(|(_, rest)| {
+                            rest.trim_start().strip_prefix(['+', '-']).and_then(|offset| offset.trim().strip_prefix('(')).and_then(|offset| offset.strip_suffix(')')).is_some_and(|coordinate| coordinate.contains(','))
+                        })))
                 // Recovery can terminate several open math shifts at the
                 // same protected boundary. Only a paired shift owns a formula.
                 && !block.end.is_empty()

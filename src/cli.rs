@@ -415,10 +415,18 @@ impl ProjectFile {
         project: &project_context::ProjectSnapshot,
         preparation_started: Option<std::time::Instant>,
     ) -> Result<(project_context::ProjectDependency, Self), String> {
+        let mut effective = effective;
         let identity = selected.canonical_identity();
         let (dependency, input) =
             recover_panic(|| project.select_file(&identity, &effective.config))
                 .map_err(|error| format!("{}: {error}", selected.path.display()))??;
+        if selected.kind == FileKind::Dtx
+            && let Some(config) = effective
+                .config
+                .with_docinput_driver(&identity, &input.text)
+        {
+            effective.config = Arc::new(config);
+        }
         Ok((
             dependency,
             Self {
@@ -1164,6 +1172,13 @@ fn format_stdin(
     target: Option<&TargetSnapshot>,
 ) -> Result<i32, String> {
     let source = input.text.as_str();
+    let mut effective = effective;
+    if kind == FileKind::Dtx
+        && args.stdin_filename.is_some()
+        && let Some(config) = effective.config.with_docinput_driver(path, source)
+    {
+        effective.config = Arc::new(config);
+    }
     let (mut formatted, trace, mut details) = if effective.excluded {
         (
             FormatOutput {

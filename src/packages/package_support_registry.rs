@@ -213,6 +213,7 @@ pub fn verbatim_environments() -> impl Iterator<Item = &'static str> {
     environments::ADDITIONAL_VERBATIM_ENVIRONMENTS
         .iter()
         .chain(documents::VERBATIM_ENVIRONMENTS)
+        .chain(circuits_timing::VERBATIM_ENVIRONMENTS)
         .chain(lua::VERBATIM_ENVIRONMENTS)
         .chain(code_algorithms::VERBATIM_ENVIRONMENTS)
         .chain(code_environments::VERBATIM_ENVIRONMENTS)

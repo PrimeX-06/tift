@@ -187,6 +187,9 @@ impl PersistentCache {
             serde_json::to_writer(&mut fingerprint, &options).ok()?;
             // Imported bindings affect formatting while remaining absent from
             // serialized user configuration. Include them in result identity.
+            if options.docinput_listing {
+                fingerprint.update(b"docinput-listing");
+            }
             fingerprint.update(b"project-environment-aliases");
             serde_json::to_writer(
                 &mut fingerprint,
@@ -213,6 +216,14 @@ impl PersistentCache {
             .ok()?;
             fingerprint.update(b"project-package-load-events");
             serde_json::to_writer(&mut fingerprint, &options.syntax.package_load_events).ok()?;
+            if let Some(end) = options.syntax.project_document_end {
+                fingerprint.update(b"project-document-end");
+                serde_json::to_writer(&mut fingerprint, &end).ok()?;
+            }
+            if !options.syntax.entry_short_verbs.is_empty() {
+                fingerprint.update(b"entry-short-verb");
+                serde_json::to_writer(&mut fingerprint, &options.syntax.entry_short_verbs).ok()?;
+            }
             fingerprint.update(b"project-command-import-events");
             serde_json::to_writer(&mut fingerprint, &options.syntax.command_import_events).ok()?;
             serde_json::to_writer(&mut fingerprint, &options.syntax.column_import_events).ok()?;

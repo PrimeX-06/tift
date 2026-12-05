@@ -310,6 +310,11 @@ impl ContextIndex {
                         .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
                 {
                     self.load(package, finish, certain);
+                    if package == "compsci"
+                        && !options.split(',').any(|opt| opt.trim() == "hyperlatex")
+                    {
+                        self.load("compsci-shortverb", finish, certain);
+                    }
                     if package == "codedescribe" {
                         let mut listing = true;
                         for option in options.split(',') {

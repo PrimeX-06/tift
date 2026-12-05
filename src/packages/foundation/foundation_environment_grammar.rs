@@ -179,6 +179,8 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         "multlined"
         // sidecap.sty orders relative caption width before float placement.
         | "SCfigure" | "SCtable" | "SCfigure*" | "SCtable*" => "oo",
+        // longmath.sty reads the vertical alignment followed by the width.
+        "longmath" | "longmath*" => "om",
         // subcaption.sty:73--110 delegates these boxes to minipage.
         "subfigure" | "subtable" | "subcaptionblock"
         // varwidth.sty reads the maximum width before its text body.
@@ -287,6 +289,8 @@ pub fn is_math(name: &str) -> bool {
             | "subarray"
             | "crampedsubarray"
             | "multlined"
+            | "longmath"
+            | "longmath*"
             | "lgathered"
             | "rgathered"
             | "psmallmatrix"
@@ -840,6 +844,21 @@ pub fn verbatim_declaration(
             }
             mandatory(source, &mut cursor)?;
             mandatory(source, &mut cursor)?;
+        }
+        // tcbexternal.code.tex collects both wrapper bodies with tcbverbatimwrite.
+        "newtcbexternalizetcolorbox"
+        | "renewtcbexternalizetcolorbox"
+        | "newtcbexternalizeenvironment"
+        | "renewtcbexternalizeenvironment" => {
+            names.push(literal_name(&source[mandatory(source, &mut cursor)?])?);
+            let remaining = if command.ends_with("environment") {
+                4
+            } else {
+                3
+            };
+            for _ in 0..remaining {
+                mandatory(source, &mut cursor)?;
+            }
         }
         // tcblistingscore.code.tex:298--359.
         "newtcblisting" | "renewtcblisting" => {

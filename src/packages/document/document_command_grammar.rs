@@ -274,4 +274,6 @@ command_signatures! {
     "iframe" => "D<>{1-}O{}d()t\\at d()m",
     // beamerbasecolor.sty:72 returns first/second-of-two after the color name.
     "ifbeamercolorempty" => "ommm",
+    // beamerbasetemplates.sty selects one of the two following branches.
+    "ifbeamertemplateempty" => "mmm",
 }

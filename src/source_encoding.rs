@@ -79,6 +79,7 @@ enum EncodingFallback {
     Explicit,
     Utf8,
     TexDeclaration,
+    DocstripDeclaration,
     Default(Codec),
 }
 
@@ -311,6 +312,11 @@ impl SourceFile {
                 && !bytes.contains(&0)
             {
                 (Codec::Latin1, EncodingFallback::Default(Codec::Latin1))
+            } else if tift::FileKind::from_path(path) == Some(tift::FileKind::Dtx) {
+                (
+                    docstrip_codec(&String::from_utf8_lossy(bytes)).unwrap_or(Codec::Utf8),
+                    EncodingFallback::DocstripDeclaration,
+                )
             } else {
                 (
                     tex_codec(&String::from_utf8_lossy(bytes)).unwrap_or(Codec::Utf8),
@@ -358,6 +364,9 @@ impl SourceFile {
         let bom = matches!(self.codec, Codec::Utf16Le | Codec::Utf16Be).then_some(self.codec);
         if !matches!(self.fallback, EncodingFallback::Explicit)
             && declared_codec(text.as_bytes(), bom)?.unwrap_or_else(|| match self.fallback {
+                EncodingFallback::DocstripDeclaration => {
+                    docstrip_codec(text).unwrap_or(Codec::Utf8)
+                }
                 EncodingFallback::TexDeclaration => tex_codec(text).unwrap_or(Codec::Utf8),
                 EncodingFallback::Default(codec) => codec,
                 _ => Codec::Utf8,
@@ -445,6 +454,38 @@ fn declared_codec(bytes: &[u8], bom: Option<Codec>) -> Result<Option<Codec>, Str
     Ok(codec)
 }
 
+/// Docstrip assembles package and driver preambles from guarded source lines.
+/// Use a consistent inputenc option across the extracted preambles.
+fn docstrip_codec(source: &str) -> Option<Codec> {
+    if let Some(codec) = tex_codec(source) {
+        return Some(codec);
+    }
+    static LOAD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"^\s*\\(?:RequirePackage|usepackage)\s*\[([\w-]+)\]\s*\{(?:inputenc|luainputenc|\\ifluatex\s+lua\\fi\s+inputenc)\}\s*(?:%.*)?$"
+    ).expect("literal docstrip input encoding")
+    });
+    let mut selected = None;
+    let mut guards = Vec::new();
+    for line in source.lines().map(str::trim) {
+        if let Some(guard) = line.strip_prefix("%<*").and_then(|s| s.split_once('>')) {
+            guards.push(guard.0);
+        } else if let Some(guard) = line.strip_prefix("%</").and_then(|s| s.split_once('>')) {
+            if guards.pop() != Some(guard.0) {
+                return None;
+            }
+        } else if !guards.is_empty()
+            && let Some(load) = LOAD.captures(line)
+        {
+            let codec = Codec::for_label(&load[1], None).ok()?;
+            if selected.replace(codec).is_some_and(|old| old != codec) {
+                return None;
+            }
+        }
+    }
+    selected
+}
+
 /// Only literal, unconditional package loads in the opening preamble select
 /// a fallback. A quoted command in a macro, example or comment is inert.
 fn tex_codec(source: &str) -> Option<Codec> {
@@ -511,8 +552,13 @@ fn preamble_encodings(source: &str) -> Option<PreambleEncodings> {
     let mut selected = None;
     let mut cjk = false;
     let mut companion_markers = false;
+    let mut beamer = false;
     loop {
         let Some(load) = LOAD.captures(rest) else {
+            if beamer && let Some(end) = beamer_style_end(rest) {
+                rest = &rest[end..];
+                continue;
+            }
             // ttctexa defines these two example-preamble markers as \relax.
             if let Some(setup) = SETUP.captures(rest)
                 && (companion_markers || setup.name("companion").is_none())
@@ -523,6 +569,7 @@ fn preamble_encodings(source: &str) -> Option<PreambleEncodings> {
             break;
         };
         if &load[1] == "documentclass" {
+            beamer = &load[3] == "beamer";
             companion_markers = &load[3] == "ttctexa";
             if matches!(&load[3], "eskdtext" | "eskdtab" | "eskdgraph")
                 && let Some(options) = load.get(2)
@@ -562,6 +609,48 @@ fn preamble_encodings(source: &str) -> Option<PreambleEncodings> {
         codec: selected,
         loads_cjk: cjk,
     })
+}
+
+// Beamer templates commonly select a theme before declaring inputenc. Only
+// consume presentation settings with literal arguments, including mode groups
+// consisting entirely of such settings. Never inspect a conditional payload
+// for encoding declarations.
+fn beamer_style_end(source: &str) -> Option<usize> {
+    fn setting(source: &str, start: usize) -> Option<usize> {
+        let (name, mut end) = crate::syntax::command_at(source, start)?;
+        let shape = match name {
+            "usetheme" | "usefonttheme" | "usecolortheme" | "useinnertheme" | "useoutertheme" => {
+                "om"
+            }
+            "setbeamercovered" | "setbeamersize" => "m",
+            "setbeamerfont" | "setbeamerfont*" | "setbeamercolor" | "setbeamercolor*" => "mm",
+            "setbeamertemplate" => "m",
+            _ => return None,
+        };
+        end = crate::syntax::arguments::signature_end(source, end, shape)?;
+        if name == "setbeamertemplate" {
+            let next = crate::trivia::skip(source, end);
+            end = match source.as_bytes().get(next)? {
+                b'[' => crate::syntax::arguments::signature_end(source, next, "oo")?,
+                b'{' => crate::syntax::balanced_end(source, next, b'{', b'}')?,
+                _ => return None,
+            };
+        }
+        Some(end)
+    }
+    let start = crate::trivia::skip(source, 0);
+    if let Some(rest) = source[start..].strip_prefix(r"\mode<presentation>") {
+        let open = crate::trivia::skip(source, source.len() - rest.len());
+        let end = crate::syntax::balanced_end(source, open, b'{', b'}')?;
+        let body = &source[open + 1..end - 1];
+        let mut at = crate::trivia::skip(body, 0);
+        while at < body.len() {
+            at = crate::trivia::skip(body, setting(body, at)?);
+        }
+        Some(end)
+    } else {
+        setting(source, start)
+    }
 }
 
 /// A CJK encoding is local to its environment. Use one file codec only when

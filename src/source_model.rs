@@ -214,7 +214,11 @@ pub(crate) enum Replacement {
     InlineMathShift,
     /// A single expansion produces only ordinary characters.
     LiteralText,
-    ConstructedWrapper(String),
+    LengthRegister,
+    ConstructedWrapper {
+        body: String,
+        default: Option<String>,
+    },
     NamedWrapper(NamedWrapper),
     Forward(String),
     /// Literal boundaries balance, provided the supplied arguments do too.
@@ -238,13 +242,15 @@ struct Binding {
 
 #[derive(Default)]
 struct BindingScope {
+    start: usize,
     environment: Option<String>,
     previous: HashMap<String, Option<Binding>>,
 }
 
 impl BindingScope {
-    fn environment(name: &str) -> Self {
+    fn environment(name: &str, start: usize) -> Self {
         Self {
+            start,
             environment: Some(name.into()),
             ..Self::default()
         }
@@ -1825,6 +1831,9 @@ impl SourceModel {
     pub(crate) fn opens_group_at(&self, at: usize) -> bool {
         self.semantic.group_openers.contains(&at)
     }
+    pub(crate) fn closes_group_at(&self, at: usize) -> bool {
+        self.semantic.group_closers.contains(&at)
+    }
     pub(crate) fn inline_math_shift_at(&self, at: usize) -> bool {
         self.semantic.inline_math_shifts.contains(&at)
     }
@@ -1950,6 +1959,7 @@ impl SemanticIndex {
             builtin_first: HashMap::new(),
             boundaries: HashMap::new(),
             group_openers: HashSet::new(),
+            group_closers: HashSet::new(),
             inline_math_shifts: HashSet::new(),
             exported: BTreeMap::new(),
             exported_unknown: HashSet::new(),
@@ -2289,7 +2299,10 @@ impl SemanticReader<'_> {
                     pos += 1;
                     continue;
                 }
-                scopes.push(BindingScope::default());
+                scopes.push(BindingScope {
+                    start,
+                    ..Default::default()
+                });
                 pos += 1;
                 continue;
             }
@@ -2391,6 +2404,28 @@ impl SemanticReader<'_> {
             }
             let current_binding = bindings.get(name);
             let unshadowed = current_binding.is_none() && configured_rule.is_none();
+            // A parameterless expanded definition may immediately replay its
+            // replacement to close a local group before applying the payload.
+            if unshadowed
+                && certain
+                && matches!(name, "protected@edef" | "protected@xdef")
+                && let Some((target, after)) =
+                    syntax::command_at(self.source, skip(self.source, end))
+                && let body = skip(self.source, after)
+                && let Some(finish) = syntax::balanced_end(self.source, body, b'{', b'}')
+                && syntax::command_at(self.source, skip(self.source, body + 1))
+                    .is_some_and(|(n, _)| n == "endgroup")
+                && !bindings.contains_key("endgroup")
+                && let call = skip(self.source, finish)
+                && let Some((called, after_call)) = syntax::command_at(self.source, call)
+                && called == target
+            {
+                self.semantic.protected.push(start..finish);
+                self.semantic.group_closers.insert(call);
+                restore_scope(&mut bindings, &mut scopes);
+                pos = token_after_read(self.tokens, pos, after_call);
+                continue;
+            }
             if matches!(name, "newcolumntype" | "renewcolumntype")
                 && let Some((letter, body)) = crate::alignment::column_declaration(self.source, end)
             {
@@ -2481,7 +2516,7 @@ impl SemanticReader<'_> {
                 self.semantic
                     .context
                     .observe_environment(&alias.environment, true, finish);
-                scopes.push(BindingScope::environment(&alias.environment));
+                scopes.push(BindingScope::environment(&alias.environment, start));
                 self.semantic.boundaries.insert(start, alias);
                 self.semantic.protected.push(end..finish);
                 pos = token_after_read(self.tokens, pos, finish);
@@ -2512,7 +2547,10 @@ impl SemanticReader<'_> {
                 continue;
             }
             if matches!(name, "begingroup" | "bgroup") {
-                scopes.push(BindingScope::default());
+                scopes.push(BindingScope {
+                    start,
+                    ..Default::default()
+                });
                 pos += 1;
                 continue;
             }
@@ -2753,7 +2791,7 @@ impl SemanticReader<'_> {
                     // brace groups; the document wrapper supplies file context.
                     if alias.environment != "document" {
                         if alias.begin {
-                            scopes.push(BindingScope::environment(&alias.environment));
+                            scopes.push(BindingScope::environment(&alias.environment, start));
                         } else {
                             restore_scope(&mut bindings, &mut scopes);
                         }
@@ -2963,8 +3001,12 @@ impl SemanticReader<'_> {
                     && !zero
                     && contains_boundary
                     && !config.syntax.commands.contains_key(name)
-                    && let Some(proof) =
-                        NamedWrapper::classify(name, body, declaration.signature.as_ref())
+                    && let Some(proof) = NamedWrapper::classify(
+                        name,
+                        body,
+                        declaration.signature.as_ref(),
+                        classic_wrapper_default(self.source, name, &declaration).as_deref(),
+                    )
                 {
                     Replacement::NamedWrapper(proof)
                 } else if certain && parameterized_wrapper {
@@ -2975,16 +3017,17 @@ impl SemanticReader<'_> {
                     }
                 } else if certain
                     && zero
-                    && (body.bytes().all(|b| b.is_ascii_alphanumeric())
-                        || matches!(name, "edef" | "xdef")
-                            && !bindings.contains_key("arabic")
-                            && body
-                                .trim()
-                                .strip_prefix(r"\arabic{")
-                                .and_then(|s| s.strip_suffix('}'))
-                                .is_some_and(|s| {
-                                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic())
-                                }))
+                    && (body.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'=' | b'.' | b'-')
+                    }) || matches!(name, "edef" | "xdef")
+                        && !bindings.contains_key("arabic")
+                        && body
+                            .trim()
+                            .strip_prefix(r"\arabic{")
+                            .and_then(|s| s.strip_suffix('}'))
+                            .is_some_and(|s| {
+                                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic())
+                            }))
                 {
                     Replacement::LiteralText
                 } else if certain && zero {
@@ -3003,7 +3046,10 @@ impl SemanticReader<'_> {
                     && matches!(replacement, Replacement::Unknown)
                     && body.contains("\\csname")
                 {
-                    replacement = Replacement::ConstructedWrapper(body.to_owned());
+                    replacement = Replacement::ConstructedWrapper {
+                        body: body.to_owned(),
+                        default: classic_wrapper_default(self.source, name, &declaration),
+                    };
                 }
                 let stored_slots = stored_parameter_mask_with_bindings(
                     body,
@@ -3201,6 +3247,46 @@ impl SemanticReader<'_> {
                     }
                 }
             }
+            if name == "newlength" && current_binding.is_none() && certain {
+                let start = skip(self.source, end);
+                let braced = self.source.as_bytes().get(start) == Some(&b'{');
+                let operand = if braced {
+                    skip(self.source, start + 1)
+                } else {
+                    start
+                };
+                if let Some((target, after)) = syntax::command_at(self.source, operand)
+                    && (!braced
+                        || self.source.as_bytes().get(skip(self.source, after)) == Some(&b'}'))
+                    && !bindings.contains_key(target)
+                {
+                    assign(
+                        &mut bindings,
+                        &mut scopes,
+                        target,
+                        Binding {
+                            replacement: Replacement::LengthRegister,
+                            candidate: false,
+                            signature: None,
+                            condition: None,
+                            literal_arguments: false,
+                            literal_slots: 0,
+                            stored_slots: 0,
+                            math_signature: None,
+                            global: false,
+                        },
+                        true,
+                    );
+                    global_prefix = false;
+                    let finish = if braced {
+                        skip(self.source, after) + 1
+                    } else {
+                        after
+                    };
+                    pos = token_after_read(self.tokens, pos, finish);
+                    continue;
+                }
+            }
             if matches!(name, "newif" | "ltx@newif" | "newife") {
                 let target = next(self.tokens, pos + 1);
                 if let Some(token) = self.tokens.get(target)
@@ -3358,7 +3444,10 @@ impl SemanticReader<'_> {
                 });
             if matches!(replacement, Some(Replacement::GroupBegin)) {
                 self.semantic.group_openers.insert(start);
-                scopes.push(BindingScope::default());
+                scopes.push(BindingScope {
+                    start,
+                    ..Default::default()
+                });
             } else if matches!(replacement, Some(Replacement::InlineMathShift)) {
                 self.semantic.inline_math_shifts.insert(start);
             } else if let Some(restart) = replacement.filter(|r| r.is_restart())
@@ -3377,7 +3466,7 @@ impl SemanticReader<'_> {
                         bindings.get(key).map(|b| &b.replacement)
                     })
             {
-                let fresh = BindingScope::environment(top);
+                let fresh = BindingScope::environment(top, scope.start);
                 restore_scope(&mut bindings, &mut scopes);
                 scopes.push(fresh);
                 pos = token_after_read(self.tokens, pos, finish);
@@ -3389,7 +3478,7 @@ impl SemanticReader<'_> {
                     .context
                     .observe_environment(&alias.environment, alias.begin, end);
                 if alias.begin {
-                    scopes.push(BindingScope::environment(&alias.environment));
+                    scopes.push(BindingScope::environment(&alias.environment, start));
                 } else {
                     restore_scope(&mut bindings, &mut scopes);
                 }
@@ -3440,14 +3529,17 @@ impl SemanticReader<'_> {
                                         &self.semantic.context.at(start),
                                     )
                             }
-                            Replacement::ConstructedWrapper(body) => neutral_constructed_wrapper(
-                                body,
-                                self.source,
-                                end,
-                                binding.signature.as_ref(),
-                                config,
-                                &bindings,
-                            ),
+                            Replacement::ConstructedWrapper { body, default } => {
+                                neutral_constructed_wrapper(
+                                    body,
+                                    default.as_deref(),
+                                    self.source,
+                                    end,
+                                    binding.signature.as_ref(),
+                                    config,
+                                    &bindings,
+                                )
+                            }
                             _ => false,
                         };
                         !resolved
@@ -3466,7 +3558,10 @@ impl SemanticReader<'_> {
                         && unresolved_alias_suffix.is_none()
                 {
                     unresolved_alias_suffix = Some(self.semantic.opaque.len());
-                    self.semantic.opaque.push(start..self.source.len());
+                    // A retained suffix also contains the closing tokens of
+                    // its enclosing scopes. Keep their openers with them.
+                    let from = scopes.get(1).map_or(start, |scope| scope.start);
+                    self.semantic.opaque.push(from..self.source.len());
                 }
             } else if record_invocations
                 && seen_builtins.insert(name)
@@ -3785,6 +3880,17 @@ fn parameter_usage(
         }
         if let Some((name, end)) = token.control(body) {
             let finish = match name {
+                // A wrapper forwards already-tokenized arguments to url.sty's
+                // path reader. With TikZ present the binding can change at use.
+                "path"
+                    if !bindings.contains_key(name)
+                        && context.is_some_and(|context| {
+                            (context.has_package("url") || context.has_package("hyperref"))
+                                && !context.possibly_has_package("tikz")
+                        }) =>
+                {
+                    syntax::balanced_end(body, skip(body, end), b'{', b'}')
+                }
                 "scantokens" => syntax::balanced_end(body, skip(body, end), b'{', b'}'),
                 // TeX reads this parameter for its character code.
                 "catcode" => {
@@ -4426,6 +4532,18 @@ fn body_has_environment_effect(
         let Some((name, end)) = token.control(body) else {
             continue;
         };
+        // When testing a wrapper with neutral operands, this idiom expands
+        // one parameter inside the token list passed to \detokenize.
+        if neutral_parameters
+            && name == "detokenize"
+            && let Some(("expandafter", after)) = syntax::command_at(body, skip(body, end))
+            && let start = skip(body, after)
+            && let Some(finish) = syntax::balanced_end(body, start, b'{', b'}')
+            && matches!(&body.as_bytes()[start + 1..finish - 1], [b'#', b'1'..=b'9'])
+        {
+            tokens.position = finish;
+            continue;
+        }
         if let Some(finish) = syntax::primitive_data_end(body, name, end)
             .or_else(|| syntax::delayed_data_end(body, name, end))
             .or_else(|| syntax::let_declaration_end(body, name, end))
@@ -4502,8 +4620,63 @@ fn body_has_environment_effect(
         || !environments.is_empty()
 }
 
+// The compact `o` signature records presence, but not the replacement tokens
+// supplied by a classic declaration when its first argument is absent.
+fn classic_wrapper_default(
+    source: &str,
+    command: &str,
+    declaration: &Declaration,
+) -> Option<String> {
+    if !syntax::classic_command_definition(command) {
+        return None;
+    }
+    let header = &source[declaration.span.start..declaration.body.start - 1];
+    let (_, after) = syntax::command_at(header, 0)?;
+    let name = skip(header, after);
+    let end = syntax::balanced_end(header, name, b'{', b'}')
+        .or_else(|| syntax::command_at(header, name).map(|(_, end)| end))?;
+    let count = syntax::balanced_end(header, skip(header, end), b'[', b']')?;
+    let start = skip(header, count);
+    let finish = syntax::balanced_end(header, start, b'[', b']')?;
+    (skip(header, finish) == header.len()).then(|| header[start + 1..finish - 1].to_owned())
+}
+
+fn literal_option_list(value: &str, bindings: &HashMap<String, Binding>) -> bool {
+    let mut tokens = SourceTokens::new(value, &[]);
+    while let Some(token) = tokens.next() {
+        if let Some((control, end)) = token.control(value) {
+            if control == "relax" && !bindings.contains_key(control) {
+                continue;
+            }
+            if control != "the" {
+                return false;
+            }
+            let Some(("dimexpr", after)) = syntax::command_at(value, skip(value, end)) else {
+                return false;
+            };
+            let Some((register, after)) = syntax::command_at(value, skip(value, after)) else {
+                return false;
+            };
+            if !matches!(
+                bindings.get(register).map(|b| &b.replacement),
+                Some(Replacement::LengthRegister)
+            ) {
+                return false;
+            }
+            tokens.position = after;
+        } else if !value[token.span]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'.' | b'=' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn neutral_constructed_wrapper(
     body: &str,
+    default: Option<&str>,
     source: &str,
     end: usize,
     signature: Option<&EnvironmentArguments>,
@@ -4524,23 +4697,39 @@ fn neutral_constructed_wrapper(
             }
         }
     }
-    let Some(arguments) =
-        signature.and_then(|signature| invocation_arguments(source, end, signature))
+    let Some(shape) = signature.and_then(|s| s.signature.as_deref()) else {
+        return false;
+    };
+    if shape.is_empty()
+        || shape.len() > 9
+        || !shape.trim_start_matches('o').bytes().all(|b| b == b'm')
+    {
+        return false;
+    }
+    let Some(arguments) = syntax::xparse::Signature::parse(shape)
+        .and_then(|sig| sig.slot_ranges(source, end..source.len()))
     else {
         return false;
     };
-    if arguments.is_empty() || arguments.len() > 9 {
-        return false;
-    }
-    let mut expanded = body.to_owned();
-    for (index, argument) in arguments.iter().enumerate() {
-        if source.as_bytes().get(argument.start) != Some(&b'{') {
+    let mut values = [None; 9];
+    values[0] = default;
+    for arg in arguments {
+        if !matches!(source.as_bytes()[arg.range.start], b'{' | b'[') {
             return false;
         }
-        let value = &source[argument.start + 1..argument.end - 1];
-        if !value
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        values[arg.slot] = Some(&source[arg.body]);
+    }
+    let mut expanded = body.to_owned();
+    for (index, value) in values[..shape.len()].iter().enumerate() {
+        let Some(value) = value else { return false };
+        if value.contains(['#', '%', '^', '~', '$', '[', ']'])
+            || !SourceTokens::new(value, &[]).all(|token| {
+                token.control(value).is_none_or(|(name, _)| {
+                    printed_command(name)
+                        && !bindings.contains_key(name)
+                        && !config.syntax.environment_aliases.contains_key(name)
+                })
+            })
         {
             return false;
         }
@@ -4560,7 +4749,11 @@ fn neutral_constructed_wrapper(
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            if bindings.get(&name).is_none_or(|binding| binding.candidate) {
+            if !name.chars().all(char::is_alphanumeric)
+                || !bindings
+                    .get(&name)
+                    .is_some_and(|binding| matches!(binding.replacement, Replacement::LiteralText))
+            {
                 return false;
             }
             normalized.push_str("\\relax ");
@@ -4570,7 +4763,94 @@ fn neutral_constructed_wrapper(
             cursor += character.len_utf8();
         }
     }
-    !body_has_environment_effect(&normalized, config, false, true)
+    // An edef prepares a local option list; the paired expandafters expand
+    // that control once before the reader scans its optional argument.
+    if !normalized.contains(r"\expandafter") {
+        return !body_has_environment_effect(&normalized, config, false, true);
+    }
+    if [
+        "expandafter",
+        "includegraphics",
+        "edef",
+        "the",
+        "dimexpr",
+        "relax",
+        "begin",
+        "end",
+        "csname",
+        "endcsname",
+    ]
+    .iter()
+    .any(|name| {
+        bindings.contains_key(*name) || config.syntax.environment_aliases.contains_key(*name)
+    }) {
+        return false;
+    }
+    let mut options = HashMap::new();
+    let mut depth = 0usize;
+    let mut tokens = SourceTokens::new(&normalized, &[]);
+    let mut checked = String::new();
+    let mut copied = 0;
+    while let Some(token) = tokens.next() {
+        match token.kind {
+            SourceTokenKind::OpenGroup => depth += 1,
+            SourceTokenKind::CloseGroup => {
+                options.retain(|_, scope| *scope < depth);
+                depth = depth.saturating_sub(1);
+            }
+            _ => (),
+        }
+        let Some((name, end)) = token.control(&normalized) else {
+            continue;
+        };
+        if syntax::is_condition_command(name, config)
+            || matches!(name, "else" | "fi" | "or" | "let" | "def" | "gdef" | "xdef")
+            || bindings.get(name).is_some_and(|b| b.candidate)
+        {
+            return false;
+        }
+        options.remove(name);
+        if name == "edef" {
+            if let Some((target, after)) = syntax::command_at(&normalized, skip(&normalized, end)) {
+                options.remove(target);
+                let start = skip(&normalized, after);
+                if let Some(finish) = syntax::balanced_end(&normalized, start, b'{', b'}') {
+                    let value = &normalized[start + 1..finish - 1];
+                    if literal_option_list(value, bindings) {
+                        options.insert(target, depth);
+                        tokens.position = finish;
+                    }
+                }
+            }
+        } else if name == "expandafter" {
+            let Some(("includegraphics", after)) =
+                syntax::command_at(&normalized, skip(&normalized, end))
+            else {
+                return false;
+            };
+            let Some(("expandafter", after)) =
+                syntax::command_at(&normalized, skip(&normalized, after))
+            else {
+                return false;
+            };
+            let open = skip(&normalized, after);
+            let Some((value, close)) = syntax::command_at(&normalized, open + 1) else {
+                return false;
+            };
+            if normalized.as_bytes().get(open) != Some(&b'[')
+                || normalized.as_bytes().get(close) != Some(&b']')
+                || options.remove(value).is_none()
+                || bindings.contains_key("includegraphics")
+            {
+                return false;
+            }
+            checked.push_str(&normalized[copied..token.span.start]);
+            copied = close + 1;
+            tokens.position = copied;
+        }
+    }
+    checked.push_str(&normalized[copied..]);
+    !body_has_environment_effect(&checked, config, false, true)
 }
 
 /// In \expandafter\wrapper\expandafter{\value}, the inner expansion

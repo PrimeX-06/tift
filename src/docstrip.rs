@@ -17,21 +17,19 @@ pub fn format_docstrip(
     if config.config.code.expl3 {
         protection.protect.expl3 = false;
     }
-    let (mut ranges, diagnostics) = crate::syntax::protected_ranges_with_diagnostics(
-        source,
-        &protection,
-        Some(&config.syntax),
-    )?;
-    let class = if kind == FileKind::Dtx {
-        SourceModel::with_ranges(source, &config.config, &ranges)
-            .document_class()
-            .map(str::to_owned)
+    let (mut ranges, diagnostics) = if kind == FileKind::Dtx {
+        dtx_protection(source, &protection, config)?
     } else {
-        None
+        crate::syntax::protected_ranges_with_diagnostics(source, &protection, Some(&config.syntax))?
     };
-    if kind == FileKind::Ins {
-        ranges.extend(preamble_ranges(source, &ranges));
-    }
+    let class = (kind == FileKind::Dtx)
+        .then(|| {
+            SourceModel::with_ranges(source, &config.config, &ranges)
+                .document_class()
+                .map(str::to_owned)
+        })
+        .flatten();
+    ranges.extend(preamble_ranges(source, &ranges));
     let opaque = Opaque::new(source, ranges);
     let mut settings = protection;
     // Documentation, macrocode and guard lines are parts of one physical
@@ -39,7 +37,9 @@ pub fn format_docstrip(
     settings.output.final_newline = FinalNewline::Preserve;
     settings.code.algorithm2e = false;
     settings.code.expl3 = false;
-    settings.math.enabled = false;
+    // Size documentation alignment columns after applying the requested math spacing.
+    settings.math.enabled = kind == FileKind::Dtx && config.config.math.enabled;
+    settings.math.wrap = crate::math_layout::MathWrap::Preserve;
     settings.wrap.mode = "preserve".into();
     settings.wrap.collapse_spaces = false;
     settings.sentences.enabled = false;
@@ -85,6 +85,240 @@ pub fn format_docstrip(
         text: output,
         diagnostics,
     })
+}
+
+impl CompiledConfig {
+    /// Apply a literal sibling DocInput relationship to the selected DTX input.
+    #[doc(hidden)]
+    pub fn with_docinput_driver(&self, path: &std::path::Path, source: &str) -> Option<Self> {
+        let filename = path.file_name()?.to_str()?;
+        if !source.contains("{macrocode") {
+            return None;
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let referenced = std::fs::read_dir(parent).ok()?.flatten().any(|entry| {
+            let sibling = entry.path();
+            if sibling.file_name() == path.file_name()
+                || FileKind::from_path(&sibling) != Some(FileKind::Dtx)
+                || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                return false;
+            }
+            // Targets and driver delimiters are ASCII even in legacy encodings.
+            std::fs::read(sibling)
+                .is_ok_and(|data| driver_inputs(&String::from_utf8_lossy(&data), filename))
+        });
+        if !referenced {
+            return None;
+        }
+        let mut config = self.config.clone();
+        config.docinput_listing = true;
+        Some(Self {
+            config,
+            replacements: self.replacements.clone(),
+            alignment: self.alignment.clone(),
+            text: self.text.clone(),
+            syntax: self.syntax.clone(),
+        })
+    }
+}
+
+fn driver_inputs(source: &str, filename: &str) -> bool {
+    // Only top-level document lines in the driver guard are evidence. A
+    // command in a documented example or a saved macro body is not a caller.
+    let mut driver = false;
+    let mut document = false;
+    let mut depth = 0usize;
+    for line in source.lines() {
+        match line.trim() {
+            "%<*driver>" => {
+                driver = true;
+                document = false;
+                depth = 0;
+                continue;
+            }
+            "%</driver>" => {
+                driver = false;
+                continue;
+            }
+            _ if !driver => continue,
+            _ => (),
+        }
+        let line = line.trim();
+        if depth == 0 {
+            if line == r"\begin{document}" {
+                document = true;
+            }
+            if line == r"\end{document}" {
+                document = false;
+            }
+            if document
+                && let Some(tail) = line.strip_prefix(r"\DocInput")
+                && let Some((target, tail)) = tail
+                    .trim_start()
+                    .strip_prefix('{')
+                    .and_then(|s| s.split_once('}'))
+                && (tail.trim().is_empty() || tail.trim_start().starts_with('%'))
+                && target.strip_prefix("./").unwrap_or(target) == filename
+            {
+                return true;
+            }
+        }
+        for token in crate::lexical_index::SourceTokens::new(line, &[]) {
+            match token.kind {
+                crate::source_model::SourceTokenKind::OpenGroup => depth += 1,
+                crate::source_model::SourceTokenKind::CloseGroup => depth = depth.saturating_sub(1),
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+/// A DocInput driver prints macrocode as a literal listing. Keep the physical
+/// offsets in the scan buffer so protection diagnostics address the original.
+pub(crate) fn literal_regions(
+    source: &str,
+    external_driver: bool,
+) -> Result<Vec<Range<usize>>, FormatError> {
+    let mut verbatim = None;
+    let mut extracts = Vec::new();
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut printed_end = None;
+    let mut example: Option<(usize, &str)> = None;
+    let mut listing_names =
+        std::collections::HashSet::from(["verbatim", "verbatim*", "lstlisting"]);
+    for line in source.lines() {
+        if let Some((name, _)) = line
+            .trim_start()
+            .strip_prefix(r"\lstnewenvironment{")
+            .and_then(|tail| tail.split_once('}'))
+        {
+            listing_names.insert(name);
+        }
+    }
+    let mut offset = 0;
+    let mut driver = external_driver;
+    for line in source.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n', ' ']);
+        let documentation = content.strip_prefix('%').map(str::trim_start);
+        if let Some((begin, name)) = example {
+            if documentation.is_some_and(|line| {
+                line.match_indices(r"\end{").any(|(at, token)| {
+                    line[at + token.len()..]
+                        .split_once('}')
+                        .is_some_and(|(end, _)| end == name)
+                })
+            }) {
+                extracts.push(begin..offset + line.len());
+                example = None;
+            }
+            offset += line.len();
+            continue;
+        }
+        if start.is_none()
+            && verbatim.is_none()
+            && let Some((name, tail)) = documentation
+                .and_then(|line| line.strip_prefix(r"\begin{"))
+                .and_then(|tail| tail.split_once('}'))
+            && listing_names.contains(name)
+        {
+            if tail.contains(&format!(r"\end{{{name}}}")) {
+                extracts.push(offset..offset + line.len());
+            } else {
+                example = Some((offset, name));
+            }
+            offset += line.len();
+            continue;
+        }
+        driver |= line
+            .trim_start()
+            .strip_prefix(r"\DocInput")
+            .is_some_and(|tail| tail.trim_start().starts_with('{'));
+        if let Some((begin, tag)) = verbatim {
+            if content.strip_prefix('%') == Some(tag) {
+                extracts.push(begin..offset + line.len());
+                verbatim = None;
+            }
+        } else if let Some(tag) = content
+            .strip_prefix("%<<")
+            .filter(|tag| !tag.ends_with(">>"))
+        {
+            verbatim = Some((offset, tag));
+        } else {
+            match macrocode_boundary(line) {
+                Some(MacrocodeBoundary::Begin) => {
+                    if start.is_none() {
+                        start = Some(offset);
+                        // doc.sty reads through a literal percent and four spaces.
+                        // A shorter apparent end marker is printed as source.
+                        let marker = if line.contains("{macrocode*}") {
+                            r"%    \end{macrocode*}"
+                        } else {
+                            r"%    \end{macrocode}"
+                        };
+                        printed_end = source[offset..].find(marker).map(|at| offset + at);
+                    }
+                }
+                Some(MacrocodeBoundary::End) => {
+                    if printed_end.is_some_and(|end| end >= offset + line.len()) {
+                        offset += line.len();
+                        continue;
+                    }
+                    if let Some(begin) = start.take() {
+                        ranges.push(begin..offset + line.len());
+                    }
+                    printed_end = None;
+                }
+                None => (),
+            }
+        }
+        offset += line.len();
+    }
+    if let Some(begin) = start {
+        ranges.push(begin..source.len());
+    }
+    if let Some((begin, tag)) = verbatim {
+        return Err(FormatError::Syntax(format!(
+            "unclosed docstrip verbatim block {tag:?} at byte {begin}"
+        )));
+    }
+    if driver {
+        extracts.extend(ranges);
+    }
+    Ok(code_layout::merged(extracts))
+}
+
+pub(crate) fn dtx_protection(
+    source: &str,
+    settings: &crate::Config,
+    config: &CompiledConfig,
+) -> Result<(Vec<Range<usize>>, Vec<crate::Diagnostic>), FormatError> {
+    let listings = literal_regions(source, settings.docinput_listing)?;
+    if listings.is_empty() {
+        return crate::syntax::protected_ranges_with_diagnostics(
+            source,
+            settings,
+            Some(&config.syntax),
+        );
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for range in &listings {
+        for byte in &mut bytes[range.clone()] {
+            if !matches!(*byte, b'\r' | b'\n') {
+                *byte = b' ';
+            }
+        }
+    }
+    let masked = String::from_utf8(bytes).expect("complete listing lines replaced by spaces");
+    let (mut ranges, diagnostics) =
+        crate::syntax::protected_ranges_with_diagnostics(&masked, settings, Some(&config.syntax))?;
+    ranges.extend(listings);
+    Ok((code_layout::merged(ranges), diagnostics))
 }
 
 pub fn documentation_config(
@@ -207,7 +441,11 @@ fn format_dtx_structure(
             }
             continue;
         }
-        if let Some(body) = line.strip_prefix('%') {
+        if line.starts_with([' ', '\t']) && line.trim_start().starts_with('%') {
+            flush_documentation(&mut output, &mut documentation)?;
+            flush_code(&mut output, &mut code)?;
+            output.push_str(line);
+        } else if let Some(body) = line.strip_prefix('%') {
             flush_code(&mut output, &mut code)?;
             if body.starts_with(['%', '<']) {
                 flush_documentation(&mut output, &mut documentation)?;
@@ -273,7 +511,7 @@ pub fn format_documentation(source: &str, config: &CompiledConfig) -> Result<Str
     if !documentation_is_active(config) {
         return Ok(source.to_owned());
     }
-    let merged = code_layout::merged(code_layout::protected_ranges(source, config, false)?);
+    let (merged, _) = dtx_protection(source, &config.config, config)?;
     let mut prose_config = config.config.clone();
     prose_config.wrap.columns = prose_config.wrap.columns.saturating_sub(2).max(1);
     // Only the display-column budget differs; validated patterns remain shared.

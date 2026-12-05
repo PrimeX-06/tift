@@ -12,7 +12,11 @@ use std::path::Path;
 
 /// Resolve a supported payload type from the declared filename and locate its
 /// contents, including when the environment itself is indented.
-fn embedded_body(region: &str, name: &str, header: usize) -> Option<(FileKind, Range<usize>)> {
+fn embedded_body(
+    region: &str,
+    name: &str,
+    header: usize,
+) -> Option<(String, FileKind, Range<usize>)> {
     let mut open = crate::trivia::skip(region, header);
     if region.as_bytes().get(open) == Some(&b'[') {
         open = crate::trivia::skip(region, syntax::balanced_end(region, open, b'[', b']')?);
@@ -30,8 +34,11 @@ fn embedded_body(region: &str, name: &str, header: usize) -> Option<(FileKind, R
     let first = end + region[end..].find('\n')? + 1;
     let close = region.strip_suffix(&format!("\\end{{{name}}}"))?;
     let last = close.rfind('\n')? + 1;
-    (first <= last && close[last..].trim_matches([' ', '\t']).is_empty())
-        .then_some((kind, first..last))
+    (first <= last && close[last..].trim_matches([' ', '\t']).is_empty()).then_some((
+        filename,
+        kind,
+        first..last,
+    ))
 }
 
 pub fn format_embedded(
@@ -70,6 +77,7 @@ pub fn format_embedded(
     };
     let payload_config = local_config.as_ref().unwrap_or(config);
     let mut edits = EditPlan::new();
+    let printed = std::cell::OnceCell::new();
     for span in &parsed.protected {
         let region = &source[span.clone()];
         let Some(("begin", command_end)) = syntax::command_at(region, 0) else {
@@ -89,9 +97,24 @@ pub fn format_embedded(
         {
             continue;
         }
-        let Some((kind, body)) = embedded_body(region, name, header) else {
+        let Some((filename, kind, body)) = embedded_body(region, name, header) else {
             continue;
         };
+        if source.contains(r"\tdoc")
+            && printed
+                .get_or_init(|| {
+                    crate::packages::listing_wrappers::tutodoc_printed_files(
+                        source,
+                        analysis.model(),
+                    )
+                })
+                .iter()
+                .any(|pattern| {
+                    crate::packages::listing_wrappers::matches_printed_file(pattern, &filename)
+                })
+        {
+            continue;
+        }
         let body = span.start + body.start..span.start + body.end;
         let result = crate::format(&source[body.clone()], kind, payload_config)?;
         for mut diagnostic in result.diagnostics {

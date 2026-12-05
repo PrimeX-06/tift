@@ -74,6 +74,7 @@ pub struct SemanticIndex {
     pub(crate) builtin_first: HashMap<String, usize>,
     pub(crate) boundaries: HashMap<usize, EnvironmentAlias>,
     pub(crate) group_openers: HashSet<usize>,
+    pub(crate) group_closers: HashSet<usize>,
     pub(crate) inline_math_shifts: HashSet<usize>,
     pub(crate) exported: BTreeMap<String, EnvironmentAlias>,
     pub(crate) exported_unknown: HashSet<String>,
@@ -124,6 +125,7 @@ impl SemanticIndex {
             map("builtin first", self.builtin_first.iter()),
             map("boundaries", self.boundaries.iter()),
             set("group openers", self.group_openers.iter()),
+            set("group closers", self.group_closers.iter()),
             set("inline math shifts", self.inline_math_shifts.iter()),
             format!("exported: {:?}", self.exported),
             set("exported unknown", self.exported_unknown.iter()),
@@ -216,7 +218,11 @@ impl SemanticIndex {
         keys(&mut self.invocation_arguments, change);
         keys(&mut self.inferred_math_signatures, change);
         keys(&mut self.constructed, change);
-        for set in [&mut self.group_openers, &mut self.inline_math_shifts] {
+        for set in [
+            &mut self.group_openers,
+            &mut self.group_closers,
+            &mut self.inline_math_shifts,
+        ] {
             *set = set.drain().map(|at| change.position(at)).collect();
         }
         self.context.project_positions(change);

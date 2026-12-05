@@ -26,6 +26,8 @@ struct CachedConfig {
     excludes: Gitignore,
 }
 
+type ConfigCacheKey = (Option<PathBuf>, Vec<usize>, bool, Option<char>);
+
 #[derive(Clone)]
 pub struct EffectiveConfig {
     pub config: Arc<CompiledConfig>,
@@ -45,9 +47,49 @@ pub struct Loader {
     personal_path: Option<PathBuf>,
     warned_projects: HashSet<PathBuf>,
     discovered: HashMap<PathBuf, Option<PathBuf>>,
-    compiled: HashMap<(Option<PathBuf>, Vec<usize>), CachedConfig>,
+    compiled: HashMap<ConfigCacheKey, CachedConfig>,
+    pgf_chapters: HashMap<PathBuf, HashSet<String>>,
+    tkz_chapters: HashMap<PathBuf, HashSet<String>>,
     matching_parents: HashMap<PathBuf, Option<PathBuf>>,
     global: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+// The distributed chapters have no root directive. Check their include and
+// the manual's macro loader before applying its active punctuation grammar.
+fn pgf_manual_chapters(directory: &Path) -> HashSet<String> {
+    if !fs::read_to_string(directory.join("pgfmanual-en-main-preamble.tex")).is_ok_and(|source| {
+        source
+            .lines()
+            .any(|line| line.trim() == r"\input{pgfmanual-en-macros}")
+    }) {
+        return HashSet::new();
+    }
+    let mut pending = vec!["pgfmanual-en-main".to_owned()];
+    let mut visited = HashSet::new();
+    while let Some(chapter) = pending.pop() {
+        if !visited.insert(chapter.clone()) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(directory.join(format!("{chapter}.tex"))) {
+            for line in text.lines().map(str::trim) {
+                if let Some(child) = line
+                    .strip_prefix(r"\input{")
+                    .or_else(|| line.strip_prefix(r"\include{"))
+                    .and_then(|value| value.strip_suffix('}'))
+                {
+                    let child = child.strip_suffix(".tex").unwrap_or(child);
+                    if child.starts_with("pgfmanual-en-")
+                        && child
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        pending.push(child.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    visited
 }
 
 impl Loader {
@@ -71,6 +113,8 @@ impl Loader {
             documents: HashMap::new(),
             discovered: HashMap::new(),
             compiled: HashMap::new(),
+            pgf_chapters: HashMap::new(),
+            tkz_chapters: HashMap::new(),
             matching_parents: HashMap::new(),
             global: std::cell::OnceCell::new(),
         };
@@ -114,7 +158,38 @@ impl Loader {
                     .collect()
             })
             .unwrap_or_default();
-        let key = (source.clone(), matched.clone());
+        let pgf_manual = absolute.extension().is_some_and(|ext| ext == "tex")
+            && absolute
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem.starts_with("pgfmanual-en-")
+                        && absolute.parent().is_some_and(|directory| {
+                            self.pgf_chapters
+                                .entry(directory.to_owned())
+                                .or_insert_with(|| pgf_manual_chapters(directory))
+                                .contains(stem)
+                        })
+                });
+        let entry_short_verb = crate::packages::listing_wrappers::tkz_manual_main(&absolute)
+            .and_then(|main| {
+                let chapters = self.tkz_chapters.entry(main.clone()).or_insert_with(|| {
+                    fs::read_to_string(main).map_or_else(
+                        |_| HashSet::new(),
+                        |text| crate::packages::listing_wrappers::tkz_short_verb_chapters(&text),
+                    )
+                });
+                chapters
+                    .contains(absolute.file_stem()?.to_str()?)
+                    .then_some('|')
+            })
+            .or_else(|| crate::packages::listing_wrappers::easyfloats_chapter_backtick(&absolute));
+        let key = (
+            source.clone(),
+            matched.clone(),
+            pgf_manual,
+            entry_short_verb,
+        );
         let matched_overrides = matched.len();
         if let Some(cached) = self.compiled.get(&key) {
             return Ok(EffectiveConfig {
@@ -144,8 +219,19 @@ impl Loader {
                 &self.cwd,
                 source.as_deref(),
             )?;
-            let config =
+            let mut config =
                 Config::from_value(value).map_err(|e| config_error(source.as_deref(), e))?;
+            config.syntax.entry_short_verbs.extend(entry_short_verb);
+            if pgf_manual {
+                config
+                    .syntax
+                    .package_load_events
+                    .push(config::PackageLoadEvent {
+                        at: 0,
+                        loader: None,
+                        packages: [("pgfmanual-en-macros".to_owned(), true)].into(),
+                    });
+            }
             let root = document
                 .as_ref()
                 .map_or(self.cwd.as_path(), |doc| doc.exclude_root.as_path());

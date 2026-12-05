@@ -181,7 +181,7 @@ pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>>
     }
     if matches!(
         name,
-        "tikzset" | "pgfkeys" | "pgfqkeys" | "tcbset" | "forestset" | "gtrset"
+        "tikzset" | "pgfkeys" | "pgfqkeys" | "tcbset" | "tcbinputlisting" | "forestset" | "gtrset"
     ) {
         let shape = if name == "pgfqkeys" { "mm" } else { "m" };
         let Some(args) = arguments(source, end, shape) else {
@@ -201,7 +201,8 @@ pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>>
                 continue;
             };
             let key = text[..equal].trim();
-            if key.contains("/.style")
+            if matches!(name, "tcbset" | "tcbinputlisting") && key == "minted options"
+                || key.contains("/.style")
                 || key.contains("/.code")
                 || key.contains("/.append code")
                 || key.contains("/.prepend code")

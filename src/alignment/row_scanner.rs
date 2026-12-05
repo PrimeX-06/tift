@@ -448,6 +448,15 @@ fn trailing_diagram_arrows(
 /// the following first cell, including rule parameters and any trailing
 /// comment.
 fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str) -> Option<usize> {
+    if equation_labels::environment(environment)
+        && let Some(("label", after)) = syntax::command_at(source, start)
+    {
+        let group = trivia::skip_until(source, after, end);
+        let close = syntax::balanced_end(&source[..end], group, b'{', b'}')?;
+        let line_end = super::line_end(source, close, end);
+        let tail = source[close..line_end].trim();
+        return (tail.is_empty() || tail.starts_with('%')).then_some(line_end);
+    }
     if matches!(
         environment,
         "longtable" | "xltabular" | "tabularx" | "longtabu"

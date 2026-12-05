@@ -81,6 +81,9 @@ impl FileKind {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    /// A sibling documentation driver typesets this DTX file.
+    #[serde(skip)]
+    pub docinput_listing: bool,
     /// Root documents and decoding rules for a multi-file project.
     #[serde(skip_serializing_if = "ProjectConfig::is_empty")]
     pub project: ProjectConfig,
@@ -373,7 +376,9 @@ fn validate_environment_arguments(config: &Config) -> Result<(), ConfigError> {
                         optional-arguments"
                 )));
             }
-            if crate::syntax::xparse::Signature::parse(signature).is_none() {
+            if crate::syntax::xparse::Signature::parse(signature)
+                .is_none_or(|parsed| parsed.has_verbatim_body())
+            {
                 return Err(ConfigError(format!(
                     "invalid xparse command signature for {name:?}"
                 )));
@@ -937,6 +942,17 @@ impl BreakConfig {
     }
 }
 
+/// Where this physical file stops executing in a verified project document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProjectDocumentEnd {
+    /// The root input call whose descendant closes the document.
+    Root(usize),
+    /// An intermediate input call on the same inclusion chain.
+    Loader(usize),
+    /// The terminator matching the root's opener.
+    Child(usize),
+}
+
 /// Rules for recognizing source structure, including declarations imported from project files.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -981,6 +997,12 @@ pub struct SyntaxConfig {
     /// Package loads visible at file entry or after a project input.
     #[serde(skip)]
     pub package_load_events: Vec<PackageLoadEvent>,
+    /// Document boundary established from the expanded project.
+    #[serde(skip)]
+    pub project_document_end: Option<ProjectDocumentEnd>,
+    /// Active shortvrb delimiter inherited from the manual's preamble.
+    #[serde(skip)]
+    pub entry_short_verbs: Vec<char>,
     /// Command bindings visible at file entry or after a project input.
     #[serde(skip)]
     pub command_import_events: Vec<CommandImportEvent>,
@@ -1052,6 +1074,8 @@ impl Default for SyntaxConfig {
             environment_argument_events: Vec::new(),
             verbatim_environment_events: Vec::new(),
             package_load_events: Vec::new(),
+            project_document_end: None,
+            entry_short_verbs: Vec::new(),
             command_import_events: Vec::new(),
             column_import_events: Vec::new(),
             special: Vec::new(),
@@ -1309,6 +1333,7 @@ impl Default for ProtectConfig {
     fn default() -> Self {
         Self {
             environments: [
+                "verb",
                 "verbatim",
                 "verbatim*",
                 "Verbatim",
