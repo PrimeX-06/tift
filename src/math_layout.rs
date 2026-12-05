@@ -862,6 +862,9 @@ impl<'document> Editor<'document> {
             range.end = command_end;
             let name = name.trim_end_matches('*');
             info = symbols::command_info(name);
+            if name == "Join" && self.modes.relation_joins.contains(&cursor) {
+                info.class = MathClass::Rel;
+            }
             barrier = matches!(name, "\\" | "cr" | "crcr" | "tabularnewline")
                 && !self.modes.is_overridden(name, cursor)
                 && !self.config.config.syntax.commands.contains_key(name);

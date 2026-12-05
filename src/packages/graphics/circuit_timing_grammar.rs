@@ -42,6 +42,21 @@ pub fn manual_signature(name: &str) -> Option<&'static str> {
     }
 }
 
+fn is_plot_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "axis"
+            | "semilogxaxis"
+            | "semilogyaxis"
+            | "loglogaxis"
+            | "polaraxis"
+            | "ternaryaxis"
+            | "smithchartaxis"
+            | "smithchart"
+            | "groupplot"
+    )
+}
+
 pub fn sibling_end(
     source: &str,
     end: usize,
@@ -61,11 +76,7 @@ pub fn sibling_end(
         ("tikzpicture" | "scope" | "Layer", "Edge") if context.has_package("tikz-network") => {
             group(group(optional(end)?, b'(', b')')?, b'(', b')')
         }
-        (
-            "axis" | "semilogxaxis" | "semilogyaxis" | "loglogaxis" | "polaraxis" | "smithchart"
-            | "groupplot",
-            "addlegendimage",
-        ) if context.has_package("pgfplots") => {
+        (_, "addlegendimage") if is_plot_environment(env) && context.has_package("pgfplots") => {
             let image_end = group(optional(end)?, b'{', b'}')?;
             let (entry, cursor) = syntax::command_at(source, trivia::skip(source, image_end))?;
             if !matches!(entry, "addlegendentry" | "addlegendentryexpanded")
@@ -86,27 +97,15 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         "pgfgosgf" => "om",
         // pgfplots.code.tex:12702--12733; groupplots:460--478. The axis
         // factory used by polar/smithchart retains the same leading option.
-        "axis" | "semilogxaxis" | "semilogyaxis" | "loglogaxis" | "polaraxis" | "smithchart"
-        | "groupplot" | "quantikz" | "tikztimingtable" | "extracode" | "Layer" => "o",
+        name if is_plot_environment(name) => "o",
+        "quantikz" | "tikztimingtable" | "extracode" | "Layer" => "o",
         _ => return None,
     })
 }
 
 /// Environments whose bodies expose the literal `TikZ` drawing grammar.
 pub fn is_tikz_environment(name: &str) -> bool {
-    matches!(
-        name,
-        "axis"
-            | "semilogxaxis"
-            | "semilogyaxis"
-            | "loglogaxis"
-            | "polaraxis"
-            | "smithchart"
-            | "groupplot"
-            | "ganttchart"
-            | "Layer"
-            | "extracode"
-    )
+    is_plot_environment(name) || matches!(name, "ganttchart" | "Layer" | "extracode")
 }
 
 pub fn is_box(name: &str) -> bool {

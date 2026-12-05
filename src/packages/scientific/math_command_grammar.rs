@@ -142,6 +142,8 @@ pub fn command(name: &str) -> Option<Signature> {
         | "xhookleftarrow"
         | "xhookrightarrow"
         | "xmapsto"
+        | "xLongrightarrow"
+        | "xLongleftarrow"
         | "xlongrightarrow"
         | "xlongleftarrow"
         | "xlongleftrightarrow"

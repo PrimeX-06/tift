@@ -432,6 +432,14 @@ impl BreakLayout<'_, '_> {
         if block.kind == BlockKind::Environment {
             let header = self.index.header(block_index);
             let name = block.name.as_str();
+            if matches!(name, "align" | "align*")
+                && policy.origin.priority() == 0
+                && rule.body == BreakMode::Line
+                && let Some(end) = opening_line::label_end(&source[..block.body.end], header)
+                && !syntax::overlaps(&(header..end), protected)
+            {
+                return end;
+            }
             if policy.origin.priority() == 0
                 && rule.body == BreakMode::Line
                 && (super::environment_signature(name).is_none()

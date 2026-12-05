@@ -17,7 +17,7 @@ fn group_end(source: &str, start: usize) -> Option<usize> {
     syntax::balanced_end(source, start, open, close)
 }
 
-fn label_end(source: &str, pos: usize) -> Option<usize> {
+pub(super) fn label_end(source: &str, pos: usize) -> Option<usize> {
     let ("label", end) = syntax::command_at(source, horizontal(source, pos))? else {
         return None;
     };

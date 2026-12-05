@@ -38,6 +38,7 @@ pub struct MathModes {
     pub regions: Vec<MathRegion>,
     pub declared: HashSet<String>,
     source_overrides: HashSet<usize>,
+    pub(super) relation_joins: HashSet<usize>,
     invocations: HashMap<usize, MathInvocation>,
     environments: HashMap<usize, usize>,
     literal_environments: HashMap<usize, Range<usize>>,
@@ -71,6 +72,11 @@ impl MathModes {
             .source_overrides
             .iter()
             .map(|&at| positions.position(at, InsertionSide::After))
+            .collect::<Option<_>>()?;
+        self.relation_joins = self
+            .relation_joins
+            .drain()
+            .map(|at| positions.position(at, InsertionSide::After))
             .collect::<Option<_>>()?;
         let mut invocations = HashMap::with_capacity(self.invocations.len());
         for (start, mut invocation) in self.invocations.drain() {
@@ -328,6 +334,16 @@ impl MathModes {
             {
                 self.source_overrides.insert(token.span.start);
                 continue;
+            }
+            if name == "Join" && !source_override {
+                let context = model.invocation_context_at(token.span.start);
+                if !context.has_package("unicode-math")
+                    && ["latexsym", "amsfonts", "amssymb"]
+                        .iter()
+                        .any(|pkg| context.has_package(pkg))
+                {
+                    self.relation_joins.insert(token.span.start);
+                }
             }
             let signature = inferred_signature.or_else(|| {
                 crate::packages::context_math_signature(

@@ -3,9 +3,7 @@
 ## Unreleased
 
 - Preserve TikZ projection operators (`|-` and `-|`) and hyphenated node names in coordinate calculations passed to macros. Fix line breaks in `.pic` paths and indentation inside `coordinates` blocks.
-- Keep code printed in package manuals intact, including Circuitikz examples, `lstsample` listings, and verbatim examples in `.dtx` documentation. Preserve literal `macrocode` when a driver includes a sibling file with `\DocInput`.
 - Carry short verbatim delimiters from the preamble into included chapters. Recognize a document that ends in an included file.
-- Keep a standalone `\label` on its own line at the start of an `align` environment and recognize `spreadtab` table headers.
 
 ## 0.2.5
 

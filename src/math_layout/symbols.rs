@@ -153,8 +153,17 @@ pub fn command_info(name: &str) -> MathAtomInfo {
         // TeX AMS declarations can differ from Unicode's primary spelling and
         // class. In particular, AMS declares both dotted comparisons as Bin.
         "centerdot" | "gtrdot" | "lessdot" | "lhd" | "rhd" | "smallsetminus" | "unlhd"
-        | "unrhd" | "bmod" => MathClass::Bin,
-        "coloneqq"
+        | "unrhd" | "bmod" | "bullet" | "bigcirc" | "varbigtriangleup" | "varbigtriangledown" => {
+            MathClass::Bin
+        }
+        "mapstochar"
+        | "lhook"
+        | "rhook"
+        | "dblcolon"
+        | "vcentcolon"
+        | "nuparrow"
+        | "ndownarrow"
+        | "coloneqq"
         | "Coloneqq"
         | "coloneq"
         | "Coloneq"
@@ -181,6 +190,8 @@ pub fn command_info(name: &str) -> MathAtomInfo {
         | "xhookleftarrow"
         | "xhookrightarrow"
         | "xmapsto"
+        | "xLongrightarrow"
+        | "xLongleftarrow"
         | "xlongrightarrow"
         | "xlongleftarrow"
         | "xlongleftrightarrow"
