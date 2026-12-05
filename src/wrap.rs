@@ -3218,14 +3218,14 @@ fn has_comment(source: &str, range: Range<usize>, opaque: &[Range<usize>]) -> bo
     comment_start(source, range, opaque).is_some()
 }
 
-pub(crate) fn align_comments_after_edits<'s>(
-    source: &'s str,
+pub(crate) fn comment_edits(
+    source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-    mut edits: EditPlan<'_>,
-) -> Result<Cow<'s, str>, FormatError> {
+    mut plan: RuleEdits,
+) -> Result<RuleEdits, FormatError> {
     if !source.contains('%') {
-        return edits.apply_borrowing(source);
+        return Ok(plan);
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let mut groups = Vec::new();
@@ -3235,6 +3235,10 @@ pub(crate) fn align_comments_after_edits<'s>(
         }
         let marker = token.span.start;
         let line = source[..marker].rfind('\n').map_or(0, |at| at + 1);
+        let next_line = source[marker..]
+            .find('\n')
+            .map_or(source.len(), |n| marker + n + 1);
+        plan.reads.push(line.saturating_sub(1)..next_line);
         let prefix = &source[line..marker];
         let code = prefix.trim_end_matches([' ', '\t']);
         let gap = line + code.len()..marker;
@@ -3250,15 +3254,12 @@ pub(crate) fn align_comments_after_edits<'s>(
             continue;
         }
         let indent = &code[..code.len() - code.trim_start_matches([' ', '\t']).len()];
-        let next_line = source[marker..]
-            .find('\n')
-            .map_or(source.len(), |n| marker + n + 1);
-        let projected = edits.projected_span(source, line..gap.start);
+        let projected = plan.edits.projected_span(source, line..gap.start);
         let width = display_width(&projected, 0, config.config.indent.width);
         groups.push((line, next_line, indent, gap, width));
     }
-    collect_comment_edits(source, &groups, &mut edits);
-    edits.resolve_first_wins().apply_borrowing(source)
+    collect_comment_edits(source, &groups, &mut plan.edits);
+    Ok(plan)
 }
 
 pub(crate) fn align_comment_groups(

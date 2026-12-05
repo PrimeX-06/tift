@@ -3,7 +3,7 @@
 use crate::syntax::{self, xparse};
 use std::ops::Range;
 
-pub(crate) fn mandatory_argument_end(
+pub fn mandatory_argument_end(
     source: &str,
     start: usize,
     extra_terminators: &[u8],
@@ -21,17 +21,13 @@ pub(crate) fn mandatory_argument_end(
     }
 }
 
-pub(crate) fn simple_mandatory_end(
-    source: &str,
-    start: usize,
-    extra_terminators: &[u8],
-) -> Option<usize> {
+pub fn simple_mandatory_end(source: &str, start: usize, extra_terminators: &[u8]) -> Option<usize> {
     mandatory_argument_end(source, start, extra_terminators, || {
         syntax::balanced_end(source, start, b'{', b'}')
     })
 }
 
-pub(crate) fn optional_bracket_end(source: &str, start: usize, absent: usize) -> Option<usize> {
+pub fn optional_bracket_end(source: &str, start: usize, absent: usize) -> Option<usize> {
     if source.as_bytes().get(start) == Some(&b'[') {
         syntax::balanced_end(source, start, b'[', b']')
     } else {

@@ -177,9 +177,9 @@ pub(super) fn parse_fields(
         let Some(layout::FieldLocation { name, value, comma }) =
             layout::next_field(source, &mut cursor, end, |comment, trailing| {
                 if trailing {
-                    after.push(comment)
+                    after.push(comment);
                 } else {
-                    before.push(comment)
+                    before.push(comment);
                 }
             })?
         else {

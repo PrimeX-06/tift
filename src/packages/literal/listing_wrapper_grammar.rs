@@ -2,10 +2,14 @@
 
 use super::InvocationContext;
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
-pub(crate) fn tkz_manual_main(path: &Path) -> Option<PathBuf> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn tkz_manual_main(path: &Path) -> Option<PathBuf> {
     if path.extension()? != "tex" {
         return None;
     }
@@ -18,16 +22,17 @@ pub(crate) fn tkz_manual_main(path: &Path) -> Option<PathBuf> {
 
 // easyfloats installs its Markdown reader after the preamble. Only chapter
 // inputs executed after that hook inherit the backtick delimiter.
-pub(crate) fn easyfloats_chapter_backtick(path: &Path) -> Option<char> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn easyfloats_chapter_backtick(path: &Path) -> Option<char> {
+    fn code(line: &str) -> &str {
+        line.split('%').next().unwrap_or_default().trim()
+    }
     let content = path.parent()?;
     if content.file_name()? != "content" || path.extension()? != "tex" {
         return None;
     }
     let root = content.parent()?;
     let main = std::fs::read_to_string(root.join("easyfloats.tex")).ok()?;
-    fn code(line: &str) -> &str {
-        line.split('%').next().unwrap_or_default().trim()
-    }
     let mut body = main.lines().map(code);
     let mut pre = body
         .by_ref()
@@ -60,7 +65,8 @@ pub(crate) fn easyfloats_chapter_backtick(path: &Path) -> Option<char> {
 
 // Both TKZ manuals use literal chapter inputs and install shortvrb in
 // a begin-document hook. The class alone does not activate the delimiter.
-pub(crate) fn tkz_short_verb_chapters(source: &str) -> HashSet<String> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn tkz_short_verb_chapters(source: &str) -> HashSet<String> {
     let mut chapters = HashSet::new();
     let mut active = false;
     let mut document = false;
@@ -87,7 +93,7 @@ pub(crate) fn tkz_short_verb_chapters(source: &str) -> HashSet<String> {
 }
 
 // The class prints the source of these arguments, sometimes before executing it.
-pub(crate) fn tutodoc_printed_files<'a>(
+pub fn tutodoc_printed_files<'a>(
     source: &'a str,
     model: &crate::source_model::SourceModel,
 ) -> Vec<&'a str> {
@@ -121,7 +127,7 @@ pub(crate) fn tutodoc_printed_files<'a>(
         .collect()
 }
 
-pub(crate) fn matches_printed_file(pattern: &str, filename: &str) -> bool {
+pub fn matches_printed_file(pattern: &str, filename: &str) -> bool {
     let matches = |candidate: &str| {
         let Some((prefix, rest)) = pattern.split_once('\\') else {
             return pattern == candidate;
@@ -155,12 +161,12 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         // codebox.sty:346,376 and terminalcode.sty:222.
         "codeview" | "codeview*" | "termcode" => Some("om"),
         // highlightlatex.sty:188,199.
-        "highlightblock" | "hllblock" => Some("o"),
+        "highlightblock" | "hllblock"
         // tkzexample.sty collects the example source through its literal end marker.
-        "tkzexample" | "tkzltxexample" => Some("o"),
+        | "tkzexample" | "tkzltxexample"
+        | "ctikzExample" => Some("o"),
         // lstdoc.sty writes this listings body to a file and inputs it again.
         "lstsample" => Some("omm"),
-        "ctikzExample" => Some("o"),
         _ => None,
     }
 }

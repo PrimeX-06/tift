@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use ignore::WalkBuilder;
@@ -373,7 +373,7 @@ struct Job {
     config: Arc<CompiledConfig>,
     config_sources: Vec<PathBuf>,
     matched_overrides: usize,
-    deferred_store: Option<persistent_cache::Slot>,
+    deferred_store: Option<persistent_cache::PendingRequest>,
 }
 
 struct InputPath {
@@ -395,7 +395,8 @@ impl InputPath {
 struct ProjectFile {
     selected: InputPath,
     identity: PathBuf,
-    input: Arc<source_encoding::SourceFile>,
+    input: Option<Arc<source_encoding::SourceFile>>,
+    codec: Option<String>,
     preparation_started: Option<std::time::Instant>,
     effective: config_io::EffectiveConfig,
     slot: Option<persistent_cache::Slot>,
@@ -417,7 +418,7 @@ impl ProjectFile {
     ) -> Result<(project_context::ProjectDependency, Self), String> {
         let mut effective = effective;
         let identity = selected.canonical_identity();
-        let (dependency, input) =
+        let (dependency, input, codec) =
             recover_panic(|| project.select_file(&identity, &effective.config))
                 .map_err(|error| format!("{}: {error}", selected.path.display()))??;
         if selected.kind == FileKind::Dtx
@@ -432,12 +433,20 @@ impl ProjectFile {
             Self {
                 selected,
                 identity,
-                input,
+                input: Some(input),
+                codec,
                 preparation_started,
                 effective,
                 slot: None,
             },
         ))
+    }
+
+    fn load(&mut self, project: &project_context::ProjectSnapshot) -> Result<(), String> {
+        if self.input.is_none() {
+            self.input = Some(project.read_selected(&self.identity, self.codec.as_deref())?);
+        }
+        Ok(())
     }
 }
 
@@ -452,7 +461,178 @@ struct Work {
 }
 
 type PreparedWork = (Job, Work, Option<std::time::Duration>);
-type FileWork = (PathBuf, Result<PreparedWork, String>);
+type FileWork = (PathBuf, Result<ReportWork, String>);
+
+#[derive(Default)]
+struct ResultSpool(Mutex<Option<fs::File>>);
+
+#[derive(Clone, Copy)]
+struct SpoolSpan {
+    offset: u64,
+    len: usize,
+}
+
+impl ResultSpool {
+    fn write(&self, bytes: &[u8]) -> io::Result<SpoolSpan> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("result spool poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(tempfile::tempfile()?);
+        }
+        let file = guard.as_mut().expect("result spool");
+        let offset = file.seek(SeekFrom::End(0))?;
+        file.write_all(bytes)?;
+        drop(guard);
+        Ok(SpoolSpan {
+            offset,
+            len: bytes.len(),
+        })
+    }
+
+    fn read(&self, span: SpoolSpan) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; span.len];
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("result spool poisoned"))?;
+        let file = guard.as_mut().expect("written result spool");
+        file.seek(SeekFrom::Start(span.offset))?;
+        file.read_exact(&mut bytes)?;
+        drop(guard);
+        Ok(bytes)
+    }
+}
+
+enum ReportPayload {
+    None,
+    Direct(Box<(source_encoding::OriginalBytes, Work)>),
+    WriteBack {
+        original: SpoolSpan,
+        formatted: SpoolSpan,
+    },
+    Diff(SpoolSpan),
+}
+
+struct DeferredResult {
+    request: persistent_cache::PendingRequest,
+    formatted: SpoolSpan,
+    diagnostics: Vec<Diagnostic>,
+}
+
+enum ReportDetails {
+    Direct(Vec<tift::trace::DetailTrace>),
+    Spooled(SpoolSpan),
+}
+
+struct ReportWork {
+    payload: ReportPayload,
+    differs: bool,
+    diagnostics: Vec<Diagnostic>,
+    trace: Vec<StageTrace>,
+    details: ReportDetails,
+    preparation: Option<(std::time::Duration, Vec<PathBuf>, usize, &'static str, bool)>,
+    cache_status: persistent_cache::Status,
+    deferred: Option<DeferredResult>,
+}
+
+impl ReportWork {
+    fn prepare(
+        (mut job, mut work, preparation): PreparedWork,
+        args: &Args,
+        spool: &ResultSpool,
+        multiple: bool,
+    ) -> Result<Self, String> {
+        let spool_error = |error| format!("{}: result spool: {error}", job.path.display());
+        let stage = |bytes: &[u8]| spool.write(bytes).map_err(spool_error);
+        let deferred = job.deferred_store.take().and_then(|request| {
+            let formatted = stage(work.formatted.text.as_bytes()).ok()?;
+            Some(DeferredResult {
+                request,
+                formatted,
+                diagnostics: work.formatted.diagnostics.clone(),
+            })
+        });
+        work.finish(&job, args)?;
+        let diagnostics = std::mem::take(&mut work.formatted.diagnostics);
+        let trace = std::mem::take(&mut work.trace);
+        let details = std::mem::take(&mut work.details);
+        let details = if multiple && !details.is_empty() {
+            let mut rendered = Vec::new();
+            write_detail_trace(&mut rendered, &job.path, &details).map_err(spool_error)?;
+            ReportDetails::Spooled(stage(&rendered)?)
+        } else {
+            ReportDetails::Direct(details)
+        };
+        let differs = work.differs;
+        let cache_status = work.cache_status;
+        let payload = if diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        {
+            ReportPayload::None
+        } else if args.output.is_some()
+            || args.print
+            || (!multiple && differs && (!args.check || args.diff))
+        {
+            ReportPayload::Direct(Box::new((job.input.shared_bytes(), work)))
+        } else if differs && !args.diff && !args.check {
+            ReportPayload::WriteBack {
+                original: stage(job.input.original_bytes())?,
+                formatted: deferred
+                    .as_ref()
+                    .filter(|_| job.input.is_utf8())
+                    .map(|deferred| deferred.formatted)
+                    .map_or_else(|| stage(work.output_bytes()), Ok)?,
+            }
+        } else if differs && args.diff {
+            let diff = diff_text(&job.path, &work.original, &work.formatted.text);
+            ReportPayload::Diff(stage(diff.as_bytes())?)
+        } else {
+            ReportPayload::None
+        };
+        Ok(Self {
+            payload,
+            differs,
+            diagnostics,
+            trace,
+            details,
+            preparation: preparation.map(|elapsed| {
+                (
+                    elapsed,
+                    job.config_sources,
+                    job.matched_overrides,
+                    job.input.encoding(),
+                    job.input.is_utf8(),
+                )
+            }),
+            cache_status,
+            deferred,
+        })
+    }
+
+    fn save_deferred(
+        &mut self,
+        spool: &ResultSpool,
+        fingerprint: Option<blake3::Hash>,
+    ) -> Result<(), String> {
+        if let Some(deferred) = self.deferred.take() {
+            let load = |span| {
+                spool
+                    .read(span)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+            };
+            deferred.request.finish(fingerprint).store(&FormatOutput {
+                text: load(deferred.formatted)?,
+                diagnostics: deferred.diagnostics,
+            });
+            self.cache_status = persistent_cache::Status::Miss;
+        }
+        Ok(())
+    }
+}
 
 enum FileConfig<'a> {
     Graph(Result<&'a project_context::PreparedProject, &'a String>),
@@ -463,8 +643,7 @@ fn stream_group(
     project: &project_context::ProjectSnapshot,
     dependency: &project_context::ProjectDependency,
     files: Vec<ProjectFile>,
-    cache: &persistent_cache::PersistentCache,
-    args: &Args,
+    spool: &ResultSpool,
     process: &(impl Fn(ProjectFile, FileConfig<'_>) -> Result<FileWork, String> + Sync),
 ) -> Vec<Result<FileWork, String>> {
     let base = Arc::clone(&files[0].effective.config);
@@ -514,20 +693,10 @@ fn stream_group(
                 Err(error) => return Ok((path, Err(error.clone()))),
             };
             let (_, result) = result.expect("each selected file was processed")?;
-            let result = result.and_then(|(mut job, mut work, preparation)| {
-                if let Some(slot) = job.deferred_store.take() {
-                    recover_panic(|| {
-                        if let Some(request) =
-                            cache.request(slot, &job.input.text, &job.config, fingerprint)
-                        {
-                            request.store(&work.formatted);
-                            work.cache_status = persistent_cache::Status::Miss;
-                        }
-                        work.finish(&job, args)
-                    })
+            let result = result.and_then(|mut result| {
+                recover_panic(|| result.save_deferred(spool, fingerprint))
                     .map_err(|error| format!("{}: {error}", path.display()))??;
-                }
-                Ok((job, work, preparation))
+                Ok(result)
             });
             Ok((path, result))
         })
@@ -540,7 +709,11 @@ impl Work {
             .input
             .encode(&self.formatted.text)
             .map_err(|error| format!("{}: {error}", job.path.display()))?;
-        if !(job.input.is_utf8() || args.check && !args.diff) {
+        if !job.input.is_utf8()
+            && !args.diff
+            && !args.check
+            && (self.differs || args.print || args.output.is_some())
+        {
             self.encoded = Some(encoded.into_owned());
         }
         for diagnostic in &mut self.formatted.diagnostics {
@@ -548,9 +721,6 @@ impl Work {
         }
         for detail in &mut self.details {
             detail.original_bytes = job.input.original_span(detail.original_bytes.clone());
-        }
-        if args.check && !args.diff {
-            self.formatted.text = String::new();
         }
         Ok(())
     }
@@ -812,20 +982,21 @@ fn execute_files(args: &Args, mut loader: config_io::Loader) -> Result<i32, Stri
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
+    let spool = ResultSpool::default();
     let mut results = format_selected(
         args,
         selected,
         threads,
         pool,
         git_selection.as_ref(),
-        &mut preparation_errors,
+        &spool,
     )?;
     results.extend(
         preparation_errors
             .into_iter()
             .map(|(path, error)| (path, Err(error))),
     );
-    report_files(args, target.as_ref(), results)
+    report_files(args, target.as_ref(), results, &spool)
 }
 
 fn format_selected(
@@ -834,9 +1005,9 @@ fn format_selected(
     threads: Option<usize>,
     pool: Option<rayon::ThreadPool>,
     git_selection: Option<&git_changes::Changes>,
-    preparation_errors: &mut Vec<(PathBuf, String)>,
+    spool: &ResultSpool,
 ) -> Result<Vec<FileWork>, String> {
-    let mut cache = persistent_cache::PersistentCache::default();
+    let cache = persistent_cache::PersistentCache::default();
     let explicit = args.encoding.as_ref().map(|label| {
         let paths = selected
             .iter()
@@ -845,75 +1016,137 @@ fn format_selected(
         (label.clone(), paths)
     });
     let cache_enabled = !args.trace && !args.trace_detail && explicit.is_none();
+    let multiple = selected.len() > 1;
     let project = project_context::ProjectSnapshot::new(
         cache_enabled,
         args.trace || args.trace_detail,
         explicit,
     )
-    .with_chapter_context(matches!(args.paths.as_slice(), [path] if path.is_file()));
+    .with_chapter_context(matches!(args.paths.as_slice(), [path] if path.is_file()))
+    .with_source_window(multiple);
+    let pipeline = FilePipeline {
+        args,
+        git_selection,
+        project: &project,
+        cache: &cache,
+        spool,
+        multiple,
+    };
     let read = |(selected, effective): (InputPath, config_io::EffectiveConfig)| {
         let path = selected.path.clone();
         let started = (args.trace || args.trace_detail).then(std::time::Instant::now);
-        ProjectFile::read(selected, effective, &project, started).map_err(|error| (path, error))
+        let (dependency, mut file) = match ProjectFile::read(selected, effective, &project, started)
+        {
+            Ok(file) => file,
+            Err(error) => return SelectedWork::Result(Ok((path, Err(error)))),
+        };
+        if cache_enabled && file.effective.config.config.cache.enabled {
+            file.slot = cache.slot(
+                &file.selected.path,
+                file.selected.kind,
+                &file.effective.config,
+            );
+        }
+        if multiple {
+            if matches!(dependency, project_context::ProjectDependency::Standalone) {
+                let prepared = project.build(
+                    &dependency,
+                    Arc::clone(&file.effective.config),
+                    HashSet::new(),
+                );
+                return SelectedWork::Result(process_file(
+                    file,
+                    FileConfig::Graph(prepared.as_ref()),
+                    &pipeline,
+                ));
+            }
+            file.input = None;
+        }
+        SelectedWork::Group(dependency, file)
     };
     let files: Vec<_> = match &pool {
         Some(pool) => pool.install(|| selected.into_par_iter().map(read).collect()),
         None => selected.into_iter().map(read).collect(),
     };
     let pool = match files.as_slice() {
-        [Ok((project_context::ProjectDependency::Root(root), file))]
-            if root == &file.identity && project_context::parallel_prefixes(&file.input.text) =>
+        [SelectedWork::Group(project_context::ProjectDependency::Root(root), file)]
+            if root == &file.identity
+                && file
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| project_context::parallel_prefixes(&input.text)) =>
         {
             worker_pool(threads, 4)?
         }
-        [Ok((dependency, _))] => single_input_pool(threads, dependency)?,
+        [SelectedWork::Group(dependency, _)] => single_input_pool(threads, dependency)?,
         _ => pool,
     };
     let mut groups = HashMap::new();
+    let mut results = Vec::new();
     for file in files {
         match file {
-            Ok((dependency, mut file)) => {
-                if cache_enabled && file.effective.config.config.cache.enabled {
-                    let path = &file.selected.path;
-                    file.slot = cache.slot(path, file.selected.kind, &file.effective.config);
-                }
+            SelectedWork::Group(dependency, file) => {
                 let base = Arc::as_ptr(&file.effective.config) as usize;
                 groups
                     .entry((dependency, base))
                     .or_insert_with(Vec::new)
                     .push(file);
             }
-            Err(error) => preparation_errors.push(error),
+            SelectedWork::Result(outcome) => results.push(outcome?),
         }
     }
-    let results = format_groups(args, groups, pool, git_selection, &project, &cache)?;
+    results.extend(format_groups(groups, pool, &pipeline)?);
     project.report();
     drop(project);
-    cache.flush();
+    persistent_cache::PersistentCache::maintain();
     Ok(results)
 }
 
+enum SelectedWork {
+    Group(project_context::ProjectDependency, ProjectFile),
+    Result(Result<FileWork, String>),
+}
+
+struct FilePipeline<'a> {
+    args: &'a Args,
+    git_selection: Option<&'a git_changes::Changes>,
+    project: &'a project_context::ProjectSnapshot,
+    cache: &'a persistent_cache::PersistentCache,
+    spool: &'a ResultSpool,
+    multiple: bool,
+}
+
 fn process_file(
-    file: ProjectFile,
+    mut file: ProjectFile,
     config: FileConfig<'_>,
-    args: &Args,
-    git_selection: Option<&git_changes::Changes>,
-    cache: &persistent_cache::PersistentCache,
+    pipeline: &FilePipeline<'_>,
 ) -> Result<FileWork, String> {
     let path = file.selected.path.clone();
+    let args = pipeline.args;
     let mut selecting_git_ranges = false;
     let outcome = recover_panic(|| {
+        if let Err(error) = file.load(pipeline.project) {
+            return Ok(Err(error));
+        }
         let ranges = if let (Some(changes), Some(canonical)) =
-            (git_selection, &file.selected.identity)
+            (pipeline.git_selection, &file.selected.identity)
         {
             selecting_git_ranges = true;
-            let ranges = changes.ranges(canonical, &file.input.text, args.encoding.as_deref())?;
+            let ranges = changes.ranges(
+                canonical,
+                &file.input.as_ref().expect("loaded input").text,
+                args.encoding.as_deref(),
+            )?;
             selecting_git_ranges = false;
             ranges
         } else {
             args.lines.clone()
         };
-        Ok::<_, String>(prepare_work(file, config, args, ranges, cache))
+        Ok::<_, String>(
+            prepare_work(file, config, args, ranges, pipeline.cache).and_then(|work| {
+                ReportWork::prepare(work, args, pipeline.spool, pipeline.multiple)
+            }),
+        )
     });
     let result = match outcome {
         Ok(result) => result?,
@@ -935,19 +1168,20 @@ fn prepare_work(
     ranges: Option<tift::LineRanges>,
     cache: &persistent_cache::PersistentCache,
 ) -> Result<PreparedWork, String> {
+    let input = file.input.expect("loaded input");
     let (config, request, deferred_store) = match config {
-        FileConfig::Ready(config) => (config, None, file.slot),
+        FileConfig::Ready(config) => {
+            let deferred = file
+                .slot
+                .and_then(|slot| cache.pending_request(slot, &input.text, &config));
+            (config, None, deferred)
+        }
         FileConfig::Graph(graph) => {
             let prepared = graph
                 .map_err(Clone::clone)?
-                .for_source(&file.identity, &file.input.text)?;
+                .for_source(&file.identity, &input.text)?;
             let request = file.slot.and_then(|slot| {
-                cache.request(
-                    slot,
-                    &file.input.text,
-                    &prepared.config,
-                    prepared.input_graph,
-                )
+                cache.request(slot, &input.text, &prepared.config, prepared.input_graph)
             });
             (prepared.config, request, None)
         }
@@ -956,7 +1190,7 @@ fn prepare_work(
         path: file.selected.path,
         ranges,
         kind: file.selected.kind,
-        input: file.input,
+        input,
         config,
         config_sources: file.effective.sources,
         matched_overrides: file.effective.matched_overrides,
@@ -968,15 +1202,18 @@ fn prepare_work(
 }
 
 fn format_groups(
-    args: &Args,
     groups: HashMap<(project_context::ProjectDependency, usize), Vec<ProjectFile>>,
     pool: Option<rayon::ThreadPool>,
-    git_selection: Option<&git_changes::Changes>,
-    project: &project_context::ProjectSnapshot,
-    cache: &persistent_cache::PersistentCache,
+    pipeline: &FilePipeline<'_>,
 ) -> Result<Vec<FileWork>, String> {
-    let process =
-        |file, config: FileConfig<'_>| process_file(file, config, args, git_selection, cache);
+    let FilePipeline {
+        args,
+        git_selection,
+        project,
+        spool,
+        ..
+    } = *pipeline;
+    let process = |file, config: FileConfig<'_>| process_file(file, config, pipeline);
     let build = |dependency: &project_context::ProjectDependency, files: &[ProjectFile]| {
         recover_panic(|| {
             project.build(
@@ -999,7 +1236,7 @@ fn format_groups(
                         && files.iter().any(ProjectFile::can_stream)
                     {
                         return rayon::iter::Either::Left(
-                            stream_group(project, &dependency, files, cache, args, &process)
+                            stream_group(project, &dependency, files, spool, &process)
                                 .into_par_iter(),
                         );
                     }
@@ -1024,10 +1261,79 @@ fn format_groups(
     }
 }
 
+struct ReportDestination<'a> {
+    args: &'a Args,
+    target: Option<&'a TargetSnapshot>,
+    spool: &'a ResultSpool,
+}
+
+enum DeliveryError {
+    File(String),
+    Output(String),
+}
+
+impl ReportDestination<'_> {
+    fn deliver(
+        &self,
+        payload: ReportPayload,
+        path: &Path,
+        differs: bool,
+        output: &mut impl Write,
+    ) -> Result<bool, DeliveryError> {
+        let args = self.args;
+        let read = |span| {
+            self.spool.read(span).map_err(|error| {
+                DeliveryError::Output(format!("{}: result spool: {error}", path.display()))
+            })
+        };
+        match payload {
+            ReportPayload::None => Ok(args.check && differs),
+            ReportPayload::WriteBack {
+                original,
+                formatted,
+            } => commit_input(path, &read(original)?, &read(formatted)?, args.backup)
+                .map_err(DeliveryError::File),
+            ReportPayload::Diff(span) => {
+                output
+                    .write_all(&read(span)?)
+                    .map_err(|error| DeliveryError::Output(format!("stdout: {error}")))?;
+                Ok(true)
+            }
+            ReportPayload::Direct(payload) => {
+                let (original, work) = *payload;
+                if let Some(target) = self.target {
+                    let _lock = lock_output(&target.path).map_err(DeliveryError::Output)?;
+                    write_target(
+                        target,
+                        work.output_bytes(),
+                        Some((path, original.as_slice())),
+                        None,
+                    )
+                    .map_err(DeliveryError::Output)?;
+                    Ok(differs)
+                } else if args.print {
+                    output
+                        .write_all(work.output_bytes())
+                        .map_err(|error| DeliveryError::Output(format!("stdout: {error}")))?;
+                    Ok(differs)
+                } else if args.diff {
+                    print_diff(output, path, &work.original, &work.formatted.text)
+                        .map_err(DeliveryError::Output)?;
+                    Ok(differs)
+                } else {
+                    commit_input(path, original.as_slice(), work.output_bytes(), args.backup)
+                        .map_err(DeliveryError::File)
+                }
+            }
+        }
+    }
+}
+
 fn report_files(
     args: &Args,
     target: Option<&TargetSnapshot>,
     mut results: Vec<FileWork>,
+    spool: &ResultSpool,
 ) -> Result<i32, String> {
     results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let checked = results.len();
@@ -1037,8 +1343,13 @@ fn report_files(
     let mut cache_misses = 0;
     let stdout = io::stdout();
     let mut output = stdout.lock();
+    let destination = ReportDestination {
+        args,
+        target,
+        spool,
+    };
     for (path, result) in results {
-        let (job, work, preparation) = match result {
+        let work = match result {
             Ok(done) => done,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -1051,54 +1362,38 @@ fn report_files(
             persistent_cache::Status::Miss => cache_misses += 1,
             persistent_cache::Status::Bypassed => {}
         }
-        if let Some(elapsed) = preparation {
+        if let Some((elapsed, sources, overrides, encoding, utf8)) = work.preparation {
             eprintln!(
                 "trace: {}: project-preparation: {:.3} ms",
                 path.display(),
                 elapsed.as_secs_f64() * 1000.0
             );
-            trace_configuration(&path, &job.config_sources, job.matched_overrides);
-            encoding_trace(&path, &job.input);
+            trace_configuration(&path, &sources, overrides);
+            report_encoding(&path, encoding, utf8);
             print_trace(&path, &work.trace);
-            print_detail_trace(&path, &work.details);
+            match work.details {
+                ReportDetails::Direct(details) => print_detail_trace(&path, &details),
+                ReportDetails::Spooled(span) => {
+                    let details = spool
+                        .read(span)
+                        .map_err(|error| format!("{}: result spool: {error}", path.display()))?;
+                    io::stderr()
+                        .lock()
+                        .write_all(&details)
+                        .map_err(|error| format!("stderr: {error}"))?;
+                }
+            }
         }
-        if diagnostics(&path, &work.formatted.diagnostics, args.quiet) {
+        if diagnostics(&path, &work.diagnostics, args.quiet) {
             failed = true;
             continue;
         }
-        let differs = work.differs;
-        if let Some(target) = target {
-            let _lock = lock_output(&target.path)?;
-            write_target(
-                target,
-                work.output_bytes(),
-                Some((&path, job.input.original_bytes())),
-                None,
-            )?;
-            changed += usize::from(differs);
-        } else if args.diff && differs {
-            changed += 1;
-            print_diff(&mut output, &path, &work.original, &work.formatted.text)?;
-        } else if args.print {
-            changed += usize::from(differs);
-            output
-                .write_all(work.output_bytes())
-                .map_err(|e| format!("stdout: {e}"))?;
-        } else if args.check {
-            changed += usize::from(differs);
-        } else if !args.diff && differs {
-            let written = commit_input(
-                &path,
-                job.input.original_bytes(),
-                work.output_bytes(),
-                args.backup,
-            );
-            match written {
-                Ok(written) => changed += usize::from(written),
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    failed = true;
-                }
+        match destination.deliver(work.payload, &path, work.differs, &mut output) {
+            Ok(written) => changed += usize::from(written),
+            Err(DeliveryError::Output(error)) => return Err(error),
+            Err(DeliveryError::File(error)) => {
+                eprintln!("error: {error}");
+                failed = true;
             }
         }
     }
@@ -1167,12 +1462,11 @@ fn format_stdin(
     args: &Args,
     path: &Path,
     kind: FileKind,
-    effective: config_io::EffectiveConfig,
+    mut effective: config_io::EffectiveConfig,
     input: &Arc<source_encoding::SourceFile>,
     target: Option<&TargetSnapshot>,
 ) -> Result<i32, String> {
     let source = input.text.as_str();
-    let mut effective = effective;
     if kind == FileKind::Dtx
         && args.stdin_filename.is_some()
         && let Some(config) = effective.config.with_docinput_driver(path, source)
@@ -1210,7 +1504,7 @@ fn format_stdin(
         )
         .with_chapter_context(args.stdin_filename.is_some());
         let prepared = project.prepare_buffer(path, input, effective.config, inputs)?;
-        let mut cache = persistent_cache::PersistentCache::default();
+        let cache = persistent_cache::PersistentCache::default();
         let request = if cache_enabled {
             let cwd = std::env::current_dir().map_err(|e| format!("stdin: {e}"))?;
             cache
@@ -1230,7 +1524,7 @@ fn format_stdin(
             request.as_ref(),
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        cache.flush();
+        persistent_cache::PersistentCache::maintain();
         (output, trace, details)
     };
     let encoded = input.encode(&formatted.text)?;
@@ -1371,7 +1665,7 @@ fn format_job(
     )
     .map_err(|e| format!("{}: {e}", job.path.display()))?;
     let differs = original.as_str() != formatted.text;
-    let mut work = Work {
+    Ok(Work {
         original,
         formatted,
         encoded: None,
@@ -1379,11 +1673,7 @@ fn format_job(
         trace,
         details,
         cache_status,
-    };
-    if job.deferred_store.is_none() {
-        work.finish(job, args)?;
-    }
-    Ok(work)
+    })
 }
 
 type CachedFormat = (
@@ -1630,8 +1920,19 @@ fn print_trace(path: &Path, trace: &[StageTrace]) {
 }
 
 fn print_detail_trace(path: &Path, details: &[tift::trace::DetailTrace]) {
+    if !details.is_empty() {
+        let _ = write_detail_trace(&mut io::stderr().lock(), path, details);
+    }
+}
+
+fn write_detail_trace(
+    output: &mut impl Write,
+    path: &Path,
+    details: &[tift::trace::DetailTrace],
+) -> io::Result<()> {
     for event in details {
-        eprintln!(
+        writeln!(
+            output,
             "{}: detail: stage={}, action={}, input-lines={}..{}, output-lines={}..{}, \
                 input-bytes={}..{}, output-bytes={}..{}, original-bytes={}..{}, context={}, \
                 rule={}",
@@ -1650,10 +1951,11 @@ fn print_detail_trace(path: &Path, details: &[tift::trace::DetailTrace]) {
             event.original_bytes.end,
             event.context.as_deref().unwrap_or("none"),
             event.rule.as_deref().unwrap_or("none")
-        );
-        eprintln!("  before={:?}", event.before);
-        eprintln!("  after={:?}", event.after);
+        )?;
+        writeln!(output, "  before={:?}", event.before)?;
+        writeln!(output, "  after={:?}", event.after)?;
     }
+    Ok(())
 }
 
 fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
@@ -1680,12 +1982,12 @@ fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
 }
 
 fn encoding_trace(path: &Path, input: &source_encoding::SourceFile) {
-    eprintln!(
-        "{}: trace: input encoding: {}",
-        path.display(),
-        input.encoding()
-    );
-    if !input.is_utf8() {
+    report_encoding(path, input.encoding(), input.is_utf8());
+}
+
+fn report_encoding(path: &Path, encoding: &str, utf8: bool) {
+    eprintln!("{}: trace: input encoding: {encoding}", path.display());
+    if !utf8 {
         eprintln!(
             "{}: trace: stage byte counts and ranges address decoded UTF-8 text; original-bytes \
                 and diagnostics address original file bytes",
@@ -1700,15 +2002,18 @@ fn print_diff(
     source: &str,
     formatted: &str,
 ) -> Result<(), String> {
-    let name = path.display().to_string();
-    let diff = TextDiff::from_lines(source, formatted)
+    output
+        .write_all(diff_text(path, source, formatted).as_bytes())
+        .map_err(|e| format!("stdout: {e}"))
+}
+
+fn diff_text(path: &Path, source: &str, formatted: &str) -> String {
+    let name = path.display();
+    TextDiff::from_lines(source, formatted)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{name}"), &format!("b/{name}"))
-        .to_string();
-    output
-        .write_all(diff.as_bytes())
-        .map_err(|e| format!("stdout: {e}"))
+        .to_string()
 }
 
 struct TargetSnapshot {

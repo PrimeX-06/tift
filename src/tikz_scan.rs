@@ -119,7 +119,7 @@ pub fn group_end(
     None
 }
 
-/// The initial `$` inside a path coordinate selects TikZ's calc parser.
+/// The initial `$` inside a path coordinate selects `TikZ`'s calc parser.
 /// Braced text and option values can contain ordinary parenthesized TeX math.
 pub fn calc_openings(
     source: &str,

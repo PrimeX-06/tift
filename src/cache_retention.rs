@@ -19,6 +19,7 @@ static ROOTS: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::defa
 #[derive(Clone, Copy)]
 pub enum Namespace {
     ResultV2,
+    ResultV3,
     ProjectV1,
 }
 
@@ -26,13 +27,14 @@ impl Namespace {
     const fn directory(self) -> &'static str {
         match self {
             Self::ResultV2 => "v2",
+            Self::ResultV3 => "v3",
             Self::ProjectV1 => "project-v1",
         }
     }
 
     fn is_payload(self, name: &str, hash: &str) -> bool {
         match self {
-            Self::ResultV2 => name == format!("{hash}.json"),
+            Self::ResultV2 | Self::ResultV3 => name == format!("{hash}.json"),
             Self::ProjectV1 => name == hash,
         }
     }
@@ -45,7 +47,7 @@ pub fn identity(value: &[u8]) -> blake3::Hash {
 pub fn cache_path(directory: &Path, namespace: Namespace, key: &[u8]) -> PathBuf {
     let hash = identity(key).to_hex();
     let name = match namespace {
-        Namespace::ResultV2 => format!("{hash}.json"),
+        Namespace::ResultV2 | Namespace::ResultV3 => format!("{hash}.json"),
         Namespace::ProjectV1 => hash.to_string(),
     };
     directory.join(namespace.directory()).join(name)
@@ -248,7 +250,11 @@ struct Candidate {
 
 fn inventory(root: &Path) -> io::Result<HashMap<PathBuf, Candidate>> {
     let mut records = HashMap::new();
-    for namespace in [Namespace::ResultV2, Namespace::ProjectV1] {
+    for namespace in [
+        Namespace::ResultV2,
+        Namespace::ResultV3,
+        Namespace::ProjectV1,
+    ] {
         let parent = root.join(namespace.directory());
         match directory(&parent) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

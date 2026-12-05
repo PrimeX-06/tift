@@ -159,7 +159,11 @@ pub(super) fn format(
                 protected: &[],
             },
         )?;
-        let result = render_head(&aligned, prefix, source);
+        let result = render_head(
+            &super::edited_source(&body, 0..body.len(), &aligned),
+            prefix,
+            source,
+        );
         if result != source[start..end] {
             edits.replace(start..end, result);
         }

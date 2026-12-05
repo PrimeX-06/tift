@@ -260,6 +260,7 @@ fn root_document(model: &crate::source_model::SourceModel) -> Option<&syntax::Sh
         .find(|b| b.kind == BlockKind::Environment && b.name == "document" && b.parent.is_none())
 }
 /// Match the literal document environment in an expanded stream of project inputs.
+#[must_use]
 pub fn project_document_close(
     source: &str,
     opener: usize,
@@ -471,28 +472,52 @@ fn clean_whitespace<'s>(
 }
 
 fn whitespace_cleanup_needed(source: &str, config: &CompiledConfig) -> bool {
+    whitespace_cleanup_in(std::iter::once(source), config)
+}
+
+fn whitespace_cleanup_in<'s>(
+    pieces: impl Iterator<Item = &'s str>,
+    config: &CompiledConfig,
+) -> bool {
     let options = &config.config.whitespace;
     let maximum = options.blank_lines.limit();
     if !options.remove_trailing && maximum.is_none() {
         return false;
     }
     let mut blanks = 0usize;
-    for line in source.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let body = body.strip_suffix('\r').unwrap_or(body);
-        if options.remove_trailing && body.ends_with([' ', '\t']) {
-            return true;
+    let mut blank = true;
+    let mut trailing = false;
+    let mut carriage_return = false;
+    let mut has_content = false;
+    for part in pieces.flat_map(|piece| piece.split_inclusive('\n')) {
+        let body = part.strip_suffix('\n').unwrap_or(part);
+        if !body.is_empty() {
+            has_content = true;
+            if carriage_return {
+                blank = false;
+                trailing = false;
+            }
+            carriage_return = body.ends_with('\r');
+            let body = body.strip_suffix('\r').unwrap_or(body);
+            if !body.is_empty() {
+                trailing = body.ends_with([' ', '\t']);
+                blank &= maximum.is_some() && trailing && body.trim_matches([' ', '\t']).is_empty();
+            }
         }
-        if maximum.is_some() && body.trim_matches([' ', '\t']).is_empty() {
-            blanks += 1;
-            if maximum.is_some_and(|maximum| blanks > maximum) {
+        if part.ends_with('\n') {
+            blanks = if blank { blanks + 1 } else { 0 };
+            if options.remove_trailing && trailing || maximum.is_some_and(|limit| blanks > limit) {
                 return true;
             }
-        } else {
-            blanks = 0;
+            blank = true;
+            trailing = false;
+            carriage_return = false;
+            has_content = false;
         }
     }
-    false
+    has_content
+        && (options.remove_trailing && trailing
+            || blank && maximum.is_some_and(|limit| blanks >= limit))
 }
 
 fn clean_whitespace_parsed<'s>(

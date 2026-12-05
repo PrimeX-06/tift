@@ -75,7 +75,7 @@ pub(super) fn invocation_ranges(
     let mut ranges = Vec::new();
     Some(
         scan_invocation(source, name, cursor, context, |argument| {
-            ranges.push(argument)
+            ranges.push(argument);
         })?
         .map(|()| ranges),
     )

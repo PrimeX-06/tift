@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 - Preserve TikZ projection operators (`|-` and `-|`) and hyphenated node names in coordinate calculations passed to macros. Fix line breaks in `.pic` paths and indentation inside `coordinates` blocks.
 - Carry short verbatim delimiters from the preamble into included chapters. Recognize a document that ends in an included file.
+- Preserve code listings printed by Docstrip drivers and read legacy encodings declared in guarded preambles.
+- Reduce peak memory in multi-file formatting and reuse more parser and project state. Read cached results one file at a time.
 
 ## 0.2.5
 

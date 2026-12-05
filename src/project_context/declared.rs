@@ -94,29 +94,66 @@ pub(super) fn store(
     cache.flush().is_some()
 }
 
-pub(super) mod options {
-    use super::super::{Config, InferredSyntax};
+pub(super) mod files {
+    use super::super::{Config, FileImports, FileState, InferredSyntax};
     use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
-    #[expect(
-        clippy::ref_option,
-        reason = "Serde passes the optional manifest field by reference to its serialize_with callback."
-    )]
     pub fn serialize<S: serde::Serializer>(
-        options: &Option<Arc<Config>>,
+        files: &HashMap<PathBuf, FileState>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        options
-            .as_deref()
-            .map(InferredSyntax::from_config)
-            .serialize(serializer)
+        let mut table = Vec::new();
+        let mut indices = HashMap::new();
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, file)| {
+                let options = file.options.as_ref().map(|options| {
+                    *indices
+                        .entry((&options.syntax, &options.protect))
+                        .or_insert_with(|| {
+                            let index = table.len();
+                            table.push(InferredSyntax::from_config(options));
+                            index
+                        })
+                });
+                (path, file.end, options, &file.imports)
+            })
+            .collect();
+        (table, entries).serialize(serializer)
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Arc<Config>>, D::Error> {
-        Ok(Option::<InferredSyntax>::deserialize(deserializer)?
-            .map(|options| Arc::new(options.apply(&Config::default()))))
+    ) -> Result<HashMap<PathBuf, FileState>, D::Error> {
+        type Entry = (PathBuf, usize, Option<usize>, FileImports);
+        let (table, entries) = <(Vec<InferredSyntax>, Vec<Entry>)>::deserialize(deserializer)?;
+        let base = Config::default();
+        let table: Vec<_> = table
+            .into_iter()
+            .map(|options| Arc::new(options.apply(&base)))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(path, end, index, imports)| {
+                let options = index
+                    .map(|index| {
+                        table.get(index).cloned().ok_or_else(|| {
+                            serde::de::Error::custom("invalid project options index")
+                        })
+                    })
+                    .transpose()?;
+                Ok((
+                    path,
+                    FileState {
+                        end,
+                        options,
+                        imports,
+                    },
+                ))
+            })
+            .collect()
     }
 }

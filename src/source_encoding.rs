@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use encoding_rs::Encoding;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Codec {
+pub enum Codec {
     Utf8,
     Latin1,
     Viscii,
@@ -59,7 +59,7 @@ pub struct SourceFile {
 }
 
 #[derive(Clone)]
-pub(super) enum OriginalBytes {
+pub enum OriginalBytes {
     Text(Arc<String>),
     Encoded(Arc<Vec<u8>>),
 }
@@ -83,7 +83,7 @@ enum EncodingFallback {
     Default(Codec),
 }
 
-pub(super) struct EncodingProbe {
+pub struct EncodingProbe {
     bom: Option<Codec>,
     declared: Result<Option<Codec>, String>,
     binary_pgf: bool,
@@ -330,7 +330,7 @@ impl SourceFile {
         Ok((codec, fallback))
     }
 
-    pub(super) fn codec(&self) -> Codec {
+    pub(super) const fn codec(&self) -> Codec {
         self.codec
     }
 
@@ -457,14 +457,14 @@ fn declared_codec(bytes: &[u8], bom: Option<Codec>) -> Result<Option<Codec>, Str
 /// Docstrip assembles package and driver preambles from guarded source lines.
 /// Use a consistent inputenc option across the extracted preambles.
 fn docstrip_codec(source: &str) -> Option<Codec> {
-    if let Some(codec) = tex_codec(source) {
-        return Some(codec);
-    }
     static LOAD: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
         r"^\s*\\(?:RequirePackage|usepackage)\s*\[([\w-]+)\]\s*\{(?:inputenc|luainputenc|\\ifluatex\s+lua\\fi\s+inputenc)\}\s*(?:%.*)?$"
     ).expect("literal docstrip input encoding")
     });
+    if let Some(codec) = tex_codec(source) {
+        return Some(codec);
+    }
     let mut selected = None;
     let mut guards = Vec::new();
     for line in source.lines().map(str::trim) {
@@ -622,9 +622,8 @@ fn beamer_style_end(source: &str) -> Option<usize> {
             "usetheme" | "usefonttheme" | "usecolortheme" | "useinnertheme" | "useoutertheme" => {
                 "om"
             }
-            "setbeamercovered" | "setbeamersize" => "m",
+            "setbeamercovered" | "setbeamersize" | "setbeamertemplate" => "m",
             "setbeamerfont" | "setbeamerfont*" | "setbeamercolor" | "setbeamercolor*" => "mm",
-            "setbeamertemplate" => "m",
             _ => return None,
         };
         end = crate::syntax::arguments::signature_end(source, end, shape)?;

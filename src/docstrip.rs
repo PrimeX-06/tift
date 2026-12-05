@@ -90,6 +90,7 @@ pub fn format_docstrip(
 impl CompiledConfig {
     /// Apply a literal sibling DocInput relationship to the selected DTX input.
     #[doc(hidden)]
+    #[must_use]
     pub fn with_docinput_driver(&self, path: &std::path::Path, source: &str) -> Option<Self> {
         let filename = path.file_name()?.to_str()?;
         if !source.contains("{macrocode") {
@@ -98,7 +99,7 @@ impl CompiledConfig {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
+            .unwrap_or_else(|| std::path::Path::new("."));
         let referenced = std::fs::read_dir(parent).ok()?.flatten().any(|entry| {
             let sibling = entry.path();
             if sibling.file_name() == path.file_name()
@@ -149,11 +150,10 @@ fn driver_inputs(source: &str, filename: &str) -> bool {
         }
         let line = line.trim();
         if depth == 0 {
-            if line == r"\begin{document}" {
-                document = true;
-            }
-            if line == r"\end{document}" {
-                document = false;
+            match line {
+                r"\begin{document}" => document = true,
+                r"\end{document}" => document = false,
+                _ => (),
             }
             if document
                 && let Some(tail) = line.strip_prefix(r"\DocInput")
@@ -178,18 +178,7 @@ fn driver_inputs(source: &str, filename: &str) -> bool {
     false
 }
 
-/// A DocInput driver prints macrocode as a literal listing. Keep the physical
-/// offsets in the scan buffer so protection diagnostics address the original.
-pub(crate) fn literal_regions(
-    source: &str,
-    external_driver: bool,
-) -> Result<Vec<Range<usize>>, FormatError> {
-    let mut verbatim = None;
-    let mut extracts = Vec::new();
-    let mut ranges = Vec::new();
-    let mut start = None;
-    let mut printed_end = None;
-    let mut example: Option<(usize, &str)> = None;
+fn listing_environment_names(source: &str) -> std::collections::HashSet<&str> {
     let mut listing_names =
         std::collections::HashSet::from(["verbatim", "verbatim*", "lstlisting"]);
     for line in source.lines() {
@@ -201,6 +190,22 @@ pub(crate) fn literal_regions(
             listing_names.insert(name);
         }
     }
+    listing_names
+}
+
+/// A `DocInput` driver prints macrocode as a literal listing. Keep the physical
+/// offsets in the scan buffer so protection diagnostics address the original.
+pub fn literal_regions(
+    source: &str,
+    external_driver: bool,
+) -> Result<Vec<Range<usize>>, FormatError> {
+    let mut verbatim = None;
+    let mut extracts = Vec::new();
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut printed_end = None;
+    let mut example: Option<(usize, &str)> = None;
+    let listing_names = listing_environment_names(source);
     let mut offset = 0;
     let mut driver = external_driver;
     for line in source.split_inclusive('\n') {
@@ -293,7 +298,7 @@ pub(crate) fn literal_regions(
     Ok(code_layout::merged(extracts))
 }
 
-pub(crate) fn dtx_protection(
+pub fn dtx_protection(
     source: &str,
     settings: &crate::Config,
     config: &CompiledConfig,

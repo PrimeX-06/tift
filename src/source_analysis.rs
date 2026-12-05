@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use crate::Config;
 use crate::config::EnvironmentArguments;
+use crate::semantic_index::PositionMap;
 use crate::source_document::SourceDocument;
 use crate::source_model::SourceModel;
 use crate::syntax::{self, CompiledSyntax, MacroDefinition, ReaderWindow};
@@ -134,7 +135,7 @@ impl<'a> SourceAnalysis<'a> {
     pub(crate) fn constructed_commands(
         &self,
         protected: &[Range<usize>],
-    ) -> Cow<'_, HashMap<usize, (String, usize)>> {
+    ) -> Cow<'_, PositionMap<(String, usize)>> {
         // Some public block parsers use broader protection for metadata than
         // for lexing. A constructed command is meaningful only in the ranges
         // used to resolve it; those callers keep a separate owned result.

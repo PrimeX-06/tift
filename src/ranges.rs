@@ -702,7 +702,7 @@ impl<'source> LineKeys<'source> {
         }
     }
 
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.lines.len()
     }
 

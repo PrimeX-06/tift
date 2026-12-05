@@ -1,5 +1,6 @@
 use super::StageText;
 use super::StageTrace;
+use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FileKind, FormatError, syntax};
 
@@ -79,13 +80,43 @@ impl TexRule {
         1 << self as u8
     }
 
+    fn can_batch(self, text: &str, config: &CompiledConfig) -> bool {
+        match self {
+            Self::ProseSpaces
+            | Self::Description
+            | Self::ColumnSpecs
+            | Self::Trees
+            | Self::PlotTables
+            | Self::Foreach
+            | Self::Consecutive
+            | Self::TrailingComments => true,
+            Self::Alignment => crate::alignment::single_pass_alignment(text, config),
+            _ => false,
+        }
+    }
+
     fn local_edits(
         self,
         source: &str,
         config: &CompiledConfig,
         parsing: &mut ParseContext<'_>,
-    ) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+        joined: &mut bool,
+        combine_columns: bool,
+    ) -> Result<RuleEdits, FormatError> {
         match self {
+            Self::Consecutive => {
+                let plan =
+                    crate::argument_layout::consecutive::collect_edits(source, config, parsing)?;
+                if combine_columns {
+                    crate::wrap::comment_edits(source, config, parsing, plan)
+                } else {
+                    Ok(plan)
+                }
+            }
+            Self::TrailingComments => {
+                crate::wrap::comment_edits(source, config, parsing, RuleEdits::default())
+            }
+            Self::Alignment => crate::alignment::indented_edits(source, config, parsing, joined),
             Self::ProseSpaces => crate::wrap::prose_space_edits(source, config, parsing),
             Self::Description => crate::description::list_edits(source, config, parsing),
             Self::ColumnSpecs => crate::alignment::preamble_edits(source, config, parsing),
@@ -110,55 +141,28 @@ struct RuleState {
     changed: u32,
     code_activity: Option<crate::code_layout::Activity>,
     math_recheck: bool,
-    column_edits: Option<crate::edit_plan::EditPlan<'static>>,
 }
 
 impl RuleState {
-    fn enabled(
-        &mut self,
-        rule: TexRule,
-        text: &str,
-        kind: FileKind,
-        config: &CompiledConfig,
-    ) -> bool {
+    fn configured(&self, rule: TexRule, kind: FileKind, config: &CompiledConfig) -> bool {
         let settings = &config.config;
         match rule {
-            Macros => syntax::macro_layout_active(text, config),
-            Math => crate::math_layout::is_active(text, config),
-            Arguments => crate::argument_layout::is_active(text, config),
             ProseSpaces => {
                 kind == FileKind::Tex
                     && settings.wrap.mode == "preserve"
                     && settings.wrap.collapse_spaces
-                    && text.contains("  ")
             }
-            Description => {
-                settings.wrap.align_description
-                    && text.contains("description")
-                    && text.contains(r"\item")
-            }
+            Description => settings.wrap.align_description,
             TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
             Alignment => settings.alignment.enabled,
             TextAfter => crate::wrap::is_active(config, crate::wrap::Stage::After),
-
-            WhitespaceAfter => super::whitespace_cleanup_needed(text, config),
-            Code => {
-                let activity = crate::code_layout::activity(text, config);
-                self.code_activity = Some(activity);
-                activity.active()
-            }
-            MathFinal => {
-                self.changed & Code.bit() != 0
-                    && self.math_recheck
-                    && crate::math_layout::is_active(text, config)
-            }
+            MathFinal => self.changed & Code.bit() != 0 && self.math_recheck,
             MacrosFinal => self.changed & (Code.bit() | CLEANUP_INPUTS) != 0,
             WhitespaceFinal => {
-                (self.changed & Macros.bit() != 0
+                self.changed & Macros.bit() != 0
                     || self
                         .code_activity
-                        .is_some_and(crate::code_layout::Activity::active))
-                    && super::whitespace_cleanup_needed(text, config)
+                        .is_some_and(crate::code_layout::Activity::active)
             }
             ColumnSpecs => {
                 settings.alignment.column_spec != crate::alignment::ColumnSpecLayout::Preserve
@@ -170,13 +174,11 @@ impl RuleState {
             }
             Trees => {
                 settings.trees.mode != crate::tree_layout::TreeMode::Preserve
-                    || settings.trees.dirtree && text.contains(r"\dirtree")
+                    || settings.trees.dirtree
             }
             PlotTables => {
                 settings.breaks.enabled
-                    && (settings.breaks.pgfplots_tables && text.contains(r"\addplot")
-                        || settings.breaks.pgfplots_named_tables
-                            && text.contains(r"\pgfplotstableread"))
+                    && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables)
             }
             Foreach => {
                 settings.arguments.foreach_lists
@@ -184,6 +186,33 @@ impl RuleState {
             }
             Consecutive => settings.arguments.align_consecutive,
             TrailingComments => settings.comments.align_trailing,
+            _ => true,
+        }
+    }
+
+    fn enabled(&mut self, rule: TexRule, text: &str, config: &CompiledConfig) -> bool {
+        let settings = &config.config;
+        match rule {
+            Macros => syntax::macro_layout_active(text, config),
+            Math | MathFinal => crate::math_layout::is_active(text, config),
+            Arguments => crate::argument_layout::is_active(text, config),
+            ProseSpaces => text.contains("  "),
+            Description => text.contains("description") && text.contains(r"\item"),
+            WhitespaceAfter | WhitespaceFinal => super::whitespace_cleanup_needed(text, config),
+            Code => {
+                let activity = crate::code_layout::activity(text, config);
+                self.code_activity = Some(activity);
+                activity.active()
+            }
+            Trees => {
+                settings.trees.mode != crate::tree_layout::TreeMode::Preserve
+                    || settings.trees.dirtree && text.contains(r"\dirtree")
+            }
+            PlotTables => {
+                settings.breaks.pgfplots_tables && text.contains(r"\addplot")
+                    || settings.breaks.pgfplots_named_tables && text.contains(r"\pgfplotstableread")
+            }
+            _ => true,
         }
     }
 
@@ -234,18 +263,12 @@ impl RuleState {
                 self.math_recheck = output.math_recheck;
                 Ok(output.text)
             }
-            ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach => rule
-                .local_edits(source, config, parsing)?
+            ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach
+            | Consecutive | TrailingComments => rule
+                .local_edits(source, config, parsing, &mut false, false)?
                 .edits
                 .resolve_first_wins()
                 .apply_borrowing(source),
-            Consecutive => crate::argument_layout::consecutive::format(source, config, parsing),
-            TrailingComments => crate::wrap::align_comments_after_edits(
-                source,
-                config,
-                parsing,
-                self.column_edits.take().unwrap_or_default(),
-            ),
         };
         result.map(StageText::from)
     }
@@ -262,44 +285,79 @@ pub(super) fn format_tex_rules(
     let mut state = RuleState::default();
     let mut batch = crate::edit_plan::LayoutBatch::default();
     let settings = &config.config;
+    let batchable = trace.is_none() && crate::parse_context::position_independent_grammar(config);
+    let combine_columns =
+        batchable && settings.arguments.align_consecutive && settings.comments.align_trailing;
     for &rule in TexRule::ORDER {
-        let local = matches!(
-            rule,
-            ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach
-        );
-        if (!local || batch.requires_snapshot())
+        if matches!(rule, WhitespaceAfter) && state.changed & CLEANUP_INPUTS == 0 {
+            continue;
+        }
+        let configured = state.configured(rule, kind, config);
+        if trace.is_none() && (!configured || matches!(rule, TrailingComments) && combine_columns) {
+            continue;
+        }
+        if !batch.is_empty()
+            && match rule {
+                WhitespaceAfter | WhitespaceFinal => {
+                    !super::whitespace_cleanup_in(batch.fragments(text), config)
+                }
+                Code if !batch.requires_snapshot() => !state.enabled(rule, text, config),
+                MacrosFinal if !batch.requires_snapshot() => {
+                    !syntax::macro_layout_active(text, config)
+                }
+                _ => false,
+            }
+        {
+            continue;
+        }
+        if batch.requires_snapshot()
             && let Some(output) = batch.flush(text)?
         {
             *text = StageText::owned(output);
         }
+        let local = batchable && configured && rule.can_batch(text, config);
+        if !local && let Some(output) = batch.flush(text)? {
+            *text = StageText::owned(output);
+        }
         text.bind(parsing);
-        // The two horizontal alignment passes share token positions. When
-        // individual trace stages are requested, materialize each stage for
-        // its own timing, coordinates and diff.
-        if matches!(rule, Consecutive)
-            && settings.arguments.align_consecutive
-            && settings.comments.align_trailing
-            && trace.is_none()
-        {
-            state.column_edits = Some(crate::argument_layout::consecutive::collect_edits(
-                text, config, parsing,
-            )?);
-            continue;
-        }
-        if matches!(rule, WhitespaceAfter) && state.changed & CLEANUP_INPUTS == 0 {
-            continue;
-        }
-        let enabled = state.enabled(rule, text, kind, config);
-        if local && enabled && trace.is_none() {
-            let mut proposals = rule.local_edits(text, config, parsing)?;
-            if batch.affects(&proposals.reads) {
+        let enabled = configured && state.enabled(rule, text, config);
+        if local && enabled {
+            let mut joined = false;
+            let proposals = rule.local_edits(text, config, parsing, &mut joined, combine_columns);
+            let proposals = if !batch.is_empty()
+                && proposals
+                    .as_ref()
+                    .map_or(true, |rule| batch.conflicts(rule))
+            {
                 if let Some(output) = batch.flush(text)? {
                     *text = StageText::owned(output);
                     text.bind(parsing);
                 }
-                proposals = rule.local_edits(text, config, parsing)?;
+                joined = false;
+                rule.local_edits(text, config, parsing, &mut joined, combine_columns)?
+            } else {
+                proposals?
+            };
+            if batch.queue(text, proposals) {
+                state.changed |= rule.bit();
+                if !batch.requires_snapshot() && text.contains('\\') {
+                    let analysis = parsing
+                        .snapshot(text, false, false)?
+                        .analysis(&config.config);
+                    batch.observe_declarations(analysis.model());
+                }
             }
-            batch.queue(text, proposals);
+            if joined {
+                if let Some(output) = batch.flush(text)? {
+                    *text = StageText::owned(output);
+                    text.bind(parsing);
+                }
+                if let std::borrow::Cow::Owned(output) =
+                    crate::alignment::recheck_joined_cells(text, kind, config, parsing)?
+                {
+                    *text = StageText::owned(output);
+                }
+            }
             continue;
         }
         let edited = super::optional_stage(

@@ -13,8 +13,67 @@ use crate::source_model::{
 };
 use crate::syntax::xparse::ArgumentSlot;
 
+#[derive(Debug, Clone)]
+pub struct PositionMap<T>(Vec<(usize, T)>);
+
+impl<T> Default for PositionMap<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> PositionMap<T> {
+    pub(crate) fn get(&self, at: usize) -> Option<&T> {
+        let index = self.0.binary_search_by_key(&at, |entry| entry.0).ok()?;
+        Some(&self.0[index].1)
+    }
+
+    pub(crate) fn contains_key(&self, at: usize) -> bool {
+        self.get(at).is_some()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn insert(&mut self, at: usize, value: T) {
+        if self.0.last().is_none_or(|entry| entry.0 < at) {
+            self.0.push((at, value));
+        } else {
+            match self.0.binary_search_by_key(&at, |entry| entry.0) {
+                Ok(index) => self.0[index].1 = value,
+                Err(index) => self.0.insert(index, (at, value)),
+            }
+        }
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().map(|entry| &mut entry.1)
+    }
+
+    fn project_keys(&mut self, change: &SourceChange) {
+        let start = self.0.partition_point(|entry| entry.0 < change.old.end);
+        for (at, _) in &mut self.0[start..] {
+            *at = change.position(*at);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn iter(&self) -> impl Iterator<Item = (&usize, &T)> {
+        self.0.iter().map(|entry| (&entry.0, &entry.1))
+    }
+}
+
+impl<T> From<HashMap<usize, T>> for PositionMap<T> {
+    fn from(map: HashMap<usize, T>) -> Self {
+        let mut entries: Vec<_> = map.into_iter().collect();
+        entries.sort_unstable_by_key(|entry| entry.0);
+        Self(entries)
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct InvocationRules(HashMap<String, RuleVersions>);
+pub struct InvocationRules(HashMap<String, RuleVersions>);
 
 struct RuleVersions {
     first: Arc<ResolvedRule>,
@@ -64,18 +123,18 @@ pub struct SemanticIndex {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) environment_declarations: Vec<EnvironmentDeclaration>,
     pub(crate) environment_declaration_names: HashSet<String>,
-    pub(crate) environment_arguments: HashMap<usize, EnvironmentArguments>,
-    pub(crate) environment_header_starts: HashMap<usize, usize>,
-    pub(crate) explicit_wrapper_ends: HashMap<usize, usize>,
+    pub(crate) environment_arguments: PositionMap<EnvironmentArguments>,
+    pub(crate) environment_header_starts: PositionMap<usize>,
+    pub(crate) explicit_wrapper_ends: PositionMap<usize>,
     pub(crate) context: ContextIndex,
     pub(crate) conditionals: Vec<Conditional>,
     pub(crate) rules: Vec<SyntaxRule>,
     /// Where each spanless builtin rule first entered the ordered registry.
     pub(crate) builtin_first: HashMap<String, usize>,
-    pub(crate) boundaries: HashMap<usize, EnvironmentAlias>,
-    pub(crate) group_openers: HashSet<usize>,
-    pub(crate) group_closers: HashSet<usize>,
-    pub(crate) inline_math_shifts: HashSet<usize>,
+    pub(crate) boundaries: PositionMap<EnvironmentAlias>,
+    pub(crate) group_openers: PositionMap<()>,
+    pub(crate) group_closers: PositionMap<()>,
+    pub(crate) inline_math_shifts: PositionMap<()>,
     pub(crate) exported: BTreeMap<String, EnvironmentAlias>,
     pub(crate) exported_unknown: HashSet<String>,
     pub(crate) exported_environments: BTreeMap<String, Option<EnvironmentArguments>>,
@@ -84,10 +143,10 @@ pub struct SemanticIndex {
     pub(crate) exported_columns: BTreeMap<String, Option<String>>,
     pub(crate) registry: HashMap<String, SyntaxRule>,
     pub(crate) invocations: Vec<InvocationRule>,
-    pub(crate) invocation_arguments: HashMap<usize, Vec<ArgumentSlot>>,
+    pub(crate) invocation_arguments: PositionMap<Vec<ArgumentSlot>>,
     pub(crate) stored_arguments: Vec<Range<usize>>,
-    pub(crate) inferred_math_signatures: HashMap<usize, (&'static str, &'static str)>,
-    pub(crate) constructed: HashMap<usize, (String, usize)>,
+    pub(crate) inferred_math_signatures: PositionMap<(&'static str, &'static str)>,
+    pub(crate) constructed: PositionMap<(String, usize)>,
     pub(crate) opaque: Vec<Range<usize>>,
     pub(crate) protected: Vec<Range<usize>>,
     pub(crate) document_class: Option<String>,
@@ -124,9 +183,9 @@ impl SemanticIndex {
             format!("rules: {:?}", self.rules),
             map("builtin first", self.builtin_first.iter()),
             map("boundaries", self.boundaries.iter()),
-            set("group openers", self.group_openers.iter()),
-            set("group closers", self.group_closers.iter()),
-            set("inline math shifts", self.inline_math_shifts.iter()),
+            map("group openers", self.group_openers.iter()),
+            map("group closers", self.group_closers.iter()),
+            map("inline math shifts", self.inline_math_shifts.iter()),
             format!("exported: {:?}", self.exported),
             set("exported unknown", self.exported_unknown.iter()),
             format!("exported environments: {:?}", self.exported_environments),
@@ -147,12 +206,6 @@ impl SemanticIndex {
 
     /// Updates a settled index after a text reader emitted no semantic events.
     pub(crate) fn project_text(&mut self, change: &SourceChange) {
-        fn keys<T>(map: &mut HashMap<usize, T>, change: &SourceChange) {
-            *map = map
-                .drain()
-                .map(|(at, value)| (change.position(at), value))
-                .collect();
-        }
         if change.old.end == change.new.end {
             return;
         }
@@ -211,20 +264,16 @@ impl SemanticIndex {
         for (_, end) in self.constructed.values_mut() {
             *end = change.position(*end);
         }
-        keys(&mut self.environment_arguments, change);
-        keys(&mut self.environment_header_starts, change);
-        keys(&mut self.explicit_wrapper_ends, change);
-        keys(&mut self.boundaries, change);
-        keys(&mut self.invocation_arguments, change);
-        keys(&mut self.inferred_math_signatures, change);
-        keys(&mut self.constructed, change);
-        for set in [
-            &mut self.group_openers,
-            &mut self.group_closers,
-            &mut self.inline_math_shifts,
-        ] {
-            *set = set.drain().map(|at| change.position(at)).collect();
-        }
+        self.environment_arguments.project_keys(change);
+        self.environment_header_starts.project_keys(change);
+        self.explicit_wrapper_ends.project_keys(change);
+        self.boundaries.project_keys(change);
+        self.invocation_arguments.project_keys(change);
+        self.inferred_math_signatures.project_keys(change);
+        self.constructed.project_keys(change);
+        self.group_openers.project_keys(change);
+        self.group_closers.project_keys(change);
+        self.inline_math_shifts.project_keys(change);
         self.context.project_positions(change);
     }
 }

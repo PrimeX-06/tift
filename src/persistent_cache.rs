@@ -1,28 +1,27 @@
 //! Best-effort CLI result storage. Project configuration is prepared afresh
 //! before lookup; in-process analysis reuse is independent of this storage.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::value::RawValue;
 use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
 pub use super::cache_retention::default_directory;
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct PersistentCache {
     configs: Mutex<HashMap<usize, Arc<Options>>>,
-    groups: HashMap<(blake3::Hash, blake3::Hash), Arc<Group>>,
     default_directory: OnceLock<Option<PathBuf>>,
 }
 
 struct Options {
-    _config: Arc<CompiledConfig>,
+    _config: Weak<CompiledConfig>,
     fingerprint: OnceLock<Option<blake3::Hash>>,
 }
 
@@ -38,30 +37,35 @@ pub struct Request {
     key: String,
 }
 
+pub struct PendingRequest {
+    slot: Slot,
+    input: blake3::Hash,
+}
+
+impl PendingRequest {
+    pub fn finish(self, input_graph: Option<blake3::Hash>) -> Request {
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.input.as_bytes());
+        field(
+            &mut hash,
+            input_graph.as_ref().map_or(&[], |graph| graph.as_bytes()),
+        );
+        Request {
+            slot: self.slot,
+            key: hash.finalize().to_hex().to_string(),
+        }
+    }
+}
+
 pub struct Slot {
-    group: Arc<Group>,
-    name: String,
+    path: PathBuf,
     kind: u8,
 }
 
 impl Slot {
     pub fn may_hit(&self) -> bool {
-        self.group.entries().contains_key(&self.name)
+        self.path.is_file()
     }
-}
-
-struct Group {
-    path: PathBuf,
-    lease: OnceLock<Option<super::cache_retention::Lease>>,
-    entries: OnceLock<BTreeMap<String, Box<RawValue>>>,
-    pending: Mutex<BTreeMap<String, Box<RawValue>>>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GroupFile<Entries> {
-    schema: u32,
-    entries: Entries,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,7 +118,7 @@ impl Serialize for Warnings<'_> {
 }
 
 impl PersistentCache {
-    pub fn slot(&mut self, path: &Path, kind: FileKind, config: &CompiledConfig) -> Option<Slot> {
+    pub fn slot(&self, path: &Path, kind: FileKind, config: &CompiledConfig) -> Option<Slot> {
         if !config.config.cache.enabled {
             return None;
         }
@@ -140,28 +144,12 @@ impl PersistentCache {
         let mut slot = blake3::Hasher::new();
         field(&mut slot, path.as_os_str().as_encoded_bytes());
         slot.update(&[kind]);
-        let parent = path.parent().unwrap_or(path);
-        let group_name = super::cache_retention::identity(parent.as_os_str().as_encoded_bytes());
-        let directory_id =
-            super::cache_retention::identity(directory.as_os_str().as_encoded_bytes());
-        let group = self
-            .groups
-            .entry((directory_id, group_name))
-            .or_insert_with(|| {
-                Arc::new(Group {
-                    path: super::cache_retention::cache_path(
-                        &directory,
-                        super::cache_retention::Namespace::ResultV2,
-                        parent.as_os_str().as_encoded_bytes(),
-                    ),
-                    lease: OnceLock::new(),
-                    entries: OnceLock::new(),
-                    pending: Mutex::default(),
-                })
-            });
         Some(Slot {
-            group: Arc::clone(group),
-            name: slot.finalize().to_hex().to_string(),
+            path: super::cache_retention::cache_path(
+                &directory,
+                super::cache_retention::Namespace::ResultV3,
+                slot.finalize().as_bytes(),
+            ),
             kind,
         })
     }
@@ -175,7 +163,7 @@ impl PersistentCache {
                 .entry(identity)
                 .or_insert_with(|| {
                     Arc::new(Options {
-                        _config: Arc::clone(config),
+                        _config: Arc::downgrade(config),
                         fingerprint: OnceLock::new(),
                     })
                 }),
@@ -238,25 +226,32 @@ impl PersistentCache {
         config: &Arc<CompiledConfig>,
         input_graph: Option<blake3::Hash>,
     ) -> Option<Request> {
+        Some(
+            self.pending_request(slot, source, config)?
+                .finish(input_graph),
+        )
+    }
+
+    pub fn pending_request(
+        &self,
+        slot: Slot,
+        source: &str,
+        config: &Arc<CompiledConfig>,
+    ) -> Option<PendingRequest> {
         let engine = engine_hash()?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"tift-result-cache-v3");
         hash.update(engine.as_bytes());
         hash.update(self.config_fingerprint(config)?.as_bytes());
         hash.update(&[slot.kind]);
-        field(
-            &mut hash,
-            input_graph.as_ref().map_or(&[], |graph| graph.as_bytes()),
-        );
         field(&mut hash, source.as_bytes());
-        let key = hash.finalize().to_hex().to_string();
-        Some(Request { slot, key })
+        Some(PendingRequest {
+            slot,
+            input: hash.finalize(),
+        })
     }
 
-    pub fn flush(&self) {
-        for group in self.groups.values() {
-            group.flush();
-        }
+    pub fn maintain() {
         super::cache_retention::maintain();
     }
 }
@@ -268,8 +263,10 @@ impl Request {
         field(&mut hash, ranges.to_string().as_bytes());
         Self {
             slot: Slot {
-                group: Arc::clone(&self.slot.group),
-                name: format!("{}.selection", self.slot.name),
+                path: self.slot.path.with_file_name(format!(
+                    "{}.json",
+                    blake3::hash(self.slot.path.file_name().unwrap().as_encoded_bytes()).to_hex()
+                )),
                 kind: self.slot.kind,
             },
             key: hash.finalize().to_hex().to_string(),
@@ -277,9 +274,24 @@ impl Request {
     }
 
     pub fn load(&self, source: &str) -> Option<FormatOutput> {
-        let raw = self.slot.group.entries().get(&self.slot.name)?;
+        let path = &self.slot.path;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
+        let _lease = super::cache_retention::Lease::acquire(path)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?.checked_add(1)?);
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return None;
+        }
         let entry: Entry<String, Vec<StoredDiagnostic<String>>> =
-            serde_json::from_str(raw.get()).ok()?;
+            serde_json::from_slice(&bytes).ok()?;
+        drop(bytes);
         if entry.schema != SCHEMA
             || entry.key != self.key
             || entry.checksum
@@ -332,113 +344,42 @@ impl Request {
             diagnostics: warnings,
             checksum: digest.as_str(),
         };
-        if let Ok(entry) = serde_json::value::to_raw_value(&entry)
-            && let Ok(mut pending) = self.slot.group.pending.lock()
-        {
-            pending.insert(self.slot.name.clone(), entry);
-        }
-    }
-}
-
-impl Group {
-    fn lease(&self) -> Option<&super::cache_retention::Lease> {
-        self.lease
-            .get_or_init(|| super::cache_retention::Lease::acquire(&self.path))
-            .as_ref()
-    }
-
-    fn entries(&self) -> &BTreeMap<String, Box<RawValue>> {
-        self.entries.get_or_init(|| {
-            if self.path.is_file() && self.lease().is_some() {
-                read_group(&self.path).unwrap_or_default()
-            } else {
-                BTreeMap::new()
-            }
-        })
-    }
-
-    fn flush(&self) {
-        use std::io::{BufWriter, Write};
-
-        let Ok(mut pending) = self.pending.lock() else {
+        let path = &self.slot.path;
+        let Some(parent) = path.parent() else {
             return;
         };
-        if pending.is_empty() {
-            return;
-        }
-        let Some(parent) = self.path.parent() else {
+        let Some(lease) = super::cache_retention::Lease::acquire(path) else {
             return;
         };
-        let Some(lease) = self.lease() else { return };
-        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| !metadata.is_file()) {
-            return;
-        }
-        // An OS lock survives neither process exit nor a crash. Keeping its
-        // inode in place ensures independent processes lock the same object.
-        let lock_path = super::cache_retention::lock_path(&self.path);
+        let lock_path = super::cache_retention::lock_path(path);
         let Ok(_lock) = super::cache_retention::lock(
             &lock_path,
             super::cache_retention::LockMode::TryExclusive,
         ) else {
             return;
         };
-        let current = read_group(&self.path).unwrap_or_default();
-        let updates = std::mem::take(&mut *pending);
-        let entries: BTreeMap<_, _> = self
-            .entries
-            .get()
-            .into_iter()
-            .flatten()
-            .chain(&current)
-            .chain(&updates)
-            .map(|(slot, entry)| (slot.as_str(), entry.as_ref()))
-            .collect();
-        let file = GroupFile {
-            schema: SCHEMA,
-            entries,
-        };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;
         };
         let written = {
             let mut writer = BufWriter::new(&mut temporary);
-            serde_json::to_writer(&mut writer, &file).is_ok() && writer.flush().is_ok()
+            serde_json::to_writer(&mut writer, &entry).is_ok() && writer.flush().is_ok()
         };
-        if !written
-            || temporary
-                .as_file()
-                .metadata()
-                .map_or(true, |metadata| metadata.len() > MAX_ENTRY_BYTES)
-        {
+        if !written {
             return;
         }
-        let old = fs::metadata(&self.path).map_or(0, |metadata| metadata.len());
-        if super::cache_retention::publish(temporary.into_temp_path(), &self.path).is_ok()
-            && let Ok(meta) = fs::metadata(&self.path)
-        {
-            lease.published(old, meta.len());
+        let Ok(metadata) = temporary.as_file().metadata() else {
+            return;
+        };
+        let size = metadata.len();
+        if size > MAX_ENTRY_BYTES {
+            return;
+        }
+        let old = fs::metadata(path).map_or(0, |metadata| metadata.len());
+        if super::cache_retention::publish(temporary.into_temp_path(), path).is_ok() {
+            lease.published(old, size);
         }
     }
-}
-
-fn read_group(path: &Path) -> Option<BTreeMap<String, Box<RawValue>>> {
-    use std::io::Read;
-
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_ENTRY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
-        return None;
-    }
-    let file: GroupFile<BTreeMap<String, Box<RawValue>>> = serde_json::from_slice(&bytes).ok()?;
-    (file.schema == SCHEMA).then_some(file.entries)
 }
 
 fn checksum<'a>(

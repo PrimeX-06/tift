@@ -33,40 +33,113 @@ pub struct LayoutBatch {
 }
 
 impl LayoutBatch {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub(crate) fn fragments<'a>(&'a self, source: &'a str) -> impl Iterator<Item = &'a str> {
+        let mut offset = 0;
+        let unchanged_tail = self.edits.edits.last().map_or(0, |edit| edit.range.end);
+        self.edits
+            .edits
+            .iter()
+            .flat_map(move |edit| {
+                let before = &source[offset..edit.range.start];
+                offset = edit.range.end;
+                [before, edit.replacement.as_ref()]
+            })
+            .chain(std::iter::once(&source[unchanged_tail..]))
+    }
+
     pub(crate) const fn requires_snapshot(&self) -> bool {
         self.requires_snapshot
+    }
+
+    pub(crate) fn observe_declarations(&mut self, model: &crate::source_model::SourceModel) {
+        self.requires_snapshot |= model
+            .declarations()
+            .iter()
+            .map(|declaration| &declaration.span)
+            .chain(
+                model
+                    .environment_declarations()
+                    .iter()
+                    .map(|declaration| &declaration.span),
+            )
+            .any(|range| self.affects(std::slice::from_ref(range)));
     }
 
     pub(crate) fn affects(&self, reads: &[Range<usize>]) -> bool {
         reads.iter().any(|read| {
             let edits = &self.edits.edits;
-            let start = edits.partition_point(|edit| edit.range.end <= read.start);
+            let start = edits.partition_point(|edit| edit.range.end < read.start);
             edits
                 .get(start)
-                .is_some_and(|edit| edit.range.start < read.end)
+                .is_some_and(|edit| edit.range.start <= read.end)
         })
     }
 
-    pub(crate) fn queue(&mut self, source: &str, rule: RuleEdits) {
+    pub(crate) fn conflicts(&self, rule: &RuleEdits) -> bool {
+        self.affects(&rule.reads)
+            || rule
+                .edits
+                .edits
+                .iter()
+                .any(|write| self.affects(std::slice::from_ref(&write.range)))
+    }
+
+    pub(crate) fn queue(&mut self, source: &str, rule: RuleEdits) -> bool {
         let mut next = rule.edits.resolve_first_wins();
         next.edits
             .retain(|edit| source[edit.range.clone()] != *edit.replacement);
         if next.is_empty() {
-            return;
+            return false;
         }
         // Reordering a control sequence or changing the global newline
         // preference may affect readers even outside the edited construct.
+        let structural_byte = |byte: &u8| matches!(byte, b'{' | b'}' | b'[' | b']' | b'$');
+        let mut check_newlines = false;
         self.requires_snapshot |= next.edits.iter().any(|edit| {
             let old = &source[edit.range.clone()];
             let new = edit.replacement.as_ref();
-            old.contains(['\\', '^'])
-                || new.contains(['\\', '^'])
-                || old.contains("\r\n") && !new.contains("\r\n")
+            let previous = source.as_bytes().get(edit.range.start.wrapping_sub(1));
+            check_newlines |= old.contains('\r') || new.contains('\r') || previous == Some(&b'\r');
+            old.contains(['\\', '^', '%'])
+                || new.contains(['\\', '^', '%'])
+                || previous == Some(&b'\\')
+                || old
+                    .bytes()
+                    .filter(structural_byte)
+                    .ne(new.bytes().filter(structural_byte))
+                || previous.is_some_and(u8::is_ascii_alphabetic)
+                    && source[..edit.range.start]
+                        .trim_end_matches(|ch: char| ch.is_ascii_alphabetic() || ch == '@')
+                        .ends_with('\\')
+                    && [old, new].into_iter().any(|fragment| {
+                        fragment
+                            .chars()
+                            .next()
+                            .or_else(|| source[edit.range.end..].chars().next())
+                            .is_some_and(|ch| ch.is_alphabetic() || ch == '@')
+                    })
         });
         self.edits.edits.extend(next.edits);
         self.edits
             .edits
             .sort_by_key(|edit| (edit.range.start, edit.range.end));
+        if check_newlines && !self.requires_snapshot {
+            let mut previous_cr = false;
+            let projected_crlf = self
+                .fragments(source)
+                .filter(|piece| !piece.is_empty())
+                .any(|piece| {
+                    let contains = previous_cr && piece.starts_with('\n') || piece.contains("\r\n");
+                    previous_cr = piece.ends_with('\r');
+                    contains
+                });
+            self.requires_snapshot = projected_crlf != source.contains("\r\n");
+        }
+        true
     }
 
     pub(crate) fn flush(&mut self, text: &str) -> Result<Option<String>, FormatError> {

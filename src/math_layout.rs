@@ -1333,7 +1333,7 @@ impl<'document> Editor<'document> {
         }
     }
 
-    fn finish<'s>(self, original: &'s str) -> Cow<'s, str> {
+    fn finish(self, original: &str) -> Cow<'_, str> {
         self.edits
             .apply_borrowing_with_last_start_wins(original)
             .expect("math edits are valid source ranges")

@@ -1230,10 +1230,11 @@ pub(crate) fn format_arguments_with_context<'s>(
 ) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     use std::borrow::Cow;
 
-    let mut text = Cow::Borrowed(source);
-    if load_arguments_present(source, config) {
-        text = Cow::Owned(normalize_load_arguments(source, config, parsing)?);
-    }
+    let mut text = if load_arguments_present(source, config) {
+        Cow::Owned(normalize_load_arguments(source, config, parsing)?)
+    } else {
+        Cow::Borrowed(source)
+    };
     if declaration_lists::is_active(&text, config) {
         text = Cow::Owned(declaration_lists::format(&text, config, parsing)?);
     }

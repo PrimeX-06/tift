@@ -179,8 +179,6 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         "multlined"
         // sidecap.sty orders relative caption width before float placement.
         | "SCfigure" | "SCtable" | "SCfigure*" | "SCtable*" => "oo",
-        // longmath.sty reads the vertical alignment followed by the width.
-        "longmath" | "longmath*" => "om",
         // subcaption.sty:73--110 delegates these boxes to minipage.
         "subfigure" | "subtable" | "subcaptionblock"
         // varwidth.sty reads the maximum width before its text body.
@@ -208,6 +206,8 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         "Parallel" => "omm",
         // parcolumns.sty selects a column count after its key list.
         "parcolumns"
+        // longmath.sty reads the vertical alignment followed by the width.
+        | "longmath" | "longmath*"
         | "tcboxedraster" | "tcboxeditemize"
         // These signatures also describe the protected opening token.
         | "minted" | "tcbexternal"

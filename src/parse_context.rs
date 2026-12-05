@@ -13,7 +13,7 @@ use crate::source_document::{SourceChange, SourceDocument};
 use crate::syntax::{self, Environment, SharedBlock as Block, Token};
 use crate::{CompiledConfig, FormatError};
 
-fn position_independent_grammar(config: &CompiledConfig) -> bool {
+pub fn position_independent_grammar(config: &CompiledConfig) -> bool {
     let grammar = &config.config.syntax;
     !(!grammar.special.is_empty()
         || grammar.command_pattern.is_some()
@@ -21,6 +21,14 @@ fn position_independent_grammar(config: &CompiledConfig) -> bool {
         || grammar.item_pattern.is_some()
         || grammar.condition_pattern.is_some()
         || grammar.argument_between.is_some()
+        || grammar
+            .column_import_events
+            .iter()
+            .any(|e| e.at != 0 && e.loader.is_none())
+        || grammar
+            .verbatim_environment_events
+            .iter()
+            .any(|e| e.at != 0 && e.loader.is_none())
         || grammar
             .package_load_events
             .iter()
@@ -119,7 +127,6 @@ fn valid_margin_edits(
 pub struct ParseContext<'a> {
     config: &'a CompiledConfig,
     parsed: Option<ParsedText>,
-    initial: Option<Rc<AnalysisMemo>>,
     stage_text: Option<std::sync::Weak<String>>,
 }
 
@@ -190,11 +197,9 @@ impl<'a> ParseContext<'a> {
             }
             parsed
         });
-        let initial = parsed.as_ref().map(|parsed| Rc::clone(&parsed.metadata));
         Self {
             config,
             parsed,
-            initial,
             stage_text: None,
         }
     }
@@ -202,7 +207,6 @@ impl<'a> ParseContext<'a> {
         Self {
             config,
             parsed: None,
-            initial: None,
             stage_text: None,
         }
     }
@@ -321,27 +325,19 @@ impl<'a> ParseContext<'a> {
             .as_ref()
             .is_none_or(|parsed| !parsed.document.matches(source))
         {
-            if let Some(metadata) = self.initial.as_ref().filter(|metadata| {
-                metadata
-                    .existing_model()
-                    .is_some_and(|model| model.document().matches(source))
-            }) {
-                self.parsed = Some(ParsedText::from_analysis(Rc::clone(metadata)));
-            } else {
-                let document = self.source_document(source);
-                if !self.project_whitespace(&document) && !self.project_plain_text(&document) {
-                    let model = crate::source_model::SourceModel::rescan_document(
-                        document.clone(),
-                        self.config,
-                        self.parsed
-                            .as_ref()
-                            .and_then(|parsed| parsed.metadata.existing_model()),
-                    )?;
-                    let mut parsed =
-                        ParsedText::from_analysis(Rc::new(AnalysisMemo::with_model(model)));
-                    parsed.document = document;
-                    self.parsed = Some(parsed);
-                }
+            let document = self.source_document(source);
+            if !self.project_whitespace(&document) && !self.project_plain_text(&document) {
+                let model = crate::source_model::SourceModel::rescan_document(
+                    document.clone(),
+                    self.config,
+                    self.parsed
+                        .as_ref()
+                        .and_then(|parsed| parsed.metadata.existing_model()),
+                )?;
+                let mut parsed =
+                    ParsedText::from_analysis(Rc::new(AnalysisMemo::with_model(model)));
+                parsed.document = document;
+                self.parsed = Some(parsed);
             }
         }
         let parsed = self.parsed.as_mut().expect("current source snapshot");

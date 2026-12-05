@@ -43,10 +43,10 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
         // xltabular consumes placement, then forwards width/columns to tabularx.
         "xltabular" => "omm",
         // spreadtab.sty takes settings and one group containing the backend header.
-        "spreadtab" => "om",
+        "spreadtab"
         // array.sty: \@array[#1]#2; longtable.sty: \LT@array[#1]#2.
         // xtab/supertabular likewise read a placement option before columns.
-        "tabular" | "tabu" | "longtabu" | "array" | "longtable" | "xtabular" | "mpxtabular"
+        | "tabular" | "tabu" | "longtabu" | "array" | "longtable" | "xtabular" | "mpxtabular"
         | "supertabular" | "mpsupertabular"
         // tabularray's NewTblrEnviron uses { O{} m +b }. The mandatory inner
         // options include colspec; brackets after them belong to the first cell.

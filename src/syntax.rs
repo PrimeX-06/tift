@@ -26,6 +26,7 @@ pub(crate) use crate::block_storage::SharedBlock;
 use crate::block_storage::{BlockName, NamePool, NameStore, OwnedNames, StructuralBlock};
 use crate::config::SyntaxConfig;
 use crate::lexical_index::{RawTokenStream, SourceTokenKind, SourceTokens};
+use crate::semantic_index::PositionMap;
 use crate::source_document::SourceDocument;
 use crate::{Config, FormatError};
 use std::borrow::Cow;
@@ -1108,16 +1109,17 @@ pub(crate) fn constant_constructed_commands(
     source: &str,
     config: &Config,
     protected: &[Range<usize>],
-) -> HashMap<usize, (String, usize)> {
+) -> PositionMap<(String, usize)> {
     if !source.match_indices("\\csname").any(|(start, _)| {
         !is_protected(start, protected)
             && command_at(source, start).is_some_and(|(name, _)| name == "csname")
             && literal_csname(source, start).is_none()
     }) {
-        return HashMap::new();
+        return PositionMap::default();
     }
     crate::literal_expansion::LiteralExpansionIndex::build(source, config, protected)
         .into_constructed_commands()
+        .into()
 }
 
 /// Returns the byte after the matching closer, skipping comments and control sequences.
@@ -5128,7 +5130,7 @@ fn add_conditional_environment_protection_until(
                 }
             }
             TokenKind::Command => {
-                let cached_constructed = constructed_commands.get(&token.span.start);
+                let cached_constructed = constructed_commands.get(token.span.start);
                 let literal_constructed = cached_constructed
                     .is_none()
                     .then(|| literal_csname(source, token.span.start))
@@ -8110,10 +8112,10 @@ fn protected_ranges_with_inferred_environments_inner(
                     tikz_text_openings.extend(crate::tikz::node_text_openings(source, base, end));
                 }
                 let url_path = base == "path"
-                    && !in_drawing
-                    && !(source.as_bytes().get(skip_space(source, end)) == Some(&b'}')
-                        && source[..pos].trim_end().ends_with('{'))
-                    && !crate::tikz_scan::path_option_operand(source, end)
+                    && !(in_drawing
+                        || (source.as_bytes().get(skip_space(source, end)) == Some(&b'}')
+                            && source[..pos].trim_end().ends_with('{'))
+                        || crate::tikz_scan::path_option_operand(source, end))
                     && (package_context.at(pos).has_package("url")
                         || package_context.at(pos).has_package("hyperref"));
                 if (matches!(base, "url" | "nolinkurl") || url_path)
@@ -9224,14 +9226,14 @@ impl LexMathState {
         mut pos: usize,
         control: Option<(&str, usize)>,
         model: Option<&crate::source_model::SourceModel>,
-        constructed_commands: &HashMap<usize, (String, usize)>,
+        constructed_commands: &PositionMap<(String, usize)>,
     ) -> Result<(TokenKind, usize), FormatError> {
         let kind = if let Some(alias) = model.and_then(|model| model.boundary_at(pos)) {
             pos = model
                 .and_then(|model| {
                     model
                         .explicit_wrapper_end(pos)
-                        .or_else(|| model.constructed_commands().get(&pos).map(|(_, end)| *end))
+                        .or_else(|| model.constructed_commands().get(pos).map(|(_, end)| *end))
                 })
                 .unwrap_or_else(|| control.expect("resolved alias token").1);
             self.pending_text_mode = false;
@@ -9292,7 +9294,7 @@ impl LexMathState {
                 TokenKind::Command
             } else {
                 pos = constructed_commands
-                    .get(&pos)
+                    .get(pos)
                     .map(|(_, finish)| *finish)
                     .or_else(|| literal_csname(source, pos).map(|(_, finish)| finish))
                     .unwrap_or_else(|| {
@@ -9402,7 +9404,7 @@ fn lex_with_constructed_commands(
     config: &Config,
     compiled: &CompiledSyntax,
     ranges: &[Range<usize>],
-    constructed_commands: &HashMap<usize, (String, usize)>,
+    constructed_commands: &PositionMap<(String, usize)>,
     model: Option<&crate::source_model::SourceModel>,
     token_start_limit: usize,
 ) -> Result<Vec<Token>, FormatError> {
@@ -10787,7 +10789,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                 }
             }
             TokenKind::Command => {
-                let cached_constructed = constructed_commands.get(&token.span.start);
+                let cached_constructed = constructed_commands.get(token.span.start);
                 let literal_constructed = cached_constructed
                     .is_none()
                     .then(|| literal_csname(source, token.span.start))

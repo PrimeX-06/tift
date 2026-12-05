@@ -15,7 +15,7 @@ use crate::lexical_index::{
     AppendLexicalIndex, AppendProtectedTokens, LexicalIndex, PrefixGroupPairs, RawTokenStream,
     SourceTokens,
 };
-use crate::semantic_index::{InvocationRules, SemanticIndex};
+use crate::semantic_index::{InvocationRules, PositionMap, SemanticIndex};
 use crate::source_document::SourceDocument;
 use crate::{CompiledConfig, Config, Diagnostic, Severity, syntax};
 
@@ -535,7 +535,7 @@ impl ExportReaderPositions {
         config: &Config,
         tokens: &[SourceToken],
         loaders: Option<&LoaderPositions>,
-        constructed: HashMap<usize, (String, usize)>,
+        constructed: PositionMap<(String, usize)>,
         tables: ExportTables,
     ) -> SemanticIndex {
         let mut semantic = SemanticIndex::for_source(config, loaders);
@@ -729,7 +729,7 @@ impl ProjectExportIndex {
         let constructed = if self.may_construct {
             syntax::constant_constructed_commands(source, config, ranges)
         } else {
-            HashMap::new()
+            PositionMap::default()
         };
         self.positions
             .analyze(
@@ -1770,13 +1770,13 @@ impl SourceModel {
         &self,
         at: usize,
     ) -> Option<&EnvironmentArguments> {
-        self.semantic.environment_arguments.get(&at)
+        self.semantic.environment_arguments.get(at)
     }
 
     pub(crate) fn environment_arguments_after(&self, at: usize) -> Option<&EnvironmentArguments> {
         self.semantic
             .environment_arguments
-            .get(self.semantic.environment_header_starts.get(&at)?)
+            .get(*self.semantic.environment_header_starts.get(at)?)
     }
     pub(crate) const fn invocation_context_at(
         &self,
@@ -1823,19 +1823,19 @@ impl SourceModel {
     /// Looks up an environment boundary resolved at this exact byte offset.
     #[must_use]
     pub fn boundary_at(&self, at: usize) -> Option<&EnvironmentAlias> {
-        self.semantic.boundaries.get(&at)
+        self.semantic.boundaries.get(at)
     }
     pub(crate) fn explicit_wrapper_end(&self, at: usize) -> Option<usize> {
-        self.semantic.explicit_wrapper_ends.get(&at).copied()
+        self.semantic.explicit_wrapper_ends.get(at).copied()
     }
     pub(crate) fn opens_group_at(&self, at: usize) -> bool {
-        self.semantic.group_openers.contains(&at)
+        self.semantic.group_openers.contains_key(at)
     }
     pub(crate) fn closes_group_at(&self, at: usize) -> bool {
-        self.semantic.group_closers.contains(&at)
+        self.semantic.group_closers.contains_key(at)
     }
     pub(crate) fn inline_math_shift_at(&self, at: usize) -> bool {
-        self.semantic.inline_math_shifts.contains(&at)
+        self.semantic.inline_math_shifts.contains_key(at)
     }
     /// Looks up a command's argument specification in the final rule registry.
     #[must_use]
@@ -1866,7 +1866,7 @@ impl SourceModel {
     ) -> Option<&[syntax::xparse::ArgumentSlot]> {
         self.semantic
             .invocation_arguments
-            .get(&at)
+            .get(at)
             .map(Vec::as_slice)
     }
     /// Operands proven to be stored or ignored by their source definition.
@@ -1881,10 +1881,10 @@ impl SourceModel {
     ) -> Option<crate::packages::math::Signature> {
         self.semantic
             .inferred_math_signatures
-            .get(&at)
+            .get(at)
             .map(|&(shape, domains)| crate::packages::math::Signature { shape, domains })
     }
-    pub(crate) const fn constructed_commands(&self) -> &HashMap<usize, (String, usize)> {
+    pub(crate) const fn constructed_commands(&self) -> &PositionMap<(String, usize)> {
         &self.semantic.constructed
     }
     /// Returns the known environment aliases available to an importing source.
@@ -1950,17 +1950,17 @@ impl SemanticIndex {
             declarations: Vec::new(),
             environment_declarations: Vec::new(),
             environment_declaration_names: HashSet::new(),
-            environment_arguments: HashMap::new(),
-            environment_header_starts: HashMap::new(),
-            explicit_wrapper_ends: HashMap::new(),
+            environment_arguments: PositionMap::default(),
+            environment_header_starts: PositionMap::default(),
+            explicit_wrapper_ends: PositionMap::default(),
             context: crate::packages::context::ContextIndex::with_config(config, loaders),
             conditionals: Vec::new(),
             rules: Vec::new(),
             builtin_first: HashMap::new(),
-            boundaries: HashMap::new(),
-            group_openers: HashSet::new(),
-            group_closers: HashSet::new(),
-            inline_math_shifts: HashSet::new(),
+            boundaries: PositionMap::default(),
+            group_openers: PositionMap::default(),
+            group_closers: PositionMap::default(),
+            inline_math_shifts: PositionMap::default(),
             exported: BTreeMap::new(),
             exported_unknown: HashSet::new(),
             exported_environments: BTreeMap::new(),
@@ -1969,10 +1969,10 @@ impl SemanticIndex {
             exported_commands: BTreeMap::new(),
             registry: HashMap::new(),
             invocations: Vec::new(),
-            invocation_arguments: HashMap::new(),
+            invocation_arguments: PositionMap::default(),
             stored_arguments: Vec::new(),
-            inferred_math_signatures: HashMap::new(),
-            constructed: HashMap::new(),
+            inferred_math_signatures: PositionMap::default(),
+            constructed: PositionMap::default(),
             opaque: Vec::new(),
             protected: Vec::new(),
             document_class: None,
@@ -1993,7 +1993,7 @@ impl SemanticReader<'_> {
             opaque_verbatim_declarations(self.source, token).is_some()
                 || token.control(self.source).is_some_and(|(name, end)| {
                     let name = name.trim_end_matches('*');
-                    self.semantic.constructed.contains_key(&token.span.start)
+                    self.semantic.constructed.contains_key(token.span.start)
                         || match name {
                             "include" => false,
                             "input" => crate::packages::context::input_package_at(self.source, end)
@@ -2347,7 +2347,7 @@ impl SemanticReader<'_> {
                 pos += 1;
                 continue;
             };
-            let constructed = self.semantic.constructed.get(&start);
+            let constructed = self.semantic.constructed.get(start);
             let end = constructed.map_or(end, |(_, finish)| *finish);
             let control = constructed.map_or(control, |(name, _)| name.as_str());
             let name = control.trim_end_matches('*');
@@ -2421,7 +2421,7 @@ impl SemanticReader<'_> {
                 && called == target
             {
                 self.semantic.protected.push(start..finish);
-                self.semantic.group_closers.insert(call);
+                self.semantic.group_closers.insert(call, ());
                 restore_scope(&mut bindings, &mut scopes);
                 pos = token_after_read(self.tokens, pos, after_call);
                 continue;
@@ -2637,7 +2637,7 @@ impl SemanticReader<'_> {
                     }
                 }
                 if let RuleMeaning::Arguments(arguments) = &rule.meaning
-                    && !self.semantic.invocation_arguments.contains_key(&start)
+                    && !self.semantic.invocation_arguments.contains_key(start)
                     && let Some(signature) = arguments.signature.as_deref()
                     && let Some(span) = syntax::arguments::unclosed_argument(
                         self.source,
@@ -3443,13 +3443,13 @@ impl SemanticReader<'_> {
                         .then_some(&Replacement::RestartArgument)
                 });
             if matches!(replacement, Some(Replacement::GroupBegin)) {
-                self.semantic.group_openers.insert(start);
+                self.semantic.group_openers.insert(start, ());
                 scopes.push(BindingScope {
                     start,
                     ..Default::default()
                 });
             } else if matches!(replacement, Some(Replacement::InlineMathShift)) {
-                self.semantic.inline_math_shifts.insert(start);
+                self.semantic.inline_math_shifts.insert(start, ());
             } else if let Some(restart) = replacement.filter(|r| r.is_restart())
                 && certain
                 && control == name
@@ -4503,6 +4503,10 @@ fn normalize_equivalent_branches(body: &str) -> Option<String> {
 /// stand for neutral arguments only after each invocation proves those
 /// operands;
 /// dynamic names prevent that proof and delayed declarations remain data.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The environment effect follows a single ordered walk over the body"
+)]
 fn body_has_environment_effect(
     body: &str,
     config: &Config,
@@ -4674,6 +4678,10 @@ fn literal_option_list(value: &str, bindings: &HashMap<String, Binding>) -> bool
     true
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The opening and closing wrapper checks share the same local binding state"
+)]
 fn neutral_constructed_wrapper(
     body: &str,
     default: Option<&str>,

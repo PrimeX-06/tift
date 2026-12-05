@@ -182,6 +182,10 @@ impl MathModes {
         result.index_environments();
         Ok(result)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The grammar of math and text transitions shares one block stack"
+    )]
     fn collect_blocks(
         &mut self,
         source: &str,

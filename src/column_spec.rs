@@ -51,10 +51,8 @@ pub fn preamble_edits(
                 .environment_arguments
                 .contains_key(&env.name)
             || syntax::is_protected(env.begin.start, &parsed.protected)
+            || analysis.declared_environments().contains(&env.name)
         {
-            continue;
-        }
-        if analysis.declared_environments().contains(&env.name) {
             continue;
         }
         let header_end = crate::layout::environment_header_end(
@@ -116,6 +114,9 @@ pub fn preamble_edits(
         let replacement =
             render_preamble(text, &columns, preamble.boundary, newline, &indent, &unit);
         plan.edits.replace(body, replacement);
+    }
+    if let Some(declared) = declared {
+        plan.reads.extend(declared.reads);
     }
     Ok(plan)
 }
@@ -457,6 +458,7 @@ pub fn column_declaration(source: &str, end: usize) -> Option<(&str, Range<usize
 pub(super) struct TypeHistory {
     initial: DeclaredTypes,
     changes: Vec<(usize, DeclaredTypes)>,
+    pub(super) reads: Vec<Range<usize>>,
 }
 
 impl TypeHistory {
@@ -535,6 +537,9 @@ pub(super) fn declared_types(
         if (selector || column || row)
             && let Some(body) = group(source, skip(source, end), b'{', b'}')
         {
+            let read_end =
+                column_declaration(source, end).map_or(body.end + 1, |(_, span)| span.end);
+            history.reads.push(token.span.start..read_end);
             let letter = source[body.clone()].trim();
             if selector {
                 declared.selectors.insert(letter.to_owned());

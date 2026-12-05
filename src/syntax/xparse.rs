@@ -320,7 +320,8 @@ impl Signature {
                     let Some(next) = inner.find(['}', '\\']) else {
                         break;
                     };
-                    rest = inner[next..].strip_prefix('}').unwrap_or(&inner[next..]);
+                    let tail = &inner[next..];
+                    rest = tail.strip_prefix('}').unwrap_or(tail);
                 } else if let Some(first) = tail.chars().next() {
                     rest = &tail[first.len_utf8()..];
                 } else {

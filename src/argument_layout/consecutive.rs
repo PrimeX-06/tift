@@ -1,6 +1,6 @@
 //! Align only the separators between complete, adjacent command calls.
 
-use crate::edit_plan::{EditOrigin, EditPlan};
+use crate::edit_plan::{EditOrigin, EditPlan, RuleEdits};
 use crate::parse_context::ParseContext;
 use crate::source_model::{RuleMeaning, SourceModel};
 use crate::{CompiledConfig, FormatError, syntax, wrap};
@@ -25,36 +25,32 @@ impl Row<'_> {
     }
 }
 
-pub fn format<'s>(
-    source: &'s str,
-    config: &CompiledConfig,
-    parsing: &mut ParseContext<'_>,
-) -> Result<std::borrow::Cow<'s, str>, FormatError> {
-    collect_edits(source, config, parsing)?.apply_borrowing(source)
-}
-
 pub fn collect_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<EditPlan<'static>, FormatError> {
+) -> Result<RuleEdits, FormatError> {
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
     let limit = config.config.wrap.columns;
     let tab = config.config.indent.width.max(1);
     let mut group: Vec<Row<'_>> = Vec::new();
-    let mut edits = EditPlan::new();
-    let mut offset = 0;
+    let mut plan = RuleEdits::default();
+    let mut offset = 0usize;
     for physical in source.split_inclusive('\n') {
         let line = physical.trim_end_matches(['\r', '\n']);
-        let next = row(source, line, offset, model, config);
+        if line.contains('\\') {
+            plan.reads
+                .push(offset.saturating_sub(1)..offset + physical.len());
+        }
+        let next = row(source, line, offset, model, config, &mut plan.reads);
         if !group
             .last()
             .zip(next.as_ref())
             .is_some_and(|(last, next)| last.matches(next))
         {
-            align(source, &group, limit, tab, &mut edits);
+            align(source, &group, limit, tab, &mut plan.edits);
             group.clear();
         }
         if let Some(next) = next {
@@ -62,8 +58,8 @@ pub fn collect_edits(
         }
         offset += physical.len();
     }
-    align(source, &group, limit, tab, &mut edits);
-    Ok(edits)
+    align(source, &group, limit, tab, &mut plan.edits);
+    Ok(plan)
 }
 
 fn alignment_signature(raw: String) -> Option<String> {
@@ -96,6 +92,7 @@ fn row<'a>(
     offset: usize,
     model: &SourceModel,
     config: &CompiledConfig,
+    reads: &mut Vec<Range<usize>>,
 ) -> Option<Row<'a>> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let indent = &line[..line.len() - trimmed.len()];
@@ -129,10 +126,18 @@ fn row<'a>(
     let final_arg = args.last()?;
     let last = final_arg.range.end;
     // A trailing optional argument may start on the next physical line.
-    if final_arg.slot + 1 < spacing.len()
-        && grammar.end(source, offset + start..source.len())? != offset + last
-    {
-        return None;
+    if final_arg.slot + 1 < spacing.len() {
+        let end = grammar.end(source, offset + start..source.len());
+        let lookahead = crate::trivia::skip(source, offset + last);
+        reads.push(
+            offset + last
+                ..end
+                    .unwrap_or(source.len())
+                    .max(source.ceil_char_boundary((lookahead + 1).min(source.len()))),
+        );
+        if end? != offset + last {
+            return None;
+        }
     }
     let tail = line[last..].trim_start_matches([' ', '\t']);
     if !tail.is_empty() && !tail.starts_with('%') {

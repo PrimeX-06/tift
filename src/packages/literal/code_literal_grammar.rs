@@ -55,6 +55,10 @@ pub fn context_verbatim(name: &str, context: &super::InvocationContext<'_>) -> b
             && context.has_package("tcolorbox.doc.s_main")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep package command signatures and literal argument ranges together"
+)]
 pub fn context_command_data_ranges(
     source: &str,
     name: &str,

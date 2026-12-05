@@ -3,7 +3,7 @@
 //! Delimiters are located once per environment. TeX groups, comments, escaped
 //! characters, protected spans, and child environments are opaque to that scan.
 
-use crate::edit_plan::EditPlan;
+use crate::edit_plan::{EditPlan, RuleEdits};
 use crate::math_layout::MathWrap;
 use crate::parse_context::{ParseContext, ParsedText};
 use crate::source_analysis::SourceAnalysis;
@@ -678,10 +678,11 @@ pub(crate) fn format_alignment_after_indent<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
-    let mut text = Cow::Borrowed(source);
-    if config.config.alignment.enabled && source.contains(r"\tablehead") {
-        text = Cow::Owned(repeated_heads::format(source, config, parsing)?);
-    }
+    let mut text = if config.config.alignment.enabled && source.contains(r"\tablehead") {
+        Cow::Owned(repeated_heads::format(source, config, parsing)?)
+    } else {
+        Cow::Borrowed(source)
+    };
     let mut joined = false;
     if text.contains("mqty")
         || text.contains("matrixquantity")
@@ -699,22 +700,8 @@ pub(crate) fn format_alignment_after_indent<'s>(
     )? {
         text = Cow::Owned(aligned);
     }
-    if joined {
-        if crate::math_layout::is_active(&text, config)
-            && let Cow::Owned(formatted) =
-                crate::math_layout::format_math_with_context(&text, kind, config, parsing)?
-        {
-            text = Cow::Owned(formatted);
-        }
-        if let Cow::Owned(aligned) = format_alignment_with_context(
-            &text,
-            config,
-            AlignmentInput::Aligned,
-            parsing,
-            &mut false,
-        )? {
-            text = Cow::Owned(aligned);
-        }
+    if joined && let Cow::Owned(aligned) = recheck_joined_cells(&text, kind, config, parsing)? {
+        text = Cow::Owned(aligned);
     }
     if let Cow::Owned(formatted) = hanging_nested_alignment_indentation(&text, config, parsing)? {
         text = Cow::Owned(formatted);
@@ -725,6 +712,51 @@ pub(crate) fn format_alignment_after_indent<'s>(
         )?);
     }
     Ok(text)
+}
+
+pub(crate) fn recheck_joined_cells<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Cow<'s, str>, FormatError> {
+    let mut text = if crate::math_layout::is_active(source, config) {
+        crate::math_layout::format_math_with_context(source, kind, config, parsing)?
+    } else {
+        Cow::Borrowed(source)
+    };
+    if let Cow::Owned(aligned) =
+        format_alignment_with_context(&text, config, AlignmentInput::Aligned, parsing, &mut false)?
+    {
+        text = Cow::Owned(aligned);
+    }
+    Ok(text)
+}
+
+pub(crate) fn single_pass_alignment(source: &str, config: &CompiledConfig) -> bool {
+    ![
+        r"\tablehead",
+        "mqty",
+        "matrixquantity",
+        "Matrixstack",
+        r"\tabbedVectorstack",
+        r"\xymatrix",
+    ]
+    .iter()
+    .any(|marker| source.contains(marker))
+        && !config.alignment.rules.values().any(|rule| {
+            rule.settings.enabled
+                && rule.settings.nested_environment_indent == NestedEnvironmentIndent::Hanging
+        })
+}
+
+pub(crate) fn indented_edits(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+    joined: &mut bool,
+) -> Result<RuleEdits, FormatError> {
+    alignment_edits(source, config, AlignmentInput::Indented, parsing, joined)
 }
 
 #[path = "packages/alignment/repeated_heads.rs"]
@@ -1041,8 +1073,20 @@ fn format_alignment_with_context<'s>(
     parsing: &mut ParseContext<'_>,
     joined_cells: &mut bool,
 ) -> Result<Cow<'s, str>, FormatError> {
+    alignment_edits(source, config, input, parsing, joined_cells)?
+        .edits
+        .apply_borrowing(source)
+}
+
+fn alignment_edits(
+    source: &str,
+    config: &CompiledConfig,
+    input: AlignmentInput,
+    parsing: &mut ParseContext<'_>,
+    joined_cells: &mut bool,
+) -> Result<RuleEdits, FormatError> {
     let Some(syntax) = AlignmentSyntax::detect(source, config) else {
-        return Ok(source.into());
+        return Ok(RuleEdits::default());
     };
     let parsed = parsing.snapshot(source, true, syntax.structure_needed)?;
     let environments = parsed.environment_ranges(&config.config)?;
@@ -1050,11 +1094,11 @@ fn format_alignment_with_context<'s>(
         AlignmentDocument::from_parsed(source, config, parsed, environments, syntax.has_code_after);
     let (mut blocks, all_environment_ranges) = doc.blocks(parsed, environments, &syntax)?;
     if blocks.is_empty() {
-        return Ok(source.into());
+        return Ok(RuleEdits::default());
     }
     let uncovered_environment = next_uncovered_ranges(&all_environment_ranges);
     let roots = nest_alignment_blocks(&mut blocks);
-    let mut rendered = vec![String::new(); blocks.len()];
+    let mut rendered = vec![Vec::new(); blocks.len()];
     let tree = AlignmentTree {
         blocks: &blocks,
         roots: &roots,
@@ -1063,24 +1107,34 @@ fn format_alignment_with_context<'s>(
         input,
     };
     for index in (0..blocks.len()).rev() {
-        rendered[index] = doc.render(&tree, index, &rendered, joined_cells)?;
-        for &child in &blocks[index].children {
-            rendered[child] = String::new();
-        }
+        let children = match blocks[index].children.as_slice() {
+            [child] => std::mem::take(&mut rendered[*child]),
+            children => children
+                .iter()
+                .flat_map(|&child| std::mem::take(&mut rendered[child]))
+                .collect(),
+        };
+        rendered[index] = doc.render(&tree, index, children, joined_cells)?;
     }
-    let mut edits = EditPlan::new();
+    let mut result = RuleEdits {
+        reads: doc.declared_column_types.reads,
+        ..RuleEdits::default()
+    };
     let mut cursor = 0;
     for root in roots {
+        let block = &blocks[root];
+        let start = source[..block.begin].rfind('\n').map_or(0, |at| at + 1);
+        result.reads.push(start..block.end);
         let body = blocks[root].body.clone();
         if body.start < cursor {
             continue;
         }
         cursor = body.end;
-        if source[body.clone()] != rendered[root] {
-            edits.replace(body, std::mem::take(&mut rendered[root]));
+        for (range, replacement) in std::mem::take(&mut rendered[root]) {
+            result.edits.replace(range, replacement);
         }
     }
-    edits.apply_borrowing(source)
+    Ok(result)
 }
 
 fn data_ends(
@@ -1569,9 +1623,9 @@ impl AlignmentDocument<'_> {
         rule: &CompiledRule,
         content_start: usize,
         opaque: &[Range<usize>],
-        children: Vec<(Range<usize>, &str)>,
+        mut children: BodyEdits,
         joined_cells: &mut bool,
-    ) -> Result<String, FormatError> {
+    ) -> Result<BodyEdits, FormatError> {
         let Self {
             source,
             config,
@@ -1617,14 +1671,9 @@ impl AlignmentDocument<'_> {
                 }
             }
         }
-        let mut edits = children;
-        edits.extend(
-            joins
-                .iter()
-                .map(|(range, text)| (range.clone(), text.as_str())),
-        );
-        edits.sort_unstable_by_key(|(range, _)| range.start);
-        Ok(apply_edits(source, block.body.clone(), &edits))
+        children.extend(joins);
+        children.sort_unstable_by_key(|(range, _)| range.start);
+        Ok(children)
     }
 
     fn row_fold(
@@ -1760,34 +1809,6 @@ impl AlignmentDocument<'_> {
             None
         }
     }
-    fn finish_body(
-        &self,
-        block: &Block,
-        content_start: usize,
-        data_end: usize,
-        children: &[(Range<usize>, &str)],
-        mut formatted: String,
-    ) -> Result<String, FormatError> {
-        let Self { source, config, .. } = self;
-        if data_end < block.body.end {
-            formatted.push_str(&edited_source(source, data_end..block.body.end, children));
-        }
-        let formatted = if let Some(indent) = &block.markup_indent {
-            indent_markup_body(&formatted, indent, config)?
-        } else {
-            formatted
-        };
-        let body = if block.body.start == content_start {
-            formatted
-        } else {
-            let mut body =
-                String::with_capacity(content_start - block.body.start + formatted.len());
-            body.push_str(&source[block.body.start..content_start]);
-            body.push_str(&formatted);
-            body
-        };
-        Ok(body)
-    }
     fn content_start(&self, block: &Block) -> usize {
         let Self {
             source,
@@ -1821,9 +1842,9 @@ impl AlignmentDocument<'_> {
         &self,
         tree: &AlignmentTree,
         index: usize,
-        rendered: &[String],
+        children: BodyEdits,
         joined_cells: &mut bool,
-    ) -> Result<String, FormatError> {
+    ) -> Result<BodyEdits, FormatError> {
         let Self {
             source,
             config,
@@ -1832,22 +1853,12 @@ impl AlignmentDocument<'_> {
             data_ends,
             ..
         } = self;
-        let AlignmentTree {
-            blocks,
-            ranges,
-            uncovered,
-            input,
-            roots,
-        } = *tree;
+        let blocks = tree.blocks;
         let block = &blocks[index];
         let declared_column_types = declared_column_types.at(block.begin);
         let rule = &config.alignment.rules[&block.name];
-        let children = if rule.settings.format_children {
-            block
-                .children
-                .iter()
-                .map(|&child| (blocks[child].body.clone(), rendered[child].as_str()))
-                .collect::<Vec<_>>()
+        let mut children = if rule.settings.format_children {
+            children
         } else {
             Vec::new()
         };
@@ -1859,10 +1870,14 @@ impl AlignmentDocument<'_> {
                         !cols.is_empty() && cols.bytes().all(|byte| b"lcrLCR".contains(&byte))
                     }))
         {
-            return Ok(edited_source(source, block.body.clone(), &children).into_owned());
+            return Ok(children);
         }
-        let opaque =
-            alignment_opaque_ranges(content_start..block.body.end, ranges, uncovered, protected);
+        let opaque = alignment_opaque_ranges(
+            content_start..block.body.end,
+            tree.ranges,
+            tree.uncovered,
+            protected,
+        );
         let diagram_rule = self.diagram_rule(block, rule, content_start)?;
         let rule = diagram_rule.as_ref().unwrap_or(rule);
         let math_cells = self.math_cells(block, rule, &opaque);
@@ -1898,6 +1913,7 @@ impl AlignmentDocument<'_> {
             fold.is_some(),
             label_layout.is_some() || self.supports_intertext(block),
         )?;
+        children.retain(|(range, _)| range.start >= content_start);
         let formatted = format_rows(
             source,
             rows,
@@ -1905,10 +1921,10 @@ impl AlignmentDocument<'_> {
             &children,
             &opaque,
             RowLayoutContext {
-                nested_alignment: roots.binary_search(&index).is_err(),
+                nested_alignment: tree.roots.binary_search(&index).is_err(),
                 math_cells: math_cells.as_ref(),
                 joined_cells,
-                input,
+                input: tree.input,
                 tab_width: config.config.indent.width,
                 column_spec: columns.as_ref(),
                 column_environment: block.environment.then_some(block.name.as_str()),
@@ -1918,7 +1934,17 @@ impl AlignmentDocument<'_> {
                 protected,
             },
         )?;
-        self.finish_body(block, content_start, data_end, &children, formatted)
+        let mut edits = overlay_rows(source, children, formatted);
+        if let Some(indent) = &block.markup_indent {
+            let range = content_start..block.body.end;
+            let text = edited_source(source, range.clone(), &edits);
+            let indented = indent_markup_body(&text, indent, config)?;
+            edits.clear();
+            if indented != source[range.clone()] {
+                edits.push((range, indented));
+            }
+        }
+        Ok(edits)
     }
 }
 
@@ -2188,14 +2214,87 @@ fn indent_markup_body(
     edits.apply_ordered(source)
 }
 
-fn apply_edits(source: &str, range: Range<usize>, edits: &[(Range<usize>, &str)]) -> String {
-    edited_source(source, range, edits).into_owned()
+type BodyEdits = Vec<(Range<usize>, String)>;
+
+fn overlay_rows(source: &str, children: BodyEdits, rows: BodyEdits) -> BodyEdits {
+    if rows.is_empty() {
+        return children;
+    }
+    let mut children = children.into_iter().peekable();
+    let mut result = Vec::new();
+    for (range, text) in rows {
+        while children
+            .peek()
+            .is_some_and(|(child, _)| child.end <= range.start)
+        {
+            result.push(children.next().unwrap());
+        }
+        while children
+            .next_if(|(child, _)| child.start < range.end)
+            .is_some()
+        {}
+        push_row_edits(source, range, text, &mut result);
+    }
+    result.extend(children);
+    result
+}
+
+fn push_row_edits(source: &str, range: Range<usize>, text: String, edits: &mut BodyEdits) {
+    let original = &source[range.clone()];
+    if original == text {
+        return;
+    }
+    let checkpoint = edits.len();
+    let mut retained = 0usize;
+    let (mut before, mut after) = (0, 0);
+    while before < original.len() || after < text.len() {
+        let common = original.as_bytes()[before..]
+            .iter()
+            .zip(&text.as_bytes()[after..])
+            .take_while(|(left, right)| left == right)
+            .count();
+        before += common;
+        after += common;
+        let old_spaces = original.as_bytes()[before..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let new_spaces = text.as_bytes()[after..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if before == original.len() && after == text.len() {
+            return;
+        }
+        let anchor = if old_spaces == 0 {
+            original[..original.floor_char_boundary(before)]
+                .chars()
+                .next_back()
+                .map_or(0, char::len_utf8)
+        } else {
+            0
+        };
+        retained += size_of::<(Range<usize>, String)>() + anchor + new_spaces;
+        if old_spaces == 0 && (new_spaces == 0 || anchor == 0 || common < anchor)
+            || retained >= text.len()
+        {
+            edits.truncate(checkpoint);
+            edits.push((range, text));
+            return;
+        }
+        edits.push((
+            range.start + before - anchor..range.start + before + old_spaces,
+            text[after - anchor..after + new_spaces].to_owned(),
+        ));
+        before += old_spaces;
+        after += new_spaces;
+    }
 }
 
 fn edited_source<'a>(
     source: &'a str,
     range: Range<usize>,
-    edits: &[(Range<usize>, &str)],
+    edits: &[(Range<usize>, String)],
 ) -> Cow<'a, str> {
     let first = edits.partition_point(|(edit, _)| edit.end <= range.start);
     let relevant = edits[first..]
@@ -2677,7 +2776,7 @@ fn measure_cell<'a>(
 fn trimmed_cell_text<'a>(
     source: &'a str,
     body_source: Range<usize>,
-    children: &[(Range<usize>, &str)],
+    children: &[(Range<usize>, String)],
 ) -> Cow<'a, str> {
     let text = edited_source(source, body_source, children);
     let left = text.len() - text.trim_start_matches([' ', '\t', '\r', '\n']).len();
@@ -2702,7 +2801,7 @@ struct CellMeasurement<'layout> {
 struct RowMeasurement<'source, 'layout> {
     source: &'source str,
     rule: &'layout CompiledRule,
-    children: &'layout [(Range<usize>, &'layout str)],
+    children: &'layout [(Range<usize>, String)],
     opaque: &'layout [Range<usize>],
     cell: CellMeasurement<'layout>,
     join_continuations: bool,
@@ -2797,8 +2896,12 @@ impl<'source> RowMeasurement<'source, '_> {
             .iter()
             .enumerate()
             .any(|(index, cell)| contains_comment(source, body_range(index, cell), opaque));
-        let cells = row
-            .cells
+        let measured_cells = if row.standalone && rule.dont_measure.is_empty() {
+            &[]
+        } else {
+            &row.cells[..]
+        };
+        let cells = measured_cells
             .iter()
             .enumerate()
             .map(|(i, range)| {
@@ -2857,10 +2960,10 @@ fn format_rows(
     source: &str,
     rows: Vec<Row>,
     rule: &CompiledRule,
-    children: &[(Range<usize>, &str)],
+    children: &[(Range<usize>, String)],
     opaque: &[Range<usize>],
     context: RowLayoutContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<BodyEdits, FormatError> {
     let RowLayoutContext {
         nested_alignment,
         math_cells,
@@ -2921,7 +3024,11 @@ fn format_rows(
         .iter()
         .rfind(|row| row.eligible())
         .map(|row| row.original.start);
-    let mut output = String::with_capacity(measured.iter().map(|r| r.original.len()).sum());
+    let mut output = RowOutput {
+        start: measured.first().map_or(0, |row| row.original.start),
+        ..RowOutput::default()
+    };
+    let end = measured.last().map_or(0, |row| row.original.end);
     let writer = SectionWriter {
         source,
         settings,
@@ -2936,7 +3043,46 @@ fn format_rows(
     for section in measured.split_inclusive_mut(|row| row.ends_section) {
         writer.write(section, last_data, &mut output);
     }
-    Ok(output)
+    output.finish(end);
+    Ok(output.edits)
+}
+
+#[derive(Default)]
+struct RowOutput {
+    start: usize,
+    text: String,
+    edits: BodyEdits,
+}
+
+impl RowOutput {
+    fn finish(&mut self, end: usize) {
+        if self.start < end || !self.text.is_empty() {
+            self.edits
+                .push((self.start..end, std::mem::take(&mut self.text)));
+        }
+    }
+
+    fn preserve(
+        &mut self,
+        source: &str,
+        range: Range<usize>,
+        children: &[(Range<usize>, String)],
+        labels: bool,
+    ) {
+        let boundary = children.partition_point(|(edit, _)| edit.end <= range.end);
+        let ends_line = match boundary.checked_sub(1).map(|index| &children[index]) {
+            Some((edit, replacement)) if edit.end == range.end && edit.start >= range.start => {
+                replacement.ends_with('\n')
+            }
+            _ => source[range.clone()].ends_with('\n'),
+        };
+        if ends_line && !labels {
+            self.finish(range.start);
+            self.start = range.end;
+        } else {
+            self.text.push_str(&edited_source(source, range, children));
+        }
+    }
 }
 
 fn section_boundary(source: &str, range: Range<usize>, opaque: &[Range<usize>], env: &str) -> bool {
@@ -3049,7 +3195,7 @@ struct ColumnWidths {
 struct SectionWriter<'source, 'layout> {
     source: &'source str,
     settings: &'layout AlignmentConfig,
-    children: &'layout [(Range<usize>, &'layout str)],
+    children: &'layout [(Range<usize>, String)],
     input: AlignmentInput,
     nested_alignment: bool,
     tab_width: usize,
@@ -3609,7 +3755,7 @@ impl<'source> SectionWriter<'source, '_> {
         &self,
         measured: &mut [MeasuredRow<'source>],
         last_data: Option<usize>,
-        output: &mut String,
+        rendered: &mut RowOutput,
     ) {
         let Self {
             source,
@@ -3629,7 +3775,7 @@ impl<'source> SectionWriter<'source, '_> {
             .unwrap_or(0);
         if columns == 0 {
             for row in measured {
-                output.push_str(&apply_edits(source, row.original.clone(), children));
+                rendered.preserve(source, row.original.clone(), children, false);
             }
             return;
         }
@@ -3658,9 +3804,10 @@ impl<'source> SectionWriter<'source, '_> {
         let grid = self.grid(measured, columns, indent, last_data);
         for row in measured.iter() {
             if !row.eligible() {
-                output.push_str(&apply_edits(source, row.original.clone(), children));
+                rendered.preserve(source, row.original.clone(), children, labels.is_some());
                 continue;
             }
+            let output = &mut rendered.text;
             output.push_str(&row.prefix);
             let math =
                 math_cells.filter(|_| row.starts_physical_line && !row.delimiters.is_empty());
@@ -3693,7 +3840,11 @@ impl<'source> SectionWriter<'source, '_> {
             );
         }
         if let Some(labels) = labels {
-            labels.write(output, settings, math_cells.map(|math| math.newline));
+            labels.write(
+                &mut rendered.text,
+                settings,
+                math_cells.map(|math| math.newline),
+            );
         }
     }
 }

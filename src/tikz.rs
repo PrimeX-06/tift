@@ -152,8 +152,8 @@ fn matrix_option(source: &str, start: usize, limit: usize, protected: &[Range<us
     matrix
 }
 
-/// TikZ restores the outer commands while typesetting node and matrix text.
-pub(crate) fn node_text_openings(source: &str, name: &str, end: usize) -> Vec<usize> {
+/// `TikZ` restores the outer commands while typesetting node and matrix text.
+pub fn node_text_openings(source: &str, name: &str, end: usize) -> Vec<usize> {
     let mut text = Vec::new();
     statement(source, name, end, source.len(), &[], &mut text, |_| {});
     text.into_iter().map(|body| body.start - 1).collect()

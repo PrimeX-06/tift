@@ -207,7 +207,7 @@ impl SourceDocument {
         }
     }
 
-    pub(crate) fn shared_text(&self) -> &Arc<String> {
+    pub(crate) const fn shared_text(&self) -> &Arc<String> {
         &self.text
     }
 

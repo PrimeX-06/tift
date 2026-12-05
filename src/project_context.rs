@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ const MAX_INPUT_DEPTH: usize = 128;
 const MAX_SIBLING_LIST_FILES: usize = 256;
 const MAX_SIBLING_LIST_FILE_BYTES: u64 = 512 * 1024;
 const MAX_SIBLING_LIST_BYTES: u64 = 4 * 1024 * 1024;
+const SOURCE_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+const SOURCE_WINDOW_SLOTS: usize = 64;
 
 enum StoredSource {
     Decoded(Arc<SourceFile>),
@@ -45,7 +48,7 @@ impl StoredSource {
         }
     }
 
-    fn file(&self) -> Result<&Arc<SourceFile>, &String> {
+    const fn file(&self) -> Result<&Arc<SourceFile>, &String> {
         match self {
             Self::Decoded(source) => Ok(source),
             Self::Undecodable { error, .. } => Err(error),
@@ -71,6 +74,7 @@ struct SourceSlot {
     primary: OnceLock<Result<StoredSource, String>>,
     probe: OnceLock<EncodingProbe>,
     encodings: Mutex<HashMap<Codec, Arc<EncodingSlots>>>,
+    touched: AtomicUsize,
 }
 
 impl SourceSlot {
@@ -90,6 +94,9 @@ impl SourceSlot {
             eprintln!("trace: project-read: {}", path.display());
         }
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if let Some(window) = &sources.window {
+            window.verify(path, &bytes)?;
+        }
         let explicit = sources.explicit_encoding(path);
         let probe = self
             .probe
@@ -115,7 +122,7 @@ impl SourceSlot {
         let primary = || stored.file().map(Arc::clone).map_err(Clone::clone);
         let Some(label) = inherited.filter(|_| {
             sources.explicit_encoding(path).is_none()
-                && !sources.buffer.get().is_some_and(|buffer| buffer == path)
+                && sources.buffer.get().is_none_or(|buffer| buffer != path)
         }) else {
             return primary();
         };
@@ -156,6 +163,35 @@ impl SourceSlot {
             }),
         ))
     }
+
+    fn resident_bytes(&self) -> usize {
+        let primary = match self.primary.get() {
+            Some(Ok(StoredSource::Decoded(file))) if !file.is_utf8() => {
+                file.original_bytes().len() + file.text.capacity()
+            }
+            Some(Ok(stored)) => stored.bytes().len(),
+            _ => 0,
+        };
+        let Ok(encodings) = self.encodings.lock() else {
+            return usize::MAX;
+        };
+        encodings.values().fold(primary, |total, slots| {
+            let decoded = slots
+                .inherited
+                .get()
+                .and_then(|entry| entry.as_ref().ok())
+                .map_or(0, |file| file.text.capacity());
+            let imports = slots.import.get().map_or(0, |source| {
+                source.candidates.capacity() * size_of::<Input>()
+                    + source
+                        .candidates
+                        .iter()
+                        .map(|input| input.name.capacity())
+                        .sum::<usize>()
+            });
+            total.saturating_add(decoded).saturating_add(imports)
+        })
+    }
 }
 
 type RootSlot = Arc<OnceLock<Result<Arc<PreparedGraph>, String>>>;
@@ -168,6 +204,53 @@ struct Sources {
     explicit: Option<(String, HashSet<PathBuf>)>,
     buffer: OnceLock<PathBuf>,
     files: Mutex<HashMap<PathBuf, Arc<SourceSlot>>>,
+    window: Option<SourceWindow>,
+}
+
+#[derive(Default)]
+struct SourceWindow {
+    clock: AtomicUsize,
+    digests: Mutex<HashMap<PathBuf, blake3::Hash>>,
+}
+
+impl SourceWindow {
+    fn verify(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let digest = blake3::hash(bytes);
+        let mut digests = self
+            .digests
+            .lock()
+            .map_err(|_| "source digest index poisoned")?;
+        let expected = digests
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| *digests.entry(path.to_owned()).or_insert(digest));
+        drop(digests);
+        if expected != digest {
+            return Err(format!(
+                "{}: input changed during formatting; current content was preserved",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn admit(slots: &mut HashMap<PathBuf, Arc<SourceSlot>>) {
+        let mut bytes = slots.values().fold(0_usize, |total, slot| {
+            total.saturating_add(slot.resident_bytes())
+        });
+        while slots.len() >= SOURCE_WINDOW_SLOTS || bytes > SOURCE_WINDOW_BYTES {
+            let Some(slot) = slots
+                .values()
+                .filter(|slot| Arc::strong_count(slot) == 1)
+                .min_by_key(|slot| slot.touched.load(Ordering::Relaxed))
+            else {
+                break;
+            };
+            let victim = slot.touched.load(Ordering::Relaxed);
+            bytes = bytes.saturating_sub(slot.resident_bytes());
+            slots.retain(|_, slot| slot.touched.load(Ordering::Relaxed) != victim);
+        }
+    }
 }
 
 /// These inputs depend on the decoded bytes only. Executed declarations and
@@ -202,9 +285,26 @@ impl Sources {
             .lock()
             .map_err(|_| "source slot index poisoned")?;
         if let Some(slot) = slots.get(path) {
+            if let Some(window) = &self.window {
+                slot.touched.store(
+                    window.clock.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
             return Ok(Arc::clone(slot));
         }
-        Ok(Arc::clone(slots.entry(path.to_owned()).or_default()))
+        if self.window.is_some() {
+            SourceWindow::admit(&mut slots);
+        }
+        let slot = Arc::clone(slots.entry(path.to_owned()).or_default());
+        if let Some(window) = &self.window {
+            slot.touched.store(
+                window.clock.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+        drop(slots);
+        Ok(slot)
     }
 
     fn read(&self, path: &Path) -> Result<Arc<SourceFile>, String> {
@@ -284,6 +384,15 @@ impl ProjectSnapshot {
         self.chapter_context = enabled;
         self
     }
+
+    pub(super) fn with_source_window(mut self, enabled: bool) -> Self {
+        if enabled {
+            Arc::get_mut(&mut self.sources)
+                .expect("unshared project source index")
+                .window = Some(SourceWindow::default());
+        }
+        self
+    }
     pub(super) fn report(&self) {
         if let Some(reports) = &self.reports {
             reports.report();
@@ -315,7 +424,7 @@ impl ProjectSnapshot {
         &self,
         path: &Path,
         config: &Arc<CompiledConfig>,
-    ) -> Result<(ProjectDependency, Arc<SourceFile>), String> {
+    ) -> Result<(ProjectDependency, Arc<SourceFile>, Option<String>), String> {
         let input = self.read_configured(path, &config.config);
         let declared = config
             .config
@@ -335,7 +444,11 @@ impl ProjectSnapshot {
             && declared
             && config.config.project.codec(path, None) != Some(label)
         {
-            return Ok((dependency, self.sources.decoded(path, label)?));
+            return Ok((
+                dependency,
+                self.sources.decoded(path, label)?,
+                Some(label.clone()),
+            ));
         }
         if declared
             && let ProjectDependency::Root(root) = &dependency
@@ -343,9 +456,28 @@ impl ProjectSnapshot {
             && let Some(Some(label)) = self.declared_graph(root, config)?.input_labels.get(path)
             && (input.is_err() || config.config.project.codec(path, None) != Some(label))
         {
-            return Ok((dependency, self.sources.decoded(path, label)?));
+            return Ok((
+                dependency,
+                self.sources.decoded(path, label)?,
+                Some(label.clone()),
+            ));
         }
-        Ok((dependency, input?))
+        Ok((
+            dependency,
+            input?,
+            config.config.project.codec(path, None).map(str::to_owned),
+        ))
+    }
+
+    pub(super) fn read_selected(
+        &self,
+        path: &Path,
+        codec: Option<&str>,
+    ) -> Result<Arc<SourceFile>, String> {
+        codec.map_or_else(
+            || self.sources.read(path),
+            |label| self.sources.decoded(path, label),
+        )
     }
 
     pub(super) fn dependency(
@@ -433,7 +565,7 @@ impl ProjectSnapshot {
                 selected,
                 all_members,
                 Some(path),
-                &mut |_, _| {},
+                &mut |_, _, _| {},
             )? {
                 RootResult::Chapter(options, label) => {
                     self.chapter
@@ -552,7 +684,7 @@ impl ProjectSnapshot {
                 .entry(key)
                 .or_default(),
         );
-        slot.get_or_init(|| self.root_graph(root, base, HashSet::new(), true, &mut |_, _| {}))
+        slot.get_or_init(|| self.root_graph(root, base, HashSet::new(), true, &mut |_, _, _| {}))
             .clone()
     }
 
@@ -619,23 +751,21 @@ impl ProjectSnapshot {
             {
                 Some(self.declared_graph(root, &base)?)
             }
-            ProjectDependency::Root(root) => {
-                Some(
-                    self.root_graph(root, &base, selected, false, &mut |path, state| {
-                        if let Some(ready) = ready.as_mut()
-                            && let Some(options) = &state.options
-                            && let Ok(config) = compiled_states.resolve(
-                                &base,
-                                options.syntax.clone(),
-                                options.protect.clone(),
-                                Some(state),
-                            )
-                        {
-                            ready(path, config);
-                        }
-                    })?,
-                )
-            }
+            ProjectDependency::Root(root) => Some(self.root_graph(
+                root,
+                &base,
+                selected,
+                false,
+                &mut |path, state, versions| {
+                    if let Some(ready) = ready.as_mut()
+                        && let Some(options) = &state.options
+                        && let Ok(config) =
+                            compiled_states.resolve(&base, options, Some((state, versions)))
+                    {
+                        ready(path, config);
+                    }
+                },
+            )?),
             ProjectDependency::Siblings(directory) => {
                 let mut context = self.context();
                 context.project = base.config.project.clone();
@@ -659,7 +789,7 @@ impl ProjectSnapshot {
         base: &Arc<CompiledConfig>,
         selected: HashSet<PathBuf>,
         all_members: bool,
-        ready: &mut dyn FnMut(&Path, &FileState),
+        ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions),
     ) -> Result<Arc<PreparedGraph>, String> {
         match self.run_root(root, base, selected, all_members, None, ready)? {
             RootResult::Complete(graph) => Ok(graph),
@@ -674,7 +804,7 @@ impl ProjectSnapshot {
         selected: HashSet<PathBuf>,
         all_members: bool,
         chapter: Option<&Path>,
-        ready: &mut dyn FnMut(&Path, &FileState),
+        ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions),
     ) -> Result<RootResult, String> {
         let mut context = self.context();
         context.project = base.config.project.clone();
@@ -696,6 +826,7 @@ impl ProjectSnapshot {
             ..Default::default()
         };
         if cache_enabled && chapter.is_none() && (all_members || selected_cache_key.is_some()) {
+            graph.cache_complete_graph = true;
             graph.cache = ProjectCache::open(root, &base.config);
             if let Some(saved) = graph.cache.as_ref().and_then(|cache| {
                 declared::restore(cache, &context.sources, selected_cache_key.as_slice())
@@ -737,6 +868,7 @@ impl ProjectSnapshot {
             input_labels: graph.input_labels,
             source: graph.source,
             files: graph.files,
+            versions: graph.versions,
             preamble_end: graph.preamble_end,
             fingerprint,
             cache_status: "disabled",
@@ -775,7 +907,7 @@ impl ProjectContext {
         base: &Arc<CompiledConfig>,
         graph: &mut InputGraph,
         chapter: Option<&Path>,
-        ready: &mut dyn FnMut(&Path, &FileState),
+        ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions),
     ) -> Result<Option<Arc<CompiledConfig>>, String> {
         let forecast = Arc::new(OnceLock::new());
         let parallel = chapter.is_none()
@@ -828,20 +960,15 @@ impl ProjectContext {
                 &base.config,
                 graph,
                 schedule,
-                &mut |path, state| {
+                &mut |path, state, versions| {
                     if chapter == Some(path)
                         && let Some(options) = &state.options
                     {
                         chapter_config = CompiledStates::default()
-                            .resolve(
-                                base,
-                                options.syntax.clone(),
-                                options.protect.clone(),
-                                Some(state),
-                            )
+                            .resolve(base, options, Some((state, versions)))
                             .ok();
                     }
-                    ready(path, state);
+                    ready(path, state, versions);
                     chapter_config.is_some()
                 },
             );
@@ -908,32 +1035,61 @@ type CompiledStateSlot = Arc<OnceLock<Result<Arc<CompiledConfig>, String>>>;
 type FileReady<'a> = dyn FnMut(&Path, Arc<CompiledConfig>) + 'a;
 
 #[derive(Default)]
-struct CompiledStates(Mutex<HashMap<(SyntaxConfig, ProtectConfig), CompiledStateSlot>>);
+struct CompiledStates(Mutex<HashMap<u64, Vec<CompiledState>>>);
+
+struct CompiledState {
+    options: Arc<Config>,
+    imports: Option<FileImports>,
+    slot: CompiledStateSlot,
+}
 
 impl CompiledStates {
     fn resolve(
         &self,
         base: &Arc<CompiledConfig>,
-        mut syntax: SyntaxConfig,
-        protect: ProtectConfig,
-        file: Option<&FileState>,
+        options: &Arc<Config>,
+        file: Option<(&FileState, &DeclarationVersions)>,
     ) -> Result<Arc<CompiledConfig>, String> {
-        if let Some(file) = file {
-            file.apply_imports(&mut syntax, &base.config.syntax);
-        }
-        if syntax == base.config.syntax && protect == base.config.protect {
-            return Ok(Arc::clone(base));
-        }
-        let key = (syntax.clone(), protect.clone());
-        let slot = Arc::clone(
-            self.0
-                .lock()
-                .map_err(|_| "compiled state index poisoned")?
-                .entry(key)
-                .or_default(),
-        );
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let imports = file.map(|(file, _)| &file.imports);
+        let key = (&options.syntax, &options.protect, imports);
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        let slot = {
+            let mut states = self.0.lock().map_err(|_| "compiled state index poisoned")?;
+            let bucket = states.entry(hash.finish()).or_default();
+            let hit = bucket
+                .iter()
+                .find(|state| {
+                    key == (
+                        &state.options.syntax,
+                        &state.options.protect,
+                        state.imports.as_ref(),
+                    )
+                })
+                .map(|hit| Arc::clone(&hit.slot));
+            let slot = hit.unwrap_or_else(|| {
+                let slot = CompiledStateSlot::default();
+                bucket.push(CompiledState {
+                    options: Arc::clone(options),
+                    imports: imports.cloned(),
+                    slot: Arc::clone(&slot),
+                });
+                slot
+            });
+            drop(states);
+            slot
+        };
         slot.get_or_init(|| {
-            base.with_project_syntax(syntax, protect)
+            let mut syntax = options.syntax.clone();
+            if let Some((file, versions)) = file {
+                file.imports
+                    .apply_imports(&mut syntax, &base.config.syntax, versions);
+            }
+            if syntax == base.config.syntax && options.protect == base.config.protect {
+                return Ok(Arc::clone(base));
+            }
+            base.with_project_syntax(syntax, options.protect.clone())
                 .map(Arc::new)
                 .map_err(|error| error.to_string())
         })
@@ -955,7 +1111,9 @@ struct PreparedGraph {
     figures: HashSet<PathBuf>,
     input_labels: HashMap<PathBuf, Option<String>>,
     source: SourceTape,
+    #[serde(with = "declared::files")]
     files: HashMap<PathBuf, FileState>,
+    versions: DeclarationVersions,
     preamble_end: Option<usize>,
     #[serde(skip)]
     fingerprint: Option<blake3::Hash>,
@@ -1023,7 +1181,7 @@ impl std::ops::Deref for SourceTape {
 }
 
 impl SourceTape {
-    fn has_compactions(&self) -> bool {
+    const fn has_compactions(&self) -> bool {
         !self.compacted.is_empty()
     }
 
@@ -1045,10 +1203,9 @@ impl SourceTape {
         let count = self
             .compacted
             .partition_point(|entry| entry.source.end <= end);
-        match self.compacted[..count].last() {
-            Some(entry) => entry.inference_end + (end - entry.source.end),
-            None => end,
-        }
+        self.compacted[..count]
+            .last()
+            .map_or(end, |entry| entry.inference_end + (end - entry.source.end))
     }
 
     fn inference_len(&self) -> usize {
@@ -1126,6 +1283,8 @@ struct InputGraph {
     trace: Option<Box<ProjectTrace>>,
     cache_root: Option<PathBuf>,
     cache: Option<ProjectCache>,
+    cache_complete_graph: bool,
+    checkpoint_exports: Option<(blake3::Hash, Arc<DeclarationSnapshot>)>,
     full_hash: PrefixHash,
     inference_hash: PrefixHash,
     index_history: blake3::Hasher,
@@ -1138,6 +1297,8 @@ struct InputGraph {
     forecast: Option<Arc<OnceLock<Option<Arc<ProtectionRun>>>>>,
     export_index: tift::source_model::ProjectExportIndex,
     exact_exports: Option<(usize, Arc<DeclarationSnapshot>)>,
+    versions: DeclarationVersions,
+    version_snapshot: Arc<DeclarationSnapshot>,
     inferred_exports: Option<(usize, DeclarationSnapshot)>,
     // Literal binding targets, including definitions with unknown signatures.
     // Their calls may invalidate later dynamic names and must stay in history.
@@ -1159,43 +1320,35 @@ struct InputGraph {
     metrics: Option<ProjectMetrics>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct FileState {
-    document_end: Option<ProjectDocumentEnd>,
-    short_verbs: Option<Vec<char>>,
     end: usize,
-    #[serde(with = "declared::options")]
     options: Option<Arc<Config>>,
-    entry: Arc<DeclarationSnapshot>,
-    imports: Vec<LoaderChange>,
+    imports: FileImports,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct FileImports {
+    document_end: Option<ProjectDocumentEnd>,
+    short_verbs: Option<Vec<char>>,
+    entry: usize,
+    loaders: Vec<LoaderChange>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct LoaderChange {
     at: usize,
     loader: Option<(String, usize)>,
-    delta: DeclarationSnapshot,
+    before: usize,
+    after: usize,
 }
 
-fn changed_bindings<T: Clone + PartialEq>(
-    before: &BTreeMap<String, Option<T>>,
-    after: &BTreeMap<String, Option<T>>,
-) -> BTreeMap<String, Option<T>> {
-    after
-        .iter()
-        .filter(|(name, value)| before.get(*name) != Some(value))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .chain(
-            before
-                .keys()
-                .filter(|name| !after.contains_key(*name))
-                .map(|name| (name.clone(), None)),
-        )
-        .collect()
-}
-
-impl FileState {
-    fn apply_imports(&self, syntax: &mut SyntaxConfig, base: &SyntaxConfig) {
+impl FileImports {
+    fn apply_imports(
+        &self,
+        syntax: &mut SyntaxConfig,
+        base: &SyntaxConfig,
+        versions: &DeclarationVersions,
+    ) {
         syntax.project_document_end = self.document_end;
         if let Some(active) = &self.short_verbs {
             syntax.entry_short_verbs.clone_from(active);
@@ -1210,18 +1363,23 @@ impl FileState {
             .clone_from(&base.package_load_events);
         syntax.command_import_events.clear();
         syntax.column_import_events.clear();
-        let updates = self
-            .imports
-            .iter()
-            .map(|change| (change.at, change.loader.clone(), &change.delta));
-        for (at, loader, delta) in std::iter::once((0, None, self.entry.as_ref())).chain(updates) {
+        let updates = self.loaders.iter().map(|change| {
+            (
+                change.at,
+                change.loader.clone(),
+                versions.changes(change.before, change.after),
+            )
+        });
+        for (at, loader, delta) in
+            std::iter::once((0, None, versions.changes(0, self.entry))).chain(updates)
+        {
             if !delta.5.is_empty() {
                 syntax
                     .column_import_events
                     .push(tift::config::ColumnImportEvent {
                         at,
                         loader: loader.clone(),
-                        columns: delta.5.clone(),
+                        columns: delta.5,
                     });
             }
             if !delta.4.is_empty() {
@@ -1230,7 +1388,7 @@ impl FileState {
                     .push(tift::config::VerbatimEnvironmentEvent {
                         at,
                         loader: loader.clone(),
-                        environments: delta.4.clone(),
+                        environments: delta.4,
                     });
             }
             syntax
@@ -1238,28 +1396,28 @@ impl FileState {
                 .push(tift::config::EnvironmentAliasEvent {
                     at,
                     loader: loader.clone(),
-                    aliases: delta.0.clone(),
+                    aliases: delta.0,
                 });
             syntax
                 .environment_argument_events
                 .push(tift::config::EnvironmentArgumentEvent {
                     at,
                     loader: loader.clone(),
-                    arguments: delta.1.clone(),
+                    arguments: delta.1,
                 });
             syntax
                 .package_load_events
                 .push(tift::config::PackageLoadEvent {
                     at,
                     loader: loader.clone(),
-                    packages: delta.2.clone(),
+                    packages: delta.2,
                 });
             syntax
                 .command_import_events
                 .push(tift::config::CommandImportEvent {
                     at,
                     loader,
-                    commands: delta.3.clone(),
+                    commands: delta.3,
                 });
         }
     }
@@ -1408,7 +1566,7 @@ struct ParsedInputs {
 
 struct PendingLoader {
     children: std::vec::IntoIter<PathBuf>,
-    before: Option<Arc<DeclarationSnapshot>>,
+    before: Option<(usize, std::sync::Weak<DeclarationSnapshot>)>,
     options: Arc<Config>,
 }
 
@@ -1422,7 +1580,7 @@ struct InputFrame {
     next: usize,
     loaders: LoaderRun,
     pending: Option<PendingLoader>,
-    entry: Arc<DeclarationSnapshot>,
+    entry: usize,
     imports: Vec<LoaderChange>,
     before_separator: bool,
     file_endinput: Option<usize>,
@@ -1618,6 +1776,8 @@ impl ProjectInputs {
 }
 
 type DeclarationSnapshot = tift::source_model::ProjectExports;
+mod declaration_versions;
+use declaration_versions::DeclarationVersions;
 
 impl InputGraph {
     fn observe_inputenc(&mut self, preamble: &str) {
@@ -1644,7 +1804,10 @@ impl InputGraph {
         let cache = self.cache.as_mut()?;
         let full = self.full_hash.of(&self.source);
         if kind == 0 {
-            return Some(cache.key(kind, &[full]));
+            return Some(self.checkpoint_exports.as_ref().map_or_else(
+                || cache.key(kind, &[full]),
+                |(parent, _)| cache.key(kind, &[*parent, full]),
+            ));
         }
         let inferred = if self.source.has_compactions() {
             self.inference_hash.of_inference(&self.source)
@@ -1698,15 +1861,16 @@ impl InputGraph {
         {
             return Arc::clone(snapshot);
         }
-        let key = self.checkpoint(0, "", config);
-        let cached = key.as_ref().and_then(|key| self.cache.as_ref()?.get(key));
-        if cached.is_some()
-            && let Some(metrics) = &mut self.metrics
+        let key = if self.cache_complete_graph {
+            None
+        } else {
+            self.checkpoint(0, "", config)
+        };
+        let (snapshot, boundary) = if let Some(cached) = key
+            .as_ref()
+            .and_then(|key| self.restore_export_checkpoint(key))
         {
-            metrics.export_cache_hits += 1;
-        }
-        let (snapshot, boundary) = if let Some(state) = cached {
-            state
+            cached
         } else {
             let started = self.metrics.as_ref().map(|_| Instant::now());
             let exports = match self.inferred_exports.take() {
@@ -1725,12 +1889,12 @@ impl InputGraph {
                     exports.clone()
                 }
                 _ => {
-                    let protection = if !self.source.has_compactions() {
+                    let protection = if self.source.has_compactions() {
+                        None
+                    } else {
                         preview
                             .unwrap_or(&self.declaration_index)
                             .protected_prefix(&self.source)
-                    } else {
-                        None
                     };
                     let ahead = protection
                         .is_none()
@@ -1763,16 +1927,16 @@ impl InputGraph {
                     exports
                 }
             };
-            let state = (
-                exports,
-                syntax::project_export_boundary(&self.source[self.export_boundary_end..]),
-            );
-            if let (Some(cache), Some(key)) = (&mut self.cache, key) {
-                cache.put(key, &state);
+            let boundary =
+                syntax::project_export_boundary(&self.source[self.export_boundary_end..]);
+            if let Some(key) = &key {
+                self.save_export_checkpoint(key, &exports, boundary);
             }
-            state
+            (Arc::new(exports), boundary)
         };
-        let snapshot = Arc::new(snapshot);
+        if let Some(key) = key {
+            self.checkpoint_exports = Some((blake3::hash(key.as_bytes()), Arc::clone(&snapshot)));
+        }
         self.exact_exports = Some((self.source.len(), Arc::clone(&snapshot)));
         if boundary {
             if self.source.ends_with('\n') {
@@ -1784,6 +1948,40 @@ impl InputGraph {
             self.pending_snapshot = Some((self.source.len(), Arc::clone(&snapshot)));
         }
         snapshot
+    }
+
+    fn restore_export_checkpoint(&mut self, key: &str) -> Option<(Arc<DeclarationSnapshot>, bool)> {
+        let (delta, boundary) = self
+            .cache
+            .as_ref()?
+            .get::<(declaration_versions::CheckpointDelta, bool)>(key)?;
+        if let Some(metrics) = &mut self.metrics {
+            metrics.export_cache_hits += 1;
+        }
+        let mut previous = self
+            .checkpoint_exports
+            .take()
+            .map(|(_, snapshot)| snapshot)
+            .unwrap_or_default();
+        delta.apply(Arc::make_mut(&mut previous));
+        Some((previous, boundary))
+    }
+
+    fn save_export_checkpoint(&mut self, key: &str, exports: &DeclarationSnapshot, boundary: bool) {
+        let empty = DeclarationSnapshot::default();
+        let previous = self
+            .checkpoint_exports
+            .as_ref()
+            .map_or(&empty, |(_, snapshot)| snapshot);
+        if let Some(cache) = &mut self.cache {
+            cache.put(
+                key.to_owned(),
+                &(
+                    declaration_versions::CheckpointDelta::between(previous, exports),
+                    boundary,
+                ),
+            );
+        }
     }
     fn expand_input_name(
         &mut self,
@@ -2697,7 +2895,7 @@ impl ProjectContext {
         config: &Config,
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
-        ready: &mut dyn FnMut(&Path, &FileState) -> bool,
+        ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions) -> bool,
     ) -> Result<(), String> {
         let mut active = HashSet::from([root.to_path_buf()]);
         let mut stack = vec![InputFrame::new(
@@ -2816,9 +3014,10 @@ impl InputFrame {
         let capture = (graph.all_members || graph.selected.contains(&path))
             && !graph.files.contains_key(&path);
         let entry = if capture {
-            graph.declaration_snapshot(config)
+            let snapshot = graph.declaration_snapshot(config);
+            graph.versions.record(&mut graph.version_snapshot, snapshot)
         } else {
-            Arc::default()
+            0
         };
         let endinput_config = graph
             .last_options
@@ -2893,6 +3092,10 @@ impl ProjectContext {
         (input, label)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "A traversal step advances the declaration, input, and source cursors together"
+    )]
     fn next_loader(
         &mut self,
         frame: &mut InputFrame,
@@ -3121,7 +3324,7 @@ impl InputFrame {
         config: &Config,
         prefix: &PreparedPrefix,
         command: &str,
-    ) -> Option<Arc<DeclarationSnapshot>> {
+    ) -> Option<(usize, std::sync::Weak<DeclarationSnapshot>)> {
         let source = self.file.text.as_str();
         let cursor = self.cursor;
         let segment = project_file_segment(
@@ -3145,7 +3348,13 @@ impl InputFrame {
                     .as_ref()
                     .is_some_and(|snapshot| !snapshot.3.contains_key(command)),
         );
-        before
+        before.map(|snapshot| {
+            let identity = Arc::downgrade(&snapshot);
+            (
+                graph.versions.record(&mut graph.version_snapshot, snapshot),
+                identity,
+            )
+        })
     }
 }
 
@@ -3175,14 +3384,14 @@ impl InputFrame {
 
     fn finish_loader(
         &mut self,
-        before: Option<Arc<DeclarationSnapshot>>,
+        before: Option<(usize, std::sync::Weak<DeclarationSnapshot>)>,
         config: &Config,
         graph: &mut InputGraph,
     ) {
         let input = &self.file.candidates[self.next - 1];
         graph.append_line("");
         self.cursor = input.span.end;
-        let Some(before) = before else {
+        let Some((before, identity)) = before else {
             return;
         };
         if self.capture
@@ -3201,48 +3410,15 @@ impl InputFrame {
         let after = self
             .loaders
             .snapshot_before_next(&self.file, self.next, graph, config);
-        if !self.capture || Arc::ptr_eq(&before, &after) {
+        if !self.capture || identity.ptr_eq(&Arc::downgrade(&after)) {
             return;
         }
-        let (
-            before_aliases,
-            before_arguments,
-            before_packages,
-            before_commands,
-            before_verbatim,
-            before_columns,
-        ) = before.as_ref();
-        let (
-            after_aliases,
-            after_arguments,
-            after_packages,
-            after_commands,
-            after_verbatim,
-            after_columns,
-        ) = after.as_ref();
-        let commands = after_commands
-            .iter()
-            .filter(|(name, command)| before_commands.get(*name) != Some(command))
-            .map(|(name, command)| (name.clone(), command.clone()))
-            .collect();
-        let aliases = changed_bindings(before_aliases, after_aliases);
-        let arguments = changed_bindings(before_arguments, after_arguments);
-        let packages = after_packages
-            .iter()
-            .filter(|(name, state)| before_packages.get(*name) != Some(state))
-            .map(|(name, state)| (name.clone(), *state))
-            .collect();
+        let after = graph.versions.record(&mut graph.version_snapshot, after);
         self.imports.push(LoaderChange {
             at: input.span.end,
             loader: self.file.loader_at(input.span.start).cloned(),
-            delta: (
-                aliases,
-                arguments,
-                packages,
-                commands,
-                changed_bindings(before_verbatim, after_verbatim),
-                changed_bindings(before_columns, after_columns),
-            ),
+            before,
+            after,
         });
     }
 
@@ -3251,7 +3427,7 @@ impl InputFrame {
         root: &Path,
         config: &Config,
         graph: &mut InputGraph,
-        ready: &mut dyn FnMut(&Path, &FileState) -> bool,
+        ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions) -> bool,
         next_sibling: bool,
     ) -> Result<bool, String> {
         let path = self.path.as_path();
@@ -3293,15 +3469,17 @@ impl InputFrame {
                 .filter(|memo| memo.revision == graph.revision);
             let options = memo.map(|memo| Arc::clone(&memo.options));
             let state = FileState {
-                document_end: self.document_end,
                 end: graph.source.len(),
                 options,
-                short_verbs: self.short_verbs,
-                entry: self.entry,
-                imports: self.imports,
+                imports: FileImports {
+                    document_end: self.document_end,
+                    short_verbs: self.short_verbs,
+                    entry: self.entry,
+                    loaders: self.imports,
+                },
             };
             if self.capture && memo.is_some_and(|memo| memo.reader_settled || memo.safe) {
-                stop = ready(path, &state);
+                stop = ready(path, &state, &graph.versions);
             }
             graph.files.insert(path.to_owned(), state);
         }
@@ -3378,6 +3556,10 @@ impl ProjectContext {
         for directory in [root_directory, input_directory].into_iter().flatten() {
             let candidate = directory.join(name);
             // TeX also tries section.one.tex for \input{section.one}.
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "TeX adds the literal .tex suffix; an explicit .TEX name can coexist on disk"
+            )]
             let tex_candidate = (tex_input && !name.ends_with(".tex"))
                 .then(|| candidate.with_added_extension("tex"));
             for candidate in tex_candidate.into_iter().chain(std::iter::once(candidate)) {
@@ -3524,8 +3706,8 @@ impl PreparedProject {
             });
         };
         let file = graph.files.get(path);
-        let (syntax, protect) = if let Some(options) = file.and_then(|file| file.options.as_ref()) {
-            (options.syntax.clone(), options.protect.clone())
+        let options = if let Some(options) = file.and_then(|file| file.options.as_ref()) {
+            Arc::clone(options)
         } else if let Some(file) = file {
             let inference = graph.source.inference_prefix(file.end);
             let options = syntax::infer_declaration_config(&inference, &config.config)
@@ -3537,7 +3719,7 @@ impl PreparedProject {
                     }
                 })
                 .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
-            (options.syntax, options.protect)
+            Arc::new(options)
         } else {
             // A not-yet-included chapter can use the explicit root's
             // preamble without importing unrelated chapters.
@@ -3546,25 +3728,26 @@ impl PreparedProject {
             declarations.push('\n');
             declarations.push_str(source);
 
-            let options = syntax::infer_declaration_config(&declarations, &config.config)
+            let mut options = syntax::infer_declaration_config(&declarations, &config.config)
                 .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
-            let mut syntax = options.syntax;
             // Chapters outside the traversed include set still inherit readers
             // installed by the root class and its preamble.
             if let Some(active) = short_verbs(&graph.source[..end], &config.config) {
-                syntax.entry_short_verbs = active;
+                options.syntax.entry_short_verbs = active;
             }
             if mentions_short_verbs(&graph.source)
                 && let Some(at) = wrapper_chapter_call(graph, path, &config.config)
                 && let Some(active) = short_verbs(&graph.source[..at], &config.config)
             {
-                syntax.entry_short_verbs = active;
+                options.syntax.entry_short_verbs = active;
             }
-            (syntax, options.protect)
+            Arc::new(options)
         };
-        let config = self
-            .compiled_states
-            .resolve(config, syntax, protect, file)?;
+        let config = self.compiled_states.resolve(
+            config,
+            &options,
+            file.map(|state| (state, &graph.versions)),
+        )?;
         Ok(PreparedSource {
             config,
             input_graph: self.input_graph(),
@@ -3964,9 +4147,9 @@ fn input_at(source: &str, start: usize) -> Option<Input> {
                 .filter(|part| !part.is_empty())
                 .map(|part| {
                     if extension == "lco"
-                        || !Path::new(part)
+                        || Path::new(part)
                             .extension()
-                            .is_some_and(|ext| ext == extension)
+                            .is_none_or(|ext| ext != extension)
                     {
                         format!("{part}.{extension}")
                     } else {

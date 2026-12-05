@@ -126,21 +126,7 @@ impl Loader {
 
     pub fn for_path(&mut self, path: &Path) -> Result<EffectiveConfig, String> {
         let absolute = absolute(path, &self.cwd);
-        let source = if self.no_config {
-            None
-        } else if self.explicit.is_some() {
-            self.explicit.clone()
-        } else {
-            let directory = absolute.parent().unwrap_or(&self.cwd).to_path_buf();
-            if let Some(path) = self.discover(&directory)? {
-                Some(path)
-            } else if let Some(cached) = self.global.get() {
-                cached.clone()
-            } else {
-                let found = discover_global(self.personal_path.as_deref(), &self.cwd)?;
-                self.global.get_or_init(|| found).clone()
-            }
-        };
+        let source = self.configuration_source(&absolute)?;
         let document = match &source {
             Some(path) => Some(self.load(path)?),
             None => None,
@@ -171,19 +157,7 @@ impl Loader {
                                 .contains(stem)
                         })
                 });
-        let entry_short_verb = crate::packages::listing_wrappers::tkz_manual_main(&absolute)
-            .and_then(|main| {
-                let chapters = self.tkz_chapters.entry(main.clone()).or_insert_with(|| {
-                    fs::read_to_string(main).map_or_else(
-                        |_| HashSet::new(),
-                        |text| crate::packages::listing_wrappers::tkz_short_verb_chapters(&text),
-                    )
-                });
-                chapters
-                    .contains(absolute.file_stem()?.to_str()?)
-                    .then_some('|')
-            })
-            .or_else(|| crate::packages::listing_wrappers::easyfloats_chapter_backtick(&absolute));
+        let entry_short_verb = self.entry_short_verb(&absolute);
         let key = (
             source.clone(),
             matched.clone(),
@@ -251,6 +225,42 @@ impl Loader {
             self.compiled.insert(key, CachedConfig { config, excludes });
             Ok(effective)
         }
+    }
+
+    fn configuration_source(&mut self, path: &Path) -> Result<Option<PathBuf>, String> {
+        if self.no_config {
+            return Ok(None);
+        }
+        if self.explicit.is_some() {
+            return Ok(self.explicit.clone());
+        }
+        let directory = path.parent().unwrap_or(&self.cwd).to_path_buf();
+        if let Some(path) = self.discover(&directory)? {
+            return Ok(Some(path));
+        }
+        if let Some(cached) = self.global.get() {
+            return Ok(cached.clone());
+        }
+        let found = discover_global(self.personal_path.as_deref(), &self.cwd)?;
+        Ok(self.global.get_or_init(|| found).clone())
+    }
+
+    fn entry_short_verb(&mut self, path: &Path) -> Option<char> {
+        use crate::packages::listing_wrappers;
+
+        listing_wrappers::tkz_manual_main(path)
+            .and_then(|main| {
+                let chapters = self.tkz_chapters.entry(main.clone()).or_insert_with(|| {
+                    fs::read_to_string(main).map_or_else(
+                        |_| HashSet::new(),
+                        |text| listing_wrappers::tkz_short_verb_chapters(&text),
+                    )
+                });
+                chapters
+                    .contains(path.file_stem()?.to_str()?)
+                    .then_some('|')
+            })
+            .or_else(|| listing_wrappers::easyfloats_chapter_backtick(path))
     }
 
     fn discover(&mut self, start: &Path) -> Result<Option<PathBuf>, String> {
