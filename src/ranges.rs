@@ -308,7 +308,6 @@ pub fn restrict_output(source: &str, formatted: FormatOutput, ranges: &LineRange
 
 /// Project a cached full result with the same table settings as range formatting.
 #[doc(hidden)]
-#[must_use]
 pub fn restrict_formatted(
     source: &str,
     mut formatted: FormatOutput,

@@ -67,6 +67,7 @@ spaces-after = 1
 mode = "preserve" # "wrap" folds long lines; "rewrap" joins then folds; "unwrap" joins prose.
 # "stable" carries overflow onto the next prose line, preserving later line breaks.
 columns = 88
+# strategy = "balanced" # Optimize each prose paragraph. Default: "greedy".
 prefer-sentence-ends = true # On overflow, prefer a nearby sentence end, then a Chinese comma, semicolon, or colon.
 keep-reference-names = true # Keep references such as Section \ref, Eq. \eqref and page \pageref together when they fit.
 keep-number-units = true # Keep plain quantities such as 250 ms, 37 °C, and 10 km together.

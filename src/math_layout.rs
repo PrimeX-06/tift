@@ -13,6 +13,7 @@ use std::ops::Range;
 use symbols::{DelimiterRole, MathClass};
 use unicode_width::UnicodeWidthStr;
 
+mod balanced;
 mod modes;
 mod relations;
 mod symbols;
@@ -28,7 +29,7 @@ pub struct MathConfig {
     pub spacing: bool,
     /// Layout policy for single-formula displays; inline and grid math stay atomic.
     pub wrap: MathWrap,
-    /// Preferred operator classes, highest first. Empty keeps greedy wrapping.
+    /// Preferred operator classes, highest first. Empty uses the standard operator order.
     pub break_priority: Vec<MathBreakKind>,
 }
 
@@ -1416,7 +1417,7 @@ pub(crate) fn break_alignment_cell(
         spacing: false,
         priority,
     };
-    let mut result = greedy_breaks(text, &atoms, &candidates, &layout)?;
+    let mut result = plan_breaks(text, &atoms, &candidates, &layout)?;
     result.drain(..column);
     Some(result)
 }
@@ -1587,7 +1588,7 @@ fn layout_displays<'s>(
         let lines = (relations >= 2)
             .then(|| relations::layout(source, &atoms, &candidates, &layout))
             .flatten()
-            .or_else(|| greedy_breaks(source, &atoms, &candidates, &layout));
+            .or_else(|| plan_breaks(source, &atoms, &candidates, &layout));
         if let Some(lines) = lines
             && let replacement = format!("{ending}{lines}{ending}{prefix}")
             && replacement != body
@@ -1885,12 +1886,15 @@ impl<'layout> BreakPieces<'layout> {
         Some(output)
     }
 }
-fn greedy_breaks(
+fn plan_breaks(
     source: &str,
     atoms: &[Atom],
     candidates: &[bool],
     layout: &BreakLayout<'_>,
 ) -> Option<String> {
+    if let Some(result) = balanced::layout(source, atoms, candidates, layout) {
+        return Some(result);
+    }
     let plan = BreakPieces::plan(source, atoms, candidates, layout)?;
     if layout.priority.is_empty() {
         plan.sequential()
@@ -1905,7 +1909,7 @@ fn break_kind(source: &str, atom: &Atom) -> MathBreakKind {
     } else {
         match &source[atom.range.clone()] {
             "+" | "-" | "−" | "±" | "∓" | "\\pm" | "\\mp" => MathBreakKind::Additive,
-            "*" | "×" | "÷" | "·" | "\\cdot" | "\\times" | "\\div" => {
+            "/" | "*" | "×" | "÷" | "·" | "\\cdot" | "\\times" | "\\div" => {
                 MathBreakKind::Multiplicative
             }
             _ => MathBreakKind::Binary,
