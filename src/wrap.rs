@@ -1904,6 +1904,20 @@ fn wrap_text_argument(
         } else {
             continuation.strip_suffix(&unit).unwrap_or(continuation)
         };
+        // Moving the opener to its own line frees its columns on the first
+        // body line. Measure reflowable text with the final block indent.
+        let output = if config.config.wrap.mode == "rewrap" {
+            rewrap_text_argument(
+                original,
+                &atoms,
+                continuation,
+                continuation,
+                fallback_newline,
+                config,
+            )
+        } else {
+            output
+        };
         block_indent_argument(&output, continuation, fallback_newline, closing_indent)
     } else {
         output

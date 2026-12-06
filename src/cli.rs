@@ -1709,7 +1709,7 @@ fn format_cached_source(
     }
     if let Some(output) = cache.load(source) {
         let output = if let Some(ranges) = ranges {
-            project_range_output(source, output, ranges)
+            project_range_output(source, output, ranges, kind, config)
         } else {
             output
         };
@@ -1738,7 +1738,7 @@ fn format_cached_source(
     let (full, trace, details) = format_source(source, kind, config, args, None)?;
     cache.store(&full);
     let formatted = if let Some(ranges) = ranges {
-        project_range_output(source, full, ranges)
+        project_range_output(source, full, ranges, kind, config)
     } else {
         full
     };
@@ -1749,6 +1749,8 @@ fn project_range_output(
     source: &str,
     mut full: FormatOutput,
     ranges: &tift::LineRanges,
+    kind: FileKind,
+    config: &CompiledConfig,
 ) -> FormatOutput {
     if let Some(bare) = source.strip_prefix('\u{feff}')
         && full.text.starts_with('\u{feff}')
@@ -1758,11 +1760,11 @@ fn project_range_output(
             diagnostic.span.start = diagnostic.span.start.saturating_sub(3);
             diagnostic.span.end = diagnostic.span.end.saturating_sub(3);
         }
-        let mut output = tift::ranges::restrict_output(bare, full, ranges);
+        let mut output = tift::ranges::restrict_formatted(bare, full, ranges, kind, config);
         restore_bom(&mut output);
         return output;
     }
-    tift::ranges::restrict_output(source, full, ranges)
+    tift::ranges::restrict_formatted(source, full, ranges, kind, config)
 }
 
 fn restore_bom(output: &mut FormatOutput) {

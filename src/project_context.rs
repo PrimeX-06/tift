@@ -957,7 +957,7 @@ impl ProjectContext {
             let result = self.expand_inputs(
                 root,
                 source,
-                &base.config,
+                base,
                 graph,
                 schedule,
                 &mut |path, state, versions| {
@@ -2892,11 +2892,12 @@ impl ProjectContext {
         &mut self,
         root: &Path,
         input_source: Arc<ImportSource>,
-        config: &Config,
+        compiled: &CompiledConfig,
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
         ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions) -> bool,
     ) -> Result<(), String> {
+        let config = &compiled.config;
         let mut active = HashSet::from([root.to_path_buf()]);
         let mut stack = vec![InputFrame::new(
             root.to_path_buf(),
@@ -2937,14 +2938,14 @@ impl ProjectContext {
                     frame.finish_loader(before, config, graph);
                 }
             } else if let Some(pending) =
-                self.next_loader(frame, root, config, &active, graph, schedule)?
+                self.next_loader(frame, root, compiled, &active, graph, schedule)?
             {
                 frame.pending = Some(pending);
             } else {
                 if frame.path != root && frame.document_end.is_none() {
                     frame.find_document_end(
                         frame.file_endinput.unwrap_or(frame.file.text.len()),
-                        config,
+                        compiled,
                         graph,
                     );
                 }
@@ -3100,11 +3101,12 @@ impl ProjectContext {
         &mut self,
         frame: &mut InputFrame,
         root: &Path,
-        config: &Config,
+        compiled: &CompiledConfig,
         active: &HashSet<PathBuf>,
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
     ) -> Result<Option<PendingLoader>, String> {
+        let config = &compiled.config;
         let input_source = Arc::clone(&frame.file);
         let source = input_source.text.as_str();
         let cursor = frame.cursor;
@@ -3116,7 +3118,7 @@ impl ProjectContext {
                 break;
             }
             if frame.path != root && frame.document_end.is_none() {
-                frame.find_document_end(input.span.start, config, graph);
+                frame.find_document_end(input.span.start, compiled, graph);
                 if frame.document_end.is_some() {
                     break;
                 }
@@ -3359,21 +3361,21 @@ impl InputFrame {
 }
 
 impl InputFrame {
-    fn find_document_end(&mut self, limit: usize, config: &Config, graph: &InputGraph) {
+    fn find_document_end(&mut self, limit: usize, config: &CompiledConfig, graph: &InputGraph) {
         let Some(opener) = graph.preamble_end else {
             return;
         };
         let Some(segment) = self.file.text.get(self.cursor..limit) else {
             return;
         };
-        if !segment.contains("document") || !segment.contains(r"\end") {
+        if !tift::layout::has_document_end(segment) {
             return;
         }
         let mut expanded = graph.source.to_string();
         let offset = expanded.len();
         expanded.push_str(segment);
-        if let Ok(compiled) = CompiledConfig::new(config.clone())
-            && let Some(close) = tift::layout::project_document_close(&expanded, opener, &compiled)
+        if let Some(close) =
+            tift::layout::project_document_close_in(&expanded, opener, offset, config)
             && close > offset
         {
             let local_end = self.cursor + close - offset;

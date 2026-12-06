@@ -26,6 +26,7 @@ pub struct MathRegion {
     pub environment: Option<Range<usize>>,
     pub text_cases: bool,
     pub align_annotations: bool,
+    pub(super) continuation_signs: bool,
 }
 
 struct MathInvocation {
@@ -297,6 +298,8 @@ impl MathModes {
                     name,
                 });
                 self.regions.push(MathRegion {
+                    continuation_signs: environment
+                        && matches!(block.name.as_str(), "align" | "align*"),
                     align_annotations: environment
                         && crate::alignment::aligns_annotations(
                             config,
@@ -385,6 +388,7 @@ impl MathModes {
                         environment: None,
                         text_cases: false,
                         align_annotations: false,
+                        continuation_signs: false,
                     });
                 }
             }

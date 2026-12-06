@@ -146,6 +146,7 @@ pub(super) fn format(
             &[],
             &[],
             RowLayoutContext {
+                selected: None,
                 nested_alignment: false,
                 math_cells: None,
                 joined_cells: &mut false,

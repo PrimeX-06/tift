@@ -756,7 +756,14 @@ pub(crate) fn indented_edits(
     parsing: &mut ParseContext<'_>,
     joined: &mut bool,
 ) -> Result<RuleEdits, FormatError> {
-    alignment_edits(source, config, AlignmentInput::Indented, parsing, joined)
+    alignment_edits(
+        source,
+        config,
+        AlignmentInput::Indented,
+        parsing,
+        joined,
+        None,
+    )
 }
 
 #[path = "packages/alignment/repeated_heads.rs"]
@@ -1059,6 +1066,7 @@ impl AlignmentSyntax {
 }
 
 struct AlignmentTree<'tree> {
+    selected: Option<&'tree dyn Fn(Range<usize>) -> bool>,
     blocks: &'tree [Block],
     roots: &'tree [usize],
     ranges: &'tree [Range<usize>],
@@ -1073,9 +1081,41 @@ fn format_alignment_with_context<'s>(
     parsing: &mut ParseContext<'_>,
     joined_cells: &mut bool,
 ) -> Result<Cow<'s, str>, FormatError> {
-    alignment_edits(source, config, input, parsing, joined_cells)?
+    alignment_edits(source, config, input, parsing, joined_cells, None)?
         .edits
         .apply_borrowing(source)
+}
+
+/// Re-measure projected table rows using only contiguous selected rows.
+pub(crate) fn selected_table_rows<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+    selected: &[bool],
+) -> Result<Cow<'s, str>, FormatError> {
+    let ends: Vec<_> = source
+        .split_inclusive('\n')
+        .scan(0, |end, line| {
+            *end += line.len();
+            Some(*end)
+        })
+        .collect();
+    let row_selected = |span: Range<usize>| {
+        let first = ends.partition_point(|&end| end <= span.start);
+        let last = ends.partition_point(|&end| end < span.end);
+        selected
+            .get(first..=last)
+            .is_some_and(|lines| lines.iter().all(|&line| line))
+    };
+    alignment_edits(
+        source,
+        config,
+        AlignmentInput::Aligned,
+        &mut ParseContext::new(config),
+        &mut false,
+        Some(&row_selected),
+    )?
+    .edits
+    .apply_borrowing(source)
 }
 
 fn alignment_edits(
@@ -1084,6 +1124,7 @@ fn alignment_edits(
     input: AlignmentInput,
     parsing: &mut ParseContext<'_>,
     joined_cells: &mut bool,
+    selected: Option<&dyn Fn(Range<usize>) -> bool>,
 ) -> Result<RuleEdits, FormatError> {
     let Some(syntax) = AlignmentSyntax::detect(source, config) else {
         return Ok(RuleEdits::default());
@@ -1105,6 +1146,7 @@ fn alignment_edits(
         ranges: &all_environment_ranges,
         uncovered: &uncovered_environment,
         input,
+        selected,
     };
     for index in (0..blocks.len()).rev() {
         let children = match blocks[index].children.as_slice() {
@@ -1855,6 +1897,10 @@ impl AlignmentDocument<'_> {
         } = self;
         let blocks = tree.blocks;
         let block = &blocks[index];
+        if tree.selected.is_some() && !(block.environment && package_tables::is_table(&block.name))
+        {
+            return Ok(children);
+        }
         let declared_column_types = declared_column_types.at(block.begin);
         let rule = &config.alignment.rules[&block.name];
         let mut children = if rule.settings.format_children {
@@ -1921,6 +1967,7 @@ impl AlignmentDocument<'_> {
             &children,
             &opaque,
             RowLayoutContext {
+                selected: tree.selected,
                 nested_alignment: tree.roots.binary_search(&index).is_err(),
                 math_cells: math_cells.as_ref(),
                 joined_cells,
@@ -2442,6 +2489,7 @@ struct MeasuredRow<'source> {
 }
 
 struct RowLayoutContext<'layout> {
+    selected: Option<&'layout dyn Fn(Range<usize>) -> bool>,
     nested_alignment: bool,
     math_cells: Option<&'layout MathCells<'layout>>,
     joined_cells: &'layout mut bool,
@@ -2965,6 +3013,7 @@ fn format_rows(
     context: RowLayoutContext<'_>,
 ) -> Result<BodyEdits, FormatError> {
     let RowLayoutContext {
+        selected,
         nested_alignment,
         math_cells,
         joined_cells,
@@ -3041,7 +3090,33 @@ fn format_rows(
         math_cells,
     };
     for section in measured.split_inclusive_mut(|row| row.ends_section) {
-        writer.write(section, last_data, &mut output);
+        if let Some(selected) = selected {
+            let included = |row: &MeasuredRow| {
+                selected(
+                    row.cells
+                        .first()
+                        .map_or(row.original.start, |cell| cell.source.start)
+                        ..row.original.end,
+                )
+            };
+            // Right/center justification pads before the first cell. Recover
+            // the structural indent from the complete, already aligned group.
+            let indent = writer.indentation(section);
+            if indent.leading_padding {
+                indent.apply(section, tab_width);
+            }
+            for run in section.chunk_by_mut(|a, b| included(a) == included(b)) {
+                if included(&run[0]) {
+                    writer.write(run, last_data, &mut output);
+                } else {
+                    for row in run {
+                        output.preserve(source, row.original.clone(), children, false);
+                    }
+                }
+            }
+        } else {
+            writer.write(section, last_data, &mut output);
+        }
     }
     output.finish(end);
     Ok(output.edits)

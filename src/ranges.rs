@@ -222,9 +222,7 @@ pub fn format_ranges(
         return Ok(output);
     }
     let formatted = crate::format(source, kind, config)?;
-    Ok(restrict_output_with_selection(
-        source, formatted, ranges, &selected,
-    ))
+    Ok(restrict_formatted(source, formatted, ranges, kind, config))
 }
 
 /// Try a local edit. A full selection or a selection requiring document layout
@@ -279,10 +277,12 @@ pub fn format_ranges_traced(
     let (mut formatted, mut trace) = crate::layout::format_document_traced(source, kind, config)?;
     let started = Instant::now();
     let input_bytes = formatted.text.len();
+    let realigned = refine_table_rows(source, &mut formatted, &selected, kind, config);
     let projected = project_selection(source, &mut formatted, ranges, &selected);
-    let changed = projected
-        .as_ref()
-        .is_some_and(|text| text != &formatted.text);
+    let changed = realigned
+        || projected
+            .as_ref()
+            .is_some_and(|text| text != &formatted.text);
     if let Some(text) = projected {
         formatted.text = text;
     }
@@ -304,6 +304,50 @@ pub fn format_ranges_traced(
 pub fn restrict_output(source: &str, formatted: FormatOutput, ranges: &LineRanges) -> FormatOutput {
     let selected = ranges.selected(source);
     restrict_output_with_selection(source, formatted, ranges, &selected)
+}
+
+/// Project a cached full result with the same table settings as range formatting.
+#[doc(hidden)]
+#[must_use]
+pub fn restrict_formatted(
+    source: &str,
+    mut formatted: FormatOutput,
+    ranges: &LineRanges,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> FormatOutput {
+    let selected = ranges.selected(source);
+    refine_table_rows(source, &mut formatted, &selected, kind, config);
+    restrict_output_with_selection(source, formatted, ranges, &selected)
+}
+
+fn refine_table_rows(
+    source: &str,
+    result: &mut FormatOutput,
+    selected: &[bool],
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> bool {
+    if kind != FileKind::Tex
+        || !config.config.alignment.enabled
+        || !source.contains('&')
+        || !selected.contains(&true)
+        || !selected.contains(&false)
+        || !result.diagnostics.is_empty()
+    {
+        return false;
+    }
+    // Reapply row layout only when the projection retained physical line ownership.
+    let mut checked = String::new();
+    if append_selected_rows(&mut checked, source, &result.text, selected)
+        && let Ok(std::borrow::Cow::Owned(local)) =
+            crate::alignment::selected_table_rows(&result.text, config, selected)
+    {
+        let changed = local != result.text;
+        result.text = local;
+        return changed;
+    }
+    false
 }
 
 fn restrict_output_with_selection(
@@ -462,7 +506,14 @@ fn format_selected_lines(
     if !local_fragment(fragment, config) {
         return None;
     }
-    let formatted = crate::format(fragment, kind, config).ok()?;
+    let mut formatted = crate::format(fragment, kind, config).ok()?;
+    refine_table_rows(
+        fragment,
+        &mut formatted,
+        &selected[first_line..first_line + fragment.lines().count()],
+        kind,
+        config,
+    );
     if !formatted.diagnostics.is_empty() {
         return None;
     }
@@ -542,7 +593,20 @@ fn format_article_selection(
     }
     let fragment = &body[window.clone()];
     let reduced = [&header, fragment, &footer].concat();
-    let formatted = crate::format(&reduced, FileKind::Tex, config).ok()?;
+    let mut formatted = crate::format(&reduced, FileKind::Tex, config).ok()?;
+    if fragment.contains('&') {
+        let mut reduced_selection = selected[..2].to_vec();
+        reduced_selection
+            .extend_from_slice(&selected[first_line..first_line + fragment.lines().count()]);
+        reduced_selection.push(*selected.last()?);
+        refine_table_rows(
+            &reduced,
+            &mut formatted,
+            &reduced_selection,
+            FileKind::Tex,
+            config,
+        );
+    }
     if !formatted.diagnostics.is_empty() {
         return None;
     }

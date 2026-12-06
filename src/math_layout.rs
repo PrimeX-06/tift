@@ -674,12 +674,7 @@ impl<'document> Editor<'document> {
 
     fn format_region(&mut self, region: &modes::MathRegion) {
         let checkpoint = self.edits.len();
-        self.sequence(
-            region.body.clone(),
-            false,
-            region.text_cases,
-            region.align_annotations,
-        );
+        self.sequence(region.body.clone(), false, Some(region));
         if self.limit_hit {
             self.edits.truncate(checkpoint);
             self.limit_hit = false;
@@ -773,7 +768,7 @@ impl<'document> Editor<'document> {
                 body.end = body.start;
             }
         }
-        self.sequence(body, script, false, false);
+        self.sequence(body, script, None);
         self.visited.insert(original_body);
     }
 
@@ -878,12 +873,7 @@ impl<'document> Editor<'document> {
                 barrier = true;
             } else if let Some((region, environment_end)) = self.modes.environment_at(cursor, end) {
                 range.end = environment_end;
-                self.sequence(
-                    region.body.clone(),
-                    script,
-                    region.text_cases,
-                    region.align_annotations,
-                );
+                self.sequence(region.body.clone(), script, Some(region));
                 info.class = MathClass::Inner;
             } else if is_sized_delimiter(name) {
                 if !self.read_sized_delimiter(name, command_end, end, &mut range, &mut info) {
@@ -961,7 +951,7 @@ impl<'document> Editor<'document> {
                     {
                         self.group(argument.range.clone(), script);
                     } else {
-                        self.sequence(argument.body.clone(), script, false, false);
+                        self.sequence(argument.body.clone(), script, None);
                     }
                 } else if argument.domain == b'U' && !self.inside_opaque(argument.range.start) {
                     self.opaque.insert(argument.range.start, argument.range.end);
@@ -1241,17 +1231,11 @@ impl<'document> Editor<'document> {
         keep_gap
     }
 
-    fn sequence(
-        &mut self,
-        range: Range<usize>,
-        script: bool,
-        text_cases: bool,
-        align_annotations: bool,
-    ) {
+    fn sequence(&mut self, range: Range<usize>, script: bool, region: Option<&modes::MathRegion>) {
         if self.inside_opaque(range.start) || !self.visited.insert((range.start, range.end)) {
             return;
         }
-        let atoms = self.atoms(range.clone(), script, text_cases);
+        let atoms = self.atoms(range.clone(), script, region.is_some_and(|r| r.text_cases));
         if let Some(first) = atoms.first() {
             self.collapse(range.start..first.range.start);
         }
@@ -1269,7 +1253,7 @@ impl<'document> Editor<'document> {
             }
             let left_text = &self.source[left.range.clone()];
             let right_text = &self.source[right.range.clone()];
-            if align_annotations
+            if region.is_some_and(|r| r.align_annotations)
                 && authored.contains("  ")
                 && let Some(first) = crate::alignment::annotation_name(left_text)
                 && let Some(second) = crate::alignment::annotation_name(right_text)
@@ -1316,6 +1300,32 @@ impl<'document> Editor<'document> {
             if script && (left_operator && left.command || right_operator && right.command) {
                 self.collapse(gap);
                 continue;
+            }
+            if left.unary
+                && matches!(left_text, "+" | "-")
+                && region.is_some_and(|r| r.continuation_signs)
+                && !authored.is_empty()
+                && authored.bytes().all(|b| matches!(b, b' ' | b'\t'))
+            {
+                // An empty first cell after a row break signals a continuation.
+                let mut preceding = atoms[..index].iter().rev();
+                let cell = preceding
+                    .find(|a| !matches!(&self.source[a.range.clone()], "\\quad" | "\\qquad"));
+                if cell.is_some_and(|a| &self.source[a.range.clone()] == "&")
+                    && preceding.next().is_some_and(|a| {
+                        a.barrier
+                            && a.command
+                            && command_at(self.source, a.range.start).is_some_and(|(name, _)| {
+                                matches!(
+                                    name.trim_end_matches('*'),
+                                    "\\" | "cr" | "crcr" | "tabularnewline"
+                                )
+                            })
+                    })
+                {
+                    self.edit(gap, " ");
+                    continue;
+                }
             }
             if script && (left_operator || right_operator) || left.unary {
                 if control_word_seam(left_text, right_text) {

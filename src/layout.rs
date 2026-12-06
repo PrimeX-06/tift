@@ -266,7 +266,40 @@ pub fn project_document_close(
     opener: usize,
     config: &CompiledConfig,
 ) -> Option<usize> {
-    let (_, model) = document_prefix(source, config)?;
+    project_document_close_in(source, opener, 0, config)
+}
+
+fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    source
+        .get(start..)
+        .unwrap_or_default()
+        .match_indices(r"\end")
+        .map(move |(at, _)| start + at)
+        .filter_map(|at| {
+            let ("document", false, end) = syntax::env_after_command(source, "end", at + 4)? else {
+                return None;
+            };
+            Some((at, end))
+        })
+}
+
+/// Whether a newly appended input segment contains a possible document terminator.
+#[doc(hidden)]
+#[must_use]
+pub fn has_document_end(segment: &str) -> bool {
+    segment.contains("document") && document_ends(segment, 0).next().is_some()
+}
+
+/// Validate only new candidates, using the entire expanded prefix for reader context.
+#[doc(hidden)]
+#[must_use]
+pub fn project_document_close_in(
+    source: &str,
+    opener: usize,
+    start: usize,
+    config: &CompiledConfig,
+) -> Option<usize> {
+    let (_, model) = document_prefix(source, config, start)?;
     let block = root_document(&model)?;
     (block.begin.start == opener && !block.end.is_empty()).then_some(block.end.end)
 }
@@ -276,17 +309,12 @@ pub fn project_document_close(
 fn document_prefix(
     source: &str,
     config: &CompiledConfig,
+    start: usize,
 ) -> Option<(usize, crate::source_model::SourceModel)> {
     if !source.contains(r"\documentclass") {
         return None;
     }
     let content_end = source.trim_end().len();
-    let candidate = |(at, _): (usize, &str)| {
-        let ("document", false, end) = syntax::env_after_command(source, "end", at + 4)? else {
-            return None;
-        };
-        Some((at, end))
-    };
     let prefix_end = |end: usize| {
         end + if source[end..].starts_with("\r\n") {
             2
@@ -294,7 +322,7 @@ fn document_prefix(
             usize::from(source[end..].starts_with('\n'))
         }
     };
-    let (_, last) = source.rmatch_indices(r"\end").find_map(candidate)?;
+    let (_, last) = document_ends(source, start).last()?;
     // Include the remainder of the last candidate's physical line. A short
     // verbatim reader can close immediately after the apparent terminator.
     let limit = if last >= content_end {
@@ -302,6 +330,18 @@ fn document_prefix(
     } else {
         syntax::line_end(source, last)
     };
+    if start > 0 {
+        // Skip structural and semantic analysis when the reader scan already
+        // accounts for every apparent terminator in the new segment.
+        if let Ok(ranges) = syntax::declaration_export_protection(
+            &source[..limit],
+            &config.config,
+            Some(config.compiled_syntax()),
+        ) && document_ends(source, start).all(|(at, _)| syntax::is_protected(at, &ranges))
+        {
+            return None;
+        }
+    }
     let model = crate::source_model::SourceModel::analyze(&source[..limit], config);
     if let Some(close) = root_document(&model).map(|block| &block.end)
         && source[close.clone()].starts_with(r"\end")
@@ -325,11 +365,7 @@ fn document_prefix(
     // A real document may be followed by unparseable material. Validate its
     // prefix independently, keeping reader spans from the untruncated line.
     let protected = model.lexical_protection();
-    for (at, end) in source
-        .match_indices(r"\end")
-        .filter_map(candidate)
-        .filter(|(_, end)| *end < content_end)
-    {
+    for (at, end) in document_ends(source, start).filter(|(_, end)| *end < content_end) {
         let i = protected.partition_point(|r| r.end <= at);
         if protected
             .get(i)
@@ -374,7 +410,7 @@ fn format_document_inner(
             _ => source,
         };
         let (end, model) = (kind == FileKind::Tex)
-            .then(|| document_prefix(source, config))
+            .then(|| document_prefix(source, config, 0))
             .flatten()
             .unwrap_or_else(|| {
                 (
@@ -771,22 +807,38 @@ pub(crate) fn environment_signature(name: &str) -> Option<&'static str> {
     if crate::config::matrix_environment(name) {
         return Some(if name.ends_with('*') { "o" } else { "" });
     }
+    if let Some(signature) = paragraph_environment_signature(name) {
+        return Some(signature);
+    }
     Some(match name {
         "minipage" => "ooom",
-        "alignat" | "alignat*" | "thebibliography" => "m",
+        "thebibliography" => "m",
         "filecontents" | "filecontents*" | "alignedat" | "IEEEeqnarray" | "IEEEeqnarray*" => "om",
         "list" => "mm",
         "picture" => "pp",
-        "align" | "align*" | "gather" | "gather*" | "multline" | "multline*" | "flalign"
-        | "flalign*" | "equation" | "equation*" | "eqnarray" | "eqnarray*" | "displaymath"
-        | "math" | "split" | "cases" | "cases*" | "dcases" | "dcases*" | "rcases" | "rcases*"
-        | "drcases" | "drcases*" | "document" | "abstract" | "quote" | "quotation" | "verse"
-        | "center" | "flushleft" | "flushright" | "theindex" => "",
-        "table" | "table*" | "figure" | "figure*" | "enumerate" | "enumerate*" | "itemize"
-        | "itemize*" | "description" | "compactenum" | "compactitem" | "compactdesc"
-        | "tikzpicture" | "scope" | "axis" | "groupplot" | "aligned" | "gathered" => "o",
+        "math" | "split" | "cases" | "cases*" | "dcases" | "dcases*" | "rcases" | "rcases*"
+        | "drcases" | "drcases*" | "document" | "abstract" | "theindex" => "",
+        "table" | "table*" | "figure" | "figure*" | "enumerate*" | "itemize*" | "compactenum"
+        | "compactitem" | "compactdesc" | "tikzpicture" | "scope" | "axis" | "groupplot"
+        | "aligned" | "gathered" => "o",
         _ => return None,
     })
+}
+
+// Standard block openings at which an inserted end-of-line space is discarded.
+// Share the header grammar here so inline variants keep their own boundary rules.
+fn paragraph_environment_signature(name: &str) -> Option<&'static str> {
+    match name {
+        "itemize" | "enumerate" | "description" => Some("o"),
+        "quote" | "quotation" | "verse" | "center" | "flushleft" | "flushright" | "displaymath" => {
+            Some("")
+        }
+        _ => match name.strip_suffix('*').unwrap_or(name) {
+            "alignat" => Some("m"),
+            "align" | "gather" | "multline" | "flalign" | "equation" | "eqnarray" => Some(""),
+            _ => None,
+        },
+    }
 }
 
 fn source_environment_signature(
@@ -953,7 +1005,7 @@ fn automatic_environment_begin(
         // command expands to visible text. No macro meaning is assumed here.
         return BreakMode::Line;
     }
-    if paragraph_ends.contains(&pos) {
+    if paragraph_ends.contains(&pos) || paragraph_environment_signature(&block.name).is_some() {
         BreakMode::Line
     } else {
         BreakMode::CommentLine
