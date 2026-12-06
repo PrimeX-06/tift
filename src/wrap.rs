@@ -26,7 +26,7 @@ pub enum WrapStrategy {
     /// Stream the text, preferring nearby sentence endings on overflow.
     #[default]
     Greedy,
-    /// Minimize line count and then paragraph-wide break costs.
+    /// Minimize paragraph-wide line badness and breakpoint penalties.
     Balanced,
 }
 
@@ -2842,6 +2842,7 @@ fn allows_atom_break(
     // A generated line must remain eligible prose on the next formatting
     // pass. Keep unfamiliar commands attached to the preceding source word.
     if !comment
+        && value.starts_with('\\')
         && containing(atom.range.start, &text.opaque).is_none()
         && !allows_prose_start(value, config)?
     {
@@ -2854,6 +2855,9 @@ fn allows_atom_break(
 }
 
 fn punctuation_binds(left: &str, right: &str) -> bool {
+    if right.as_bytes()[0].is_ascii() && left.as_bytes()[left.len() - 1].is_ascii() {
+        return matches!(right.as_bytes()[0], b';' | b':' | b'!' | b'?');
+    }
     right.starts_with([';', ':', '!', '?', '»', '،', '؛', '؟', '۔', '।', '॥'])
         || (!right.as_bytes()[0].is_ascii() && right.chars().next().is_some_and(strict_nonstarter))
         || left.chars().next_back().is_some_and(|c| {
@@ -2952,6 +2956,16 @@ fn emit_layout(
     let tab_width = config.config.indent.width;
     let break_huge = config.config.wrap.huge == "break";
     let mut width = display_width(prefix, 0, tab_width);
+    let source = &text.text[sentence.clone()];
+    // Printable ASCII fits by byte count. Command starts still need the
+    // configured prose checks, and the atom visitor skips trailing whitespace.
+    if source.len() <= columns.saturating_sub(width)
+        && !source.ends_with(' ')
+        && source.bytes().all(|b| (32..127).contains(&b) && b != b'\\')
+    {
+        output.push_str(source);
+        return Ok(None);
+    }
     let continuation_width = display_width(continuation, 0, tab_width);
     let margin = WrapMargin {
         cjk_newlines: text.cjk_newlines,
@@ -2992,7 +3006,14 @@ fn emit_layout(
                 .is_ok();
             let clause_end =
                 text.text[..atom.separator.start].ends_with(['，', '；', '：', '،', '؛']);
-            if sentence_end || (clause_end && !preferred.as_ref().is_some_and(|p| p.sentence_end)) {
+            // Cap how far a sentence preference can pull a nearly full line
+            // back. Keep the established latitude for narrow and CJK lines.
+            let nearby = columns < 48
+                || columns - width <= 6
+                || sentence_end && text.text[..atom.separator.start].ends_with(is_cjk_punctuation);
+            if (sentence_end && nearby)
+                || (clause_end && !preferred.as_ref().is_some_and(|p| p.sentence_end))
+            {
                 preferred = Some(PreferredBreak {
                     separator: atom.separator.clone(),
                     output_at: output.len(),
@@ -3111,6 +3132,14 @@ pub(crate) fn display_width(text: &str, start: usize, tab_width: usize) -> usize
 
     if text.bytes().all(|byte| (32..127).contains(&byte)) {
         return text.len();
+    }
+    // A single non-ASCII scalar is already one extended grapheme cluster.
+    if text
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_ascii() && c.len_utf8() == text.len())
+    {
+        return UnicodeWidthStr::width(text);
     }
     let mut column = start;
     for grapheme in text.graphemes(true) {

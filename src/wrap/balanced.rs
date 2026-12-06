@@ -4,6 +4,8 @@ use super::{
     push_wrap_break, sentence_ranges, visit_atoms, visit_prose_atoms,
 };
 use std::{collections::HashSet, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) enum Domain<'a> {
     Prose {
@@ -44,7 +46,7 @@ pub(super) fn emit(
     let tab = config.config.indent.width;
     let first_width = display_width(prefix, 0, tab);
     let source = &text.text[range.clone()];
-    if first_width + display_width(source, first_width, tab) <= wrap.columns {
+    if fits_first_line(source, first_width, wrap.columns, tab) {
         output.push_str(source);
         return Ok(Some(None));
     }
@@ -67,6 +69,10 @@ pub(super) fn emit(
         Domain::Argument => None,
     };
     let comment = matches!(domain, Domain::Prose { comment: true, .. });
+    let mut sentence_starts = boundaries.map(|sentences| {
+        let first = sentences.partition_point(|s| s.start < range.start);
+        sentences[first..].iter().map(|s| s.start).peekable()
+    });
     let mut breaks = Vec::new();
     let mut offset = range.start;
     let mut column = 0;
@@ -101,23 +107,15 @@ pub(super) fn emit(
                     } else {
                         usize::from(!comment && gap.is_empty() && !tight)
                     };
-                let bonus = boundaries.map_or(0, |sentences| {
-                    let previous_text = &text.text[..gap.start];
-                    if sentences
-                        .binary_search_by_key(&atom.range.start, |s| s.start)
-                        .is_ok()
-                    {
-                        if previous_text.ends_with(['。', '！', '？']) {
-                            576
-                        } else {
-                            144
-                        }
-                    } else if previous_text.ends_with(['，', '；', '：', '、']) {
-                        256
-                    } else if previous_text.ends_with([',', ';', ':', '،', '؛']) {
-                        64
-                    } else {
-                        0
+                let bonus = sentence_starts.as_mut().map_or(0, |starts| {
+                    while starts.next_if(|&start| start < atom.range.start).is_some() {}
+                    let sentence = starts.peek() == Some(&atom.range.start);
+                    match (sentence, text.text[..gap.start].chars().next_back()) {
+                        (true, Some('。' | '！' | '？')) => 72,
+                        (true, _) => 18,
+                        (false, Some('，' | '；' | '：' | '、')) => 32,
+                        (false, Some(',' | ';' | ':' | '،' | '؛')) => 8,
+                        _ => 0,
                     }
                 });
                 breaks.push(Boundary {
@@ -182,6 +180,31 @@ pub(super) fn emit(
     Ok(Some(carry))
 }
 
+fn fits_first_line(source: &str, mut column: usize, columns: usize, tab: usize) -> bool {
+    if source.len() <= columns.saturating_sub(column) {
+        return column + display_width(source, column, tab) <= columns;
+    }
+    if source.bytes().all(|b| (32..127).contains(&b)) {
+        return false;
+    }
+    for grapheme in source.graphemes(true) {
+        column += if grapheme == "\t" {
+            tab - column % tab
+        } else {
+            UnicodeWidthStr::width(grapheme)
+        };
+        if column > columns {
+            return false;
+        }
+    }
+    column <= columns
+}
+
+fn slack_percent(gap: usize, capacity: usize) -> usize {
+    let stretch = capacity.max(1);
+    (100 * gap + stretch / 2) / stretch
+}
+
 fn plan(
     breaks: &[Boundary],
     first: usize,
@@ -189,9 +212,19 @@ fn plan(
     columns: usize,
 ) -> Option<Vec<usize>> {
     let n = breaks.len();
-    let mut costs = vec![(usize::MAX, 0_i64); n + 1];
+    // Continuation lines share one capacity. Cache their ordinary edge costs
+    // for common line widths, keeping storage bounded for arbitrary settings.
+    let common = columns.saturating_sub(continuation);
+    let mut penalties = [0; 257];
+    let cached = common < penalties.len() && n > common / 2;
+    if cached {
+        for (gap, penalty) in penalties[..=common].iter_mut().enumerate() {
+            *penalty = DEMERITS[slack_percent(gap, common)];
+        }
+    }
+    let mut costs = vec![i64::MAX; n + 1];
     let mut next = vec![0; n];
-    costs[n] = (0, 0);
+    costs[n] = 0;
     let mut edges = 0;
     for i in (0..n).rev() {
         let (indent, start) = if i == 0 {
@@ -200,6 +233,8 @@ fn plan(
             (continuation, breaks[i - 1].after)
         };
         let capacity = columns.checked_sub(indent)?;
+        let mut best = i64::MAX;
+        let mut best_end = i;
         for (j, point) in breaks.iter().enumerate().skip(i) {
             edges += 1;
             if edges > MAX_EDGES {
@@ -210,26 +245,42 @@ fn plan(
                 break;
             }
             let used = body + point.suffix_width;
-            if used > capacity || costs[j + 1].0 == usize::MAX {
+            if used > capacity || costs[j + 1] == i64::MAX {
                 continue;
             }
-            let gap = if j + 1 == n {
-                (capacity / 3).saturating_sub(used)
+            // Fixed word spacing, with finite stretch at the right margin. As
+            // in TeX, cube the adjustment ratio and square the resulting badness
+            // plus the line penalty. A modest terminal cost discourages a stub.
+            let penalty = if j + 1 == n {
+                let percent = slack_percent((capacity / 4).saturating_sub(used), capacity);
+                DEMERITS[percent] + 8 * (percent * percent) as i64
+            } else if cached && capacity == common {
+                penalties[capacity - used]
             } else {
-                capacity - used
+                DEMERITS[slack_percent(capacity - used, capacity)]
             };
-            // Normalize to the 88-column reference width. Fixed-point scores
-            // keep ties reproducible and bound accumulated costs on wide lines.
-            let scaled = (gap as i64 * 880) / capacity.max(1) as i64;
-            let score = (
-                costs[j + 1].0 + 1,
-                costs[j + 1].1 + scaled * scaled - 100 * point.bonus,
-            );
-            if score <= costs[i] {
-                costs[i] = score;
-                next[i] = j;
+            let score = costs[j + 1] + penalty - point.bonus;
+            if score <= best {
+                best = score;
+                best_end = j;
             }
         }
+        costs[i] = best;
+        next[i] = best_end;
     }
-    (costs[0].0 != usize::MAX).then_some(next)
+    (costs[0] != i64::MAX).then_some(next)
 }
+
+// With rightskip stretch of 1/5 line, 100 * (slack/stretch)^3 is p^3/80
+// for p percent of unused capacity. Integer lookup keeps the inner loop small.
+const DEMERITS: [i64; 101] = {
+    let mut table = [0; 101];
+    let mut p = 0;
+    while p <= 100 {
+        let badness = (p * p * p + 40) / 80;
+        let total = 10 + if badness > 10000 { 10000 } else { badness };
+        table[p] = (total * total) as i64;
+        p += 1;
+    }
+    table
+};
