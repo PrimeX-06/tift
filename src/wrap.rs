@@ -16,6 +16,20 @@ use std::sync::{LazyLock, OnceLock};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod balanced;
+mod cjk_newline;
+
+/// Selects how eligible prose breakpoints are chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WrapStrategy {
+    /// Stream the text, preferring nearby sentence endings on overflow.
+    #[default]
+    Greedy,
+    /// Minimize line count and then paragraph-wide break costs.
+    Balanced,
+}
+
 /// Places prose processing before or after alignment in the TeX pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -58,6 +72,8 @@ pub struct WrapConfig {
     pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
+    /// Breakpoint selection in wrap, stable and rewrap modes.
+    pub strategy: WrapStrategy,
     /// Target display width; tabs and Unicode graphemes count by column, not byte.
     pub columns: usize,
     /// Prefer nearby sentence endings, then Chinese clause punctuation, on
@@ -102,6 +118,7 @@ impl Default for WrapConfig {
             description_mode: LabelMode::Inline,
             paragraph_mode: LabelMode::Inline,
             mode: "preserve".into(),
+            strategy: WrapStrategy::Greedy,
             columns: 88,
             prefer_sentence_ends: true,
             keep_reference_names: true,
@@ -322,9 +339,13 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
     if !sentences.indent.chars().all(|c| c == ' ' || c == '\t') {
         return Err("sentences.indent must contain only spaces or tabs".into());
     }
-    let sentence_end =
-        Pattern::compile(sentences.end_pattern.as_deref().unwrap_or(r"[.!?。！？]+"))
-            .map_err(|error| format!("sentences.end-pattern: {error}"))?;
+    let sentence_end = Pattern::compile(
+        sentences
+            .end_pattern
+            .as_deref()
+            .unwrap_or(r"[.!?。！？؟۔।॥။៕។]+"),
+    )
+    .map_err(|error| format!("sentences.end-pattern: {error}"))?;
     if sentence_end.find("")?.is_some() {
         return Err("sentences.end-pattern must not match empty text".into());
     }
@@ -412,6 +433,7 @@ struct Region {
 
 #[derive(Debug)]
 struct Canonical {
+    cjk_newlines: bool,
     text: String,
     opaque: Vec<Range<usize>>,
     quantities: Vec<Range<usize>>,
@@ -632,6 +654,7 @@ fn format_text_with_arguments<'s>(
         .cloned()
         .collect();
     if let Cow::Owned(formatted) = (ParagraphPass {
+        cjk_text: cjk_newline::ordinary_text(source),
         source,
         config,
         opaque,
@@ -723,6 +746,7 @@ fn paragraph_opaque(
 }
 
 struct ParagraphPass<'a> {
+    cjk_text: Range<usize>,
     source: &'a str,
     config: &'a CompiledConfig,
     opaque: Vec<Range<usize>>,
@@ -1136,9 +1160,18 @@ impl<'a> ParagraphPass<'a> {
                 config.config.indent.width,
             )
         });
+        let tight_newline = self.cjk_text.contains(&text_start)
+            && !current.ending.contains('%')
+            && current.regions.last().is_some_and(|prev| {
+                self.cjk_text.contains(&prev.range.start)
+                    && cjk_newline::tight(
+                        &source[prev.range.clone()],
+                        &source[text_start..prose_end],
+                    )
+            });
         current.regions.push(Region {
             range: text_start..end_before.unwrap_or(prose_end),
-            space_before: current.join_with_space,
+            space_before: current.join_with_space && !tight_newline,
             newline_before: paragraph_boundary(&current.ending),
         });
         current.span.end = line.end;
@@ -2043,6 +2076,20 @@ fn emit_argument_layout(
     output: &mut String,
 ) {
     output.push_str(prefix);
+    if config.config.wrap.strategy == WrapStrategy::Balanced
+        && let Ok(Some(_)) = balanced::emit(
+            text,
+            0..text.text.len(),
+            prefix,
+            continuation,
+            newline,
+            balanced::Domain::Argument,
+            config,
+            output,
+        )
+    {
+        return;
+    }
     let mut width = display_width(prefix, 0, config.config.indent.width);
     let continuation_width = display_width(continuation, 0, config.config.indent.width);
     let mut has_text = false;
@@ -2082,6 +2129,9 @@ impl ParagraphPass<'_> {
             &self.opaque,
             config.config.wrap.collapse_spaces,
         );
+        canonical.cjk_newlines = !paragraph.comment
+            && self.cjk_text.contains(&paragraph.span.start)
+            && paragraph.span.end <= self.cjk_text.end;
         if self.wrap_active
             && !paragraph.comment
             && matches!(
@@ -2310,6 +2360,7 @@ fn canonicalize(
         .map(|region| region.range.len())
         .sum::<usize>();
     let mut result = Canonical {
+        cjk_newlines: false,
         text: String::with_capacity(capacity),
         opaque: Vec::new(),
         quantities: Vec::new(),
@@ -2447,7 +2498,12 @@ fn sentence_ranges(text: &Canonical, config: &CompiledText) -> Result<Vec<Range<
         if next_start >= text.text.len() {
             continue;
         }
-        if config.default_ending && whitespace == 0 && !ending.chars().any(is_cjk_punctuation) {
+        if config.default_ending
+            && whitespace == 0
+            && !ending.chars().any(|c| {
+                is_cjk_punctuation(c) || matches!(c, '।' | '॥' | '။' | '៕' | '។' | '؟' | '۔')
+            })
+        {
             continue;
         }
         // Every generated line must remain an eligible paragraph continuation
@@ -2478,7 +2534,7 @@ fn sentence_ranges(text: &Canonical, config: &CompiledText) -> Result<Vec<Range<
 struct Atom {
     range: Range<usize>,
     separator: Range<usize>,
-    cjk: bool,
+    tight_break_before: bool,
 }
 
 fn visit_atoms(
@@ -2532,7 +2588,7 @@ fn visit_atoms(
             visit(Atom {
                 range: word_start..position,
                 separator: previous_end..word_start,
-                cjk: false,
+                tight_break_before: false,
             });
         } else {
             visit_word_graphemes(
@@ -2550,61 +2606,109 @@ fn visit_atoms(
 fn visit_word_graphemes(
     text: &str,
     word: Range<usize>,
-    mut previous_end: usize,
+    previous_end: usize,
     break_chars: &HashSet<char>,
     visit: &mut impl FnMut(Atom),
 ) {
-    let word_start = word.start;
-    let position = word.end;
-    let mut run_start = word_start;
-    let mut graphemes = text[word_start..position].grapheme_indices(true).peekable();
-    while let Some((relative, grapheme)) = graphemes.next() {
-        let offset = word_start + relative;
-        if grapheme.chars().next().is_some_and(is_cjk) {
-            let start = run_start + text[run_start..offset].trim_end_matches(['“', '‘']).len();
-            if run_start < start {
-                visit(Atom {
-                    range: run_start..start,
-                    separator: previous_end..run_start,
-                    cjk: false,
-                });
-                previous_end = start;
-            }
-            let mut end = offset + grapheme.len();
-            while let Some((_, quote)) = graphemes.next_if(|(_, quote)| matches!(*quote, "”" | "’"))
-            {
-                end += quote.len();
-            }
-            visit(Atom {
-                range: start..end,
-                separator: previous_end..start,
-                cjk: true,
-            });
-            previous_end = end;
-            run_start = end;
-        } else if grapheme.chars().next().is_some_and(|character| {
-            character.len_utf8() == grapheme.len() && break_chars.contains(&character)
-        }) {
-            let end = offset + grapheme.len();
-            visit(Atom {
-                range: run_start..end,
-                separator: previous_end..run_start,
-                cjk: false,
-            });
-            previous_end = end;
-            run_start = end;
-        }
-    }
-    if run_start < position {
-        visit(Atom {
-            range: run_start..position,
-            separator: previous_end..run_start,
-            cjk: false,
-        });
+    let value = &text[word.clone()];
+    // UAX #14 delegates complex-context scripts to a language-specific segmenter.
+    // Only pay for dictionary segmentation when a run actually needs it.
+    if value.chars().any(|c| {
+        unicode_linebreak::break_property(c as u32) == unicode_linebreak::BreakClass::ComplexContext
+    }) {
+        let segmenter = icu_segmenter::LineSegmenter::new_dictionary(Default::default());
+        visit_breaks(
+            text,
+            word,
+            previous_end,
+            break_chars,
+            segmenter.segment_str(value),
+            visit,
+        );
+    } else {
+        visit_breaks(
+            text,
+            word,
+            previous_end,
+            break_chars,
+            unicode_linebreak::linebreaks(value).map(|(at, _)| at),
+            visit,
+        );
     }
 }
 
+fn visit_breaks(
+    text: &str,
+    word: Range<usize>,
+    mut previous_end: usize,
+    break_chars: &HashSet<char>,
+    opportunities: impl Iterator<Item = usize>,
+    visit: &mut impl FnMut(Atom),
+) {
+    let value = &text[word.clone()];
+    let mut opportunities = opportunities.peekable();
+    let mut start = word.start;
+    let mut custom = false;
+    for (relative, grapheme) in value.grapheme_indices(true) {
+        while opportunities.next_if(|&at| at < relative).is_some() {}
+        let allowed = opportunities.next_if(|&at| at == relative).is_some();
+        // East Asian directional quotation marks attach to the enclosed text.
+        // Keep apostrophes in Western words under the standard QU rules.
+        let left = &value[..relative];
+        let quote_edge = (matches!(grapheme, "“" | "‘")
+            && left.chars().next_back().is_some_and(is_cjk))
+            || (left.ends_with(['”', '’']) && grapheme.chars().next().is_some_and(is_cjk));
+        if relative > 0 && (allowed || custom || quote_edge) {
+            let end = word.start + relative;
+            visit(Atom {
+                range: start..end,
+                separator: previous_end..start,
+                tight_break_before: start != word.start,
+            });
+            previous_end = end;
+            start = end;
+        }
+        custom = grapheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.len_utf8() == grapheme.len() && break_chars.contains(&c));
+    }
+    visit(Atom {
+        range: start..word.end,
+        separator: previous_end..start,
+        tight_break_before: start != word.start,
+    });
+}
+
 fn visit_prose_atoms(
+    text: &Canonical,
+    sentence: Range<usize>,
+    break_chars: &HashSet<char>,
+    mut visit: impl FnMut(Atom),
+) {
+    // Plan an opening sign, its word and closing punctuation as one unit. A
+    // greedy emitter must know their combined width before placing the word.
+    let mut pending: Option<Atom> = None;
+    let mut group = |atom: Atom| {
+        if let Some(left) = pending.as_mut()
+            && !atom.separator.is_empty()
+            && punctuation_binds(
+                &text.text[left.range.clone()],
+                &text.text[atom.range.clone()],
+            )
+        {
+            left.range.end = atom.range.end;
+        } else if let Some(complete) = pending.replace(atom) {
+            visit(complete);
+        }
+    };
+    visit_quantity_atoms(text, sentence, break_chars, &mut group);
+    if let Some(last) = pending {
+        visit(last);
+    }
+}
+
+fn visit_quantity_atoms(
     text: &Canonical,
     sentence: Range<usize>,
     break_chars: &HashSet<char>,
@@ -2685,7 +2789,16 @@ fn emit_lines(
                 current_prefix = continuation;
                 continue;
             }
-            output.push_str(&boundary.newline);
+            if text.cjk_newlines
+                && boundary.before == boundary.after
+                && boundary.newline.starts_with('%')
+                && !config.config.wrap.separator.starts_with('%')
+                && cjk_newline::tight(&text.text[..boundary.before], &text.text[boundary.after..])
+            {
+                output.push_str(boundary.newline.trim_start_matches('%'));
+            } else {
+                output.push_str(&boundary.newline);
+            }
             start = boundary.after;
             current_prefix = continuation;
         }
@@ -2707,7 +2820,6 @@ fn emit_lines(
 
 fn allows_atom_break(
     text: &Canonical,
-    previous: Option<&Atom>,
     atom: &Atom,
     comment: bool,
     config: &CompiledText,
@@ -2721,17 +2833,25 @@ fn allows_atom_break(
     {
         return Ok(false);
     }
-    Ok(!atom.separator.is_empty()
-        || previous.is_some_and(|previous| {
-            let last = text.text[previous.range.clone()].chars().next_back();
-            last.is_some_and(|character| config.break_chars.contains(&character))
-                || (previous.cjk || atom.cjk)
-                    && !value.chars().next().is_some_and(is_closing_punctuation)
-                    && !last.is_some_and(is_opening_punctuation)
-        }))
+    if atom.separator.is_empty() {
+        return Ok(atom.tight_break_before);
+    }
+    Ok(true)
+}
+
+fn punctuation_binds(left: &str, right: &str) -> bool {
+    right.starts_with([';', ':', '!', '?', '»', '،', '؛', '؟', '۔', '।', '॥'])
+        || (!right.as_bytes()[0].is_ascii() && right.chars().next().is_some_and(strict_nonstarter))
+        || left.chars().next_back().is_some_and(|c| {
+            matches!(c, '«' | '¿' | '¡')
+                || !c.is_ascii()
+                    && unicode_linebreak::break_property(c as u32)
+                        == unicode_linebreak::BreakClass::OpenPunctuation
+        })
 }
 
 struct WrapMargin<'a> {
+    cjk_newlines: bool,
     prefix: &'a str,
     newline: &'a str,
     prefix_width: usize,
@@ -2747,13 +2867,25 @@ impl WrapMargin<'_> {
         for grapheme in value.graphemes(true) {
             let mut grapheme_width = display_width(grapheme, *width, self.tab_width);
             if previous_grapheme.is_some()
-                && !matches!(previous_grapheme, Some("“" | "‘"))
-                && !matches!(grapheme, "”" | "’")
+                && !previous_grapheme.is_some_and(|g: &str| {
+                    g.ends_with(['“', '‘'])
+                        || g.chars().next().is_some_and(|c| {
+                            unicode_linebreak::break_property(c as u32)
+                                == unicode_linebreak::BreakClass::OpenPunctuation
+                        })
+                })
+                && !grapheme.chars().next().is_some_and(strict_nonstarter)
                 && *width + grapheme_width > self.columns
             {
                 // A hard break inside a source word suppresses TeX's newline
                 // space. Grapheme boundaries preserve combining sequences.
-                push_wrap_break(output, "", self.newline, self.comment);
+                push_wrap_break(
+                    output,
+                    "",
+                    self.newline,
+                    self.comment,
+                    self.cjk_newlines && cjk_newline::tight(output, grapheme),
+                );
                 output.push_str(self.prefix);
                 *width = self.prefix_width;
                 grapheme_width = display_width(grapheme, *width, self.tab_width);
@@ -2785,12 +2917,30 @@ fn emit_layout(
         output.push_str(&text.text[sentence]);
         return Ok(None);
     }
+    if config.config.wrap.strategy == WrapStrategy::Balanced
+        && let Some(carry) = balanced::emit(
+            text,
+            sentence.clone(),
+            prefix,
+            continuation,
+            newline,
+            balanced::Domain::Prose {
+                comment,
+                sentence_boundaries,
+            },
+            config,
+            output,
+        )?
+    {
+        return Ok(carry);
+    }
     let columns = config.config.wrap.columns;
     let tab_width = config.config.indent.width;
     let break_huge = config.config.wrap.huge == "break";
     let mut width = display_width(prefix, 0, tab_width);
     let continuation_width = display_width(continuation, 0, tab_width);
     let margin = WrapMargin {
+        cjk_newlines: text.cjk_newlines,
         prefix: continuation,
         newline,
         prefix_width: continuation_width,
@@ -2799,7 +2949,6 @@ fn emit_layout(
         comment,
     };
     let mut line_has_text = false;
-    let mut previous: Option<Atom> = None;
     let mut carry = None;
     let mut error = None;
     let mut preferred: Option<PreferredBreak> = None;
@@ -2809,14 +2958,13 @@ fn emit_layout(
         }
         let value = &text.text[atom.range.clone()];
         let separator = &text.text[atom.separator.clone()];
-        let can_break =
-            match allows_atom_break(text, previous.as_ref(), &atom, comment, &config.text) {
-                Ok(allowed) => allowed,
-                Err(message) => {
-                    error = Some(FormatError::Syntax(message));
-                    return;
-                }
-            };
+        let can_break = match allows_atom_break(text, &atom, comment, &config.text) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                error = Some(FormatError::Syntax(message));
+                return;
+            }
+        };
         let mut separator_width = display_width(separator, width, tab_width);
         let mut value_width = display_width(value, width + separator_width, tab_width);
         if let Some(boundaries) = sentence_boundaries
@@ -2828,7 +2976,8 @@ fn emit_layout(
             let sentence_end = boundaries
                 .binary_search_by_key(&atom.range.start, |s| s.start)
                 .is_ok();
-            let clause_end = text.text[..atom.separator.start].ends_with(['，', '；', '：']);
+            let clause_end =
+                text.text[..atom.separator.start].ends_with(['，', '；', '：', '،', '؛']);
             if sentence_end || (clause_end && !preferred.as_ref().is_some_and(|p| p.sentence_end)) {
                 preferred = Some(PreferredBreak {
                     separator: atom.separator.clone(),
@@ -2849,7 +2998,13 @@ fn emit_layout(
             value_width = display_width(value, width + separator_width, tab_width);
         }
         if line_has_text && can_break && width + separator_width + value_width > columns {
-            push_wrap_break(output, separator, newline, comment);
+            push_wrap_break(
+                output,
+                separator,
+                newline,
+                comment,
+                text.cjk_newlines && cjk_newline::tight(output, value),
+            );
             carry = Some((atom.range.start, output.len()));
             output.push_str(continuation);
             width = continuation_width;
@@ -2874,7 +3029,6 @@ fn emit_layout(
             width += value_width;
         }
         line_has_text = true;
-        previous = Some(atom);
     });
     error.map_or(Ok(carry), Err)
 }
@@ -2900,6 +3054,7 @@ impl PreferredBreak {
             &source[self.separator.clone()],
             margin.newline,
             margin.comment,
+            margin.cjk_newlines && cjk_newline::tight(output, &suffix),
         );
         let indent_at = output.len();
         output.push_str(margin.prefix);
@@ -2911,16 +3066,27 @@ impl PreferredBreak {
     }
 }
 
-fn push_wrap_break(output: &mut String, separator: &str, newline: &str, comment: bool) {
+fn push_wrap_break(
+    output: &mut String,
+    separator: &str,
+    newline: &str,
+    comment: bool,
+    tight: bool,
+) {
     if comment {
         output.push_str(newline.trim_start_matches('%'));
     } else if separator.is_empty() {
         // A tight CJK or custom boundary must not introduce a TeX space.
-        output.push('%');
+        if !tight || newline.starts_with('%') {
+            output.push('%');
+        }
         output.push_str(newline.trim_start_matches('%'));
     } else {
-        if newline.starts_with('%') {
+        if newline.starts_with('%') || tight {
             output.push_str(separator);
+            if !newline.starts_with('%') {
+                output.push('%');
+            }
         }
         output.push_str(newline);
     }
@@ -2972,33 +3138,16 @@ const fn is_cjk_punctuation(character: char) -> bool {
     )
 }
 
-const fn is_closing_punctuation(character: char) -> bool {
+fn strict_nonstarter(c: char) -> bool {
+    use unicode_linebreak::BreakClass as B;
     matches!(
-        character,
-        '。' | '！'
-            | '？'
-            | '，'
-            | '、'
-            | '；'
-            | '：'
-            | '）'
-            | '】'
-            | '》'
-            | '〉'
-            | '」'
-            | '』'
-            | '〕'
-            | '〗'
-            | '”'
-            | '’'
-    )
-}
-
-const fn is_opening_punctuation(character: char) -> bool {
-    matches!(
-        character,
-        '（' | '【' | '《' | '〈' | '「' | '『' | '〔' | '〖' | '“' | '‘'
-    )
+        unicode_linebreak::break_property(c as u32),
+        B::ConditionalJapaneseStarter
+            | B::NonStarter
+            | B::ClosePunctuation
+            | B::CloseParenthesis
+            | B::Exclamation
+    ) || matches!(c, '，' | '：' | '；' | '”' | '’')
 }
 
 fn comment_prefix(body: &str) -> Option<usize> {
