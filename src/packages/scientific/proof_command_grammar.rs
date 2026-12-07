@@ -110,7 +110,14 @@ pub fn proof_statement_break(
         && ebproof_context(context)
         && matches!(
             name,
-            "hypo" | "infer" | "ellipsis" | "ebproofhypo" | "ebproofinfer" | "ebproofellipsis"
+            "set"
+                | "ebproofset"
+                | "hypo"
+                | "infer"
+                | "ellipsis"
+                | "ebproofhypo"
+                | "ebproofinfer"
+                | "ebproofellipsis"
         )
     {
         Some((BreakMode::Line, false))

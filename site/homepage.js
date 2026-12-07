@@ -338,6 +338,7 @@ doi={10.1109/CVPR.2016.90}
     ready = false;
     clearTimeout(timer);
     worker?.terminate();
+    worker = undefined;
     output.replaceChildren();
     copy.disabled = true;
     setStatus("The formatter could not load. Reload the page to try again.", "error");
@@ -365,31 +366,49 @@ doi={10.1109/CVPR.2016.90}
   });
 
   setStatus("Loading formatter…");
-  try {
-    worker = new Worker(import.meta.url, { type: "module" });
-  } catch {
-    formatterUnavailable();
-    return;
-  }
-  worker.addEventListener("error", formatterUnavailable);
-  worker.addEventListener("message", ({ data }) => {
-    if (data.type === "unavailable") {
+  startWorker();
+
+  function startWorker(failedRevision) {
+    try {
+      worker = new Worker(import.meta.url, { type: "module" });
+    } catch {
       formatterUnavailable();
-    } else if (data.type === "ready") {
-      ready = true;
-      runtime.textContent = `tift ${data.version} · WASM`;
-      update();
-    } else if (data.revision === revision) {
-      if (data.hasError) {
-        output.replaceChildren();
-        setStatus(data.diagnostic, "error");
-      } else {
-        highlight(output, data.text, language);
-        copy.disabled = data.text.length === 0;
-        setStatus(data.diagnostic || "Formatted.", data.diagnostic ? "warning" : "");
-      }
+      return;
     }
-  });
+    const active = worker;
+    worker.addEventListener("error", () => {
+      if (worker === active) formatterUnavailable();
+    });
+    worker.addEventListener("message", ({ data }) => {
+      if (worker !== active) return;
+      if (data.type === "trap") {
+        ready = false;
+        clearTimeout(timer);
+        active.terminate();
+        if (data.revision === revision) {
+          output.replaceChildren();
+          copy.disabled = true;
+          setStatus(data.diagnostic, "error");
+        }
+        startWorker(data.revision);
+      } else if (data.type === "unavailable") {
+        formatterUnavailable();
+      } else if (data.type === "ready") {
+        ready = true;
+        runtime.textContent = `tift ${data.version} · WASM`;
+        if (revision !== failedRevision) update();
+      } else if (data.revision === revision) {
+        if (data.hasError) {
+          output.replaceChildren();
+          setStatus(data.diagnostic, "error");
+        } else {
+          highlight(output, data.text, language);
+          copy.disabled = data.text.length === 0;
+          setStatus(data.diagnostic || "Formatted.", data.diagnostic ? "warning" : "");
+        }
+      }
+    });
+  }
 }
 
 function setupPageEffects() {
@@ -618,6 +637,7 @@ async function startFormatter() {
       });
     } catch (error) {
       self.postMessage({
+        type: error instanceof WebAssembly.RuntimeError ? "trap" : "error",
         revision: data.revision,
         diagnostic: "Formatting failed. " + error.message,
         hasError: true,

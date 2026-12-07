@@ -206,7 +206,7 @@ pub fn default_separator_safe(header: &str) -> bool {
     })
 }
 
-fn literal_dimension(value: &str) -> bool {
+pub(crate) fn literal_dimension(value: &str) -> bool {
     let start = trivia::skip(value, 0);
     let value = if value.as_bytes().get(start) == Some(&b'{') {
         let Some(end) = syntax::balanced_end(value, start, b'{', b'}') else {

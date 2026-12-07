@@ -7,15 +7,13 @@ use serde::{Deserialize, Serialize};
 use crate::edit_plan::RuleEdits;
 use crate::{CompiledConfig, FormatError, syntax};
 
-/// Controls when bracket trees are expanded. `Auto` expands trees that exceed the wrap width.
+/// Controls when bracket trees are expanded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TreeMode {
-    /// Leave bracket trees in their existing layout.
+    /// Expand literal branches and over-width single-child chains.
     #[default]
-    Preserve,
-    /// Expand a bracket tree only if a source line through its root exceeds the wrap width.
-    Auto,
+    Branches,
     /// Expand every supported bracket tree regardless of its current width.
     Expand,
 }
@@ -37,7 +35,7 @@ pub struct TreeConfig {
 impl Default for TreeConfig {
     fn default() -> Self {
         Self {
-            mode: TreeMode::Preserve,
+            mode: TreeMode::Branches,
             forest: true,
             qtree: true,
             dirtree: true,
@@ -50,12 +48,9 @@ pub(crate) fn tree_edits(
     config: &CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
-    use unicode_width::UnicodeWidthStr;
-
     let settings = &config.config.trees;
-    let bracket_trees = settings.mode != TreeMode::Preserve;
-    let forest = bracket_trees && settings.forest && source.contains("forest");
-    let qtree = bracket_trees && settings.qtree && source.contains("\\Tree");
+    let forest = settings.forest && source.contains("forest");
+    let qtree = settings.qtree && source.contains("\\Tree");
     let directory = settings.dirtree && source.contains(r"\dirtree");
     if !(forest || qtree || directory) {
         return Ok(RuleEdits::default());
@@ -122,14 +117,6 @@ pub(crate) fn tree_edits(
         last_end = root.end;
         let line = source[..root.start].rfind('\n').map_or(0, |at| at + 1);
         let prefix = &source[line..root.start];
-        let width = config.config.wrap.columns;
-        if settings.mode == TreeMode::Auto
-            && !source[line..root.end]
-                .lines()
-                .any(|line| UnicodeWidthStr::width(line) > width)
-        {
-            continue;
-        }
         let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
         if let Some(text) = render(source, root.clone(), qtree, indent, config) {
             plan.edits.replace(root, text);
@@ -410,8 +397,14 @@ pub(crate) fn forest_groups<'s>(
     }
 }
 
-fn tree_boundaries(source: &str, root: &Range<usize>) -> Option<Vec<(usize, usize)>> {
-    let mut stack = Vec::<bool>::new();
+fn tree_boundaries(
+    source: &str,
+    root: &Range<usize>,
+    branch_width: Option<(usize, usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    use unicode_width::UnicodeWidthStr;
+    // A frame owns the opening offsets of its immediate children only.
+    let mut stack = Vec::<(usize, Vec<usize>)>::new();
     let mut boundaries = Vec::new();
     let mut at = root.start;
     while at < root.end {
@@ -448,10 +441,12 @@ fn tree_boundaries(source: &str, root: &Range<usize>) -> Option<Vec<(usize, usiz
             }
             b'\\' => {
                 let (name, end) = syntax::command_at(source, at)?;
-                if matches!(
-                    name,
-                    "node" | "edge" | "verb" | "verb*" | "catcode" | "scantokens"
-                ) || source.as_bytes().get(end) == Some(&b'[')
+                if branch_width.is_some()
+                    || matches!(
+                        name,
+                        "node" | "edge" | "verb" | "verb*" | "catcode" | "scantokens"
+                    )
+                    || source.as_bytes().get(end) == Some(&b'[')
                 {
                     return None;
                 }
@@ -467,15 +462,23 @@ fn tree_boundaries(source: &str, root: &Range<usize>) -> Option<Vec<(usize, usiz
                     return None;
                 }
                 if let Some(parent) = stack.last_mut() {
-                    *parent = true;
-                    boundaries.push((at, stack.len()));
+                    parent.1.push(at);
                 }
-                stack.push(false);
+                stack.push((at, Vec::new()));
                 at += 1;
             }
             b']' => {
-                let children = stack.pop()?;
-                if children {
+                let (open, children) = stack.pop()?;
+                let expand = branch_width.is_none_or(|(width, prefix, indent)| {
+                    children.len() >= 2
+                        || children.len() == 1 && {
+                            let node = &source[open..=at];
+                            !node.contains('\n')
+                                && prefix + indent * stack.len() + node.width() > width
+                        }
+                });
+                if !children.is_empty() && expand {
+                    boundaries.extend(children.into_iter().map(|pos| (pos, stack.len() + 1)));
                     boundaries.push((at, stack.len()));
                 }
                 at += 1;
@@ -483,6 +486,7 @@ fn tree_boundaries(source: &str, root: &Range<usize>) -> Option<Vec<(usize, usiz
             _ => at += source[at..].chars().next()?.len_utf8(),
         }
     }
+    boundaries.sort_unstable();
     stack.is_empty().then_some(boundaries)
 }
 
@@ -493,11 +497,33 @@ fn render(
     prefix: &str,
     config: &CompiledConfig,
 ) -> Option<String> {
-    let boundaries = tree_boundaries(source, &root)?;
     let unit = config
         .config
         .indent
         .unit("environment", if qtree { "Tree" } else { "forest" });
+    let branches = config.config.trees.mode == TreeMode::Branches;
+    let indent_width = |s: &str| {
+        s.chars()
+            .map(|ch| {
+                if ch == '\t' {
+                    config.config.indent.width
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>()
+    };
+    let boundaries = tree_boundaries(
+        source,
+        &root,
+        branches.then(|| {
+            (
+                config.config.wrap.columns,
+                indent_width(prefix),
+                indent_width(&unit),
+            )
+        }),
+    )?;
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -518,7 +544,7 @@ fn render(
             continue;
         }
         let mut text = String::new();
-        if gap.is_empty() {
+        if gap.is_empty() && !branches {
             text.push('%');
         }
         text.push_str(newline);

@@ -705,6 +705,12 @@ impl IndentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WhitespaceConfig {
+    /// Use one space after commas in recognized theindex page lists.
+    pub index_page_spacing: bool,
+    /// Normalize spaces around prose dashes and inside directional quotes.
+    pub normalize_punctuation: bool,
+    /// Separate Han characters from adjacent ASCII letters and digits in prose.
+    pub pangu: bool,
     /// Remove whitespace at the ends of eligible lines.
     pub remove_trailing: bool,
     /// Apply whitespace cleanup before layout as well as during final cleanup.
@@ -735,6 +741,9 @@ impl BlankLines {
 impl Default for WhitespaceConfig {
     fn default() -> Self {
         Self {
+            index_page_spacing: false,
+            normalize_punctuation: false,
+            pangu: false,
             remove_trailing: true,
             before_processing: false,
             blank_lines: BlankLines::Limit(2),

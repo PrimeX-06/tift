@@ -70,11 +70,18 @@ pub fn sibling_end(
         syntax::balanced_end(source, trivia::skip(source, cursor), open, close)
     };
     match (env, name) {
-        ("tikzpicture" | "scope" | "Layer", "Vertex") if context.has_package("tikz-network") => {
+        ("tikzpicture" | "scope" | "Layer", "Vertex" | "Vertices" | "Edges")
+            if context.has_package("tikz-network") =>
+        {
             group(optional(end)?, b'{', b'}')
         }
         ("tikzpicture" | "scope" | "Layer", "Edge") if context.has_package("tikz-network") => {
             group(group(optional(end)?, b'(', b')')?, b'(', b')')
+        }
+        (_, "addlegendentry" | "addlegendentryexpanded")
+            if is_plot_environment(env) && context.has_package("pgfplots") =>
+        {
+            group(optional(end)?, b'{', b'}')
         }
         (_, "addlegendimage") if is_plot_environment(env) && context.has_package("pgfplots") => {
             let image_end = group(optional(end)?, b'{', b'}')?;

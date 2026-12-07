@@ -54,6 +54,9 @@ pub(super) fn format(
             }
             glossary(body, options.align_equals)?
         }
+        "lstdefinelanguage" if expand && !body.contains('%') => {
+            glossary(body, options.align_equals)?
+        }
         "hyphenation" => {
             let words: Vec<_> = body.split_ascii_whitespace().collect();
             if (!expand && words.len() < 4)
@@ -72,15 +75,28 @@ pub(super) fn format(
         }
         _ => return None,
     };
-    if rows.len() < 2 {
+    let wrap_description = name.ends_with("glossaryentry")
+        && matches!(
+            config.config.wrap.mode.as_str(),
+            "wrap" | "rewrap" | "stable"
+        );
+    if rows.is_empty() || rows.len() < 2 && !wrap_description && name != "lstdefinelanguage" {
         return None;
     }
     let mut out = String::new();
+    let prefix = format!("{base}{unit}");
     for row in rows {
         out.push_str(newline);
         out.push_str(base);
         out.push_str(&unit);
-        out.push_str(&row);
+        let formatted = if name == "lstdefinelanguage" {
+            keyword_row(&row, &prefix, &unit, newline, config)
+        } else if wrap_description {
+            description_row(&row, &prefix, newline, config)
+        } else {
+            None
+        };
+        out.push_str(formatted.as_deref().unwrap_or(&row));
     }
     out.push_str(newline);
     out.push_str(base);
@@ -201,4 +217,151 @@ fn font_sizes(body: &str, columns: usize) -> Option<Vec<String>> {
             })
             .collect(),
     )
+}
+
+fn braced_field<'a>(row: &'a str, field: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (key, value) = row.split_once('=')?;
+    if key.trim() != field {
+        return None;
+    }
+    let value = value.trim_start();
+    let end = crate::syntax::literal_group_end(value, 0)?;
+    let offset = row.len() - value.len();
+    Some((
+        &row[..offset + 1],
+        &value[1..end - 1],
+        &row[offset + end - 1..],
+    ))
+}
+
+fn description_row(
+    row: &str,
+    prefix: &str,
+    newline: &str,
+    config: &CompiledConfig,
+) -> Option<String> {
+    let (header, text, tail) = braced_field(row, "description")?;
+    if text.contains(['\\', '{', '}', '$', '%', '#', '~', '&', '^', '_'])
+        || text.trim() != text
+        || text.lines().any(|l| l.trim().is_empty())
+    {
+        return None;
+    }
+    let tab = config.config.indent.width;
+    let margin = super::column(prefix, tab) + super::column(header, tab);
+    let mut column = margin;
+    let mut out = header.to_owned();
+    let mut words = text.split_ascii_whitespace().peekable();
+    let mut first = true;
+    while let Some(word) = words.next() {
+        let width = super::column(word, tab);
+        if !first {
+            if column
+                + 1
+                + width
+                + if words.peek().is_none() {
+                    tail.len()
+                } else {
+                    0
+                }
+                > config.config.wrap.columns
+            {
+                out.push_str(newline);
+                out.extend(std::iter::repeat_n(' ', margin));
+                column = margin;
+            } else {
+                out.push(' ');
+                column += 1;
+            }
+        }
+        out.push_str(word);
+        column += width;
+        first = false;
+    }
+    out.push_str(tail);
+    Some(out)
+}
+
+fn keyword_row(
+    row: &str,
+    prefix: &str,
+    unit: &str,
+    newline: &str,
+    config: &CompiledConfig,
+) -> Option<String> {
+    let (header, text, tail) = braced_field(row, "morekeywords")?;
+    let tab = config.config.indent.width;
+    if !text.contains('\n')
+        && super::column(prefix, tab) + super::column(row, tab) <= config.config.wrap.columns
+    {
+        return None;
+    }
+    let mut out = header.to_owned();
+    let margin = super::column(prefix, tab) + super::column(unit, tab);
+    let mut width = 0;
+    for part in text.split_inclusive(',') {
+        let word = part.trim().trim_end_matches(',').trim();
+        if word.is_empty()
+            || !word
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return None;
+        }
+        let comma = part.trim_end().ends_with(',');
+        let length = super::column(word, tab) + usize::from(comma);
+        if width == 0 || width + length > config.config.wrap.columns {
+            out.push_str(newline);
+            out.push_str(prefix);
+            out.push_str(unit);
+            width = margin;
+        }
+        out.push_str(word);
+        if comma {
+            out.push(',');
+        }
+        width += length;
+    }
+    out.push_str(newline);
+    out.push_str(prefix);
+    out.push_str(tail);
+    Some(out)
+}
+
+pub(super) fn chemical_branches(text: &str, base: &str, unit: &str) -> Option<String> {
+    if !text.contains('\n') || !text.contains('(') || text.contains(['%', '\\']) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let body = line.trim_start_matches([' ', '\t']);
+        let closing = body.bytes().take_while(|b| *b == b')').count();
+        if i > 0 && !body.trim().is_empty() {
+            out.push_str(base);
+            out.push_str(&unit.repeat(depth.checked_sub(closing)?));
+        }
+        let mut pos = 0;
+        while pos < body.len() {
+            match body.as_bytes()[pos] {
+                b'(' => depth += 1,
+                b')' => depth = depth.checked_sub(1)?,
+                b'{' | b'[' => {
+                    let open = body.as_bytes()[pos];
+                    pos = crate::syntax::balanced_end(
+                        body,
+                        pos,
+                        open,
+                        if open == b'{' { b'}' } else { b']' },
+                    )?;
+                    continue;
+                }
+                b'}' | b']' => return None,
+                _ => (),
+            }
+            pos += 1;
+        }
+        out.push_str(if i == 0 { line } else { body });
+    }
+    (depth == 0 && out != text).then_some(out)
 }

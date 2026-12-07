@@ -58,8 +58,25 @@ pub fn list_edits(
     let mut lists = BTreeMap::<usize, Vec<Item<'_>>>::new();
     let mut plan = RuleEdits::default();
     let mut opaque = parsed.protected.clone();
+    let analysis = parsed.analysis(&config.config);
+    let supported = |block: &SharedBlock| {
+        block.name == "description"
+            || (matches!(block.name.as_str(), "compactdesc" | "asparadesc")
+                && !analysis
+                    .declared_environments()
+                    .contains(block.name.as_str())
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key(block.name.as_str())
+                && analysis
+                    .model()
+                    .invocation_context_at(block.begin.start)
+                    .has_package("paralist"))
+    };
     for block in blocks {
-        if block.kind == BlockKind::Environment && block.name == "description" {
+        if block.kind == BlockKind::Environment && supported(block) {
             let start = source[..block.begin.start]
                 .rfind('\n')
                 .map_or(0, |at| at + 1);
@@ -80,7 +97,7 @@ pub fn list_edits(
             && block.name == "item"
             && let Some(parent) = block.parent
             && blocks[parent].kind == BlockKind::Environment
-            && blocks[parent].name == "description"
+            && supported(&blocks[parent])
             && let Some(item) = item(source, block, tab_width)
         {
             lists.entry(parent).or_default().push(item);

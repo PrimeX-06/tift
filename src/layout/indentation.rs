@@ -46,6 +46,50 @@ pub(super) fn indent_with_argument_ranges<'s>(
         BTreeMap::new()
     };
     let algorithm_unit = indent.unit_with_spaces("environment", "algorithmic", &spaces);
+    let mut environment_depths = BTreeMap::new();
+    if source.contains("theindex") || source.contains("prooftree") || source.contains("{tabbing}") {
+        let analysis = parsed.analysis(&config.config);
+        for block in blocks.iter().filter(|b| {
+            b.kind == BlockKind::Environment
+                && matches!(b.name.as_str(), "theindex" | "prooftree" | "tabbing")
+        }) {
+            if analysis
+                .declared_environments()
+                .contains(block.name.as_str())
+                || config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key(block.name.as_str())
+                || (syntax::overlaps(&block.body, protected)
+                    && !(block.name == "prooftree"
+                        && analysis
+                            .model()
+                            .invocation_context_at(block.begin.start)
+                            .has_package("ebproof")
+                        && protected
+                            .iter()
+                            .filter(|r| r.start < block.body.end && r.end > block.body.start)
+                            .all(|r| {
+                                source[r.clone()]
+                                    .trim_matches(['{', '}'])
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit())
+                            })))
+            {
+                continue;
+            }
+            let unit = indent.unit_with_spaces("environment", &block.name, &spaces);
+            let depths = super::structured_lines::depths(
+                source,
+                block.body.clone(),
+                &block.name,
+                &analysis,
+                config,
+            );
+            environment_depths.extend(depths.into_iter().map(|(at, depth)| (at, (unit, depth))));
+        }
+    }
     let layout = IndentLayout {
         source,
         config,
@@ -68,6 +112,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
         filecontents: &filecontents,
         algorithm_lines: &algorithm_lines,
         algorithm_unit,
+        environment_depths: &environment_depths,
         branches: &branches,
     };
     let edits = layout.line_edits(parsed, &scope, &events);
@@ -145,6 +190,7 @@ struct LineScope<'a> {
     filecontents: &'a [Range<usize>],
     algorithm_lines: &'a BTreeMap<usize, usize>,
     algorithm_unit: &'a str,
+    environment_depths: &'a BTreeMap<usize, (&'a str, usize)>,
     branches: &'a BTreeMap<usize, usize>,
 }
 
@@ -517,6 +563,11 @@ impl<'a> IndentLayout<'a> {
         if let Some(depth) = algorithm_depth.filter(|&depth| depth > 0) {
             let depth = depth.min(indent.maximum.unwrap_or(usize::MAX));
             prefix.to_mut().push_str(&algorithm_unit.repeat(depth));
+        }
+        if let Some(&(unit, depth)) = scope.environment_depths.get(&first) {
+            prefix
+                .to_mut()
+                .push_str(&unit.repeat(depth.min(indent.maximum.unwrap_or(usize::MAX))));
         }
         if let Some(maximum) = config.config.indent.maximum {
             let mut width = 0usize;

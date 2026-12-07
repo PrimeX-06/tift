@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+mod chinese_names;
 mod cleanup;
 mod compact_strings;
 mod layout;
@@ -49,6 +50,10 @@ pub struct BibtexConfig {
     /// Empty preserves order; `canonical`, `alphabetical`, or a list of field
     /// names.
     pub field_order: Vec<String>,
+    /// Split literal Chinese personal names into family and given names.
+    pub normalize_chinese_names: bool,
+    /// Use Mandarin pinyin for Han characters in name sorting criteria.
+    pub pinyin_sort: bool,
     /// Sort consecutive regular entries without crossing definitions or comments.
     pub sort: bool,
     /// Citation `key` or field names; a leading `-` reverses that criterion.
@@ -74,6 +79,8 @@ impl Default for BibtexConfig {
             wrap_values: false,
             value_delimiters: "preserve".into(),
             field_order: Vec::new(),
+            normalize_chinese_names: false,
+            pinyin_sort: false,
             sort: false,
             sort_by: vec!["key".into()],
             case_sensitive: false,

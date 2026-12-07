@@ -64,6 +64,15 @@ fn rows(body: &str, columns: usize) -> Option<Vec<&str>> {
     (data_rows >= 2).then_some(lines)
 }
 
+const MARKERS: [&str; 4] = [
+    r"\tablehead",
+    r"\tablefirsthead",
+    r"\tabletail",
+    r"\tablelasttail",
+];
+pub(super) fn candidate(source: &str) -> bool {
+    MARKERS.iter().any(|name| source.contains(name))
+}
 pub(super) fn format(
     source: &str,
     config: &CompiledConfig,
@@ -72,35 +81,50 @@ pub(super) fn format(
     let snapshot = parsing.snapshot(source, true, false)?;
     let analysis = snapshot.analysis(&config.config);
     let mut edits = crate::edit_plan::EditPlan::new();
-    if analysis.declared_commands().contains("tablehead")
-        || config.config.syntax.commands.contains_key("tablehead")
-        || config
-            .config
-            .protect
-            .commands
-            .iter()
-            .any(|name| name == "tablehead")
-    {
-        return Ok(source.into());
-    }
     let tokens = snapshot.tokens.as_deref().expect("header tokens");
     let history = column_spec::declared_types(source, tokens, config);
     for token in tokens {
-        if token.kind != TokenKind::Command || &source[token.span.clone()] != r"\tablehead" {
+        let marker = &source[token.span.clone()];
+        if token.kind != TokenKind::Command || !MARKERS.contains(&marker) {
+            continue;
+        }
+        let cmd = &marker[1..];
+        if analysis.declared_commands().contains(cmd)
+            || config.config.syntax.commands.contains_key(cmd)
+            || config.config.protect.commands.iter().any(|n| n == cmd)
+        {
             continue;
         }
         let context = analysis.model().invocation_context_at(token.span.start);
-        if !context.has_package("supertabular") || context.possibly_has_package("xtab") {
+        let xtab = context.has_package("xtab") && !context.possibly_has_package("supertabular");
+        if !xtab && (!context.has_package("supertabular") || context.possibly_has_package("xtab")) {
             continue;
         }
         let start = crate::trivia::skip(source, token.span.end);
         let Some(end) = syntax::balanced_end(source, start, b'{', b'}') else {
             continue;
         };
-        let table = crate::trivia::skip(source, end);
+        let mut table = crate::trivia::skip(source, end);
+        while let Some((next, cursor)) = syntax::command_at(source, table) {
+            if !MARKERS.contains(&&source[table..cursor])
+                || analysis.declared_commands().contains(next)
+                || config.config.syntax.commands.contains_key(next)
+            {
+                break;
+            }
+            let Some(finish) =
+                syntax::balanced_end(source, crate::trivia::skip(source, cursor), b'{', b'}')
+            else {
+                break;
+            };
+            table = crate::trivia::skip(source, finish);
+        }
         let Some((name, header, rule)) = supertabular_rule(source, table, config, &analysis) else {
             continue;
         };
+        if xtab != name.contains("xtabular") {
+            continue;
+        }
         let Some((spec, preamble_end)) = simple_preamble(source, header, name) else {
             continue;
         };
@@ -226,7 +250,14 @@ fn supertabular_rule<'s, 'c>(
     };
     if !matches!(
         name,
-        "supertabular" | "mpsupertabular" | "supertabular*" | "mpsupertabular*"
+        "xtabular"
+            | "mpxtabular"
+            | "xtabular*"
+            | "mpxtabular*"
+            | "supertabular"
+            | "mpsupertabular"
+            | "supertabular*"
+            | "mpsupertabular*"
     ) || analysis.declared_environments().contains(name)
         || config
             .config

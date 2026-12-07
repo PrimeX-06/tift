@@ -32,6 +32,8 @@ pub struct CleanupConfig {
     pub merge_duplicate_entries: bool,
     /// Normalize safe literal URL and DOI values.
     pub normalize_urls: bool,
+    /// Use BibTeX double hyphens in literal numeric page ranges.
+    pub normalize_page_ranges: bool,
     /// Escape raw TeX special characters in descriptive literal fields.
     pub escape_special_characters: bool,
     /// Generate a citation key only when the source key is empty.
@@ -53,6 +55,7 @@ impl CleanupConfig {
                 || self.remove_empty_fields
                 || self.merge_duplicate_entries
                 || self.normalize_urls
+                || self.normalize_page_ranges
                 || self.escape_special_characters
                 || self.generate_missing_keys
                 || self.max_authors.is_some())
@@ -124,7 +127,7 @@ pub(super) struct Prepared<'source> {
 
 /// Single literal pieces can be edited without resolving string definitions.
 /// Concatenations and bare macro references remain expressions.
-fn literal(value: &str) -> Option<(&str, char, char)> {
+pub(super) fn literal(value: &str) -> Option<(&str, char, char)> {
     let value = value.trim();
     let opening = *value.as_bytes().first()?;
     let end = match opening {
@@ -304,6 +307,7 @@ pub(super) fn prepare<'a>(
 fn needs_literal(name: &str, config: &CleanupConfig) -> bool {
     match name {
         "month" => config.months,
+        "pages" => config.normalize_page_ranges,
         "title" | "booktitle" | "journaltitle" => {
             config.sentence_case_titles || config.escape_special_characters
         }
@@ -493,6 +497,16 @@ fn clean_value<'a>(
     } else {
         Cow::Borrowed(inner)
     };
+    if config.normalize_page_ranges && name == "pages" {
+        static PAGE_LIST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A[ \t]*[0-9]+(?:[ \t]*(?:--?|–|—)[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*(?:--?|–|—)[ \t]*[0-9]+)?)*[ \t]*\z").unwrap()
+        });
+        static DASH: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"[ \t]*(?:--?|–|—)[ \t]*").unwrap());
+        if PAGE_LIST.is_match(inner) {
+            text = DASH.replace_all(inner, "--");
+        }
+    }
     if config.sentence_case_titles
         && matches!(name, "title" | "booktitle" | "journaltitle")
         && let Cow::Owned(cleaned) = sentence_case(&text)

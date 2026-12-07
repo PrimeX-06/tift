@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod balanced;
 mod cjk_newline;
+mod typography;
 
 /// Selects how eligible prose breakpoints are chosen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,10 +456,11 @@ pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
-pub(crate) fn prose_space_edits(
+pub(crate) fn prose_spacing(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
+    typography: bool,
 ) -> Result<RuleEdits, FormatError> {
     let grammar = &config.config.syntax;
     if grammar.command_pattern.is_some()
@@ -484,6 +486,22 @@ pub(crate) fn prose_space_edits(
             return Ok(RuleEdits::default());
         };
         for environment in environments {
+            if environment.name == "exe" && source[environment.body.clone()].contains(r"\gll") {
+                let mut start = environment.body.start;
+                let mut remaining = 0;
+                for line in source[environment.body.clone()].split_inclusive('\n') {
+                    if let Some(count) = crate::packages::gb4e::row_count(line) {
+                        remaining = count;
+                    }
+                    if remaining > 0 && line.contains(r"\\") {
+                        opaque.push(start..start + line.len());
+                        remaining = remaining.saturating_sub(line.matches(r"\\").count());
+                    } else {
+                        remaining = 0;
+                    }
+                    start += line.len();
+                }
+            }
             if environment.name == "document" {
                 body = environment.body.clone();
             }
@@ -499,6 +517,22 @@ pub(crate) fn prose_space_edits(
         }
     }
     crate::ranges::merge_ranges(&mut opaque);
+    if typography {
+        if has_deferred_space_setter(source, &parsed.protected) {
+            return Ok(RuleEdits::default());
+        }
+        let wrappers = add_inline_atoms_to_merged(
+            source,
+            &mut opaque,
+            &config.config,
+            declared_commands,
+            true,
+        );
+        return Ok(RuleEdits {
+            edits: typography::spacing(source, body, &opaque, &config.config.whitespace, &wrappers),
+            reads: std::iter::once(0..source.len()).collect(),
+        });
+    }
     let candidates = prose_space_candidates(source, body, &opaque);
     if candidates.is_empty() {
         return Ok(RuleEdits::default());
@@ -790,6 +824,11 @@ impl<'a> ParagraphPass<'a> {
         let source = self.source;
         let config = self.config;
         let mut offset = 0;
+        let diagrams = if self.wrap_active && config.config.comments.wrap && source.contains("--") {
+            comment_diagrams(source)
+        } else {
+            Vec::new()
+        };
         let mut previous_content = "";
         for line in source.split_inclusive('\n') {
             let line = ProseLine::new(line, offset);
@@ -818,7 +857,9 @@ impl<'a> ParagraphPass<'a> {
                 || containing(line.start, &self.opaque)
                     .is_some_and(|range| range.end >= line.content_end)
                 || line.body.is_empty();
-            if blocked_line {
+            if containing(line.start, &diagrams).is_some() {
+                self.flush()?;
+            } else if blocked_line {
                 self.blocked_line(&line)?;
             } else if let Some(prefix_len) = comment_prefix(line.body) {
                 self.comment_line(&line, prefix_len)?;
@@ -2281,6 +2322,9 @@ impl Canonical {
 fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledConfig) {
     let wrap = &config.config.wrap;
     let mut pairs = Vec::new();
+    if text.text.contains(". ") {
+        keep_initial_names(text, continuation, config, &mut pairs);
+    }
     if wrap.keep_number_units {
         text.quantities = quantity_ranges(text);
     }
@@ -2336,6 +2380,32 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledC
     if !pairs.is_empty() {
         text.opaque.extend(pairs);
         crate::ranges::merge_ranges(&mut text.opaque);
+    }
+}
+
+fn keep_initial_names(
+    text: &Canonical,
+    continuation: &str,
+    config: &CompiledConfig,
+    pairs: &mut Vec<Range<usize>>,
+) {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:\p{Lu}\p{Ll}+[ \t]+)?((?:\p{Lu}\.[ \t]+)+\p{Lu}\p{Ll}+(?:[-'’]\p{Lu}?\p{Ll}+)*)\b").expect("valid initial-name pattern")
+    });
+    let tab_width = config.config.indent.width;
+    let indent = display_width(continuation, 0, tab_width);
+    for captures in NAME.captures_iter(&text.text) {
+        for candidate in captures.iter().flatten() {
+            let range = candidate.range();
+            if !text.text[..range.start].ends_with(['\\', '.'])
+                && !intersects(range.clone(), &text.opaque)
+                && indent + display_width(candidate.as_str(), indent, tab_width)
+                    <= config.config.wrap.columns
+            {
+                pairs.push(range);
+                break;
+            }
+        }
     }
 }
 
@@ -3193,6 +3263,49 @@ fn strict_nonstarter(c: char) -> bool {
     ) || matches!(c, '，' | '：' | '；' | '”' | '’')
 }
 
+// Recognize closed ASCII boxes by matching the complete border and the
+// vertical strokes underneath its corners. Surrounding comments remain prose.
+fn comment_diagrams(source: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    let mut opening: Option<(usize, &str, bool)> = None;
+    for line in source.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let content = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        let Some((prefix, payload)) = content.split_once('%').filter(|(p, _)| p.trim().is_empty())
+        else {
+            opening = None;
+            continue;
+        };
+        let payload = payload.trim_start_matches('%');
+        let border = payload.contains("--")
+            && payload.matches('+').count() >= 2
+            && payload
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'+' | b'-' | b'=' | b'\t'));
+        if let Some((first, header, interior)) = &mut opening {
+            if border && *header == content && *interior {
+                ranges.push(*first..offset);
+                opening = None;
+                continue;
+            }
+            if !border
+                && content.is_ascii()
+                && header.starts_with(prefix)
+                && header
+                    .match_indices('+')
+                    .all(|(at, _)| content.as_bytes().get(at) == Some(&b'|'))
+            {
+                *interior = true;
+                continue;
+            }
+        }
+        opening = border.then_some((start, content, false));
+    }
+    ranges
+}
+
 fn comment_prefix(body: &str) -> Option<usize> {
     if !body.starts_with('%') {
         return None;
@@ -3602,7 +3715,7 @@ fn add_inline_atoms_to_merged(
     config: &Config,
     declared_commands: &HashSet<String>,
     expose_text_arguments: bool,
-) {
+) -> typography::Wrappers {
     let protected_count = ranges.len();
     let mut position = 0;
     let mut optional_argument = false;
@@ -3611,6 +3724,7 @@ fn add_inline_atoms_to_merged(
         declared_commands,
         expose_text_arguments,
         text_openings: HashSet::new(),
+        wrappers: typography::Wrappers::default(),
     };
     while position < source.len() {
         let protected = &ranges[..protected_count];
@@ -3690,6 +3804,7 @@ fn add_inline_atoms_to_merged(
         }
     }
     crate::ranges::merge_ranges(ranges);
+    commands.wrappers
 }
 
 struct InlineCommands<'a> {
@@ -3697,6 +3812,7 @@ struct InlineCommands<'a> {
     declared_commands: &'a HashSet<String>,
     expose_text_arguments: bool,
     text_openings: HashSet<usize>,
+    wrappers: typography::Wrappers,
 }
 
 impl InlineCommands<'_> {
@@ -3714,8 +3830,22 @@ impl InlineCommands<'_> {
         if self.expose_text_arguments
             && !self.declared_commands.contains(base)
             && !self.config.syntax.commands.contains_key(base)
-            && let Some(bodies) = standard_arguments(source, end, name, &ranges[..protected_count])
+            && let Some(bodies) = standard_arguments(
+                source,
+                end,
+                if self.config.whitespace.pangu && matches!(name, "texttt" | "textmd") {
+                    "textrm"
+                } else {
+                    name
+                },
+                &ranges[..protected_count],
+            )
         {
+            if self.config.whitespace.pangu
+                && (crate::source_model::printed_command(base) || base == "underline")
+            {
+                self.wrappers.record(start, &bodies[0]);
+            }
             let mut prefix = start;
             for body in &bodies {
                 ranges.push(prefix..body.start);

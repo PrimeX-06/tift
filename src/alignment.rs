@@ -427,6 +427,14 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
         }
     }
     for (name, rule) in &config.rules {
+        if matches!(name.as_str(), "flushleft" | "flushright")
+            && rule.enabled == Some(true)
+            && rule.delimiter.is_none()
+            && rule.row_break.is_none()
+            && !config.environments.contains(name)
+        {
+            continue;
+        }
         let mut settings = rules
             .get(name)
             .map_or_else(|| base.clone(), |rule| rule.settings.clone());
@@ -678,7 +686,7 @@ pub(crate) fn format_alignment_after_indent<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
-    let mut text = if config.config.alignment.enabled && source.contains(r"\tablehead") {
+    let mut text = if config.config.alignment.enabled && repeated_heads::candidate(source) {
         Cow::Owned(repeated_heads::format(source, config, parsing)?)
     } else {
         Cow::Borrowed(source)
@@ -734,16 +742,16 @@ pub(crate) fn recheck_joined_cells<'s>(
 }
 
 pub(crate) fn single_pass_alignment(source: &str, config: &CompiledConfig) -> bool {
-    ![
-        r"\tablehead",
-        "mqty",
-        "matrixquantity",
-        "Matrixstack",
-        r"\tabbedVectorstack",
-        r"\xymatrix",
-    ]
-    .iter()
-    .any(|marker| source.contains(marker))
+    !repeated_heads::candidate(source)
+        && ![
+            "mqty",
+            "matrixquantity",
+            "Matrixstack",
+            r"\tabbedVectorstack",
+            r"\xymatrix",
+        ]
+        .iter()
+        .any(|marker| source.contains(marker))
         && !config.alignment.rules.values().any(|rule| {
             rule.settings.enabled
                 && rule.settings.nested_environment_indent == NestedEnvironmentIndent::Hanging

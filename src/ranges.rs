@@ -217,12 +217,14 @@ pub fn format_ranges(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<FormatOutput, FormatError> {
-    let selected = ranges.selected(source);
-    if let Some(output) = format_selected_lines(source, kind, config, &selected) {
-        return Ok(output);
-    }
-    let formatted = crate::format(source, kind, config)?;
-    Ok(restrict_formatted(source, formatted, ranges, kind, config))
+    crate::format_error::recover(|| {
+        let selected = ranges.selected(source);
+        if let Some(output) = format_selected_lines(source, kind, config, &selected) {
+            return Ok(output);
+        }
+        let formatted = crate::format(source, kind, config)?;
+        Ok(restrict_formatted(source, formatted, ranges, kind, config))
+    })?
 }
 
 /// Try a local edit. A full selection or a selection requiring document layout
@@ -236,12 +238,9 @@ pub fn try_format_ranges(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<Option<FormatOutput>, FormatError> {
-    Ok(format_selected_lines(
-        source,
-        kind,
-        config,
-        &ranges.selected(source),
-    ))
+    crate::format_error::recover(|| {
+        format_selected_lines(source, kind, config, &ranges.selected(source))
+    })
 }
 
 /// As [`format_ranges`], with full-context stage timing and a final range
@@ -255,45 +254,48 @@ pub fn format_ranges_traced(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    let selected = ranges.selected(source);
-    let started = Instant::now();
-    if let Some(output) = format_selected_lines(source, kind, config, &selected) {
-        if !selected.contains(&true) {
-            return Ok((output, Vec::new()));
+    crate::format_error::recover(|| {
+        let selected = ranges.selected(source);
+        let started = Instant::now();
+        if let Some(output) = format_selected_lines(source, kind, config, &selected) {
+            if !selected.contains(&true) {
+                return Ok((output, Vec::new()));
+            }
+            let changed = output.text != source;
+            let output_bytes = output.text.len();
+            return Ok((
+                output,
+                vec![StageTrace {
+                    name: "line-ranges",
+                    changed,
+                    input_bytes: source.len(),
+                    output_bytes,
+                    elapsed: started.elapsed(),
+                }],
+            ));
         }
-        let changed = output.text != source;
-        let output_bytes = output.text.len();
-        return Ok((
-            output,
-            vec![StageTrace {
-                name: "line-ranges",
-                changed,
-                input_bytes: source.len(),
-                output_bytes,
-                elapsed: started.elapsed(),
-            }],
-        ));
-    }
-    let (mut formatted, mut trace) = crate::layout::format_document_traced(source, kind, config)?;
-    let started = Instant::now();
-    let input_bytes = formatted.text.len();
-    let realigned = refine_table_rows(source, &mut formatted, &selected, kind, config);
-    let projected = project_selection(source, &mut formatted, ranges, &selected);
-    let changed = realigned
-        || projected
-            .as_ref()
-            .is_some_and(|text| text != &formatted.text);
-    if let Some(text) = projected {
-        formatted.text = text;
-    }
-    trace.push(StageTrace {
-        name: "line-ranges",
-        changed,
-        input_bytes,
-        output_bytes: formatted.text.len(),
-        elapsed: started.elapsed(),
-    });
-    Ok((formatted, trace))
+        let (mut formatted, mut trace) =
+            crate::layout::format_document_traced(source, kind, config)?;
+        let started = Instant::now();
+        let input_bytes = formatted.text.len();
+        let realigned = refine_table_rows(source, &mut formatted, &selected, kind, config);
+        let projected = project_selection(source, &mut formatted, ranges, &selected);
+        let changed = realigned
+            || projected
+                .as_ref()
+                .is_some_and(|text| text != &formatted.text);
+        if let Some(text) = projected {
+            formatted.text = text;
+        }
+        trace.push(StageTrace {
+            name: "line-ranges",
+            changed,
+            input_bytes,
+            output_bytes: formatted.text.len(),
+            elapsed: started.elapsed(),
+        });
+        Ok((formatted, trace))
+    })?
 }
 
 /// Restrict an already-formatted document to a physical-line selection.
@@ -411,6 +413,8 @@ fn project_selection(
 fn supports_local_formatting(source: &str, kind: FileKind, settings: &crate::Config) -> bool {
     kind == FileKind::Tex
         && settings.wrap.mode == "preserve"
+        && !settings.whitespace.pangu
+        && !settings.whitespace.normalize_punctuation
         && !settings.sentences.enabled
         && settings.replacements.is_empty()
         && settings.breaks.categories.is_empty()

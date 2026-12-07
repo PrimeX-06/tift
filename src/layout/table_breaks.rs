@@ -62,6 +62,72 @@ impl TableCommand<'_, '_> {
                 .is_some_and(|rule| rule.row == BreakMode::Line)
     }
 
+    fn spaced_marker(&self, in_bibitem: bool, output: &mut Vec<RowBreak>) {
+        let name = self.name();
+        let signature = match (self.block.name.as_str(), name) {
+            ("multicols" | "multicols*", "columnbreak") | ("frame", "pause") => "o",
+            ("thebibliography", "newblock") if in_bibitem => "",
+            ("columns", "column")
+                if self.index.analysis.model().document_class() == Some("beamer") =>
+            {
+                "dog"
+            }
+            ("overprint", "onslide")
+                if self.index.analysis.model().document_class() == Some("beamer")
+                    && self.source[self.token.span.end..].starts_with('<') =>
+            {
+                "d"
+            }
+            _ => return,
+        };
+        let config = &self.index.config.config;
+        if !self.automatic_row()
+            || self.declared_commands.contains(name)
+            || config.syntax.commands.contains_key(name)
+            || config.breaks.rules.contains_key(name)
+            || config
+                .protect
+                .commands
+                .iter()
+                .any(|command| command == name)
+        {
+            return;
+        }
+        let start = self.token.span.start;
+        let input = &self.source[..self.block.body.end];
+        if input[..start]
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_whitespace)
+            && let Some(end) = if matches!(name, "column" | "onslide") {
+                super::signature_argument_ranges(
+                    input,
+                    self.token.span.end..input.len(),
+                    signature.bytes(),
+                )
+                .last()
+                .filter(|r| name != "column" || input.as_bytes()[r.start] == b'{')
+                .map(|r| r.end)
+            } else {
+                syntax::arguments::signature_end(input, self.token.span.end, signature)
+            }
+            && !(name == "onslide" && input[crate::trivia::skip(input, end)..].starts_with('{'))
+            && input
+                .as_bytes()
+                .get(end)
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            output.push(RowBreak::before(
+                start,
+                BreakMode::Line,
+                EditOrigin::TableRow,
+            ));
+            if !matches!(name, "newblock" | "column" | "onslide") {
+                output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
+            }
+        }
+    }
+
     fn codebox(&self, output: &mut Vec<RowBreak>) {
         let source = self.source;
         let block = self.block;
@@ -118,6 +184,18 @@ impl TableCommand<'_, '_> {
         if matches!(
             name,
             "ganttnewline"
+                | "gantttitle"
+                | "gantttitlelist"
+                | "ganttbar"
+                | "ganttlinkedbar"
+                | "ganttgroup"
+                | "ganttlinkedgroup"
+                | "ganttmilestone"
+                | "ganttlinkedmilestone"
+                | "Vertices"
+                | "Edges"
+                | "addlegendentry"
+                | "addlegendentryexpanded"
                 | "Vertex"
                 | "Edge"
                 | "addlegendimage"
@@ -204,7 +282,13 @@ impl TableCommand<'_, '_> {
             }) {
                 if let Some((parent, last)) = *previous_object
                     && self.owner == parent
-                    && last <= token.span.start
+                    && (last < token.span.start
+                        || !matches!(block.name.as_str(), "picture" | "ganttchart")
+                            && !matches!(
+                                name,
+                                "Vertices" | "Edges" | "addlegendentry" | "addlegendentryexpanded"
+                            )
+                            && last == token.span.start)
                     && source[last..token.span.start]
                         .bytes()
                         .all(|byte| matches!(byte, b' ' | b'\t'))
@@ -422,6 +506,7 @@ pub(super) fn table_rule_boundaries(
     let mut skip_until = 0;
     let mut output = Vec::new();
     let mut previous_object = None;
+    let mut bibliography_items = HashSet::new();
     for token in tokens {
         if token.span.start < skip_until {
             continue;
@@ -468,6 +553,21 @@ pub(super) fn table_rule_boundaries(
                     declared_commands,
                     declared_environments,
                 };
+                if command.name() == "bibitem" && blocks[owner].name == "thebibliography" {
+                    bibliography_items.remove(&owner);
+                    if !declared_commands.contains("bibitem")
+                        && !index.config.config.syntax.commands.contains_key("bibitem")
+                        && syntax::arguments::signature_end(
+                            &source[..blocks[owner].body.end],
+                            token.span.end,
+                            "om",
+                        )
+                        .is_some()
+                    {
+                        bibliography_items.insert(owner);
+                    }
+                }
+                command.spaced_marker(bibliography_items.contains(&owner), &mut output);
                 command.codebox(&mut output);
                 if let Some(end) = command.placed_objects(&mut previous_object, &mut output) {
                     skip_until = end;

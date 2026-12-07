@@ -9,7 +9,9 @@ use std::ops::Range;
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
     arguments.mode != "preserve"
-        && (source.contains("glossaryentry")
+        && (source.contains(r"\lstdefinelanguage")
+            || source.contains(r"\chemfig") && source.contains('\n')
+            || source.contains("glossaryentry")
             || source.contains(r"\hyphenation")
             || source.contains(r"\DeclareFontShape")
             || arguments.graphics_paths != ForeachListMode::Preserve
@@ -76,6 +78,23 @@ pub(super) fn format(
                 }
             }
         }
+        let signature = if name == "lstdefinelanguage" {
+            let head = crate::layout::signature_argument_ranges(
+                source,
+                argument_start..source.len(),
+                b"om".iter().copied(),
+            );
+            if head
+                .last()
+                .is_some_and(|g| source[crate::trivia::skip(source, g.end)..].starts_with('['))
+            {
+                b"omomm".as_slice()
+            } else {
+                b"omm".as_slice()
+            }
+        } else {
+            signature
+        };
         let groups = crate::layout::signature_argument_ranges(
             source,
             argument_start..source.len(),
@@ -97,15 +116,20 @@ pub(super) fn format(
             continue;
         }
         if syntax::overlaps(&header, &parsed.protected) {
-            // Glossaries marks both braced arguments as stored data. Only the
-            // outer key separators are editable. Respect wider protected spans.
-            if !glossary
-                || !super::declaration_records::glossary_data(
+            let editable = match name {
+                "chemfig" => parsed
+                    .protected
+                    .iter()
+                    .filter(|span| span.start < header.end && header.start < span.end)
+                    .all(|span| groups.contains(span)),
+                _ if glossary => super::declaration_records::glossary_data(
                     &groups[..2],
                     &parsed.protected,
                     &header,
-                )
-            {
+                ),
+                _ => false,
+            };
+            if !editable {
                 continue;
             }
         }
@@ -134,6 +158,8 @@ fn declaration_signature(
     Some(match name {
         "newglossaryentry" | "provideglossaryentry" => b"mm",
         "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
+        "lstdefinelanguage" => b"omomm",
+        "chemfig" => b"om",
         "hyphenation" => b"m",
         "DeclareFontShape" => b"mmmmmm",
         "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
@@ -160,8 +186,25 @@ fn render_declaration(
         .split_once('\n')
         .map_or_else(|| source.contains("\r\n"), |(line, _)| line.ends_with('\r'));
     let newline = if ending { "\r\n" } else { "\n" };
-    if glossary || matches!(name, "hyphenation" | "DeclareFontShape") {
-        if groups.len() == arity && groups.iter().all(|g| source.as_bytes()[g.start] == b'{') {
+    if name == "chemfig" {
+        if let Some(text) = super::declaration_records::chemical_branches(
+            &source[group.start + 1..group.end - 1],
+            base,
+            &config.config.indent.unit("mandatory-argument", "argument"),
+        ) {
+            edits.replace(group.start + 1..group.end - 1, text);
+        }
+        return;
+    }
+    if glossary
+        || matches!(
+            name,
+            "hyphenation" | "DeclareFontShape" | "lstdefinelanguage"
+        )
+    {
+        if (name == "lstdefinelanguage" && groups.len() >= 2)
+            || groups.len() == arity && groups.iter().all(|g| source.as_bytes()[g.start] == b'{')
+        {
             let target = if glossary {
                 &groups[1]
             } else if name == "DeclareFontShape" {

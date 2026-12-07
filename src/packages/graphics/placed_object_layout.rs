@@ -43,10 +43,28 @@ pub fn sibling_end(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<usize> {
+    if env == "picture" {
+        return object_end(
+            source,
+            end,
+            match name {
+                "put" => "pm",
+                "multiput" => "ppnm",
+                _ => return None,
+            },
+        );
+    }
     let (package, signature) = match (env, name) {
         ("floatrow" | "subfloatrow" | "subfloatrow*", "floatbox") => ("floatrow", "omooomm"),
         ("floatrow" | "subfloatrow" | "subfloatrow*", "ffigbox" | "ttabbox" | "fcapside") => {
             ("floatrow", "ooomm")
+        }
+        (
+            "ganttchart",
+            "gantttitle" | "gantttitlelist" | "ganttmilestone" | "ganttlinkedmilestone",
+        ) => ("pgfgantt", "omm"),
+        ("ganttchart", "ganttbar" | "ganttlinkedbar" | "ganttgroup" | "ganttlinkedgroup") => {
+            ("pgfgantt", "ommm")
         }
         ("dependency", "deproot") => ("tikz-dependency", "omm"),
         ("dependency", "depedge") => ("tikz-dependency", "ommm"),
@@ -58,6 +76,10 @@ pub fn sibling_end(
     if !context.has_package(package) {
         return None;
     }
+    object_end(source, end, signature)
+}
+
+fn object_end(source: &str, end: usize, signature: &str) -> Option<usize> {
     signature.bytes().try_fold(end, |cursor, slot| {
         let start = trivia::header_trivia_end(source, cursor, source.len())?;
         match slot {

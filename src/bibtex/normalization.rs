@@ -257,6 +257,16 @@ fn field_order(fields: &mut [Field<'_>], order: &[String]) {
 }
 
 pub(super) fn write_value(output: &mut String, value: &str, field: &str, config: &BibtexConfig) {
+    let normalized;
+    let value = if config.normalize_chinese_names
+        && super::chinese_names::name_field(field)
+        && let Some(result) = super::chinese_names::normalize(value)
+    {
+        normalized = result;
+        &normalized
+    } else {
+        value
+    };
     let mode = config.value_delimiters.as_str();
     let preserve_spaces = config.wrap_values
         && value.contains('#')
@@ -1177,7 +1187,7 @@ fn top_level_split<'a>(text: &'a str, delimiter: &str) -> Vec<&'a str> {
     result
 }
 
-fn author_key(value: &str) -> String {
+fn author_key(value: &str, pinyin: bool) -> String {
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     top_level_split(&value, " and ")
         .into_iter()
@@ -1188,6 +1198,9 @@ fn author_key(value: &str) -> String {
                     .is_ok_and(|end| end == author.len())
             {
                 return plain(author);
+            }
+            if pinyin && let Some(key) = super::chinese_names::sort_key(author) {
+                return key;
             }
             let comma = top_level_split(author, ",");
             if comma.len() > 1 {
@@ -1225,14 +1238,14 @@ fn author_key(value: &str) -> String {
         .join("\u{1}")
 }
 
-fn sort_value(entry: &Entry, criterion: &str, case_sensitive: bool) -> String {
+fn sort_value(entry: &Entry, criterion: &str, config: &BibtexConfig) -> String {
     let value = match criterion {
         "key" | "entry-key" => entry.key.to_owned(),
         "entry-type" => entry.kind.to_ascii_lowercase(),
         "author" | "editor" | "translator" | "sortname" => entry
             .values
             .get(criterion)
-            .map_or_else(String::new, |value| author_key(value)),
+            .map_or_else(String::new, |value| author_key(value, config.pinyin_sort)),
         "year" => {
             let value = entry
                 .values
@@ -1256,7 +1269,7 @@ fn sort_value(entry: &Entry, criterion: &str, case_sensitive: bool) -> String {
             .get(criterion)
             .map_or_else(String::new, |value| plain(value)),
     };
-    if case_sensitive {
+    if config.case_sensitive {
         value
     } else {
         value.to_lowercase()
@@ -1316,7 +1329,7 @@ fn ordered_run(
         .map(|entry| {
             criteria
                 .iter()
-                .map(|criterion| sort_value(entry, &criterion.name, config.case_sensitive))
+                .map(|criterion| sort_value(entry, &criterion.name, config))
                 .collect()
         })
         .collect();

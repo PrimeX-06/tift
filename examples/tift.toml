@@ -108,6 +108,9 @@ stage = "after"
 indent = ""
 
 [whitespace]
+index-page-spacing = false # Use one space after commas in theindex page lists.
+pangu = false # Separate Han characters from ASCII letters and digits, including across inline font commands.
+normalize-punctuation = false # Close up prose dashes and directional quotes. Remove one-sided hyphen spacing.
 remove-trailing = true
 before-processing = false
 blank-lines = 2 # Maximum consecutive blank lines. Use 0 to remove them or "unlimited" to keep all.
@@ -212,6 +215,8 @@ align-fields = true # Applied during normalization.
 value-delimiters = "preserve" # "preserve", "braces", or "quotes".
 field-order = [] # Keep source order; ["canonical"], ["alphabetical"], or field names.
 sort = false # Enable to order movable entry groups by citation key.
+normalize-chinese-names = false # Write literal Chinese personal names as family, given.
+pinyin-sort = false # Use with sort = true and sort-by = ["author"].
 sort-by = ["key"] # For example ["author", "-year", "title", "key"].
 case-sensitive = false
 
@@ -223,6 +228,7 @@ remove-duplicate-fields = false
 remove-empty-fields = false
 merge-duplicate-entries = false
 normalize-urls = false
+normalize-page-ranges = false
 escape-special-characters = false
 generate-missing-keys = false
 # max-authors = 8 # Omit to retain complete author lists.
@@ -238,7 +244,7 @@ wrap = "break" # break, preserve, or single-line; applies to single-formula disp
 # break-priority = ["relation", "additive", "multiplicative", "binary"] # First choice first.
 
 [trees]
-mode = "preserve" # "expand" indents subtrees; "auto" expands trees exceeding the width.
+mode = "branches" # Split forest and qtree branches; use "expand" to split single-child chains too.
 forest = true
 dirtree = true # Indent existing directory records by their explicit numeric level.
 qtree = true

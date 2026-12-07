@@ -79,6 +79,19 @@ pub(super) fn format_document_stages(
     if let Cow::Owned(replaced) = stages.replacements_before(&text)? {
         text = StageText::owned(replaced);
     }
+    // Completing a trailing CR creates a CRLF. Let layout see that physical
+    // line ending on its first pass so blank-line limits and trimming apply.
+    if final_newline == FinalNewline::Always
+        && text.ends_with('\r')
+        && !config.config.replacement_only
+    {
+        text.bind(&mut stages.parsing);
+        if !syntax::is_protected(text.len() - 1, &stages.boundary_protection(&text)?) {
+            let mut completed = text.to_string();
+            completed.push('\n');
+            text = StageText::owned(completed);
+        }
+    }
     if !config.config.replacement_only {
         if let Some((name, formatter)) = independent_formatter(kind) {
             text = StageText::owned(stages.independent_style(&text, name, formatter)?);
@@ -368,7 +381,7 @@ impl DocumentStages<'_, '_, '_> {
                 &mut self.details,
                 config,
                 |source, history| {
-                    breaks::apply_breaks(source, config, &mut self.parsing, history)
+                    breaks::apply_breaks(source, kind, config, &mut self.parsing, history)
                         .map(StageText::from)
                 },
             )?;
@@ -439,13 +452,28 @@ impl DocumentStages<'_, '_, '_> {
         Ok(text)
     }
 
+    fn boundary_protection<'a>(
+        &'a mut self,
+        text: &str,
+    ) -> Result<Cow<'a, [Range<usize>]>, FormatError> {
+        let config = self.config;
+        Ok(match self.kind {
+            FileKind::Dtx => {
+                Cow::Owned(crate::docstrip::dtx_protection(text, &config.config, config)?.0)
+            }
+            FileKind::Ist => Cow::Owned(crate::ist::protected_ranges(text, false)),
+            FileKind::Bst => Cow::Owned(crate::bst::protected_ranges(text, false)),
+            FileKind::Bibtex => Cow::Owned(crate::bibtex::protected_ranges(text)),
+            _ => Cow::Borrowed(&self.parsing.snapshot(text, false, false)?.protected),
+        })
+    }
+
     fn file_boundaries(
         &mut self,
         mut text: StageText<'_>,
         source: &str,
         final_newline: FinalNewline,
     ) -> Result<String, FormatError> {
-        let kind = self.kind;
         let config = self.config;
         let detailed = self.details.is_some();
         let final_started = self.trace.is_some().then(Instant::now);
@@ -456,16 +484,9 @@ impl DocumentStages<'_, '_, '_> {
         let needs_boundary_protection = config.config.output.line_ending != LineEnding::Preserve
             || final_newline == FinalNewline::Never && text.ends_with('\n')
             || final_newline == FinalNewline::Always && !text.is_empty() && !text.ends_with('\n');
+        let bom = self.bom;
         let protected: Cow<'_, [Range<usize>]> = if needs_boundary_protection {
-            match kind {
-                FileKind::Dtx => {
-                    Cow::Owned(crate::docstrip::dtx_protection(&text, &config.config, config)?.0)
-                }
-                FileKind::Ist => Cow::Owned(crate::ist::protected_ranges(&text, false)),
-                FileKind::Bst => Cow::Owned(crate::bst::protected_ranges(&text, false)),
-                FileKind::Bibtex => Cow::Owned(crate::bibtex::protected_ranges(&text)),
-                _ => Cow::Borrowed(&self.parsing.snapshot(&text, false, false)?.protected),
-            }
+            self.boundary_protection(&text)?
         } else {
             Cow::Borrowed(&[])
         };
@@ -475,7 +496,7 @@ impl DocumentStages<'_, '_, '_> {
             &protected,
             final_newline,
             config.config.output.line_ending,
-            self.bom,
+            bom,
         );
         let changed = !edits.is_empty();
         let mut boundaries = crate::edit_plan::EditHistory::default();

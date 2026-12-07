@@ -3,6 +3,9 @@ use std::ops::Range;
 /// A failure that prevents the formatter from returning a complete document.
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
+    /// An internal formatter operation panicked on an unwinding target.
+    #[error("internal formatter error: {0}")]
+    Internal(String),
     /// The input could not be parsed using the configured syntax.
     #[error("{0}")]
     Syntax(String),
@@ -39,7 +42,7 @@ impl FormatError {
                 let (_, location) = message.split_once(BYTE_OFFSET_PREFIX)?;
                 leading_offset(location).map(|(offset, _)| offset)
             }
-            Self::Replacement(_) => None,
+            Self::Replacement(_) | Self::Internal(_) => None,
         }
     }
 
@@ -81,7 +84,23 @@ impl FormatError {
                 }
                 Self::Syntax(mapped)
             }
-            error @ Self::Replacement(_) => error,
+            error @ (Self::Replacement(_) | Self::Internal(_)) => error,
         }
     }
+}
+
+pub(crate) fn recover<T>(run: impl FnOnce() -> T) -> Result<T, FormatError> {
+    #[cfg(panic = "unwind")]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|payload| {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown cause");
+            FormatError::Internal(detail.to_owned())
+        })
+    }
+    #[cfg(not(panic = "unwind"))]
+    Ok(run())
 }

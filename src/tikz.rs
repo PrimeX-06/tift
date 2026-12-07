@@ -634,6 +634,46 @@ fn coordinate_breaks(
     Some(breaks)
 }
 
+fn series_components(
+    source: &str,
+    path: Range<usize>,
+    protected: &[Range<usize>],
+) -> Option<Vec<usize>> {
+    let raw = &source[path.clone()];
+    if raw.contains(['\\', '%', '#', ';']) || syntax::overlaps(&path, protected) {
+        return None;
+    }
+    let skip = |offset: usize| {
+        path.end
+            - source[offset..path.end]
+                .trim_start_matches([' ', '\t', '\r', '\n'])
+                .len()
+    };
+    let coordinate = |offset: usize| {
+        let text = source[offset..path.end].strip_prefix('(')?;
+        let (xy, _) = text.split_once(')')?;
+        let (x, y) = xy.split_once(',')?;
+        for value in [x, y] {
+            if !value.trim().parse::<f64>().ok()?.is_finite() {
+                return None;
+            }
+        }
+        Some(offset + xy.len() + 2)
+    };
+    let mut cursor = coordinate(skip(path.start))?;
+    let mut starts = Vec::new();
+    while skip(cursor) < path.end {
+        let pos = skip(cursor);
+        if !source[pos..path.end].starts_with("to[") {
+            return None;
+        }
+        let end = tikz_scan::group_end(source, pos + 2, path.end, protected)?;
+        starts.push(pos);
+        cursor = coordinate(skip(end))?;
+    }
+    (starts.len() >= 2).then_some(starts)
+}
+
 pub fn boundaries<N: BlockName>(
     source: &str,
     blocks: &[Block<N>],
@@ -705,6 +745,20 @@ pub fn boundaries<N: BlockName>(
             && name == "addplot"
             && let Some(points) =
                 coordinate_breaks(source, block.begin.end, block.end.start, protected)
+        {
+            result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
+        }
+        if name == "draw"
+            && source[block.body.clone()].contains("to[")
+            && blocks
+                .iter()
+                .filter(|env| {
+                    env.kind == BlockKind::Environment && env.body.contains(&block.begin.start)
+                })
+                .max_by_key(|env| env.body.start)
+                .is_some_and(|env| env.name == "circuitikz")
+            && let Some(points) =
+                series_components(source, block.begin.end..block.end.start, protected)
         {
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }

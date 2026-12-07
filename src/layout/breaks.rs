@@ -3,7 +3,7 @@ use crate::config::{BoundaryRules, BreakMode, LineEnding};
 use crate::edit_plan::{EditOrigin, EditPlan};
 use crate::parse_context::ParseContext;
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
-use crate::{CompiledConfig, FormatError};
+use crate::{CompiledConfig, FileKind, FormatError};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -47,6 +47,7 @@ struct BreakLayout<'a, 's> {
 
 pub(super) fn apply_breaks<'s>(
     source: &'s str,
+    kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
@@ -57,6 +58,7 @@ pub(super) fn apply_breaks<'s>(
         && !source.contains("\\foreach")
         && !source.contains("\\tikz")
         && !source.contains("substack")
+        && !has_adjacent_declaration_candidates(source)
         && !source.contains(r"\schemestart")
         && config.config.syntax.environment_aliases.is_empty()
         && config.config.syntax.inferred_environment_aliases.is_empty()
@@ -105,6 +107,17 @@ pub(super) fn apply_breaks<'s>(
         paragraph_ends,
     };
     let mut plan = Boundaries::default();
+    if has_adjacent_declaration_candidates(source)
+        || source.contains(r"\switchcolumn")
+        || source.contains(r"\listof")
+        || source.contains(r"\tableofcontents")
+        || source.contains(r"\frontmatter")
+        || source.contains(r"\mainmatter")
+        || source.contains(r"\backmatter")
+        || source.contains(r"\appendix")
+    {
+        layout.declaration_lines(kind, &mut plan);
+    }
     if config.config.indent.algpseudocode && source.contains("algorithmic") {
         for block in blocks
             .iter()
@@ -124,6 +137,518 @@ pub(super) fn apply_breaks<'s>(
     plan.render(source, protected, ending, local_newlines)
         .resolve_priorities()
         .apply_borrowing_recorded(source, history)
+}
+
+fn has_adjacent_declaration_candidates(source: &str) -> bool {
+    source.matches(r"\new").nth(1).is_some()
+        || source
+            .as_bytes()
+            .windows(2)
+            .any(|pair| matches!(pair, b"}\\" | b"]\\"))
+        || source
+            .lines()
+            .any(|line| line.matches('\\').nth(1).is_some() && line.contains(['}', ']']))
+}
+
+// Signatures include trailing optional operands so a following command can only
+// begin a new record after the whole declaration has been consumed.
+fn preamble_signature(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "documentclass" | "usepackage" | "RequirePackage" => "omo",
+        "PassOptionsToPackage" | "PassOptionsToClass" | "setlength" | "addtolength" => "mm",
+        "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand" => "smoom",
+        "newenvironment" | "renewenvironment" => "smoomm",
+        "NewDocumentCommand"
+        | "RenewDocumentCommand"
+        | "ProvideDocumentCommand"
+        | "DeclareDocumentCommand" => "mmm",
+        "NewDocumentEnvironment"
+        | "RenewDocumentEnvironment"
+        | "ProvideDocumentEnvironment"
+        | "DeclareDocumentEnvironment" => "mmmm",
+        "newcounter" => "mo",
+        "counterwithin" => "somm",
+        "newlength"
+        | "newsavebox"
+        | "theoremstyle"
+        | "geometry"
+        | "pagestyle"
+        | "title"
+        | "author"
+        | "date"
+        | "graphicspath"
+        | "DeclareGraphicsExtensions"
+        | "usetikzlibrary"
+        | "tikzset"
+        | "pgfplotsset"
+        | "lstset"
+        | "sisetup"
+        | "hypersetup"
+        | "AtBeginDocument"
+        | "AtEndDocument" => "m",
+        "newtheoremstyle" => "mmmmmmmmm",
+        "DeclarePairedDelimiter" | "newlist" | "crefname" | "Crefname" => "mmm",
+        "DeclareMathSymbol" | "DeclareFontFamily" => {
+            if name == "DeclareMathSymbol" {
+                "mmmm"
+            } else {
+                "mmm"
+            }
+        }
+        "DeclareMathDelimiter" | "DeclareFontShape" => "mmmmmm",
+        "DeclareMathAlphabet" => "mmmmm",
+        "setmainfont" | "setsansfont" | "setmonofont" | "setCJKmainfont" => "omo",
+        "definecolor" => "ommm",
+        "providecolor" => "ommm",
+        "colorlet" => "omom",
+        "fancyhead" | "fancyfoot" | "captionsetup" | "setdefaultlanguage" | "setotherlanguage"
+        | "addbibresource" => "om",
+        "titleformat*" => "mm",
+        "titleformat" => "mommmmo",
+        "titlespacing" => "smmmmo",
+        "setlist" => "som",
+        "newcolumntype" => "mom",
+        "lstdefinestyle" => "mm",
+        "DeclareSIUnit" | "newacronym" => {
+            if name == "newacronym" {
+                "ommm"
+            } else {
+                "omm"
+            }
+        }
+        "newglossaryentry" => "mm",
+        "DeclareBibliographyCategory" => "m",
+        "DeclareFieldFormat" | "DeclareNameAlias" => "somm",
+        "makeindex" => "o",
+        "AddToHook" => "mom",
+        _ => return None,
+    })
+}
+
+fn braced_record_end(source: &str, cursor: usize, count: usize) -> Option<usize> {
+    (0..count).try_fold(cursor, |end, _| {
+        syntax::balanced_end(source, crate::trivia::skip(source, end), b'{', b'}')
+    })
+}
+
+impl BreakLayout<'_, '_> {
+    fn declaration_lines(&self, kind: FileKind, plan: &mut Boundaries<'_>) {
+        let source = self.source;
+        let config = &self.index.config.config;
+        let declared = self.index.analysis.declared_commands();
+        let preamble_end = self
+            .blocks
+            .iter()
+            .find(|block| block.kind == BlockKind::Environment && block.name == "document")
+            .map_or(source.len(), |block| block.begin.start);
+        let pictures: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.kind == BlockKind::Environment
+                    && b.name == "picture"
+                    && source[b.body.clone()].trim_start().starts_with('(')
+            })
+            .map(|b| b.body.clone())
+            .collect();
+        let mut anchor_end = None;
+        let mut toggle = None;
+        let mut previous_record = None;
+        let mut appendix_end = None;
+        let mut previous_newif = None;
+        let mut previous_register = None;
+        let mut previous = None;
+        let mut depth = 0usize;
+        for token in self.tokens {
+            match token.kind {
+                syntax::TokenKind::OpenBrace => depth += 1,
+                syntax::TokenKind::CloseBrace => depth = depth.saturating_sub(1),
+                syntax::TokenKind::Command if depth == 0 => (),
+                _ => continue,
+            }
+            if token.kind != syntax::TokenKind::Command {
+                continue;
+            }
+            let at = token.span.start;
+            let Some((name, end)) = syntax::command_at(source, at) else {
+                continue;
+            };
+            let base = name.trim_end_matches('*');
+            if declared.contains(base)
+                || config.syntax.commands.contains_key(base)
+                || config.breaks.rules.contains_key(base)
+                || syntax::is_protected(at, self.protected)
+            {
+                continue;
+            }
+            let context = self.index.analysis.model().invocation_context_at(at);
+            let environment = context.environment();
+            let spaced_before = |last: usize| {
+                last < at && source[last..at].bytes().all(|b| matches!(b, b' ' | b'\t'))
+            };
+            if environment == Some("document")
+                && name == "phantomsection"
+                && context.has_package("hyperref")
+            {
+                anchor_end = Some(end);
+            }
+            if name == "addcontentsline"
+                && anchor_end.is_some_and(spaced_before)
+                && braced_record_end(source, end, 3).is_some()
+            {
+                plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+            }
+            if environment.is_none()
+                && at < preamble_end
+                && matches!(name, "newtoggle" | "toggletrue" | "togglefalse")
+                && context.has_package("etoolbox")
+            {
+                let start = crate::trivia::skip(source, end);
+                if let Some(finish) = syntax::balanced_end(source, start, b'{', b'}') {
+                    let key = &source[start + 1..finish - 1];
+                    if !key.is_empty()
+                        && key.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'@')
+                        })
+                    {
+                        if name == "newtoggle" {
+                            toggle = Some((key, finish));
+                        } else if toggle
+                            .is_some_and(|(prev, last)| prev == key && spaced_before(last))
+                        {
+                            plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                        }
+                    }
+                }
+            }
+            // Match complete records of the same family. Only replace horizontal
+            // whitespace between them; the argument bytes belong to the caller.
+            let record = match (environment, name) {
+                (Some("document"), "frontmatter" | "mainmatter" | "backmatter" | "appendix")
+                    if self.index.analysis.model().document_class() == Some("book") =>
+                {
+                    if name == "appendix" {
+                        appendix_end = Some(end);
+                    }
+                    Some(("book divisions", end))
+                }
+                (Some("document"), "chapter" | "chapter*")
+                    if self.index.analysis.model().document_class() == Some("book")
+                        && appendix_end.is_some_and(spaced_before) =>
+                {
+                    if syntax::arguments::signature_end(source, end, "o")
+                        .and_then(|pos| braced_record_end(source, pos, 1))
+                        .is_some()
+                    {
+                        plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                    }
+                    previous_record = None;
+                    continue;
+                }
+                (Some("document"), "clearpage" | "cleardoublepage") => Some(("page setup", end)),
+                (Some("document"), "pagenumbering" | "pagestyle" | "thispagestyle") => {
+                    braced_record_end(source, end, 1).map(|pos| ("page setup", pos))
+                }
+                (None, "NeedsTeXFormat" | "ProvidesPackage" | "ExecuteOptions")
+                    if kind == FileKind::Style && at < preamble_end =>
+                {
+                    braced_record_end(source, end, 1).and_then(|pos| {
+                        if name == "ExecuteOptions" {
+                            Some(("option defaults", pos))
+                        } else {
+                            syntax::arguments::signature_end(source, pos, "o")
+                                .map(|finish| ("package header", finish))
+                        }
+                    })
+                }
+                (None, "ProcessOptions" | "ProcessOptions*")
+                    if kind == FileKind::Style && at < preamble_end =>
+                {
+                    if previous_record.is_some_and(|(family, finish)| {
+                        family == "option defaults" && spaced_before(finish)
+                    }) {
+                        plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                    }
+                    previous_record = None;
+                    continue;
+                }
+                (Some("document"), "tableofcontents" | "listoffigures" | "listoftables")
+                    if matches!(
+                        self.index.analysis.model().document_class(),
+                        Some("article" | "report" | "book")
+                    ) && !source[crate::trivia::skip(source, end)..].starts_with('[') =>
+                {
+                    Some((
+                        if self.index.analysis.model().document_class() == Some("book") {
+                            "book divisions"
+                        } else {
+                            "contents lists"
+                        },
+                        end,
+                    ))
+                }
+                (None, "DeclareMathSizes") if at < preamble_end => {
+                    braced_record_end(source, end, 4).map(|finish| ("math sizes", finish))
+                }
+                (Some("document"), "bibliographystyle" | "bibliography")
+                    if !context.possibly_has_package("multibbl")
+                        && !context.possibly_has_package("biblatex") =>
+                {
+                    syntax::balanced_end(source, crate::trivia::skip(source, end), b'{', b'}')
+                        .map(|finish| ("bibtex", finish))
+                }
+                (
+                    None,
+                    "AtBeginSection"
+                    | "AtBeginSubsection"
+                    | "AtBeginSubsubsection"
+                    | "usetheme"
+                    | "usecolortheme"
+                    | "usefonttheme"
+                    | "useinnertheme"
+                    | "useoutertheme",
+                ) if at < preamble_end
+                    && self.index.analysis.model().document_class() == Some("beamer") =>
+                {
+                    let family = if name.starts_with("use") {
+                        "beamer themes"
+                    } else {
+                        "beamer section hooks"
+                    };
+                    syntax::arguments::signature_end(source, end, "o")
+                        .and_then(|pos| {
+                            syntax::balanced_end(
+                                source,
+                                crate::trivia::skip(source, pos),
+                                b'{',
+                                b'}',
+                            )
+                        })
+                        .map(|finish| (family, finish))
+                }
+                (None, "setcounter" | "addtocounter" | "DeclareUnicodeCharacter")
+                    if at < preamble_end =>
+                {
+                    let start = crate::trivia::skip(source, end);
+                    syntax::balanced_end(source, start, b'{', b'}').and_then(|first| {
+                        let family = if name == "DeclareUnicodeCharacter" {
+                            let digits = &source[start + 1..first - 1];
+                            if !digits.bytes().all(|b| b.is_ascii_hexdigit())
+                                || u32::from_str_radix(digits, 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                                    .is_none()
+                            {
+                                return None;
+                            }
+                            "Unicode mappings"
+                        } else {
+                            "counter settings"
+                        };
+                        syntax::balanced_end(source, crate::trivia::skip(source, first), b'{', b'}')
+                            .map(|finish| (family, finish))
+                    })
+                }
+                (Some("frame"), "frametitle" | "framesubtitle") => {
+                    let mut arg = crate::trivia::skip(source, end);
+                    for (open, close) in [(b'<', b'>'), (b'[', b']')] {
+                        if source.as_bytes().get(arg) == Some(&open) {
+                            let Some(finish) = syntax::balanced_end(source, arg, open, close)
+                            else {
+                                break;
+                            };
+                            arg = crate::trivia::skip(source, finish);
+                        }
+                    }
+                    syntax::balanced_end(source, arg, b'{', b'}').map(|finish| ("frame", finish))
+                }
+                (Some("letter"), "cc" | "encl")
+                    if self.index.analysis.model().document_class() == Some("letter") =>
+                {
+                    syntax::balanced_end(source, crate::trivia::skip(source, end), b'{', b'}')
+                        .map(|finish| ("letter", finish))
+                }
+                (None, "DeclareOption" | "DeclareOption*")
+                    if matches!(kind, FileKind::Style | FileKind::Class) && at < preamble_end =>
+                {
+                    crate::packages::commands::command_data_ranges(source, name, end).and_then(
+                        |ranges| ranges.last().map(|body| ("DeclareOption", body.end + 1)),
+                    )
+                }
+                _ => None,
+            };
+            if let Some((family, finish)) = record {
+                if environment.is_some_and(|env| {
+                    self.index.analysis.declared_environments().contains(env)
+                        || config.syntax.environment_arguments.contains_key(env)
+                }) {
+                    continue;
+                }
+                if previous_record.is_some_and(|(last_family, last): (&str, usize)| {
+                    family == last_family && spaced_before(last)
+                }) {
+                    plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                }
+                previous_record = Some((family, finish));
+                continue;
+            }
+            if matches!(name, "newif" | "newcount" | "newdimen" | "newskip")
+                && at < preamble_end
+                && environment.is_none()
+            {
+                let operand =
+                    end + source[end..].len() - source[end..].trim_start_matches([' ', '\t']).len();
+                let previous = if name == "newif" {
+                    &mut previous_newif
+                } else {
+                    &mut previous_register
+                };
+                if let Some((control, finish)) = syntax::command_at(source, operand)
+                    && control.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    && control != "csname"
+                    && (name != "newif" || control.starts_with("if") && control.len() > 2)
+                {
+                    let adjacent = previous.is_some_and(|last: usize| {
+                        last < at && source[last..at].bytes().all(|b| matches!(b, b' ' | b'\t'))
+                    });
+                    if adjacent {
+                        plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                    }
+                    if adjacent
+                        || source[..at]
+                            .rsplit('\n')
+                            .next()
+                            .is_some_and(|prefix| prefix.trim().is_empty())
+                    {
+                        *previous = Some(finish);
+                    }
+                }
+                continue;
+            }
+            if base == "switchcolumn"
+                && environment == Some("paracol")
+                && !self
+                    .index
+                    .analysis
+                    .declared_environments()
+                    .contains("paracol")
+                && at > 0
+                && source.as_bytes()[at - 1].is_ascii_whitespace()
+            {
+                let next = crate::trivia::skip(source, end);
+                if name.ends_with('*') && source.as_bytes().get(next) == Some(&b'[') {
+                    continue;
+                }
+                let end = if source.as_bytes().get(next) == Some(&b'[') {
+                    let Some(end) = syntax::balanced_end(source, next, b'[', b']') else {
+                        continue;
+                    };
+                    end
+                } else {
+                    end
+                };
+                let star = crate::trivia::skip(source, end);
+                let end = if source.as_bytes().get(star) == Some(&b'*') && !name.ends_with('*') {
+                    let after = star + 1;
+                    if source[crate::trivia::skip(source, after)..].starts_with('[') {
+                        continue;
+                    }
+                    after
+                } else {
+                    end
+                };
+                if source
+                    .as_bytes()
+                    .get(end)
+                    .is_some_and(u8::is_ascii_whitespace)
+                    && !source[crate::trivia::skip(source, end)..].starts_with('*')
+                {
+                    plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                    plan.record(end, BreakMode::Line, false, EditOrigin::Layout);
+                }
+                continue;
+            }
+            if name == "bibitem"
+                && environment == Some("thebibliography")
+                && !self
+                    .index
+                    .analysis
+                    .declared_environments()
+                    .contains("thebibliography")
+            {
+                if syntax::arguments::signature_end(source, end, "om").is_some()
+                    && !source[..at]
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                {
+                    plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                }
+                continue;
+            }
+            let signature = match base {
+                "SetKwInOut" if name == base => Some("mm"),
+                "newtheorem" if source[crate::trivia::skip(source, end)..].starts_with('*') => {
+                    Some("smm")
+                }
+                "put"
+                    if environment == Some("picture")
+                        && pictures.iter().any(|body| body.contains(&at))
+                        && !self
+                            .index
+                            .analysis
+                            .declared_environments()
+                            .contains("picture") =>
+                {
+                    Some("r()m")
+                }
+                "DeclareMathOperator" | "newtheorem" => {
+                    crate::package_commands::declaration_signature(source, name, end)
+                }
+                _ if at < preamble_end => {
+                    preamble_signature(name).or_else(|| preamble_signature(base))
+                }
+                _ => None,
+            };
+            let signature = if base == "lstdefinelanguage" && at < preamble_end {
+                let first = syntax::arguments::signature_end(source, end, "om");
+                Some(
+                    if first.is_some_and(|pos| {
+                        source[crate::trivia::skip(source, pos)..].starts_with('[')
+                    }) {
+                        "omommo"
+                    } else {
+                        "ommo"
+                    },
+                )
+            } else {
+                signature
+            };
+            let Some(finish) =
+                signature.and_then(|sig| syntax::arguments::signature_end(source, end, sig))
+            else {
+                continue;
+            };
+            let adjacent = previous.is_some_and(|last: usize| {
+                last <= at && source[last..at].bytes().all(|c| matches!(c, b' ' | b'\t'))
+            });
+            if adjacent {
+                plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+            }
+            if adjacent
+                || source[..at]
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                previous = Some(finish);
+            }
+        }
+    }
 }
 
 impl<'a> Boundaries<'a> {

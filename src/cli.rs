@@ -775,16 +775,9 @@ pub fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
         }));
     });
     let previous = RECOVERING_PANIC.with(|flag| flag.replace(true));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let result = crate::format_error::recover(run);
     RECOVERING_PANIC.with(|flag| flag.set(previous));
-    result.map_err(|payload| {
-        let detail = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown cause");
-        format!("internal formatter error: {detail}")
-    })
+    result.map_err(|error| error.to_string())
 }
 
 fn worker_pool(

@@ -226,8 +226,9 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         && rule
             .and_then(|r| r.align_equals)
             .unwrap_or(base.align_equals);
-    (mode != "preserve" && (mode == "expand" || width.is_some() || align_equals)).then_some(
-        Settings {
+    (mode != "preserve"
+        && (mode == "expand" || width.is_some() || align_equals || unstarred == "hypersetup"))
+        .then_some(Settings {
             mode,
             width,
             argument: rule.map_or_else(
@@ -247,8 +248,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
                 .and_then(|r| r.split_equals)
                 .unwrap_or(base.split_equals),
             align_equals,
-        },
-    )
+        })
 }
 
 fn protected_at(cursor: usize, protected: &[Range<usize>]) -> Option<&Range<usize>> {
@@ -836,7 +836,34 @@ fn format_group(
                 children,
             )
         })
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            if !candidate.hyper_options || !settings.commas || !source[group.clone()].contains('\n')
+            {
+                return None;
+            }
+            let body = group.start + 1..group.end - 1;
+            let punctuation = scan_punctuation(source, body.clone(), protected, true)?;
+            let mut output = String::new();
+            let mut start = group.start;
+            for (comma, byte) in punctuation.points {
+                if byte != b',' {
+                    continue;
+                }
+                let rest = source[comma + 1..body.end].trim_start_matches([' ', '\t']);
+                if rest.is_empty() || rest.starts_with(['%', '\r', '\n']) {
+                    continue;
+                }
+                copy_children(&mut output, source, start..comma + 1, children);
+                output.push_str(newline);
+                start = body.end - rest.len();
+            }
+            if output.is_empty() {
+                return None;
+            }
+            copy_children(&mut output, source, start..group.end, children);
+            Some(output)
+        });
     if settings.align_equals {
         if expanded.is_none() && children.is_empty() {
             return align_group_equals(&source[group], config, settings.width, Some(0));
@@ -1183,6 +1210,97 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     width_layout_is_active(config)
         || load_arguments_present(source, config)
         || declaration_lists::is_active(source, config)
+        || citation_candidates(source, config)
+}
+
+fn citation_candidates(source: &str, config: &CompiledConfig) -> bool {
+    config.config.arguments.mode != "preserve"
+        && source.contains(',')
+        && (source.contains("cite") || source.contains("Cite"))
+}
+
+fn citation_keys(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<EditPlan<'static>, FormatError> {
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(&config.config);
+    let mut edits = EditPlan::new();
+    for token in parsed.tokens.as_deref().expect("citation tokens") {
+        if token.kind != syntax::TokenKind::Command {
+            continue;
+        }
+        let Some((raw, end)) = syntax::command_at(source, token.span.start) else {
+            continue;
+        };
+        let name = raw.trim_end_matches('*');
+        if !matches!(
+            name,
+            "cite"
+                | "nocite"
+                | "Cite"
+                | "citet"
+                | "citep"
+                | "citealp"
+                | "citealt"
+                | "citeauthor"
+                | "citeyear"
+                | "citeyearpar"
+                | "parencite"
+                | "Parencite"
+                | "autocite"
+                | "Autocite"
+                | "textcite"
+                | "Textcite"
+                | "footcite"
+                | "smartcite"
+                | "Smartcite"
+                | "supercite"
+                | "fullcite"
+                | "footfullcite"
+        ) || analysis.declared_commands().contains(name)
+            || config.config.syntax.commands.contains_key(name)
+            || config.config.protect.commands.iter().any(|s| s == name)
+            || config.config.arguments.rules.contains_key(name)
+        {
+            continue;
+        }
+        let groups = crate::layout::signature_argument_ranges(
+            source,
+            end..source.len(),
+            b"oom".iter().copied(),
+        );
+        let Some(group) = groups.last().filter(|r| source.as_bytes()[r.start] == b'{') else {
+            continue;
+        };
+        let inner = &source[group.start + 1..group.end - 1];
+        if !inner.contains(',')
+            || !inner.contains([' ', '\t'])
+            || inner.split(',').any(|key| {
+                let key = key.trim_matches([' ', '\t']);
+                key.is_empty()
+                    || !key
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-_:./+".contains(c))
+            })
+        {
+            continue;
+        }
+        for (comma, _) in inner.match_indices(',') {
+            let left = inner[..comma].trim_end_matches([' ', '\t']).len();
+            let right = comma + 1 + inner[comma + 1..].len()
+                - inner[comma + 1..].trim_start_matches([' ', '\t']).len();
+            let base = group.start + 1;
+            if left < comma {
+                edits.replace(base + left..base + comma, "");
+            }
+            if right > comma + 1 {
+                edits.replace(base + comma + 1..base + right, "");
+            }
+        }
+    }
+    Ok(edits)
 }
 
 fn width_layout_is_active(config: &CompiledConfig) -> bool {
@@ -1208,6 +1326,7 @@ pub fn format_arguments(source: &str, config: &CompiledConfig) -> Result<String,
 struct Candidate<'config> {
     group: Range<usize>,
     ctex_keys: bool,
+    hyper_options: bool,
     settings: Settings<'config>,
     children: Vec<usize>,
     resume: usize,
@@ -1235,6 +1354,12 @@ pub(crate) fn format_arguments_with_context<'s>(
     } else {
         Cow::Borrowed(source)
     };
+    if citation_candidates(&text, config)
+        && let Cow::Owned(updated) =
+            citation_keys(&text, config, parsing)?.apply_borrowing(&text)?
+    {
+        text = Cow::Owned(updated);
+    }
     if declaration_lists::is_active(&text, config) {
         text = Cow::Owned(declaration_lists::format(&text, config, parsing)?);
     }
@@ -1337,6 +1462,7 @@ fn selected_argument(
     if matches!(
         base,
         "usetikzlibrary"
+            | "hypersetup"
             | "usepgflibrary"
             | "usepgfplotslibrary"
             | "documentclass"
@@ -1575,6 +1701,9 @@ fn scan_candidates<'a>(
                     } else if let Some(next) = tree.insert(Candidate {
                         group,
                         ctex_keys,
+                        hyper_options: name == "hypersetup"
+                            && settings.argument == 0
+                            && settings.optional_argument.is_none(),
                         settings,
                         children: Vec::new(),
                         resume,

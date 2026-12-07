@@ -13,7 +13,7 @@ use std::ops::Range;
 use symbols::{DelimiterRole, MathClass};
 use unicode_width::UnicodeWidthStr;
 
-mod balanced;
+mod line_breaks;
 mod modes;
 mod relations;
 mod symbols;
@@ -1401,7 +1401,7 @@ pub(crate) fn break_alignment_cell(
     }
     let mut editor = Editor::new(text, config, &modes, &[]);
     let atoms = editor.atoms(range, false, false);
-    if editor.limit_hit || atoms.iter().any(|atom| atom.barrier) {
+    if editor.limit_hit {
         return None;
     }
     let priority = &config.config.math.break_priority;
@@ -1417,7 +1417,7 @@ pub(crate) fn break_alignment_cell(
         spacing: false,
         priority,
     };
-    let mut result = plan_breaks(text, &atoms, &candidates, &layout)?;
+    let mut result = line_breaks::layout(text, &atoms, &candidates, &layout)?;
     result.drain(..column);
     Some(result)
 }
@@ -1588,7 +1588,7 @@ fn layout_displays<'s>(
         let lines = (relations >= 2)
             .then(|| relations::layout(source, &atoms, &candidates, &layout))
             .flatten()
-            .or_else(|| plan_breaks(source, &atoms, &candidates, &layout));
+            .or_else(|| line_breaks::layout(source, &atoms, &candidates, &layout));
         if let Some(lines) = lines
             && let replacement = format!("{ending}{lines}{ending}{prefix}")
             && replacement != body
@@ -1652,6 +1652,11 @@ fn break_candidates(
     (candidates, relations)
 }
 
+fn can_break_after(source: &str, atom: &Atom) -> bool {
+    let prefix = &source[..atom.range.end];
+    !prefix.ends_with("\\ ") && !prefix.ends_with("\\\t")
+}
+
 struct BreakPieces<'layout> {
     source: &'layout str,
     atoms: &'layout [Atom],
@@ -1674,14 +1679,13 @@ impl<'layout> BreakPieces<'layout> {
         let mut start = first.range.start;
         let mut preceding_end = start;
         let mut first_relation = None;
-        for (atom, &candidate) in atoms.iter().zip(candidates) {
+        for (index, (atom, &candidate)) in atoms.iter().zip(candidates).enumerate() {
             if candidate && atom.class == MathClass::Rel && first_relation.is_none() {
                 first_relation = Some(atom);
             }
             if candidate
                 && atom.range.start > start
-                && !source[..preceding_end].ends_with("\\ ")
-                && !source[..preceding_end].ends_with("\\\t")
+                && can_break_after(source, &atoms[index - 1])
             {
                 pieces.push(start..preceding_end);
                 start = atom.range.start;
@@ -1754,152 +1758,6 @@ impl<'layout> BreakPieces<'layout> {
         } else {
             self.layout.unit_width
         }
-    }
-    fn ranked(&self) -> Option<String> {
-        let Self {
-            source,
-            atoms,
-            layout,
-            pieces,
-            ..
-        } = self;
-        let mut rhs_indent = self.rhs_indent;
-        let ending = layout.ending;
-        let mut output = format!("{}{}", layout.prefix, layout.unit);
-        let mut ranked = vec![Vec::new(); layout.priority.len()];
-        let mut rendered = Vec::with_capacity(pieces.len());
-        let mut ends = Vec::with_capacity(pieces.len());
-        let mut column = 0;
-        for (index, range) in pieces.iter().enumerate() {
-            let gap = if index == 0 {
-                ""
-            } else {
-                self.gap_before(index)
-            };
-            column += UnicodeWidthStr::width(gap);
-            let text = flat_piece(source, atoms, range)?;
-            let width = UnicodeWidthStr::width(text.as_str());
-            rendered.push((text, width, column, gap));
-            column += width;
-            ends.push(
-                column
-                    + if index + 1 == pieces.len() {
-                        layout.line_width - layout.final_width
-                    } else {
-                        0
-                    },
-            );
-            if index > 0 {
-                let kind = break_kind(source, self.atom_at(index));
-                if let Some(rank) = layout.priority.iter().position(|&entry| entry == kind) {
-                    ranked[rank].push(index);
-                }
-            }
-        }
-        let mut start = 0;
-        while start < rendered.len() {
-            let (_, width, column, _) = &rendered[start];
-            let indent = if start == 0 {
-                layout.unit_width
-            } else {
-                self.indent_at(start, *width, rhs_indent)
-            };
-            let limit = column + layout.line_width.saturating_sub(indent);
-            let farthest = ends.partition_point(|&end| end <= limit).max(start + 1);
-            // Find the latest acceptable position in each class by searching its
-            // own index. A short preferred line does not repeatedly scan its tail.
-            let stop = if farthest == rendered.len() {
-                farthest
-            } else {
-                ranked
-                    .iter()
-                    .find_map(|positions| {
-                        let count = positions.partition_point(|&position| position <= farthest);
-                        count
-                            .checked_sub(1)
-                            .map(|last| positions[last])
-                            .filter(|&position| position > start)
-                    })
-                    .unwrap_or(farthest)
-            };
-            if start > 0 {
-                output.push_str(ending);
-                output.push_str(layout.prefix);
-                output.push_str(layout.unit);
-                output.push_str(&" ".repeat(indent.saturating_sub(layout.unit_width)));
-            }
-            for (index, (text, _, offset, gap)) in rendered[start..stop].iter().enumerate() {
-                if index > 0 {
-                    output.push_str(gap);
-                }
-                output.push_str(text);
-                self.update_rhs(
-                    start + index,
-                    indent + offset - column,
-                    text,
-                    &mut rhs_indent,
-                );
-            }
-            start = stop;
-        }
-        Some(output)
-    }
-    fn sequential(&self) -> Option<String> {
-        let Self {
-            source,
-            atoms,
-            layout,
-            pieces,
-            ..
-        } = self;
-        let mut rhs_indent = self.rhs_indent;
-        let ending = layout.ending;
-        let mut output = format!("{}{}", layout.prefix, layout.unit);
-        let mut width = layout.unit_width;
-        for (index, range) in pieces.iter().enumerate() {
-            let text = flat_piece(source, atoms, range)?;
-            let piece_width = UnicodeWidthStr::width(text.as_str());
-            if index > 0 {
-                let gap = self.gap_before(index);
-                let gap_width = UnicodeWidthStr::width(gap);
-                let limit = if index + 1 == pieces.len() {
-                    layout.final_width
-                } else {
-                    layout.line_width
-                };
-                if width + gap_width + piece_width <= limit {
-                    output.push_str(gap);
-                    width += gap_width;
-                } else {
-                    let indent = self.indent_at(index, piece_width, rhs_indent);
-                    output.push_str(ending);
-                    output.push_str(layout.prefix);
-                    output.push_str(layout.unit);
-                    output.push_str(&" ".repeat(indent.saturating_sub(layout.unit_width)));
-                    width = indent;
-                }
-            }
-            self.update_rhs(index, width, &text, &mut rhs_indent);
-            output.push_str(&text);
-            width += piece_width;
-        }
-        Some(output)
-    }
-}
-fn plan_breaks(
-    source: &str,
-    atoms: &[Atom],
-    candidates: &[bool],
-    layout: &BreakLayout<'_>,
-) -> Option<String> {
-    if let Some(result) = balanced::layout(source, atoms, candidates, layout) {
-        return Some(result);
-    }
-    let plan = BreakPieces::plan(source, atoms, candidates, layout)?;
-    if layout.priority.is_empty() {
-        plan.sequential()
-    } else {
-        plan.ranked()
     }
 }
 

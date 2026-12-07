@@ -19,6 +19,7 @@ blake3 = "1"
 fancy-regex = "0.17"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 memchr = "2"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 regex = "1"
 serde = { features = ["derive", "rc"], version = "1" }
 similar = "2"

@@ -260,7 +260,7 @@ pub(super) fn layout(
             let content = &atoms[start..suffix.max(start)];
             if width > layout.line_width
                 && let Some(last) = content.last()
-                && let Some(wrapped) = super::plan_breaks(
+                && let Some(wrapped) = super::line_breaks::layout(
                     source,
                     content,
                     &candidates[start..suffix.max(start)],

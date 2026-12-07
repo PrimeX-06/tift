@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 mod breaks;
 mod document_stages;
+mod flush_layout;
 mod indentation;
 mod opening_line;
+mod structured_lines;
 mod table_breaks;
 mod tex_rules;
 
@@ -383,6 +385,16 @@ fn document_prefix(
 }
 
 fn format_document_inner(
+    source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    trace: Option<&mut Vec<StageTrace>>,
+    details: Option<&mut crate::trace::DetailJournal>,
+) -> Result<FormatOutput, FormatError> {
+    crate::format_error::recover(|| format_document_impl(source, kind, config, trace, details))?
+}
+
+fn format_document_impl(
     source: &str,
     kind: FileKind,
     config: &CompiledConfig,
@@ -1514,6 +1526,24 @@ fn row_boundaries(
                     EditOrigin::TableRow
                 };
                 let explicit = origin.priority() > 0;
+                if !explicit
+                    && (block.name == "exe"
+                        || crate::packages::gb4e::sublist(&block.name)
+                            && stack.iter().any(|&(j, _)| blocks[j].name == "exe"))
+                {
+                    let start = source[..token.span.start].rfind('\n').map_or(0, |n| n + 1);
+                    let line = source[start..].split('\n').next().unwrap_or("");
+                    if crate::packages::gb4e::row_count(line).is_some() {
+                        if crate::packages::gb4e::compact_breaks(line)
+                            .is_some_and(|ends| ends.contains(&(token.span.end - start)))
+                            && !line[token.span.end - start..].trim_start().starts_with('%')
+                        {
+                            output.push((token.span.end, BreakMode::Line, origin));
+                        }
+                        continue;
+                    }
+                }
+
                 if !explicit && index.filecontents_ancestors[i] {
                     continue;
                 }

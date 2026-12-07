@@ -8,6 +8,7 @@ use std::ops::Range;
 
 struct Row<'source> {
     name: &'source str,
+    family: Option<&'static str>,
     indent: &'source str,
     signature: String,
     slots: Vec<usize>,
@@ -17,8 +18,7 @@ struct Row<'source> {
 
 impl Row<'_> {
     fn matches(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.indent == other.indent
+        self.indent == other.indent
             && self.signature == other.signature
             && self.slots == other.slots
             && self.cells.len() == other.cells.len()
@@ -38,6 +38,8 @@ pub fn collect_edits(
     let mut group: Vec<Row<'_>> = Vec::new();
     let mut plan = RuleEdits::default();
     let mut offset = 0usize;
+    let mut all_share_family = true;
+    let mut mixed_names = false;
     for physical in source.split_inclusive('\n') {
         let line = physical.trim_end_matches(['\r', '\n']);
         if line.contains('\\') {
@@ -45,15 +47,19 @@ pub fn collect_edits(
                 .push(offset.saturating_sub(1)..offset + physical.len());
         }
         let next = row(source, line, offset, model, config, &mut plan.reads);
-        if !group
-            .last()
-            .zip(next.as_ref())
-            .is_some_and(|(last, next)| last.matches(next))
-        {
+        if !group.last().zip(next.as_ref()).is_some_and(|(last, next)| {
+            last.matches(next)
+                && ((last.name == next.name && !mixed_names)
+                    || (all_share_family && next.family.is_some() && last.family == next.family))
+        }) {
             align(source, &group, limit, tab, &mut plan.edits);
             group.clear();
+            all_share_family = true;
+            mixed_names = false;
         }
         if let Some(next) = next {
+            mixed_names |= group.last().is_some_and(|last| last.name != next.name);
+            all_share_family &= next.family.is_some();
             group.push(next);
         }
         offset += physical.len();
@@ -109,6 +115,29 @@ fn row<'a>(
             .is_some_and(|r| r.verbatim || r.preserve_body)
     {
         return None;
+    }
+    if name == "let" && control == name && !config.config.syntax.commands.contains_key(name) {
+        let (_, lhs) = syntax::command_at(
+            line,
+            end + line[end..].len() - line[end..].trim_start_matches([' ', '\t']).len(),
+        )?;
+        let equals = line.len() - line[lhs..].trim_start_matches([' ', '\t']).len();
+        let rest = line[equals..]
+            .strip_prefix('=')?
+            .trim_start_matches([' ', '\t']);
+        let (rhs, finish) = syntax::command_at(rest, 0)?;
+        if equals == lhs || rhs.ends_with('*') || !rest[finish..].trim().is_empty() {
+            return None;
+        }
+        return Some(Row {
+            name,
+            family: None,
+            indent,
+            signature: String::new(),
+            slots: vec![],
+            cells: vec![&line[..lhs], &line[equals..]],
+            gaps: std::iter::once(offset + lhs..offset + equals).collect(),
+        });
     }
     let rule = model.invocation_rule(at)?;
     let RuleMeaning::Arguments(arguments) = &rule.meaning else {
@@ -186,8 +215,23 @@ fn row<'a>(
         return None;
     }
     cells.push(&line[from..]);
+    let family = if rule.origin == crate::source_model::RuleOrigin::Builtin
+        && slots == [0, 1]
+        && gaps.len() == 1
+        && !gaps[0].is_empty()
+        && tail.is_empty()
+    {
+        match name {
+            "fancyhead" | "fancyfoot" => Some("page fields"),
+            "settowidth" | "settoheight" | "settodepth" => Some("length measurements"),
+            _ => None,
+        }
+    } else {
+        None
+    };
     Some(Row {
         name,
+        family,
         indent,
         signature: spec,
         slots,

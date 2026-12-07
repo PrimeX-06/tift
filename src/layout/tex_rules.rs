@@ -12,6 +12,7 @@ enum TexRule {
     Math,
     Arguments,
     ProseSpaces,
+    Typography,
     Description,
     TextBefore,
     Alignment,
@@ -22,6 +23,11 @@ enum TexRule {
     MacrosFinal,
     WhitespaceFinal,
     ColumnSpecs,
+    FlushFields,
+    IndexPages,
+    Bytefield,
+    Tabbing,
+    Glosses,
     Trees,
     PlotTables,
     Foreach,
@@ -35,6 +41,7 @@ impl TexRule {
         Self::Math,
         Self::Arguments,
         Self::ProseSpaces,
+        Self::Typography,
         Self::Description,
         Self::TextBefore,
         Self::Alignment,
@@ -45,6 +52,11 @@ impl TexRule {
         Self::MacrosFinal,
         Self::WhitespaceFinal,
         Self::ColumnSpecs,
+        Self::FlushFields,
+        Self::IndexPages,
+        Self::Bytefield,
+        Self::Tabbing,
+        Self::Glosses,
         Self::Trees,
         Self::PlotTables,
         Self::Foreach,
@@ -58,6 +70,7 @@ impl TexRule {
             Self::Math => "math",
             Self::Arguments => "arguments",
             Self::ProseSpaces => "prose-spaces",
+            Self::Typography => "prose-typography",
             Self::Description => "description",
             Self::TextBefore => "text-before",
             Self::Alignment => "alignment",
@@ -67,6 +80,11 @@ impl TexRule {
             Self::MathFinal => "math-final",
             Self::MacrosFinal => "macro-bodies-final",
             Self::WhitespaceFinal => "whitespace-final",
+            Self::FlushFields => "flush-fields",
+            Self::IndexPages => "index-pages",
+            Self::Bytefield => "bytefield",
+            Self::Tabbing => "tabbing",
+            Self::Glosses => "gb4e-glosses",
             Self::ColumnSpecs => "column-specs",
             Self::Trees => "trees",
             Self::PlotTables => "pgfplots-tables",
@@ -84,6 +102,11 @@ impl TexRule {
         match self {
             Self::ProseSpaces
             | Self::Description
+            | Self::IndexPages
+            | Self::FlushFields
+            | Self::Bytefield
+            | Self::Tabbing
+            | Self::Glosses
             | Self::ColumnSpecs
             | Self::Trees
             | Self::PlotTables
@@ -117,8 +140,14 @@ impl TexRule {
                 crate::wrap::comment_edits(source, config, parsing, RuleEdits::default())
             }
             Self::Alignment => crate::alignment::indented_edits(source, config, parsing, joined),
-            Self::ProseSpaces => crate::wrap::prose_space_edits(source, config, parsing),
+            Self::ProseSpaces => crate::wrap::prose_spacing(source, config, parsing, false),
+            Self::Typography => crate::wrap::prose_spacing(source, config, parsing, true),
             Self::Description => crate::description::list_edits(source, config, parsing),
+            Self::FlushFields => super::flush_layout::collect(source, config, parsing),
+            Self::IndexPages => super::structured_lines::index_pages(source, config, parsing),
+            Self::Bytefield => super::structured_lines::bytefield(source, config, parsing),
+            Self::Tabbing => super::structured_lines::tabbing(source, config, parsing),
+            Self::Glosses => crate::packages::gb4e::align(source, config, parsing),
             Self::ColumnSpecs => crate::alignment::preamble_edits(source, config, parsing),
             Self::Trees => crate::tree_layout::tree_edits(source, config, parsing),
             Self::PlotTables => crate::pgfplots_table::table_edits(source, config, parsing),
@@ -147,6 +176,11 @@ impl RuleState {
     fn configured(&self, rule: TexRule, kind: FileKind, config: &CompiledConfig) -> bool {
         let settings = &config.config;
         match rule {
+            TexRule::IndexPages => settings.whitespace.index_page_spacing,
+            TexRule::Typography => {
+                kind == FileKind::Tex
+                    && (settings.whitespace.pangu || settings.whitespace.normalize_punctuation)
+            }
             ProseSpaces => {
                 kind == FileKind::Tex
                     && settings.wrap.mode == "preserve"
@@ -154,7 +188,11 @@ impl RuleState {
             }
             Description => settings.wrap.align_description,
             TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
-            Alignment => settings.alignment.enabled,
+            Alignment
+            | TexRule::FlushFields
+            | TexRule::Bytefield
+            | TexRule::Tabbing
+            | TexRule::Glosses => settings.alignment.enabled,
             TextAfter => crate::wrap::is_active(config, crate::wrap::Stage::After),
             MathFinal => self.changed & Code.bit() != 0 && self.math_recheck,
             MacrosFinal => self.changed & (Code.bit() | CLEANUP_INPUTS) != 0,
@@ -172,10 +210,7 @@ impl RuleState {
                         .values()
                         .any(|rule| rule.column_spec.is_some())
             }
-            Trees => {
-                settings.trees.mode != crate::tree_layout::TreeMode::Preserve
-                    || settings.trees.dirtree
-            }
+            Trees => settings.trees.forest || settings.trees.qtree || settings.trees.dirtree,
             PlotTables => {
                 settings.breaks.enabled
                     && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables)
@@ -196,8 +231,20 @@ impl RuleState {
             Macros => syntax::macro_layout_active(text, config),
             Math | MathFinal => crate::math_layout::is_active(text, config),
             Arguments => crate::argument_layout::is_active(text, config),
+            TexRule::IndexPages => text.contains("{theindex}") && text.contains(','),
+            TexRule::FlushFields => ["flushleft", "flushright"]
+                .iter()
+                .any(|name| text.contains(name) && super::flush_layout::enabled(config, name)),
+            TexRule::Bytefield => text.contains("{bytefield}") && text.contains(r"\bitbox"),
+            TexRule::Tabbing => text.contains("{tabbing}"),
+            TexRule::Glosses => text.contains(r"\gll") && text.contains("{exe}"),
             ProseSpaces => text.contains("  "),
-            Description => text.contains("description") && text.contains(r"\item"),
+            Description => {
+                ["description", "compactdesc", "asparadesc"]
+                    .iter()
+                    .any(|name| text.contains(name))
+                    && text.contains(r"\item")
+            }
             WhitespaceAfter | WhitespaceFinal => super::whitespace_cleanup_needed(text, config),
             Code => {
                 let activity = crate::code_layout::activity(text, config);
@@ -205,7 +252,8 @@ impl RuleState {
                 activity.active()
             }
             Trees => {
-                settings.trees.mode != crate::tree_layout::TreeMode::Preserve
+                settings.trees.forest && text.contains("forest")
+                    || settings.trees.qtree && text.contains(r"\Tree")
                     || settings.trees.dirtree && text.contains(r"\dirtree")
             }
             PlotTables => {
@@ -263,8 +311,20 @@ impl RuleState {
                 self.math_recheck = output.math_recheck;
                 Ok(output.text)
             }
-            ProseSpaces | Description | ColumnSpecs | Trees | PlotTables | Foreach
-            | Consecutive | TrailingComments => rule
+            TexRule::Typography
+            | TexRule::IndexPages
+            | TexRule::FlushFields
+            | TexRule::Bytefield
+            | TexRule::Tabbing
+            | TexRule::Glosses
+            | ProseSpaces
+            | Description
+            | ColumnSpecs
+            | Trees
+            | PlotTables
+            | Foreach
+            | Consecutive
+            | TrailingComments => rule
                 .local_edits(source, config, parsing, &mut false, false)?
                 .edits
                 .resolve_first_wins()

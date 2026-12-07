@@ -125,7 +125,7 @@ fn separated_star(source: &str, name: &str, end: usize) -> bool {
 /// Complete call shapes used when measuring standalone kernel declarations.
 pub fn declaration_signature(source: &str, name: &str, end: usize) -> Option<&'static str> {
     match name {
-        "setlength" | "addtolength" => Some("mm"),
+        "setlength" | "addtolength" | "settowidth" | "settoheight" | "settodepth" => Some("mm"),
         "DeclareMathOperator" | "DeclareMathOperator*" | "newtheorem*" => Some("smm"),
         "put" => Some("r()m"),
         "newtheorem" => {

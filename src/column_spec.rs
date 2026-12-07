@@ -44,7 +44,7 @@ pub fn preamble_edits(
             .and_then(|rule| rule.column_spec)
             .unwrap_or(config.config.alignment.column_spec);
         if mode == ColumnSpecLayout::Preserve
-            || packages::column_spec_slot(&env.name).is_none()
+            || (env.name != "spreadtab" && packages::column_spec_slot(&env.name).is_none())
             || config
                 .config
                 .syntax
@@ -65,8 +65,24 @@ pub fn preamble_edits(
         let header = &source[env.body.start..header_end];
         let line = source[..env.begin.start].rfind('\n').map_or(0, |at| at + 1);
         plan.reads.push(line..header_end);
-        let Some(selected) = header_columns(&env.name, header).and_then(|header| header.columns)
-        else {
+        let selected = if env.name == "spreadtab"
+            && analysis
+                .model()
+                .invocation_context_at(env.begin.start)
+                .has_package("spreadtab")
+        {
+            header.rfind("{tabular}").and_then(|pos| {
+                if header[..pos].trim() != "{" {
+                    return None;
+                }
+                let start = pos + "{tabular}".len();
+                let end = syntax::balanced_end(header, start, b'{', b'}')?;
+                (header[end..].trim() == "}").then_some(start + 1..end - 1)
+            })
+        } else {
+            header_columns(&env.name, header).and_then(|header| header.columns)
+        };
+        let Some(selected) = selected else {
             continue;
         };
         let outer = selected.start + env.body.start - 1..selected.end + env.body.start + 1;
@@ -396,6 +412,7 @@ impl CellStyle {
 
 pub(super) enum TableSpec {
     Columns(Vec<CellStyle>),
+    Uniform(Justification),
     EquationPairs,
     Tabularray(Box<tabularray::Spec>),
 }
@@ -408,6 +425,7 @@ impl TableSpec {
     pub fn column_count(&self) -> usize {
         match self {
             Self::Columns(columns) => columns.len(),
+            Self::Uniform(_) => 0,
             Self::EquationPairs => 2,
             Self::Tabularray(spec) => spec.column_count(),
         }
@@ -416,6 +434,10 @@ impl TableSpec {
     pub fn style(&self, row: usize, column: usize, rows: usize, columns: usize) -> CellStyle {
         match self {
             Self::Columns(styles) => styles.get(column - 1).copied().unwrap_or_default(),
+            Self::Uniform(alignment) => CellStyle {
+                justification: Some(*alignment),
+                ..CellStyle::default()
+            },
             Self::EquationPairs => CellStyle {
                 justification: Some(if column.is_multiple_of(2) {
                     Justification::Left
@@ -584,6 +606,16 @@ pub(super) fn for_environment(
         name
     };
     match environment {
+        "matrix*" | "pmatrix*" | "bmatrix*" | "Bmatrix*" | "vmatrix*" | "Vmatrix*"
+        | "smallmatrix*" | "psmallmatrix*" | "bsmallmatrix*" | "Bsmallmatrix*"
+        | "vsmallmatrix*" | "Vsmallmatrix*" => {
+            return Some(TableSpec::Uniform(match header.trim() {
+                "[l]" => Justification::Left,
+                "[c]" => Justification::Center,
+                "[r]" => Justification::Right,
+                _ => return None,
+            }));
+        }
         "align" | "align*" | "aligned" | "alignat" | "alignat*" | "alignedat" | "flalign"
         | "flalign*" | "xalignat" | "xalignat*" | "xxalignat" => {
             return Some(TableSpec::EquationPairs);
