@@ -88,7 +88,7 @@ pub(super) fn depths(
     let mut required = vec![0];
     let mut label_depth = None;
     for (start, arity) in statements.into_iter().rev() {
-        let depth = if let Some(count) = arity {
+        let depth = if let ProofStep::Inference(count) = arity {
             let Some(depth) = required.pop() else {
                 return Vec::new();
             };
@@ -111,7 +111,12 @@ pub(super) fn depths(
     }
 }
 
-fn proof_arity(name: &str, arg: &str, ebproof: bool) -> Option<Option<usize>> {
+enum ProofStep {
+    Inference(usize),
+    Annotation,
+}
+
+fn proof_arity(name: &str, arg: &str, ebproof: bool) -> Option<ProofStep> {
     let mut arg = arg.trim_start();
     let optional = |s: &str| {
         if s.starts_with('[') {
@@ -146,7 +151,7 @@ fn proof_arity(name: &str, arg: &str, ebproof: bool) -> Option<Option<usize>> {
         (
             false,
             "singleLine" | "doubleLine" | "noLine" | "solidLine" | "dottedLine" | "dashedLine",
-        ) if arg.is_empty() || arg.starts_with('%') => return Some(None),
+        ) if arg.is_empty() || arg.starts_with('%') => return Some(ProofStep::Annotation),
         _ => return None,
     };
     let end = if !ebproof && arity.is_some() && !name.ends_with('C') {
@@ -164,7 +169,8 @@ fn proof_arity(name: &str, arg: &str, ebproof: bool) -> Option<Option<usize>> {
         syntax::literal_group_end(arg, 0)?
     };
     let tail = arg[end..].trim_start();
-    (tail.is_empty() || tail.starts_with('%')).then_some(arity)
+    (tail.is_empty() || tail.starts_with('%'))
+        .then(|| arity.map_or(ProofStep::Annotation, ProofStep::Inference))
 }
 
 // Margin changes take effect on the next complete tabbing row. An uncertain

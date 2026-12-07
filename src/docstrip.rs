@@ -88,7 +88,7 @@ pub fn format_docstrip(
 }
 
 impl CompiledConfig {
-    /// Apply a literal sibling DocInput relationship to the selected DTX input.
+    /// Apply a literal sibling `DocInput` relationship to the selected DTX input.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[must_use]
     pub(crate) fn with_docinput_driver(

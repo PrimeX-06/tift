@@ -288,7 +288,7 @@ pub(super) fn sort_key(name: &str) -> Option<String> {
     let Some((family, given)) = parts(name) else {
         return name
             .chars()
-            .map(|ch| ch.to_pinyin().map(|py| py.plain()))
+            .map(|ch| ch.to_pinyin().map(pinyin::Pinyin::plain))
             .collect();
     };
     let mut key = String::new();

@@ -228,7 +228,7 @@ fn braced_field<'a>(row: &'a str, field: &str) -> Option<(&'a str, &'a str, &'a 
     let end = crate::syntax::literal_group_end(value, 0)?;
     let offset = row.len() - value.len();
     Some((
-        &row[..offset + 1],
+        &row[..=offset],
         &value[1..end - 1],
         &row[offset + end - 1..],
     ))

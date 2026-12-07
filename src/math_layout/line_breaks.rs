@@ -80,6 +80,20 @@ pub(super) fn layout(
     if atoms.len() > MAX_DP_ATOMS || atoms.iter().any(|atom| atom.barrier) {
         return conservative(source, atoms, outer, layout);
     }
+    let planned = || {
+        let (levels, candidates) = break_candidates(source, atoms, outer)?;
+        let plan = BreakPieces::plan(source, atoms, &candidates, layout)?;
+        let pieces = measure_pieces(&plan, &levels)?;
+        Some(render_lines(&plan, &pieces))
+    };
+    planned().or_else(|| conservative(source, atoms, outer, layout))
+}
+
+fn break_candidates(
+    source: &str,
+    atoms: &[Atom],
+    outer: &[bool],
+) -> Option<(Vec<usize>, Vec<bool>)> {
     let mut depth = 0_usize;
     let mut levels = Vec::with_capacity(atoms.len());
     let mut candidates = Vec::with_capacity(atoms.len());
@@ -108,10 +122,7 @@ pub(super) fn layout(
         match atom.delimiter {
             Some(DelimiterRole::Open) => depth += 1,
             Some(DelimiterRole::Close) => {
-                let Some(parent) = depth.checked_sub(1) else {
-                    return conservative(source, atoms, outer, layout);
-                };
-                depth = parent;
+                depth = depth.checked_sub(1)?;
                 if conditional.is_some_and(|d| d > depth) {
                     conditional = None;
                 }
@@ -119,12 +130,11 @@ pub(super) fn layout(
             None => (),
         }
     }
-    if depth != 0 {
-        return conservative(source, atoms, outer, layout);
-    }
-    let Some(plan) = BreakPieces::plan(source, atoms, &candidates, layout) else {
-        return conservative(source, atoms, outer, layout);
-    };
+    (depth == 0).then_some((levels, candidates))
+}
+
+fn measure_pieces<'a>(plan: &'a BreakPieces<'_>, levels: &[usize]) -> Option<Vec<Piece<'a>>> {
+    let (source, atoms, layout) = (plan.source, plan.atoms, plan.layout);
     let mut pieces: Vec<Piece> = Vec::with_capacity(plan.pieces.len());
     let rank_weight = if layout.priority.is_empty() {
         160
@@ -133,9 +143,7 @@ pub(super) fn layout(
     };
     for (i, r) in plan.pieces.iter().enumerate() {
         let at = atoms.partition_point(|a| a.range.start < r.start);
-        let Some(text) = super::flat_piece(source, atoms, r) else {
-            return conservative(source, atoms, outer, layout);
-        };
+        let text = super::flat_piece(source, atoms, r)?;
         let width = UnicodeWidthStr::width(text.as_str());
         let kind = super::break_kind(source, &atoms[at]);
         let rank = layout
@@ -175,70 +183,79 @@ pub(super) fn layout(
             break_cost: 900 * levels[at] + rank_weight * rank + 20 * short,
         });
     }
+    Some(pieces)
+}
+
+fn optimal_breaks(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> Option<Vec<usize>> {
     let n = pieces.len();
-    let indent = |i: usize, rhs_indent| {
-        if i == 0 {
-            layout.unit_width
-        } else {
-            plan.indent_at(i, pieces[i].width, rhs_indent)
-        }
-    };
-    let optimal_breaks = || {
-        let mut scores = vec![(usize::MAX, 0u64); n + 1];
-        scores[n] = (0, 0);
-        let mut next = vec![0; n];
-        let mut edges = 0;
-        for i in (0..n).rev() {
-            let mut used = indent(i, plan.rhs_indent);
-            for j in i..n {
-                edges += 1;
-                if edges > MAX_DP_EDGES {
-                    return None;
-                }
-                if j > i {
-                    used += pieces[j].gap_width;
-                }
-                used += pieces[j].width;
-                let limit = if j + 1 == n {
-                    layout.final_width
-                } else {
-                    layout.line_width
-                };
-                if used > limit {
-                    break;
-                }
-                if scores[j + 1].0 == usize::MAX {
-                    continue;
-                }
-                let slack = if j + 1 == n {
-                    (limit / 3).saturating_sub(used)
-                } else {
-                    limit - used
-                };
-                let normalized = slack * 64 / limit.max(1);
-                let cost = scores[j + 1].1
-                    + (normalized * normalized) as u64
-                    + pieces.get(j + 1).map_or(0, |piece| piece.break_cost as u64);
-                let score = (scores[j + 1].0 + 1, cost);
-                if score <= scores[i] {
-                    scores[i] = score;
-                    next[i] = j + 1;
-                }
+    let layout = plan.layout;
+    let mut scores = vec![(usize::MAX, 0u64); n + 1];
+    scores[n] = (0, 0);
+    let mut next = vec![0; n];
+    let mut edges = 0;
+    for i in (0..n).rev() {
+        let mut used = line_indent(plan, pieces, i, plan.rhs_indent);
+        for j in i..n {
+            edges += 1;
+            if edges > MAX_DP_EDGES {
+                return None;
+            }
+            if j > i {
+                used += pieces[j].gap_width;
+            }
+            used += pieces[j].width;
+            let limit = if j + 1 == n {
+                layout.final_width
+            } else {
+                layout.line_width
+            };
+            if used > limit {
+                break;
+            }
+            if scores[j + 1].0 == usize::MAX {
+                continue;
+            }
+            let slack = if j + 1 == n {
+                (limit / 3).saturating_sub(used)
+            } else {
+                limit - used
+            };
+            let normalized = slack * 64 / limit.max(1);
+            let cost = scores[j + 1].1
+                + (normalized * normalized) as u64
+                + pieces.get(j + 1).map_or(0, |piece| piece.break_cost as u64);
+            let score = (scores[j + 1].0 + 1, cost);
+            if score <= scores[i] {
+                scores[i] = score;
+                next[i] = j + 1;
             }
         }
-        (scores[0].0 != usize::MAX).then_some(next)
-    };
+    }
+    (scores[0].0 != usize::MAX).then_some(next)
+}
+
+fn line_indent(plan: &BreakPieces<'_>, pieces: &[Piece<'_>], i: usize, rhs: usize) -> usize {
+    if i == 0 {
+        plan.layout.unit_width
+    } else {
+        plan.indent_at(i, pieces[i].width, rhs)
+    }
+}
+
+fn render_lines(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> String {
+    let n = pieces.len();
+    let layout = plan.layout;
     let mut output = String::new();
     let mut start = 0;
     let mut actual_rhs = plan.rhs_indent;
-    let next = optimal_breaks();
+    let next = optimal_breaks(plan, pieces);
     while start < n {
         if start > 0 {
             output.push_str(layout.ending);
         }
         output.push_str(layout.prefix);
         output.push_str(layout.unit);
-        let mut column = indent(start, actual_rhs);
+        let mut column = line_indent(plan, pieces, start, actual_rhs);
         output.extend(std::iter::repeat_n(
             ' ',
             column.saturating_sub(layout.unit_width),
@@ -276,5 +293,5 @@ pub(super) fn layout(
         }
         start = end;
     }
-    Some(output)
+    output
 }

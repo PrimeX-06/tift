@@ -7,6 +7,7 @@ use std::{collections::HashSet, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy)]
 pub(super) enum Domain<'a> {
     Prose {
         comment: bool,
@@ -25,7 +26,7 @@ struct Boundary {
 }
 
 const MAX_BREAKS: usize = 8192;
-const MAX_EDGES: usize = 131072;
+const MAX_EDGES: usize = 131_072;
 
 type Carry = Option<(usize, usize)>;
 
@@ -55,6 +56,48 @@ pub(super) fn emit(
     if source.contains('\t') || (wrap.huge == "break" && matches!(domain, Domain::Prose { .. })) {
         return Ok(None);
     }
+    let Some(breaks) = paragraph_boundaries(text, range.clone(), domain, config, newline)? else {
+        return Ok(None);
+    };
+    let comment = matches!(domain, Domain::Prose { comment: true, .. });
+    let continuation_width = display_width(continuation, 0, tab);
+    let Some(next) = plan(&breaks, first_width, continuation_width, wrap.columns) else {
+        return Ok(None);
+    };
+    let mut start = range.start;
+    let mut i = 0;
+    let mut carry = None;
+    loop {
+        let end = next[i];
+        let point = &breaks[end];
+        output.push_str(&text.text[start..point.gap.start]);
+        if end + 1 == breaks.len() {
+            break;
+        }
+        push_wrap_break(
+            output,
+            &text.text[point.gap.clone()],
+            newline,
+            comment,
+            text.cjk_newlines && super::cjk_newline::tight(output, &text.text[point.gap.end..]),
+        );
+        start = point.gap.end;
+        carry = Some((start, output.len()));
+        output.push_str(continuation);
+        i = end + 1;
+    }
+    Ok(Some(carry))
+}
+
+fn paragraph_boundaries(
+    text: &Canonical,
+    range: Range<usize>,
+    domain: Domain,
+    config: &CompiledConfig,
+    newline: &str,
+) -> Result<Option<Vec<Boundary>>, FormatError> {
+    let wrap = &config.config.wrap;
+    let tab = config.config.indent.width;
     let argument_sentences;
     let boundaries = match domain {
         Domain::Prose {
@@ -134,7 +177,7 @@ pub(super) fn emit(
     match domain {
         Domain::Argument => visit_atoms(text, range.clone(), &HashSet::new(), &mut collect),
         Domain::Prose { .. } => {
-            visit_prose_atoms(text, range.clone(), &config.text.break_chars, &mut collect)
+            visit_prose_atoms(text, range.clone(), &config.text.break_chars, &mut collect);
         }
     }
     if let Some(error) = error {
@@ -151,33 +194,7 @@ pub(super) fn emit(
         suffix_width: 0,
         bonus: 0,
     });
-    let continuation_width = display_width(continuation, 0, tab);
-    let Some(next) = plan(&breaks, first_width, continuation_width, wrap.columns) else {
-        return Ok(None);
-    };
-    let mut start = range.start;
-    let mut i = 0;
-    let mut carry = None;
-    loop {
-        let end = next[i];
-        let point = &breaks[end];
-        output.push_str(&text.text[start..point.gap.start]);
-        if end + 1 == breaks.len() {
-            break;
-        }
-        push_wrap_break(
-            output,
-            &text.text[point.gap.clone()],
-            newline,
-            comment,
-            text.cjk_newlines && super::cjk_newline::tight(output, &text.text[point.gap.end..]),
-        );
-        start = point.gap.end;
-        carry = Some((start, output.len()));
-        output.push_str(continuation);
-        i = end + 1;
-    }
-    Ok(Some(carry))
+    Ok(Some(breaks))
 }
 
 fn fits_first_line(source: &str, mut column: usize, columns: usize, tab: usize) -> bool {
@@ -253,7 +270,8 @@ fn plan(
             // plus the line penalty. A modest terminal cost discourages a stub.
             let penalty = if j + 1 == n {
                 let percent = slack_percent((capacity / 4).saturating_sub(used), capacity);
-                DEMERITS[percent] + 8 * (percent * percent) as i64
+                let percent_i64 = i64::try_from(percent).ok()?;
+                DEMERITS[percent] + 8 * percent_i64 * percent_i64
             } else if cached && capacity == common {
                 penalties[capacity - used]
             } else {
@@ -275,11 +293,13 @@ fn plan(
 // for p percent of unused capacity. Integer lookup keeps the inner loop small.
 const DEMERITS: [i64; 101] = {
     let mut table = [0; 101];
-    let mut p = 0;
+    let mut p = 0_i64;
+    let mut index = 0;
     while p <= 100 {
         let badness = (p * p * p + 40) / 80;
         let total = 10 + if badness > 10000 { 10000 } else { badness };
-        table[p] = (total * total) as i64;
+        table[index] = total * total;
+        index += 1;
         p += 1;
     }
     table

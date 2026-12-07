@@ -653,10 +653,9 @@ fn series_components(
         let text = source[offset..path.end].strip_prefix('(')?;
         let (xy, _) = text.split_once(')')?;
         let (x, y) = xy.split_once(',')?;
-        for value in [x, y] {
-            if !value.trim().parse::<f64>().ok()?.is_finite() {
-                return None;
-            }
+        if !x.trim().parse::<f64>().ok()?.is_finite() || !y.trim().parse::<f64>().ok()?.is_finite()
+        {
+            return None;
         }
         Some(offset + xy.len() + 2)
     };
@@ -674,16 +673,7 @@ fn series_components(
     (starts.len() >= 2).then_some(starts)
 }
 
-pub fn boundaries<N: BlockName>(
-    source: &str,
-    blocks: &[Block<N>],
-    config: &CompiledConfig,
-    protected: &[Range<usize>],
-) -> Vec<(usize, BreakMode, bool)> {
-    let mut result = Vec::new();
-    if !config.config.breaks.enabled {
-        return result;
-    }
+fn matrix_regions<N: BlockName>(blocks: &[Block<N>]) -> Vec<Range<usize>> {
     let mut matrices: Vec<Range<usize>> = blocks
         .iter()
         .filter(|block| block.kind == BlockKind::TikzPath && block.name == "tikz-matrix-body")
@@ -701,6 +691,20 @@ pub fn boundaries<N: BlockName>(
             matrix_regions.push(range);
         }
     }
+    matrix_regions
+}
+
+pub fn boundaries<N: BlockName>(
+    source: &str,
+    blocks: &[Block<N>],
+    config: &CompiledConfig,
+    protected: &[Range<usize>],
+) -> Vec<(usize, BreakMode, bool)> {
+    let mut result = Vec::new();
+    if !config.config.breaks.enabled {
+        return result;
+    }
+    let matrix_regions = matrix_regions(blocks);
     for block in blocks.iter().filter(|block| {
         block.kind == BlockKind::TikzPath
             && !block.begin.is_empty()

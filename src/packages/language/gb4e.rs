@@ -5,12 +5,13 @@ use unicode_width::UnicodeWidthStr;
 
 fn header(line: &str) -> Option<(&str, usize)> {
     let line = line.trim_start_matches([' ', '\t']);
-    let mut start = 0;
-    if let Some(rest) = line.strip_prefix(r"\ex")
+    let start = if let Some(rest) = line.strip_prefix(r"\ex")
         && rest.starts_with([' ', '\t'])
     {
-        start = line.len() - rest.trim_start_matches([' ', '\t']).len();
-    }
+        line.len() - rest.trim_start_matches([' ', '\t']).len()
+    } else {
+        0
+    };
     let (name, end) = syntax::command_at(line, start)?;
     let rows = match name {
         "gll" => 2,
@@ -54,7 +55,7 @@ fn row(line: &str) -> Option<(Vec<&str>, usize)> {
 }
 
 // A compact block may be split only after every row has parsed successfully.
-pub(crate) fn compact_breaks(line: &str) -> Option<Vec<usize>> {
+pub fn compact_breaks(line: &str) -> Option<Vec<usize>> {
     let (command, count) = header(line)?;
     let mut cursor = line.len() - line.trim_start_matches([' ', '\t']).len() + command.len();
     let mut ends = Vec::new();
@@ -80,7 +81,7 @@ pub(crate) fn compact_breaks(line: &str) -> Option<Vec<usize>> {
     Some(ends)
 }
 
-pub(crate) fn row_count(line: &str) -> Option<usize> {
+pub fn row_count(line: &str) -> Option<usize> {
     header(line).map(|(_, count)| count)
 }
 
@@ -130,13 +131,13 @@ fn align_rows(lines: &[&str], command: &str) -> Option<String> {
     Some(output)
 }
 
-pub(crate) fn sublist(name: &str) -> bool {
+pub fn sublist(name: &str) -> bool {
     matches!(
         name,
         "xlist" | "xlista" | "xlisti" | "xlistn" | "xlistA" | "xlistI"
     )
 }
-pub(crate) fn align(
+pub fn align(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,

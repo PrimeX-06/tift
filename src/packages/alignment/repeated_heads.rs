@@ -104,21 +104,7 @@ pub(super) fn format(
         let Some(end) = syntax::balanced_end(source, start, b'{', b'}') else {
             continue;
         };
-        let mut table = crate::trivia::skip(source, end);
-        while let Some((next, cursor)) = syntax::command_at(source, table) {
-            if !MARKERS.contains(&&source[table..cursor])
-                || analysis.declared_commands().contains(next)
-                || config.config.syntax.commands.contains_key(next)
-            {
-                break;
-            }
-            let Some(finish) =
-                syntax::balanced_end(source, crate::trivia::skip(source, cursor), b'{', b'}')
-            else {
-                break;
-            };
-            table = crate::trivia::skip(source, finish);
-        }
+        let table = following_table(source, end, &analysis, config);
         let Some((name, header, rule)) = supertabular_rule(source, table, config, &analysis) else {
             continue;
         };
@@ -155,13 +141,7 @@ pub(super) fn format(
             continue;
         }
         let unit = config.config.indent.unit("environment", name);
-        let mut body = String::new();
-        for line in &lines {
-            body.push('\n');
-            body.push_str(prefix);
-            body.push_str(&unit);
-            body.push_str(line);
-        }
+        let body = indented_header(&lines, prefix, &unit);
         let parsed = row_scanner::split_rows(&body, 0..body.len(), rule, &[], name, false, false)?;
         let aligned = super::format_rows(
             &body,
@@ -194,6 +174,41 @@ pub(super) fn format(
         }
     }
     edits.apply_ordered(source)
+}
+
+fn indented_header(lines: &[&str], prefix: &str, unit: &str) -> String {
+    let mut body = String::new();
+    for line in lines {
+        body.push('\n');
+        body.push_str(prefix);
+        body.push_str(unit);
+        body.push_str(line);
+    }
+    body
+}
+
+fn following_table(
+    source: &str,
+    end: usize,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> usize {
+    let mut table = crate::trivia::skip(source, end);
+    while let Some((next, cursor)) = syntax::command_at(source, table) {
+        if !MARKERS.contains(&&source[table..cursor])
+            || analysis.declared_commands().contains(next)
+            || config.config.syntax.commands.contains_key(next)
+        {
+            break;
+        }
+        let Some(finish) =
+            syntax::balanced_end(source, crate::trivia::skip(source, cursor), b'{', b'}')
+        else {
+            break;
+        };
+        table = crate::trivia::skip(source, finish);
+    }
+    table
 }
 
 fn simple_preamble<'a>(source: &'a str, header: usize, name: &str) -> Option<(&'a str, usize)> {

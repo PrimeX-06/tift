@@ -1989,7 +1989,21 @@ impl AlignmentDocument<'_> {
                 protected,
             },
         )?;
-        let mut edits = overlay_rows(source, children, formatted);
+        self.finish_block(
+            block,
+            content_start,
+            overlay_rows(source, children, formatted),
+        )
+    }
+
+    fn finish_block(
+        &self,
+        block: &Block,
+        content_start: usize,
+        mut edits: BodyEdits,
+    ) -> Result<BodyEdits, FormatError> {
+        let source = self.source;
+        let config = self.config;
         if let Some(indent) = &block.markup_indent {
             let range = content_start..block.body.end;
             let text = edited_source(source, range.clone(), &edits);
@@ -3012,6 +3026,23 @@ impl<'source> RowMeasurement<'source, '_> {
         })
     }
 }
+fn fold_diagram_rows(measured: &mut [MeasuredRow], protected: &[Range<usize>], layout: &RowFold) {
+    for row in measured
+        .iter_mut()
+        .filter(|r| r.eligible() && r.starts_physical_line)
+    {
+        let base = &row.prefix[row.prefix.trim_end_matches([' ', '\t']).len()..];
+        for (index, cell) in row.cells.iter_mut().enumerate() {
+            if !syntax::overlaps(&cell.source, protected)
+                && let Some(text) = diagram_arrows(&cell.text, base, index, layout)
+            {
+                cell.text = text.into();
+                row.folded = true;
+            }
+        }
+    }
+}
+
 fn format_rows(
     source: &str,
     rows: Vec<Row>,
@@ -3062,20 +3093,7 @@ fn format_rows(
         apply_column_spec(source, opaque, &mut measured, spec, settings);
     }
     if let Some(layout) = fold.filter(|f| f.diagram_arrows) {
-        for row in measured
-            .iter_mut()
-            .filter(|r| r.eligible() && r.starts_physical_line)
-        {
-            let base = &row.prefix[row.prefix.trim_end_matches([' ', '\t']).len()..];
-            for (index, cell) in row.cells.iter_mut().enumerate() {
-                if !syntax::overlaps(&cell.source, protected)
-                    && let Some(text) = diagram_arrows(&cell.text, base, index, layout)
-                {
-                    cell.text = text.into();
-                    row.folded = true;
-                }
-            }
-        }
+        fold_diagram_rows(&mut measured, protected, layout);
     }
     let last_data = measured
         .iter()

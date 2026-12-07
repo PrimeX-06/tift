@@ -449,45 +449,8 @@ fn format_selected_lines(
     if source.starts_with(r"\documentclass") {
         return format_article_selection(source, config, selected);
     }
-    let mut window = None::<Range<usize>>;
-    let mut first_line = 0;
-    let mut offset = 0;
-    let mut blanks = 0;
-    let mut crlf = None;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let body = if let Some(body) = line.strip_suffix('\n') {
-            let has_cr = body.ends_with('\r');
-            if crlf.replace(has_cr).is_some_and(|ending| ending != has_cr) {
-                return None;
-            }
-            body.strip_suffix('\r').unwrap_or(body)
-        } else {
-            line
-        };
-        if body.trim_matches([' ', '\t']).is_empty() {
-            blanks += 1;
-            if settings
-                .whitespace
-                .blank_lines
-                .limit()
-                .is_some_and(|limit| blanks > limit)
-            {
-                return None;
-            }
-        } else {
-            blanks = 0;
-        }
-        let plain = plain_range_line(body);
-        if !plain || selected[index] {
-            let window = window.get_or_insert_with(|| {
-                first_line = index;
-                offset..offset
-            });
-            window.end = offset + line.len();
-        }
-        offset += line.len();
-    }
-    let window = window?;
+    let (window, first_line, crlf) =
+        selection_window(source, selected, settings.whitespace.blank_lines.limit())?;
     if window.len() == source.len() {
         return None;
     }
@@ -535,6 +498,48 @@ fn format_selected_lines(
         text: output,
         diagnostics: Vec::new(),
     })
+}
+
+fn selection_window(
+    source: &str,
+    selected: &[bool],
+    blank_limit: Option<usize>,
+) -> Option<(Range<usize>, usize, Option<bool>)> {
+    let mut window = None::<Range<usize>>;
+    let mut first_line = 0;
+    let mut offset = 0;
+    let mut blanks = 0;
+    let mut crlf = None;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let body = if let Some(body) = line.strip_suffix('\n') {
+            let has_cr = body.ends_with('\r');
+            if crlf.replace(has_cr).is_some_and(|ending| ending != has_cr) {
+                return None;
+            }
+            body.strip_suffix('\r').unwrap_or(body)
+        } else {
+            line
+        };
+        if body.trim_matches([' ', '\t']).is_empty() {
+            blanks += 1;
+            if blank_limit.is_some_and(|limit| blanks > limit) {
+                return None;
+            }
+        } else {
+            blanks = 0;
+        }
+        let plain = plain_range_line(body);
+        if !plain || selected[index] {
+            let window = window.get_or_insert_with(|| {
+                first_line = index;
+                offset..offset
+            });
+            window.end = offset + line.len();
+        }
+        offset += line.len();
+    }
+    let window = window?;
+    Some((window, first_line, crlf))
 }
 
 fn plain_range_line(line: &str) -> bool {

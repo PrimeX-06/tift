@@ -2,11 +2,11 @@
 use super::{EditPlan, Range, comment_start, contains_definition};
 use crate::config::WhitespaceConfig;
 
-fn han(ch: char) -> bool {
+const fn han(ch: char) -> bool {
     matches!(ch, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ee5f}' | '\u{30000}'..='\u{3347f}')
 }
 
-fn mixed(left: char, right: char) -> bool {
+const fn mixed(left: char, right: char) -> bool {
     han(left) && right.is_ascii_alphanumeric() || left.is_ascii_alphanumeric() && han(right)
 }
 

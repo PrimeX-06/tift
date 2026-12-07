@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.8
+
+- Forest and qtree split branches by default. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"`. To preserve existing layout, set `trees.forest` or `trees.qtree` to `false`.
+- Set `wrap.strategy = "balanced"` for paragraph-wide wrapping. Default wrapping fills lines more evenly and respects multilingual word boundaries, punctuation and initials.
+- Long display formulas can break inside parentheses or before `/`. Starred mathtools matrices honor column alignment, and selected table rows use only their own column widths.
+- Improve alignment in tabbing, bytefield and gb4e glosses, and indentation in proofs, index entries and chemfig branches. Preserve ASCII diagrams in comments.
+- Add optional spacing rules for prose punctuation, mixed Chinese and ASCII text, and index page lists. BibTeX can normalize page ranges, split Chinese names and sort authors by pinyin.
+
 ## 0.2.7
 
 - Forest and qtree split branches by default. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"`. To preserve existing layout, set `trees.forest` or `trees.qtree` to `false`.

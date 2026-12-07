@@ -46,6 +46,49 @@ pub(super) fn indent_with_argument_ranges<'s>(
         BTreeMap::new()
     };
     let algorithm_unit = indent.unit_with_spaces("environment", "algorithmic", &spaces);
+    let environment_depths = structured_depths(source, config, parsed, blocks, &spaces);
+    let layout = IndentLayout {
+        source,
+        config,
+        blocks,
+        protected,
+        configuration_ranges: &configuration_ranges,
+        original_count: original_blocks.len(),
+        spaces: &spaces,
+    };
+    layout.marker_events(parsed, &mut events);
+    layout.code_after_events(parsed, &mut events);
+    layout.block_events(newlines, &mut events, &mut branches)?;
+    events.sort_unstable_by_key(|e| (e.pos, e.start));
+    let preamble_end = layout.preamble_end(kind);
+    let filecontents = layout.filecontents();
+    let scope = LineScope {
+        arguments,
+        argument_literals: &argument_literals,
+        preamble_end,
+        filecontents: &filecontents,
+        algorithm_lines: &algorithm_lines,
+        algorithm_unit,
+        environment_depths: &environment_depths,
+        branches: &branches,
+    };
+    let edits = layout.line_edits(parsed, &scope, &events);
+    let (output, mappings) = edits.apply_borrowing_mapped(source)?;
+    let output = StageText::after_whitespace(source, output, parsing, &mappings);
+    if let Some(history) = history {
+        history.record(mappings);
+    }
+    Ok(output)
+}
+
+fn structured_depths<'a>(
+    source: &str,
+    config: &'a CompiledConfig,
+    parsed: &ParsedText,
+    blocks: &[Block],
+    spaces: &'a str,
+) -> BTreeMap<usize, (&'a str, usize)> {
+    let protected = &parsed.protected;
     let mut environment_depths = BTreeMap::new();
     if source.contains("theindex") || source.contains("prooftree") || source.contains("{tabbing}") {
         let analysis = parsed.analysis(&config.config);
@@ -79,7 +122,10 @@ pub(super) fn indent_with_argument_ranges<'s>(
             {
                 continue;
             }
-            let unit = indent.unit_with_spaces("environment", &block.name, &spaces);
+            let unit = config
+                .config
+                .indent
+                .unit_with_spaces("environment", &block.name, spaces);
             let depths = super::structured_lines::depths(
                 source,
                 block.body.clone(),
@@ -90,38 +136,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
             environment_depths.extend(depths.into_iter().map(|(at, depth)| (at, (unit, depth))));
         }
     }
-    let layout = IndentLayout {
-        source,
-        config,
-        blocks,
-        protected,
-        configuration_ranges: &configuration_ranges,
-        original_count: original_blocks.len(),
-        spaces: &spaces,
-    };
-    layout.marker_events(parsed, &mut events);
-    layout.code_after_events(parsed, &mut events);
-    layout.block_events(newlines, &mut events, &mut branches)?;
-    events.sort_unstable_by_key(|e| (e.pos, e.start));
-    let preamble_end = layout.preamble_end(kind);
-    let filecontents = layout.filecontents();
-    let scope = LineScope {
-        arguments,
-        argument_literals: &argument_literals,
-        preamble_end,
-        filecontents: &filecontents,
-        algorithm_lines: &algorithm_lines,
-        algorithm_unit,
-        environment_depths: &environment_depths,
-        branches: &branches,
-    };
-    let edits = layout.line_edits(parsed, &scope, &events);
-    let (output, mappings) = edits.apply_borrowing_mapped(source)?;
-    let output = StageText::after_whitespace(source, output, parsing, &mappings);
-    if let Some(history) = history {
-        history.record(mappings);
-    }
-    Ok(output)
+    environment_depths
 }
 
 fn project_configurations(

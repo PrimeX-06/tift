@@ -89,7 +89,14 @@ impl FormatError {
     }
 }
 
-pub(crate) fn recover<T>(run: impl FnOnce() -> T) -> Result<T, FormatError> {
+#[cfg_attr(
+    not(panic = "unwind"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "The same caller handles fallible unwinding targets and aborting targets."
+    )
+)]
+pub fn recover<T>(run: impl FnOnce() -> T) -> Result<T, FormatError> {
     #[cfg(panic = "unwind")]
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|payload| {

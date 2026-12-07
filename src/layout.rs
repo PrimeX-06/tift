@@ -1517,30 +1517,18 @@ fn row_boundaries(
                     continue;
                 }
                 let block = &blocks[i];
-                let origin = if config.config.breaks.rules.contains_key(block.name.as_str()) {
-                    EditOrigin::Named
-                } else if config.config.breaks.categories.contains_key("environment") {
-                    EditOrigin::Category
-                } else {
-                    EditOrigin::TableRow
-                };
+                let origin = row_break_origin(config, &block.name);
                 let explicit = origin.priority() > 0;
                 if !explicit
                     && (block.name == "exe"
                         || crate::packages::gb4e::sublist(&block.name)
                             && stack.iter().any(|&(j, _)| blocks[j].name == "exe"))
+                    && let Some(should_break) = gloss_row_break(source, token)
                 {
-                    let start = source[..token.span.start].rfind('\n').map_or(0, |n| n + 1);
-                    let line = source[start..].split('\n').next().unwrap_or("");
-                    if crate::packages::gb4e::row_count(line).is_some() {
-                        if crate::packages::gb4e::compact_breaks(line)
-                            .is_some_and(|ends| ends.contains(&(token.span.end - start)))
-                            && !line[token.span.end - start..].trim_start().starts_with('%')
-                        {
-                            output.push((token.span.end, BreakMode::Line, origin));
-                        }
-                        continue;
+                    if should_break {
+                        output.push((token.span.end, BreakMode::Line, origin));
                     }
+                    continue;
                 }
 
                 if !explicit && index.filecontents_ancestors[i] {
@@ -1577,6 +1565,27 @@ fn row_boundaries(
         }
     }
     output
+}
+
+fn row_break_origin(config: &CompiledConfig, name: &str) -> EditOrigin {
+    if config.config.breaks.rules.contains_key(name) {
+        EditOrigin::Named
+    } else if config.config.breaks.categories.contains_key("environment") {
+        EditOrigin::Category
+    } else {
+        EditOrigin::TableRow
+    }
+}
+
+fn gloss_row_break(source: &str, token: &syntax::Token) -> Option<bool> {
+    let start = syntax::line_start(source, token.span.start);
+    let line = source[start..].split('\n').next()?;
+    crate::packages::gb4e::row_count(line)?;
+    let end = token.span.end - start;
+    Some(
+        crate::packages::gb4e::compact_breaks(line).is_some_and(|ends| ends.contains(&end))
+            && !line[end..].trim_start().starts_with('%'),
+    )
 }
 
 pub(crate) fn comment_position(line: &str) -> Option<usize> {

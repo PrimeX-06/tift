@@ -101,7 +101,7 @@ pub(super) fn ordinary_text(source: &str) -> Range<usize> {
 }
 
 pub(super) fn tight(left: &str, right: &str) -> bool {
-    fn ordinary(c: char) -> bool {
+    const fn ordinary(c: char) -> bool {
         matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | 'ー' | '。' | '、' | '，' | '．' | '；' | '：' | '！' | '？' | '「' | '」' | '『' | '』' | '（' | '）')
     }
     left.chars().next_back().is_some_and(ordinary) && right.chars().next().is_some_and(ordinary)

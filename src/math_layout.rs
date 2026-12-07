@@ -1232,6 +1232,24 @@ impl<'document> Editor<'document> {
         keep_gap
     }
 
+    fn follows_empty_alignment_cell(&self, preceding_atoms: &[Atom]) -> bool {
+        // An empty first cell after a row break signals a continuation.
+        let mut preceding = preceding_atoms.iter().rev();
+        let cell =
+            preceding.find(|a| !matches!(&self.source[a.range.clone()], "\\quad" | "\\qquad"));
+        cell.is_some_and(|a| &self.source[a.range.clone()] == "&")
+            && preceding.next().is_some_and(|a| {
+                a.barrier
+                    && a.command
+                    && command_at(self.source, a.range.start).is_some_and(|(name, _)| {
+                        matches!(
+                            name.trim_end_matches('*'),
+                            "\\" | "cr" | "crcr" | "tabularnewline"
+                        )
+                    })
+            })
+    }
+
     fn sequence(&mut self, range: Range<usize>, script: bool, region: Option<&modes::MathRegion>) {
         if self.inside_opaque(range.start) || !self.visited.insert((range.start, range.end)) {
             return;
@@ -1307,26 +1325,10 @@ impl<'document> Editor<'document> {
                 && region.is_some_and(|r| r.continuation_signs)
                 && !authored.is_empty()
                 && authored.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                && self.follows_empty_alignment_cell(&atoms[..index])
             {
-                // An empty first cell after a row break signals a continuation.
-                let mut preceding = atoms[..index].iter().rev();
-                let cell = preceding
-                    .find(|a| !matches!(&self.source[a.range.clone()], "\\quad" | "\\qquad"));
-                if cell.is_some_and(|a| &self.source[a.range.clone()] == "&")
-                    && preceding.next().is_some_and(|a| {
-                        a.barrier
-                            && a.command
-                            && command_at(self.source, a.range.start).is_some_and(|(name, _)| {
-                                matches!(
-                                    name.trim_end_matches('*'),
-                                    "\\" | "cr" | "crcr" | "tabularnewline"
-                                )
-                            })
-                    })
-                {
-                    self.edit(gap, " ");
-                    continue;
-                }
+                self.edit(gap, " ");
+                continue;
             }
             if script && (left_operator || right_operator) || left.unary {
                 if control_word_seam(left_text, right_text) {

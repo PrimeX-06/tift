@@ -117,27 +117,7 @@ fn row<'a>(
         return None;
     }
     if name == "let" && control == name && !config.config.syntax.commands.contains_key(name) {
-        let (_, lhs) = syntax::command_at(
-            line,
-            end + line[end..].len() - line[end..].trim_start_matches([' ', '\t']).len(),
-        )?;
-        let equals = line.len() - line[lhs..].trim_start_matches([' ', '\t']).len();
-        let rest = line[equals..]
-            .strip_prefix('=')?
-            .trim_start_matches([' ', '\t']);
-        let (rhs, finish) = syntax::command_at(rest, 0)?;
-        if equals == lhs || rhs.ends_with('*') || !rest[finish..].trim().is_empty() {
-            return None;
-        }
-        return Some(Row {
-            name,
-            family: None,
-            indent,
-            signature: String::new(),
-            slots: vec![],
-            cells: vec![&line[..lhs], &line[equals..]],
-            gaps: std::iter::once(offset + lhs..offset + equals).collect(),
-        });
+        return let_row(line, offset, indent, end);
     }
     let rule = model.invocation_rule(at)?;
     let RuleMeaning::Arguments(arguments) = &rule.meaning else {
@@ -174,13 +154,7 @@ fn row<'a>(
     }
     // A domain reader can consume different boundaries from its shorthand
     // signature. Use only a matching interpretation of this actual call.
-    if let Some(exact) = model.invocation_argument_ranges_at(at)
-        && (exact.len() != args.len()
-            || exact
-                .iter()
-                .zip(&args)
-                .any(|(a, b)| a.range != (offset + b.range.start..offset + b.range.end)))
-    {
+    if !matches_domain_arguments(model, at, offset, &args) {
         return None;
     }
     let mut from = 0;
@@ -215,7 +189,41 @@ fn row<'a>(
         return None;
     }
     cells.push(&line[from..]);
-    let family = if rule.origin == crate::source_model::RuleOrigin::Builtin
+    let family = row_family(name, rule.origin, &slots, &gaps, tail);
+    Some(Row {
+        name,
+        family,
+        indent,
+        signature: spec,
+        slots,
+        cells,
+        gaps,
+    })
+}
+
+fn matches_domain_arguments(
+    model: &SourceModel,
+    at: usize,
+    offset: usize,
+    args: &[syntax::xparse::ArgumentSlot],
+) -> bool {
+    model.invocation_argument_ranges_at(at).is_none_or(|exact| {
+        exact.len() == args.len()
+            && exact
+                .iter()
+                .zip(args)
+                .all(|(a, b)| a.range == (offset + b.range.start..offset + b.range.end))
+    })
+}
+
+fn row_family(
+    name: &str,
+    origin: crate::source_model::RuleOrigin,
+    slots: &[usize],
+    gaps: &[Range<usize>],
+    tail: &str,
+) -> Option<&'static str> {
+    if origin == crate::source_model::RuleOrigin::Builtin
         && slots == [0, 1]
         && gaps.len() == 1
         && !gaps[0].is_empty()
@@ -228,15 +236,30 @@ fn row<'a>(
         }
     } else {
         None
-    };
+    }
+}
+
+fn let_row<'a>(line: &'a str, offset: usize, indent: &'a str, end: usize) -> Option<Row<'a>> {
+    let (_, lhs) = syntax::command_at(
+        line,
+        end + line[end..].len() - line[end..].trim_start_matches([' ', '\t']).len(),
+    )?;
+    let equals = line.len() - line[lhs..].trim_start_matches([' ', '\t']).len();
+    let rest = line[equals..]
+        .strip_prefix('=')?
+        .trim_start_matches([' ', '\t']);
+    let (rhs, finish) = syntax::command_at(rest, 0)?;
+    if equals == lhs || rhs.ends_with('*') || !rest[finish..].trim().is_empty() {
+        return None;
+    }
     Some(Row {
-        name,
-        family,
+        name: "let",
+        family: None,
         indent,
-        signature: spec,
-        slots,
-        cells,
-        gaps,
+        signature: String::new(),
+        slots: vec![],
+        cells: vec![&line[..lhs], &line[equals..]],
+        gaps: std::iter::once(offset + lhs..offset + equals).collect(),
     })
 }
 

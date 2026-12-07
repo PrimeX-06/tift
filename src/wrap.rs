@@ -340,22 +340,7 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
     if !sentences.indent.chars().all(|c| c == ' ' || c == '\t') {
         return Err("sentences.indent must contain only spaces or tabs".into());
     }
-    let sentence_end = Pattern::compile(
-        sentences
-            .end_pattern
-            .as_deref()
-            .unwrap_or(r"[.!?。！？؟۔।॥။៕។]+"),
-    )
-    .map_err(|error| format!("sentences.end-pattern: {error}"))?;
-    if sentence_end.find("")?.is_some() {
-        return Err("sentences.end-pattern must not match empty text".into());
-    }
-    let sentence_begin = sentences
-        .begin_pattern
-        .as_deref()
-        .map(|pattern| Pattern::compile(&format!(r"\A(?:{pattern})")))
-        .transpose()
-        .map_err(|error| format!("sentences.begin-pattern: {error}"))?;
+    let (sentence_begin, sentence_end) = compile_sentence_patterns(sentences)?;
     let block_end = optional_pattern(
         wrap.end_before_pattern.as_deref(),
         "wrap.end-before-pattern",
@@ -411,6 +396,28 @@ pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<Compiled
         text_commands,
         break_chars: wrap.break_chars.iter().copied().collect(),
     })
+}
+
+fn compile_sentence_patterns(
+    sentences: &SentenceConfig,
+) -> Result<(Option<Pattern>, Pattern), String> {
+    let sentence_end = Pattern::compile(
+        sentences
+            .end_pattern
+            .as_deref()
+            .unwrap_or(r"[.!?。！？؟۔।॥။៕។]+"),
+    )
+    .map_err(|error| format!("sentences.end-pattern: {error}"))?;
+    if sentence_end.find("")?.is_some() {
+        return Err("sentences.end-pattern must not match empty text".into());
+    }
+    let sentence_begin = sentences
+        .begin_pattern
+        .as_deref()
+        .map(|pattern| Pattern::compile(&format!(r"\A(?:{pattern})")))
+        .transpose()
+        .map_err(|error| format!("sentences.begin-pattern: {error}"))?;
+    Ok((sentence_begin, sentence_end))
 }
 
 #[derive(Debug)]
@@ -1121,6 +1128,32 @@ impl<'a> ParagraphPass<'a> {
         }
     }
 
+    fn prose_end_before(
+        &self,
+        text_start: usize,
+        prose_end: usize,
+    ) -> Result<Option<usize>, FormatError> {
+        let source = self.source;
+        let end_before = self
+            .config
+            .text
+            .block_end
+            .as_ref()
+            .map(|pattern| pattern.matches(&source[text_start..prose_end]))
+            .transpose()
+            .map_err(FormatError::Syntax)?
+            .and_then(|matches| {
+                matches.into_iter().find(|range| {
+                    !intersects(
+                        text_start + range.start..text_start + range.end,
+                        &self.opaque,
+                    )
+                })
+            })
+            .map(|range| text_start + range.start);
+        Ok(end_before)
+    }
+
     fn prose_line(
         &mut self,
         line: &ProseLine<'_>,
@@ -1174,22 +1207,7 @@ impl<'a> ParagraphPass<'a> {
         if self.paragraph.is_none() && (!begins || !follows) {
             return Ok(());
         }
-        let end_before = config
-            .text
-            .block_end
-            .as_ref()
-            .map(|pattern| pattern.matches(&source[text_start..prose_end]))
-            .transpose()
-            .map_err(FormatError::Syntax)?
-            .and_then(|matches| {
-                matches.into_iter().find(|range| {
-                    !intersects(
-                        text_start + range.start..text_start + range.end,
-                        &self.opaque,
-                    )
-                })
-            })
-            .map(|range| text_start + range.start);
+        let end_before = self.prose_end_before(text_start, prose_end)?;
         if end_before == Some(text_start) {
             return self.flush();
         }
@@ -1912,54 +1930,15 @@ fn wrap_text_argument(
             config,
         )
     } else {
-        let mut output = String::with_capacity(original.len());
-        let mut offset = 0;
-        for (index, line) in original.split_inclusive('\n').enumerate() {
-            let ending = line_ending(line).unwrap_or("");
-            let content = &line[..line.len() - ending.len()];
-            let leading = content.len() - content.trim_start_matches([' ', '\t']).len();
-            let trailing = content.trim_end_matches([' ', '\t']).len();
-            if leading >= trailing {
-                output.push_str(line);
-                offset += line.len();
-                continue;
-            }
-            let region = Region {
-                range: offset + leading..offset + trailing,
-                space_before: false,
-                newline_before: None,
-            };
-            let mut canonical = canonicalize(original, &[region], &atoms, false);
-            protect_argument_words(&mut canonical);
-            let external = if index == 0 { header } else { "" };
-            let indent = if index > 0
-                && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph")
-            {
-                continuation
-            } else {
-                &content[..leading]
-            };
-            let prefix = format!("{external}{indent}");
-            let mut formatted = String::new();
-            // The specialized emitter ignores no-space and huge-word break modes.
-            emit_argument_layout(
-                &canonical,
-                &prefix,
-                continuation,
-                if ending.is_empty() {
-                    fallback_newline
-                } else {
-                    ending
-                },
-                config,
-                &mut formatted,
-            );
-            output.push_str(&formatted[external.len()..]);
-            output.push_str(&content[trailing..]);
-            output.push_str(ending);
-            offset += line.len();
-        }
-        output
+        wrap_argument_lines(
+            original,
+            &atoms,
+            header,
+            continuation,
+            name,
+            fallback_newline,
+            config,
+        )
     };
     if matches!(name, "author" | "thanks") && original.contains(r"\and") {
         let mut protected = Vec::new();
@@ -2054,6 +2033,64 @@ fn hanging_authors(
         copied = cursor;
     }
     output.push_str(&body[copied..]);
+    output
+}
+
+fn wrap_argument_lines(
+    original: &str,
+    atoms: &[Range<usize>],
+    header: &str,
+    continuation: &str,
+    name: &str,
+    fallback_newline: &str,
+    config: &CompiledConfig,
+) -> String {
+    let mut output = String::with_capacity(original.len());
+    let mut offset = 0;
+    for (index, line) in original.split_inclusive('\n').enumerate() {
+        let ending = line_ending(line).unwrap_or("");
+        let content = &line[..line.len() - ending.len()];
+        let leading = content.len() - content.trim_start_matches([' ', '\t']).len();
+        let trailing = content.trim_end_matches([' ', '\t']).len();
+        if leading >= trailing {
+            output.push_str(line);
+            offset += line.len();
+            continue;
+        }
+        let region = Region {
+            range: offset + leading..offset + trailing,
+            space_before: false,
+            newline_before: None,
+        };
+        let mut canonical = canonicalize(original, &[region], atoms, false);
+        protect_argument_words(&mut canonical);
+        let external = if index == 0 { header } else { "" };
+        let indent =
+            if index > 0 && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph") {
+                continuation
+            } else {
+                &content[..leading]
+            };
+        let prefix = format!("{external}{indent}");
+        let mut formatted = String::new();
+        // The specialized emitter ignores no-space and huge-word break modes.
+        emit_argument_layout(
+            &canonical,
+            &prefix,
+            continuation,
+            if ending.is_empty() {
+                fallback_newline
+            } else {
+                ending
+            },
+            config,
+            &mut formatted,
+        );
+        output.push_str(&formatted[external.len()..]);
+        output.push_str(&content[trailing..]);
+        output.push_str(ending);
+        offset += line.len();
+    }
     output
 }
 
@@ -2700,7 +2737,9 @@ fn visit_word_graphemes(
     if value.chars().any(|c| {
         unicode_linebreak::break_property(c as u32) == unicode_linebreak::BreakClass::ComplexContext
     }) {
-        let segmenter = icu_segmenter::LineSegmenter::new_dictionary(Default::default());
+        let segmenter = icu_segmenter::LineSegmenter::new_dictionary(
+            icu_segmenter::options::LineBreakOptions::default(),
+        );
         visit_breaks(
             text,
             word,
@@ -3024,8 +3063,7 @@ fn emit_layout(
     }
     let columns = config.config.wrap.columns;
     let tab_width = config.config.indent.width;
-    let break_huge = config.config.wrap.huge == "break";
-    let mut width = display_width(prefix, 0, tab_width);
+    let width = display_width(prefix, 0, tab_width);
     let source = &text.text[sentence.clone()];
     // Printable ASCII fits by byte count. Command starts still need the
     // configured prose checks, and the atom visitor skips trailing whitespace.
@@ -3046,96 +3084,121 @@ fn emit_layout(
         tab_width,
         comment,
     };
-    let mut line_has_text = false;
-    let mut carry = None;
-    let mut error = None;
-    let mut preferred: Option<PreferredBreak> = None;
-    visit_prose_atoms(text, sentence, &config.text.break_chars, |atom| {
-        if error.is_some() {
-            return;
-        }
-        let value = &text.text[atom.range.clone()];
-        let separator = &text.text[atom.separator.clone()];
-        let can_break = match allows_atom_break(text, &atom, comment, &config.text) {
-            Ok(allowed) => allowed,
-            Err(message) => {
-                error = Some(FormatError::Syntax(message));
+    margin.emit_greedy(text, sentence, sentence_boundaries, width, config, output)
+}
+
+impl WrapMargin<'_> {
+    fn emit_greedy(
+        &self,
+        text: &Canonical,
+        sentence: Range<usize>,
+        sentence_boundaries: Option<&[Range<usize>]>,
+        mut width: usize,
+        config: &CompiledConfig,
+        output: &mut String,
+    ) -> Result<Option<(usize, usize)>, FormatError> {
+        let Self {
+            columns,
+            tab_width,
+            comment,
+            prefix: continuation,
+            newline,
+            prefix_width: continuation_width,
+            ..
+        } = *self;
+        let break_huge = config.config.wrap.huge == "break";
+        let mut line_has_text = false;
+        let mut carry = None;
+        let mut error = None;
+        let mut preferred: Option<PreferredBreak> = None;
+        visit_prose_atoms(text, sentence, &config.text.break_chars, |atom| {
+            if error.is_some() {
                 return;
             }
-        };
-        let mut separator_width = display_width(separator, width, tab_width);
-        let mut value_width = display_width(value, width + separator_width, tab_width);
-        if let Some(boundaries) = sentence_boundaries
-            && line_has_text
-            && can_break
-            && width <= columns
-            && columns - width <= 12.min(columns / 2)
-        {
-            let sentence_end = boundaries
-                .binary_search_by_key(&atom.range.start, |s| s.start)
-                .is_ok();
-            let clause_end =
-                text.text[..atom.separator.start].ends_with(['，', '；', '：', '،', '؛']);
-            // Cap how far a sentence preference can pull a nearly full line
-            // back. Keep the established latitude for narrow and CJK lines.
-            let nearby = columns < 48
-                || columns - width <= 6
-                || sentence_end && text.text[..atom.separator.start].ends_with(is_cjk_punctuation);
-            if (sentence_end && nearby)
-                || (clause_end && !preferred.as_ref().is_some_and(|p| p.sentence_end))
+            let value = &text.text[atom.range.clone()];
+            let separator = &text.text[atom.separator.clone()];
+            let can_break = match allows_atom_break(text, &atom, comment, &config.text) {
+                Ok(allowed) => allowed,
+                Err(message) => {
+                    error = Some(FormatError::Syntax(message));
+                    return;
+                }
+            };
+            let mut separator_width = display_width(separator, width, tab_width);
+            let mut value_width = display_width(value, width + separator_width, tab_width);
+            if let Some(boundaries) = sentence_boundaries
+                && line_has_text
+                && can_break
+                && width <= columns
+                && columns - width <= 12.min(columns / 2)
             {
-                preferred = Some(PreferredBreak {
-                    separator: atom.separator.clone(),
-                    output_at: output.len(),
-                    sentence_end,
-                });
+                let sentence_end = boundaries
+                    .binary_search_by_key(&atom.range.start, |s| s.start)
+                    .is_ok();
+                let clause_end =
+                    text.text[..atom.separator.start].ends_with(['，', '；', '：', '،', '؛']);
+                // Cap how far a sentence preference can pull a nearly full line
+                // back. Keep the established latitude for narrow and CJK lines.
+                let nearby = columns < 48
+                    || columns - width <= 6
+                    || sentence_end
+                        && text.text[..atom.separator.start].ends_with(is_cjk_punctuation);
+                if (sentence_end && nearby)
+                    || (clause_end && !preferred.as_ref().is_some_and(|p| p.sentence_end))
+                {
+                    preferred = Some(PreferredBreak {
+                        separator: atom.separator.clone(),
+                        output_at: output.len(),
+                        sentence_end,
+                    });
+                }
             }
-        }
-        if line_has_text
-            && can_break
-            && width + separator_width + value_width > columns
-            && let Some(point) = preferred.take().filter(|p| p.output_at < output.len())
-        {
-            let (next_width, indent_at) = point.move_suffix(&text.text, &margin, output);
-            width = next_width;
-            carry = Some((point.separator.end, indent_at));
-            separator_width = display_width(separator, width, tab_width);
-            value_width = display_width(value, width + separator_width, tab_width);
-        }
-        if line_has_text && can_break && width + separator_width + value_width > columns {
-            push_wrap_break(
-                output,
-                separator,
-                newline,
-                comment,
-                text.cjk_newlines && cjk_newline::tight(output, value),
-            );
-            carry = Some((atom.range.start, output.len()));
-            output.push_str(continuation);
-            width = continuation_width;
-            value_width = display_width(value, width, tab_width);
-        } else {
-            output.push_str(separator);
-            width += separator_width;
-        }
-        if break_huge
-            && width + value_width > columns
-            && columns > continuation_width
-            && !intersects(atom.range.clone(), &text.opaque)
-            && !intersects(atom.range.clone(), &text.quantities)
-            && !value.contains(['\\', '~', '\u{a0}', '\u{202f}', '\u{2060}'])
-        {
-            if margin.emit_huge_word(value, &mut width, output) {
-                carry = None;
-                preferred = None;
+            if line_has_text
+                && can_break
+                && width + separator_width + value_width > columns
+                && let Some(point) = preferred.take().filter(|p| p.output_at < output.len())
+            {
+                let (next_width, indent_at) = point.move_suffix(&text.text, self, output);
+                width = next_width;
+                carry = Some((point.separator.end, indent_at));
+                separator_width = display_width(separator, width, tab_width);
+                value_width = display_width(value, width + separator_width, tab_width);
             }
-        } else {
-            output.push_str(value);
-            width += value_width;
-        }
-        line_has_text = true;
-    });
-    error.map_or(Ok(carry), Err)
+            if line_has_text && can_break && width + separator_width + value_width > columns {
+                push_wrap_break(
+                    output,
+                    separator,
+                    newline,
+                    comment,
+                    text.cjk_newlines && cjk_newline::tight(output, value),
+                );
+                carry = Some((atom.range.start, output.len()));
+                output.push_str(continuation);
+                width = continuation_width;
+                value_width = display_width(value, width, tab_width);
+            } else {
+                output.push_str(separator);
+                width += separator_width;
+            }
+            if break_huge
+                && width + value_width > columns
+                && columns > continuation_width
+                && !intersects(atom.range.clone(), &text.opaque)
+                && !intersects(atom.range, &text.quantities)
+                && !value.contains(['\\', '~', '\u{a0}', '\u{202f}', '\u{2060}'])
+            {
+                if self.emit_huge_word(value, &mut width, output) {
+                    carry = None;
+                    preferred = None;
+                }
+            } else {
+                output.push_str(value);
+                width += value_width;
+            }
+            line_has_text = true;
+        });
+        error.map_or(Ok(carry), Err)
+    }
 }
 
 struct PreferredBreak {

@@ -59,22 +59,7 @@ pub fn list_edits(
     let mut plan = RuleEdits::default();
     let mut opaque = parsed.protected.clone();
     let analysis = parsed.analysis(&config.config);
-    let supported = |block: &SharedBlock| {
-        block.name == "description"
-            || (matches!(block.name.as_str(), "compactdesc" | "asparadesc")
-                && !analysis
-                    .declared_environments()
-                    .contains(block.name.as_str())
-                && !config
-                    .config
-                    .syntax
-                    .environment_arguments
-                    .contains_key(block.name.as_str())
-                && analysis
-                    .model()
-                    .invocation_context_at(block.begin.start)
-                    .has_package("paralist"))
-    };
+    let supported = |block: &SharedBlock| supported_list(block, &analysis, config);
     for block in blocks {
         if block.kind == BlockKind::Environment && supported(block) {
             let start = source[..block.begin.start]
@@ -159,6 +144,27 @@ pub fn list_edits(
         }
     }
     Ok(plan)
+}
+
+fn supported_list(
+    block: &SharedBlock,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> bool {
+    block.name == "description"
+        || (matches!(block.name.as_str(), "compactdesc" | "asparadesc")
+            && !analysis
+                .declared_environments()
+                .contains(block.name.as_str())
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key(block.name.as_str())
+            && analysis
+                .model()
+                .invocation_context_at(block.begin.start)
+                .has_package("paralist"))
 }
 
 fn indent_body(

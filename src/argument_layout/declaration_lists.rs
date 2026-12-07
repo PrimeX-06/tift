@@ -62,38 +62,10 @@ pub(super) fn format(
         if !base.trim_matches([' ', '\t']).is_empty() {
             continue;
         }
-        let mut argument_start = token.span.end;
-        if name == "longnewglossaryentry" {
-            let next = crate::trivia::skip(source, argument_start);
-            let separated_star = raw_name == name && source.as_bytes().get(next) == Some(&b'*');
-            if raw_name != name || separated_star {
-                let context = analysis.model().invocation_context_at(token.span.start);
-                if context.has_package("glossaries")
-                    && !context.possibly_has_package("glossaries-extra")
-                {
-                    continue;
-                }
-                if separated_star {
-                    argument_start = next + 1;
-                }
-            }
-        }
-        let signature = if name == "lstdefinelanguage" {
-            let head = crate::layout::signature_argument_ranges(
-                source,
-                argument_start..source.len(),
-                b"om".iter().copied(),
-            );
-            if head
-                .last()
-                .is_some_and(|g| source[crate::trivia::skip(source, g.end)..].starts_with('['))
-            {
-                b"omomm".as_slice()
-            } else {
-                b"omm".as_slice()
-            }
-        } else {
-            signature
+        let Some((argument_start, signature)) =
+            declaration_header(source, token, raw_name, name, signature, &analysis)
+        else {
+            continue;
         };
         let groups = crate::layout::signature_argument_ranges(
             source,
@@ -149,6 +121,50 @@ pub(super) fn format(
         );
     }
     edits.apply_first_wins(source)
+}
+
+fn declaration_header<'a>(
+    source: &str,
+    token: &syntax::Token,
+    raw_name: &str,
+    name: &str,
+    signature: &'a [u8],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Option<(usize, &'a [u8])> {
+    let mut argument_start = token.span.end;
+    if name == "longnewglossaryentry" {
+        let next = crate::trivia::skip(source, argument_start);
+        let separated_star = raw_name == name && source.as_bytes().get(next) == Some(&b'*');
+        if raw_name != name || separated_star {
+            let context = analysis.model().invocation_context_at(token.span.start);
+            if context.has_package("glossaries")
+                && !context.possibly_has_package("glossaries-extra")
+            {
+                return None;
+            }
+            if separated_star {
+                argument_start = next + 1;
+            }
+        }
+    }
+    let signature = if name == "lstdefinelanguage" {
+        let head = crate::layout::signature_argument_ranges(
+            source,
+            argument_start..source.len(),
+            b"om".iter().copied(),
+        );
+        if head
+            .last()
+            .is_some_and(|g| source[crate::trivia::skip(source, g.end)..].starts_with('['))
+        {
+            b"omomm".as_slice()
+        } else {
+            b"omm".as_slice()
+        }
+    } else {
+        signature
+    };
+    Some((argument_start, signature))
 }
 
 fn declaration_signature(

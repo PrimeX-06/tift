@@ -65,24 +65,7 @@ pub fn preamble_edits(
         let header = &source[env.body.start..header_end];
         let line = source[..env.begin.start].rfind('\n').map_or(0, |at| at + 1);
         plan.reads.push(line..header_end);
-        let selected = if env.name == "spreadtab"
-            && analysis
-                .model()
-                .invocation_context_at(env.begin.start)
-                .has_package("spreadtab")
-        {
-            header.rfind("{tabular}").and_then(|pos| {
-                if header[..pos].trim() != "{" {
-                    return None;
-                }
-                let start = pos + "{tabular}".len();
-                let end = syntax::balanced_end(header, start, b'{', b'}')?;
-                (header[end..].trim() == "}").then_some(start + 1..end - 1)
-            })
-        } else {
-            header_columns(&env.name, header).and_then(|header| header.columns)
-        };
-        let Some(selected) = selected else {
+        let Some(selected) = preamble_columns(env, header, &analysis) else {
             continue;
         };
         let outer = selected.start + env.body.start - 1..selected.end + env.body.start + 1;
@@ -135,6 +118,28 @@ pub fn preamble_edits(
         plan.reads.extend(declared.reads);
     }
     Ok(plan)
+}
+
+fn preamble_columns(
+    env: &syntax::Environment,
+    header: &str,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Option<Range<usize>> {
+    if env.name != "spreadtab"
+        || !analysis
+            .model()
+            .invocation_context_at(env.begin.start)
+            .has_package("spreadtab")
+    {
+        return header_columns(&env.name, header)?.columns;
+    }
+    let table = header.rfind("{tabular}")?;
+    if header[..table].trim() != "{" {
+        return None;
+    }
+    let start = table + "{tabular}".len();
+    let end = syntax::balanced_end(header, start, b'{', b'}')?;
+    (header[end..].trim() == "}").then_some(start + 1..end - 1)
 }
 
 fn render_preamble(

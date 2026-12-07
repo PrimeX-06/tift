@@ -703,6 +703,10 @@ impl IndentConfig {
 /// Cleanup of unprotected whitespace and blank lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each TOML switch selects an independent whitespace rule."
+)]
 pub struct WhitespaceConfig {
     /// Use one space after commas in recognized theindex page lists.
     pub index_page_spacing: bool,
