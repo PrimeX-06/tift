@@ -15,10 +15,10 @@ pub use circuit_timing_grammar as circuits_timing;
 #[path = "language/cjk_command_grammar.rs"]
 pub mod cjk_command_grammar;
 pub use cjk_command_grammar as cjk;
-#[path = "language/gb4e.rs"]
-pub(crate) mod gb4e;
 #[path = "document/document_class_grammar.rs"]
 pub mod document_class_grammar;
+#[path = "language/gb4e.rs"]
+pub(crate) mod gb4e;
 pub use document_class_grammar as classes;
 #[path = "literal/code_literal_grammar.rs"]
 pub mod code_literal_grammar;

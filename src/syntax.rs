@@ -2854,9 +2854,8 @@ fn context_declaration_command(command: &str) -> bool {
         )
 }
 
-#[doc(hidden)]
 #[must_use]
-pub fn input_package(operand: &str) -> Option<&'static str> {
+pub(crate) fn input_package(operand: &str) -> Option<&'static str> {
     match operand {
         "webquiz-doc.code"
         | "webquiz-doc.code.tex"
@@ -2879,9 +2878,8 @@ pub fn input_package(operand: &str) -> Option<&'static str> {
     }
 }
 
-#[doc(hidden)]
 #[must_use]
-pub fn project_loader(name: &str) -> bool {
+pub(crate) fn project_loader(name: &str) -> bool {
     matches!(
         name,
         "input"
@@ -2897,9 +2895,8 @@ pub fn project_loader(name: &str) -> bool {
     )
 }
 
-#[doc(hidden)]
 #[must_use]
-pub fn project_export_reader(name: &str) -> bool {
+pub(crate) fn project_export_reader(name: &str) -> bool {
     context_declaration_command(name)
         || project_loader(name)
         || matches!(name, "newcolumntype" | "renewcolumntype")
@@ -2918,9 +2915,9 @@ pub fn project_export_reader(name: &str) -> bool {
         )
 }
 
-#[doc(hidden)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[must_use]
-pub fn project_export_boundary(source: &str) -> bool {
+pub(crate) fn project_export_boundary(source: &str) -> bool {
     source.match_indices('\\').all(|(start, _)| {
         let Some((name, end)) = command_at(source, start) else {
             return false;
@@ -4287,8 +4284,7 @@ pub fn protected_ranges(source: &str, config: &Config) -> Result<Vec<Range<usize
 ///
 /// # Errors
 /// Returns a reader or matcher error if a protected boundary cannot be determined.
-#[doc(hidden)]
-pub fn protected_ranges_with_syntax(
+pub(crate) fn protected_ranges_with_syntax(
     source: &str,
     config: &Config,
     compiled: &CompiledSyntax,

@@ -443,8 +443,8 @@ impl DeclarationIndex {
         )
     }
 
-    #[doc(hidden)]
-    pub fn infer_with_known_exports(
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn infer_with_known_exports(
         &mut self,
         source: &str,
         config: &Config,
@@ -460,8 +460,8 @@ impl DeclarationIndex {
         )
     }
 
-    #[doc(hidden)]
-    pub fn infer_with_alias_index(
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn infer_with_alias_index(
         &mut self,
         source: &str,
         config: &Config,
@@ -526,11 +526,13 @@ pub fn infer_declaration_config_indexed(
 
 enum ExportRequest<'a> {
     FileOptions,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     Known(&'a crate::source_model::ProjectExports),
     All(
         &'a mut crate::source_model::ProjectExportIndex,
         &'a mut Option<crate::source_model::ProjectExports>,
     ),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     Aliases(&'a mut crate::source_model::ProjectAliasIndex),
 }
 
@@ -1427,25 +1429,17 @@ fn apply_declaration_aliases(
     // Explicit configuration wins over source declarations.
     let aliases = match exports {
         Some(ExportRequest::FileOptions) => return,
-        Some(request @ (ExportRequest::All(..) | ExportRequest::Known(_))) => {
-            let exports = match request {
-                ExportRequest::All(index, snapshot) => {
-                    snapshot.insert(index.snapshot(source, config, Some(ranges)))
-                }
-                ExportRequest::Known(exports) => exports,
-                _ => unreachable!(),
-            };
-            for (name, alias) in &exports.0 {
-                if let Some(alias) = alias {
-                    output
-                        .syntax
-                        .inferred_environment_aliases
-                        .entry(name.clone())
-                        .or_insert_with(|| alias.clone());
-                }
-            }
+        Some(ExportRequest::All(index, snapshot)) => {
+            let exports = snapshot.insert(index.snapshot(source, config, Some(ranges)));
+            apply_exported_aliases(exports, output);
             return;
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        Some(ExportRequest::Known(exports)) => {
+            apply_exported_aliases(exports, output);
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Some(ExportRequest::Aliases(index)) => index.aliases(source, config, ranges),
         None if indexed => {
             crate::source_model::SourceModel::indexed_aliases_with_ranges(source, config, ranges)
@@ -1458,6 +1452,18 @@ fn apply_declaration_aliases(
             .inferred_environment_aliases
             .entry(name)
             .or_insert(alias);
+    }
+}
+
+fn apply_exported_aliases(exports: &crate::source_model::ProjectExports, output: &mut Config) {
+    for (name, alias) in &exports.0 {
+        if let Some(alias) = alias {
+            output
+                .syntax
+                .inferred_environment_aliases
+                .entry(name.clone())
+                .or_insert_with(|| alias.clone());
+        }
     }
 }
 

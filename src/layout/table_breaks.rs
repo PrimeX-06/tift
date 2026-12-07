@@ -95,36 +95,41 @@ impl TableCommand<'_, '_> {
         }
         let start = self.token.span.start;
         let input = &self.source[..self.block.body.end];
-        if input[..start]
-            .as_bytes()
+        if !input.as_bytes()[..start]
             .last()
             .is_some_and(u8::is_ascii_whitespace)
-            && let Some(end) = if matches!(name, "column" | "onslide") {
-                super::signature_argument_ranges(
-                    input,
-                    self.token.span.end..input.len(),
-                    signature.bytes(),
-                )
-                .last()
-                .filter(|r| name != "column" || input.as_bytes()[r.start] == b'{')
-                .map(|r| r.end)
-            } else {
-                syntax::arguments::signature_end(input, self.token.span.end, signature)
-            }
-            && !(name == "onslide" && input[crate::trivia::skip(input, end)..].starts_with('{'))
-            && input
-                .as_bytes()
-                .get(end)
-                .is_some_and(u8::is_ascii_whitespace)
         {
-            output.push(RowBreak::before(
-                start,
-                BreakMode::Line,
-                EditOrigin::TableRow,
-            ));
-            if !matches!(name, "newblock" | "column" | "onslide") {
-                output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
-            }
+            return;
+        }
+
+        let command_end = self.token.span.end;
+        let end = if matches!(name, "column" | "onslide") {
+            super::signature_argument_ranges(input, command_end..input.len(), signature.bytes())
+                .last()
+                .filter(|argument| name != "column" || input.as_bytes()[argument.start] == b'{')
+                .map(|argument| argument.end)
+        } else {
+            syntax::arguments::signature_end(input, command_end, signature)
+        };
+        let Some(end) = end else { return };
+        if name == "onslide" && input[crate::trivia::skip(input, end)..].starts_with('{') {
+            return;
+        }
+        if !input
+            .as_bytes()
+            .get(end)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            return;
+        }
+
+        output.push(RowBreak::before(
+            start,
+            BreakMode::Line,
+            EditOrigin::TableRow,
+        ));
+        if !matches!(name, "newblock" | "column" | "onslide") {
+            output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
         }
     }
 

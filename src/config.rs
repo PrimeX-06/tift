@@ -234,9 +234,8 @@ pub struct CompiledConfig {
 
 impl CompiledConfig {
     /// Share the validated syntax with the CLI's project dependency scanner.
-    #[doc(hidden)]
     #[must_use]
-    pub fn compiled_syntax(&self) -> &crate::syntax::CompiledSyntax {
+    pub(crate) fn compiled_syntax(&self) -> &crate::syntax::CompiledSyntax {
         &self.syntax
     }
 

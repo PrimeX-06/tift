@@ -1683,10 +1683,7 @@ impl<'layout> BreakPieces<'layout> {
             if candidate && atom.class == MathClass::Rel && first_relation.is_none() {
                 first_relation = Some(atom);
             }
-            if candidate
-                && atom.range.start > start
-                && can_break_after(source, &atoms[index - 1])
-            {
+            if candidate && atom.range.start > start && can_break_after(source, &atoms[index - 1]) {
                 pieces.push(start..preceding_end);
                 start = atom.range.start;
             }

@@ -89,9 +89,13 @@ pub fn format_docstrip(
 
 impl CompiledConfig {
     /// Apply a literal sibling DocInput relationship to the selected DTX input.
-    #[doc(hidden)]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[must_use]
-    pub fn with_docinput_driver(&self, path: &std::path::Path, source: &str) -> Option<Self> {
+    pub(crate) fn with_docinput_driver(
+        &self,
+        path: &std::path::Path,
+        source: &str,
+    ) -> Option<Self> {
         let filename = path.file_name()?.to_str()?;
         if !source.contains("{macrocode") {
             return None;
@@ -127,6 +131,7 @@ impl CompiledConfig {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn driver_inputs(source: &str, filename: &str) -> bool {
     // Only top-level document lines in the driver guard are evidence. A
     // command in a documented example or a saved macro body is not a caller.

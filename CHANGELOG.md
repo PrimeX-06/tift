@@ -1,27 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.7
 
-- Align starred mathtools matrix source using explicit `[l]`, `[c]` and `[r]` options. Keep names with initials together when wrapping prose. Optionally normalize numeric BibTeX page ranges to double hyphens.
-
-- Preserve aligned ASCII box diagrams while reflowing comments. Remove spaces around commas in literal citation key lists.
-
-- Split adjacent preamble declarations, picture placements and manual bibliography entries at complete command boundaries.
-
-- Wrap plain-text glossary descriptions with prose wrapping, indent multiline chemfig branches, and fold long listings language definitions at field and keyword boundaries.
-
-- Indent nested index entries and proof premises in bussproofs and ebproof by depth. Set `whitespace.index-page-spacing = true` to use one space after each comma in index page lists.
-- Align consecutive tabbing rows that share tab stops, matching bytefield rows, and words in two- and three-line gb4e glosses.
-- Forest and qtree now split branches by default and keep short single-child chains together. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"` when updating an existing configuration. To skip tree formatting for either package, set `trees.forest` or `trees.qtree` to `false`.
-
-- Optionally normalize prose dash and quote spacing and add spaces between Han characters and ASCII letters or digits.
-- Optionally split Chinese personal names in BibTeX and sort entries by author pinyin.
-
-- Set `wrap.strategy = "balanced"` to choose prose line breaks across a whole paragraph. The default `greedy` strategy now keeps wide lines fuller when a sentence ends well before the margin.
-- Wrap multilingual prose at script-appropriate boundaries, including dictionary-based breaks for Thai text. Keep opening and closing punctuation with the words they belong to.
-- Wrap long display formulas using the available width and the configured operator priorities. Breaks can now fall inside parentheses or before a division slash.
-- When formatting selected table rows, size the columns from the contiguous rows in the selection. Wider cells elsewhere in the table no longer add padding to those rows.
-- The online formatter recovers from a WebAssembly runtime error so you can edit the input and try again without reloading the page.
+- Forest and qtree split branches by default. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"`. To preserve existing layout, set `trees.forest` or `trees.qtree` to `false`.
+- Set `wrap.strategy = "balanced"` for paragraph-wide wrapping. Default wrapping fills lines more evenly and respects multilingual word boundaries, punctuation and initials.
+- Long display formulas can break inside parentheses or before `/`. Starred mathtools matrices honor column alignment, and selected table rows use only their own column widths.
+- Improve alignment in tabbing, bytefield and gb4e glosses, and indentation in proofs, index entries and chemfig branches. Preserve ASCII diagrams in comments.
+- Add optional spacing rules for prose punctuation, mixed Chinese and ASCII text, and index page lists. BibTeX can normalize page ranges, split Chinese names and sort authors by pinyin.
 
 ## 0.2.6
 

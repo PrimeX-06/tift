@@ -286,16 +286,15 @@ fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usi
 }
 
 /// Whether a newly appended input segment contains a possible document terminator.
-#[doc(hidden)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[must_use]
-pub fn has_document_end(segment: &str) -> bool {
+pub(crate) fn has_document_end(segment: &str) -> bool {
     segment.contains("document") && document_ends(segment, 0).next().is_some()
 }
 
 /// Validate only new candidates, using the entire expanded prefix for reader context.
-#[doc(hidden)]
 #[must_use]
-pub fn project_document_close_in(
+pub(crate) fn project_document_close_in(
     source: &str,
     opener: usize,
     start: usize,
