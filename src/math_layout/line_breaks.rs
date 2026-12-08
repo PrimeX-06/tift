@@ -5,8 +5,17 @@ use unicode_width::UnicodeWidthStr;
 const MAX_DP_ATOMS: usize = 8192;
 const MAX_DP_EDGES: usize = 131_072;
 
+#[derive(Default)]
+pub(super) struct Scratch {
+    levels: Vec<usize>,
+    candidates: Vec<bool>,
+    ranges: Vec<std::ops::Range<usize>>,
+    scores: Vec<(usize, u64)>,
+    next: Vec<usize>,
+}
+
 struct Piece<'a> {
-    text: String,
+    text: std::borrow::Cow<'a, str>,
     width: usize,
     gap: &'a str,
     gap_width: usize,
@@ -76,15 +85,23 @@ pub(super) fn layout(
     atoms: &[Atom],
     outer: &[bool],
     layout: &BreakLayout<'_>,
+    scratch: &mut Scratch,
 ) -> Option<String> {
     if atoms.len() > MAX_DP_ATOMS || atoms.iter().any(|atom| atom.barrier) {
         return conservative(source, atoms, outer, layout);
     }
-    let planned = || {
-        let (levels, candidates) = break_candidates(source, atoms, outer)?;
-        let plan = BreakPieces::plan(source, atoms, &candidates, layout)?;
-        let pieces = measure_pieces(&plan, &levels)?;
-        Some(render_lines(&plan, &pieces))
+    let Scratch {
+        levels,
+        candidates,
+        ranges,
+        scores,
+        next,
+    } = scratch;
+    let mut planned = || {
+        break_candidates(source, atoms, outer, levels, candidates)?;
+        let plan = BreakPieces::plan(source, atoms, candidates, layout, ranges)?;
+        let pieces = measure_pieces(&plan, levels)?;
+        Some(render_lines(&plan, &pieces, scores, next))
     };
     planned().or_else(|| conservative(source, atoms, outer, layout))
 }
@@ -93,10 +110,14 @@ fn break_candidates(
     source: &str,
     atoms: &[Atom],
     outer: &[bool],
-) -> Option<(Vec<usize>, Vec<bool>)> {
+    levels: &mut Vec<usize>,
+    candidates: &mut Vec<bool>,
+) -> Option<()> {
     let mut depth = 0_usize;
-    let mut levels = Vec::with_capacity(atoms.len());
-    let mut candidates = Vec::with_capacity(atoms.len());
+    levels.clear();
+    candidates.clear();
+    levels.reserve(atoms.len());
+    candidates.reserve(atoms.len());
     let mut conditional = None;
     for (i, atom) in atoms.iter().enumerate() {
         let text = &source[atom.range.clone()];
@@ -130,7 +151,7 @@ fn break_candidates(
             None => (),
         }
     }
-    (depth == 0).then_some((levels, candidates))
+    (depth == 0).then_some(())
 }
 
 fn measure_pieces<'a>(plan: &'a BreakPieces<'_>, levels: &[usize]) -> Option<Vec<Piece<'a>>> {
@@ -144,7 +165,7 @@ fn measure_pieces<'a>(plan: &'a BreakPieces<'_>, levels: &[usize]) -> Option<Vec
     for (i, r) in plan.pieces.iter().enumerate() {
         let at = atoms.partition_point(|a| a.range.start < r.start);
         let text = super::flat_piece(source, atoms, r)?;
-        let width = UnicodeWidthStr::width(text.as_str());
+        let width = UnicodeWidthStr::width(text.as_ref());
         let kind = super::break_kind(source, &atoms[at]);
         let rank = layout
             .priority
@@ -186,12 +207,18 @@ fn measure_pieces<'a>(plan: &'a BreakPieces<'_>, levels: &[usize]) -> Option<Vec
     Some(pieces)
 }
 
-fn optimal_breaks(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> Option<Vec<usize>> {
+fn optimal_breaks(
+    plan: &BreakPieces<'_>,
+    pieces: &[Piece<'_>],
+    scores: &mut Vec<(usize, u64)>,
+    next: &mut Vec<usize>,
+) -> Option<()> {
     let n = pieces.len();
     let layout = plan.layout;
-    let mut scores = vec![(usize::MAX, 0u64); n + 1];
+    scores.clear();
+    scores.resize(n + 1, (usize::MAX, 0));
     scores[n] = (0, 0);
-    let mut next = vec![0; n];
+    next.resize(n, 0);
     let mut edges = 0;
     for i in (0..n).rev() {
         let mut used = line_indent(plan, pieces, i, plan.rhs_indent);
@@ -231,7 +258,7 @@ fn optimal_breaks(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> Option<Vec<us
             }
         }
     }
-    (scores[0].0 != usize::MAX).then_some(next)
+    (scores[0].0 != usize::MAX).then_some(())
 }
 
 fn line_indent(plan: &BreakPieces<'_>, pieces: &[Piece<'_>], i: usize, rhs: usize) -> usize {
@@ -242,13 +269,18 @@ fn line_indent(plan: &BreakPieces<'_>, pieces: &[Piece<'_>], i: usize, rhs: usiz
     }
 }
 
-fn render_lines(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> String {
+fn render_lines(
+    plan: &BreakPieces<'_>,
+    pieces: &[Piece<'_>],
+    scores: &mut Vec<(usize, u64)>,
+    next: &mut Vec<usize>,
+) -> String {
     let n = pieces.len();
     let layout = plan.layout;
     let mut output = String::new();
     let mut start = 0;
     let mut actual_rhs = plan.rhs_indent;
-    let next = optimal_breaks(plan, pieces);
+    let optimal = optimal_breaks(plan, pieces, scores, next).is_some();
     while start < n {
         if start > 0 {
             output.push_str(layout.ending);
@@ -261,9 +293,7 @@ fn render_lines(plan: &BreakPieces<'_>, pieces: &[Piece<'_>]) -> String {
             column.saturating_sub(layout.unit_width),
         ));
         // After discovering the actual RHS column, fit each remaining line once.
-        let end = if let Some(next) = &next
-            && actual_rhs == plan.rhs_indent
-        {
+        let end = if optimal && actual_rhs == plan.rhs_indent {
             next[start]
         } else {
             let mut end = start + 1;

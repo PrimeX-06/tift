@@ -478,69 +478,85 @@ pub(crate) fn protected_ranges(
     config: &CompiledConfig,
     allow_expl3: bool,
 ) -> Result<Vec<Range<usize>>, FormatError> {
-    let mut protection = config.config.clone();
-    if allow_expl3 {
-        protection.protect.expl3 = false;
-        if protection.protect.macro_bodies {
-            let mut bodies = Vec::new();
-            let mut cursor = 0;
-            while cursor < source.len() {
-                if source.as_bytes()[cursor] == b'%' {
-                    cursor += source[cursor..]
-                        .find('\n')
-                        .map_or(source.len() - cursor, |offset| offset + 1);
-                } else if let Some((name, end)) = syntax::command_at(source, cursor) {
-                    if let Some((environment, true, after)) =
-                        syntax::env_after_command(source, name, end)
-                        && (config
+    let overridden;
+    let protection = if allow_expl3 && config.config.protect.expl3 {
+        let mut settings = config.config.fragment_settings(Vec::new());
+        settings.protect.expl3 = false;
+        overridden = settings;
+        &overridden
+    } else {
+        &config.config
+    };
+    protected_ranges_inner(source, config, allow_expl3, protection)
+}
+
+fn protected_ranges_inner(
+    source: &str,
+    config: &CompiledConfig,
+    allow_expl3: bool,
+    protection: &crate::Config,
+) -> Result<Vec<Range<usize>>, FormatError> {
+    if allow_expl3 && protection.protect.macro_bodies {
+        let mut bodies = Vec::new();
+        let mut cursor = 0;
+        while cursor < source.len() {
+            if source.as_bytes()[cursor] == b'%' {
+                cursor += source[cursor..]
+                    .find('\n')
+                    .map_or(source.len() - cursor, |offset| offset + 1);
+            } else if let Some((name, end)) = syntax::command_at(source, cursor) {
+                if let Some((environment, true, after)) =
+                    syntax::env_after_command(source, name, end)
+                    && (config
+                        .config
+                        .protect
+                        .environments
+                        .iter()
+                        .any(|name| name == environment)
+                        || config
                             .config
                             .protect
-                            .environments
+                            .file_contents
                             .iter()
-                            .any(|name| name == environment)
-                            || config
-                                .config
-                                .protect
-                                .file_contents
-                                .iter()
-                                .any(|name| name == environment))
-                    {
-                        let terminator = format!("\\end{{{environment}}}");
-                        cursor = source[after..]
-                            .find(&terminator)
-                            .map_or(source.len(), |offset| after + offset + terminator.len());
-                    } else if let Some(body) = syntax::expl3_definition_body(source, name, end) {
-                        cursor = body.end;
-                        bodies.push(body);
-                    } else {
-                        cursor = syntax::primitive_data_end(source, name, end)
-                            .or_else(|| syntax::delayed_data_end(source, name, end))
-                            .unwrap_or(end);
-                    }
+                            .any(|name| name == environment))
+                {
+                    let terminator = format!("\\end{{{environment}}}");
+                    cursor = source[after..]
+                        .find(&terminator)
+                        .map_or(source.len(), |offset| after + offset + terminator.len());
+                } else if let Some(body) = syntax::expl3_definition_body(source, name, end) {
+                    cursor = body.end;
+                    bodies.push(body);
                 } else {
-                    cursor = source.ceil_char_boundary(cursor + 1);
+                    cursor = syntax::primitive_data_end(source, name, end)
+                        .or_else(|| syntax::delayed_data_end(source, name, end))
+                        .unwrap_or(end);
                 }
-            }
-            if !bodies.is_empty() {
-                let mut ranges =
-                    syntax::protected_ranges_for_expl3_outer(source, &protection, &config.syntax)?;
-                ranges.retain(|range| !bodies.contains(range));
-                for body in bodies {
-                    let interior = body.start + 1..body.end - 1;
-                    match protected_ranges(&source[interior.clone()], config, true) {
-                        Ok(local) => {
-                            ranges.extend(local.into_iter().map(|range| {
-                                interior.start + range.start..interior.start + range.end
-                            }));
-                        }
-                        Err(_) => ranges.push(body),
-                    }
-                }
-                return Ok(merged(ranges));
+            } else {
+                cursor = source.ceil_char_boundary(cursor + 1);
             }
         }
+        if !bodies.is_empty() {
+            let mut ranges =
+                syntax::protected_ranges_for_expl3_outer(source, protection, &config.syntax)?;
+            ranges.retain(|range| !bodies.contains(range));
+            for body in bodies {
+                let interior = body.start + 1..body.end - 1;
+                match protected_ranges_inner(&source[interior.clone()], config, true, protection) {
+                    Ok(local) => {
+                        ranges.extend(
+                            local.into_iter().map(|range| {
+                                interior.start + range.start..interior.start + range.end
+                            }),
+                        );
+                    }
+                    Err(_) => ranges.push(body),
+                }
+            }
+            return Ok(merged(ranges));
+        }
     }
-    syntax::protected_ranges_with_syntax(source, &protection, &config.syntax)
+    syntax::protected_ranges_with_syntax(source, protection, &config.syntax)
 }
 
 fn matching_ending(formatted: &str, original: &str) -> String {

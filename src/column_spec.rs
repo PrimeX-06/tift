@@ -3,7 +3,7 @@
 use super::Justification;
 use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
-use crate::syntax::{Token, TokenKind};
+use crate::syntax::{LayoutToken as Token, TokenKind};
 use crate::{CompiledConfig, FormatError, package_tables, packages, syntax};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

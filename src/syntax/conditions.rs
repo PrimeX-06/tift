@@ -686,7 +686,7 @@ pub(super) fn dead_branch_needs_protection(
         Environment(&'a str),
     }
     let text = &source[range];
-    let Ok(tokens) = syntax::lex_with_ranges(text, config, compiled, &[]) else {
+    let Ok(tokens) = syntax::lex_layout_ranges(text, config, compiled, &[]) else {
         return true;
     };
     let mut stack = Vec::new();

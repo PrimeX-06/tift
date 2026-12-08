@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::block_storage::{BlockName, StructuralBlock as Block};
 use crate::edit_plan::RuleEdits;
 use crate::source_analysis::SourceAnalysis;
-use crate::syntax::{self, BlockKind, Token, TokenKind};
+use crate::syntax::{self, BlockKind, LayoutToken as Token, TokenKind};
 use crate::{CompiledConfig, FormatError, tikz_scan, trivia};
 
 #[derive(Clone)]

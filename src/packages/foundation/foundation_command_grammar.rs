@@ -3,6 +3,42 @@
 use crate::syntax;
 use crate::trivia;
 
+pub fn ifstrequal_branches(
+    source: &str,
+    block: &syntax::SharedBlock,
+    config: &crate::CompiledConfig,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Option<std::ops::Range<usize>> {
+    let name = block.name.as_str();
+    if analysis.declared_commands().contains(name)
+        || config.config.syntax.commands.contains_key(name)
+        || !analysis
+            .model()
+            .invocation_context_at(block.begin.start)
+            .has_package("etoolbox")
+    {
+        return None;
+    }
+    let args = crate::layout::signature_argument_ranges(
+        source,
+        block.begin.end..block.end.end,
+        b"mmmm".iter().copied(),
+    );
+    let [_, _, yes, no] = args.as_slice() else {
+        return None;
+    };
+    for branch in [yes, no] {
+        if source.as_bytes()[branch.start] != b'{'
+            || !source[syntax::line_start(source, branch.start)..branch.start]
+                .trim_matches([' ', '\t'])
+                .is_empty()
+        {
+            return None;
+        }
+    }
+    Some(yes.start..no.end)
+}
+
 /// Citation arguments and bibliography customization commands from biblatex.
 /// Explicit user declarations replace these defaults through the normal table.
 pub fn default_biblatex_commands() -> std::collections::BTreeMap<String, crate::config::CommandRule>

@@ -40,6 +40,7 @@ project_metrics! {
     export_calls: usize,
     export_input_bytes: usize,
     export_lexed_bytes: usize,
+    export_resumed_prefix_bytes: usize,
     export_protection_input_bytes: usize,
     ahead_cuts: usize,
     ahead_bytes: usize,
@@ -54,6 +55,14 @@ project_metrics! {
 }
 
 impl ProjectMetrics {
+    pub(super) const fn record_export_index(
+        &mut self,
+        index: &tift::source_model::ProjectExportIndex,
+    ) {
+        self.export_lexed_bytes += index.last_lexed_bytes();
+        self.export_resumed_prefix_bytes += index.last_semantic_start();
+    }
+
     fn report(&self, root: &Path) {
         let elapsed_ms = self.elapsed.as_secs_f64() * 1000.0;
         eprintln!(
@@ -63,7 +72,7 @@ impl ProjectMetrics {
                 protection-scan-bytes={}, declaration-incremental={}, declaration-full-scans={}, \
                 declaration-cache-hits={}, declaration-ms={:.3}, alias-index-lexed-bytes={}, \
                 export-calls={}, export-input-bytes={}, export-lexed-bytes={}, \
-                export-protection-input-bytes={}, export-ahead-cuts={}, \
+                export-resumed-prefix-bytes={}, export-protection-input-bytes={}, export-ahead-cuts={}, \
                 export-ahead-protection-bytes={}, export-ahead-hits={}, loader-ahead-hits={}, \
                 export-cache-hits={}, export-ms={:.3}, prefix-calls={}, prefix-previews={}, \
                 prefix-suffix-bytes={}, prefix-ms={:.3}, index-ms={elapsed_ms:.3}",
@@ -86,6 +95,7 @@ impl ProjectMetrics {
             self.export_calls,
             self.export_input_bytes,
             self.export_lexed_bytes,
+            self.export_resumed_prefix_bytes,
             self.export_protection_input_bytes + self.ahead_bytes,
             self.ahead_cuts,
             self.ahead_bytes,

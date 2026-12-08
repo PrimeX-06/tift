@@ -111,6 +111,7 @@ macro_rules! providers {
                 adders: (7, links_color_columns::add_command_rules),
                 data: (4, links_color_columns::command_data_ranges),
                 context_invocation: (1, links_color_columns::context_invocation_ranges),
+                context_command: (5, links_color_columns::context_command_signature),
             }
             Layout {
                 headers: (12, page_styles::header_signature),

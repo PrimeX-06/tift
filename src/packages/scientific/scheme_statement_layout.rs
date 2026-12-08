@@ -1,7 +1,49 @@
 use crate::CompiledConfig;
 use crate::config::BreakMode;
 use crate::source_analysis::SourceAnalysis;
-use crate::syntax::{self, Token, TokenKind};
+use crate::syntax::{self, LayoutToken as Token, TokenKind};
+
+pub fn indent_bodies(
+    blocks: &[syntax::SharedBlock],
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+    mut add: impl FnMut(&syntax::SharedBlock, std::ops::Range<usize>),
+) {
+    if ["schemestart", "schemestop"].iter().any(|&name| {
+        analysis.declared_commands().contains(name)
+            || config.config.syntax.commands.contains_key(name)
+            || config
+                .config
+                .protect
+                .commands
+                .iter()
+                .any(|command| command == name)
+    }) {
+        return;
+    }
+    let mut starts = std::collections::BTreeMap::<_, Vec<&syntax::SharedBlock>>::new();
+    for block in blocks
+        .iter()
+        .filter(|b| b.kind == syntax::BlockKind::Command)
+    {
+        match block.name.as_str() {
+            "schemestart"
+                if analysis
+                    .model()
+                    .invocation_context_at(block.begin.start)
+                    .has_package("chemfig") =>
+            {
+                starts.entry(block.parent).or_default().push(block);
+            }
+            "schemestop" => {
+                if let Some(start) = starts.get_mut(&block.parent).and_then(Vec::pop) {
+                    add(start, start.begin.end..block.begin.start);
+                }
+            }
+            _ => (),
+        }
+    }
+}
 
 fn simple_boundaries(source: &str, mut cursor: usize) -> Option<Vec<usize>> {
     let mut breaks = Vec::new();

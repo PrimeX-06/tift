@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Long full-width `\multicolumn` rows no longer push apart the data columns in tables with a known column count. Set `alignment.allow-full-span-overflow = false` to restore the previous spacing.
+- Wrap repeated biblatex `\parencites` groups and literal siunitx number lists at the shared width; keep PGF `\pgfkeys` namespace sections indented with separate alignment axes.
+- Extend mathematical cell wrapping to amsmath `aligned` and `alignedat`, and wrap ordinary inter-equation explanations and long glossary descriptions without touching their data arguments.
+- Carry validated algpseudocode control-flow indentation across `\algstore`/`\algrestore` pairs. Indent standalone `\onslide` declarations in plain, flat Beamer frames; set `indent.beamer-onslide = false` to disable this independently of overprint layout.
+
+- Indent literal ampersand easylist entries by depth; expand simple TikZ graphs statements and wide CircuitikZ relative component chains.
+- Wrap safe static forest node options and simple chemfig chains, leaving dynamic diagram syntax unchanged.
+- Wrap ordinary visible `\href` text and no-option `\blockquote` bodies without changing their data arguments; align simple inline CSV tables with explicit `col sep=comma,trim cells=true`.
+
 ## 0.2.8
 
 - Forest and qtree split branches by default. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"`. To preserve existing layout, set `trees.forest` or `trees.qtree` to `false`.

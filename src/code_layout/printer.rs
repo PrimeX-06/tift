@@ -6,8 +6,9 @@ use crate::syntax;
 
 const MAX_DEPTH: usize = 256;
 
-fn compact(source: &str) -> String {
-    let mut result = String::new();
+// Track whitespace within this fragment, independently of the preceding output.
+fn compact(source: &str, mut write: impl FnMut(&str)) {
+    let mut previous = None;
     let mut cursor = 0;
     let mut space = false;
     while cursor < source.len() {
@@ -15,17 +16,19 @@ fn compact(source: &str) -> String {
             let end = source[cursor..]
                 .find('\n')
                 .map_or(source.len(), |offset| cursor + offset + 1);
-            if space && !result.is_empty() && !result.ends_with('\n') {
-                result.push(' ');
+            if space && previous.is_some() && previous != Some(b'\n') {
+                write(" ");
             }
-            result.push_str(&source[cursor..end]);
+            write(&source[cursor..end]);
+            previous = Some(source.as_bytes()[end - 1]);
             cursor = end;
             space = false;
         } else if let Some((_, end)) = syntax::command_at(source, cursor) {
-            if space && !result.is_empty() && !result.ends_with('\n') {
-                result.push(' ');
+            if space && previous.is_some() && previous != Some(b'\n') {
+                write(" ");
             }
-            result.push_str(&source[cursor..end]);
+            write(&source[cursor..end]);
+            previous = Some(source.as_bytes()[end - 1]);
             cursor = end;
             space = false;
         } else {
@@ -34,16 +37,15 @@ fn compact(source: &str) -> String {
             if character.is_ascii_whitespace() {
                 space = true;
             } else {
-                if space && !result.is_empty() && character != '}' && !result.ends_with(['{', '\n'])
-                {
-                    result.push(' ');
+                if space && !matches!(previous, None | Some(b'{' | b'\n')) && character != '}' {
+                    write(" ");
                 }
-                result.push(character);
+                write(&source[cursor - character.len_utf8()..cursor]);
+                previous = Some(source.as_bytes()[cursor - 1]);
                 space = false;
             }
         }
     }
-    result
 }
 
 struct Printer<'a> {
@@ -56,6 +58,18 @@ struct Printer<'a> {
 }
 
 impl Printer<'_> {
+    fn append_compact(&mut self, source: &str) {
+        let mut first = true;
+        compact(source, |chunk| {
+            if first {
+                self.append(chunk);
+                first = false;
+            } else {
+                self.output.push_str(chunk);
+            }
+        });
+    }
+
     // Unrecognized TeX commands and opaque readers can depend on a physical
     // line ending (for example, \endinput or a verbatim environment's end).
     // Keep their existing line boundaries while formatting the surrounding
@@ -63,13 +77,13 @@ impl Printer<'_> {
     fn text(&mut self, source: &str, expl3: bool) {
         if expl3 {
             for line in source.split_inclusive('\n') {
-                self.append(&compact(line));
+                self.append_compact(line);
                 if line.ends_with('\n') {
                     self.newline();
                 }
             }
         } else {
-            self.append(&compact(source));
+            self.append_compact(source);
         }
     }
 
@@ -131,10 +145,11 @@ impl Printer<'_> {
         self.newline();
         self.level += 1;
         for entry in crate::packages::keys::definition_entries(source) {
-            let text = compact(&source[entry]);
-            for line in text.split_inclusive('\n') {
-                self.append(line);
-            }
+            compact(&source[entry], |chunk| {
+                for line in chunk.split_inclusive('\n') {
+                    self.append(line);
+                }
+            });
             self.newline();
         }
         self.level -= 1;
@@ -166,7 +181,7 @@ impl Printer<'_> {
             let closing = header + close.start;
             self.text(pending, expl3);
             self.newline();
-            self.append(&compact(&source[cursor..header]));
+            self.append_compact(&source[cursor..header]);
             self.newline();
             self.level += 1;
             self.body(
@@ -212,7 +227,7 @@ impl Printer<'_> {
             {
                 self.text(pending, false);
                 self.newline();
-                self.append(&compact(&source[..last.end]));
+                self.append_compact(&source[..last.end]);
                 if !source[last.end..]
                     .trim_start_matches([' ', '\t'])
                     .starts_with('%')
@@ -234,7 +249,7 @@ impl Printer<'_> {
                 self.append(&source[..end]);
                 for (index, argument) in arguments.iter().enumerate() {
                     if index < first_body {
-                        self.append(&compact(&source[argument.clone()]));
+                        self.append_compact(&source[argument.clone()]);
                     } else {
                         self.group(
                             &source[argument.start + 1..argument.end - 1],
@@ -269,7 +284,7 @@ impl Printer<'_> {
                     if parameters.contains('%') {
                         self.append(parameters.trim_end_matches([' ', '\t']));
                     } else {
-                        self.append(&compact(parameters));
+                        self.append_compact(parameters);
                     }
                 }
             } else if source.as_bytes().get(range.start) == Some(&b'{') {
@@ -287,7 +302,7 @@ impl Printer<'_> {
                     self.level -= 1;
                 } else {
                     self.argument_space();
-                    self.append(&compact(&source[range.clone()]));
+                    self.append_compact(&source[range.clone()]);
                 }
             } else {
                 self.argument_space();

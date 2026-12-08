@@ -195,6 +195,7 @@ pub(super) fn layout(
     atoms: &[Atom],
     candidates: &[bool],
     layout: &BreakLayout<'_>,
+    scratch: &mut super::line_breaks::Scratch,
 ) -> Option<String> {
     if atoms.iter().any(|a| a.barrier) {
         return None;
@@ -241,7 +242,7 @@ pub(super) fn layout(
         let clause = &atoms[start..end];
         let range = clause[0].range.start..clause.last()?.range.end;
         let flat = super::flat_piece(source, clause, &range)?;
-        let size = UnicodeWidthStr::width(flat.as_str());
+        let size = UnicodeWidthStr::width(flat.as_ref());
         let seam = if start == 0 {
             ""
         } else {
@@ -265,6 +266,7 @@ pub(super) fn layout(
                     content,
                     &candidates[start..suffix.max(start)],
                     layout,
+                    scratch,
                 )
             {
                 output.push_str(&wrapped);

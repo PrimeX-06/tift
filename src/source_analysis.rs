@@ -45,6 +45,12 @@ impl AnalysisMemo {
         self.model.get().map(Rc::as_ref)
     }
 
+    pub(crate) fn exclusive_model(&self) -> bool {
+        self.model
+            .get()
+            .is_some_and(|model| Rc::strong_count(model) == 1 && Rc::weak_count(model) == 0)
+    }
+
     pub(crate) fn take_model(&mut self) -> Option<SourceModel> {
         let model = self.model.get_mut()?;
         Rc::get_mut(model)?;

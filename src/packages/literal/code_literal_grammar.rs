@@ -141,15 +141,7 @@ pub fn context_command_data_ranges(
         return Some(std::iter::once(template.clone()).collect());
     }
     if matches!(name, "createexample" | "createexample*") && context.has_package("nlctuserguide") {
-        let signature = crate::syntax::xparse::Signature::parse("omm")?;
-        let arguments = signature.slot_ranges(source, end..source.len())?;
-        return Some(
-            arguments
-                .into_iter()
-                .filter(|argument| argument.slot > 0)
-                .map(|argument| argument.range)
-                .collect(),
-        );
+        return crate::syntax::arguments::domain_ranges(source, end, "omm", "TUU");
     }
     if matches!(
         name,

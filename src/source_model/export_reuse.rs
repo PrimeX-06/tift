@@ -3,6 +3,7 @@ use super::{Config, SourceToken, SourceTokenKind};
 #[derive(Default)]
 pub(super) struct ExportProjection {
     tokens: Vec<SourceToken>,
+    rebuilt: Vec<SourceToken>,
     active: bool,
 }
 
@@ -35,7 +36,17 @@ impl ExportProjection {
         let retained = self
             .tokens
             .partition_point(|token| token.span.start < start);
-        self.tokens.truncate(retained);
+        // The last partial block is rendered again on every append. Preserve
+        // the exact common token prefix inside it for semantic checkpoints.
+        let stable_end = tokens
+            .get(keep)
+            .map_or(source.len(), |token| token.span.start);
+        self.rebuilt.clear();
+        self.rebuilt.extend(
+            self.tokens
+                .drain(retained..)
+                .take_while(|token| token.span.end <= stable_end),
+        );
         for block in tokens[restart..].chunks(BLOCK) {
             let mut first_text = None;
             let mut last_text = None;
@@ -60,7 +71,13 @@ impl ExportProjection {
             }
             self.finish_run(first_text, last_text, last_passive);
         }
-        (&self.tokens, retained)
+        let unchanged = self
+            .rebuilt
+            .iter()
+            .zip(&self.tokens[retained..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        (&self.tokens, retained + unchanged)
     }
 
     fn finish_run(

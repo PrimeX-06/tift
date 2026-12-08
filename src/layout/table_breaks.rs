@@ -33,7 +33,7 @@ impl RowBreak {
 
 struct TableCommand<'a, 's> {
     source: &'a str,
-    token: &'a syntax::Token,
+    token: &'a syntax::LayoutToken,
     block: &'a Block,
     index: &'a BoundaryIndex<'a, 's>,
     owner: usize,
@@ -497,7 +497,7 @@ impl TableCommand<'_, '_> {
 
 pub(super) fn table_rule_boundaries(
     source: &str,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     blocks: &[Block],
     declared_environments: &std::collections::HashSet<String>,
     declared_commands: &std::collections::HashSet<String>,

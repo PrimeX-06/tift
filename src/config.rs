@@ -232,7 +232,54 @@ pub struct CompiledConfig {
     pub(crate) syntax: Arc<crate::syntax::CompiledSyntax>,
 }
 
+/// Internal fragment types select which validated patterns a nested run needs.
+#[derive(Clone, Copy)]
+pub(crate) enum FragmentPolicy {
+    MacroBody,
+    DocstripStructure,
+    DocstripCode,
+    EmbeddedFile,
+}
+
 impl CompiledConfig {
+    pub(crate) fn fragment(
+        &self,
+        policy: FragmentPolicy,
+        settings: Config,
+    ) -> Result<Self, ConfigError> {
+        use FragmentPolicy::{DocstripCode, DocstripStructure, EmbeddedFile, MacroBody};
+        let replacements = match policy {
+            EmbeddedFile => {
+                Arc::new(crate::replacements::compile(&settings.replacements).map_err(ConfigError)?)
+            }
+            _ => Arc::default(),
+        };
+        let text = match policy {
+            MacroBody | DocstripStructure => Arc::new(
+                crate::wrap::compile(&settings.wrap, &settings.sentences).map_err(ConfigError)?,
+            ),
+            DocstripCode | EmbeddedFile => Arc::clone(&self.text),
+        };
+        let alignment = match policy {
+            MacroBody => {
+                Arc::new(crate::alignment::compile(&settings.alignment).map_err(ConfigError)?)
+            }
+            _ => Arc::clone(&self.alignment),
+        };
+        if matches!(policy, DocstripStructure) {
+            validate_environment_arguments(&settings)?;
+        }
+        // The fragment policies change command declarations and inference flags,
+        // but none changes the patterns or special delimiters compiled by syntax.
+        Ok(Self {
+            config: settings,
+            replacements,
+            alignment,
+            text,
+            syntax: Arc::clone(&self.syntax),
+        })
+    }
+
     /// Share the validated syntax with the CLI's project dependency scanner.
     #[must_use]
     pub(crate) fn compiled_syntax(&self) -> &crate::syntax::CompiledSyntax {
@@ -332,13 +379,19 @@ impl CompiledConfig {
         syntax_config: SyntaxConfig,
         protect: ProtectConfig,
     ) -> Result<Self, ConfigError> {
-        let mut config = self.config.clone();
-        config.syntax = syntax_config;
-        config.protect = protect;
+        let config = self.config.with_semantics(syntax_config, protect);
         // Syntax inferred from literal declarations uses the same validation as
         // user configuration. Other validated settings are unchanged.
         validate_environment_arguments(&config)?;
-        let syntax = if self.config.syntax == config.syntax {
+        let before = &self.config.syntax;
+        let after = &config.syntax;
+        let syntax = if before.command_pattern == after.command_pattern
+            && before.environment_pattern == after.environment_pattern
+            && before.condition_pattern == after.condition_pattern
+            && before.item_pattern == after.item_pattern
+            && before.argument_between == after.argument_between
+            && before.special == after.special
+        {
             Arc::clone(&self.syntax)
         } else {
             Arc::new(crate::syntax::compile(&config.syntax).map_err(ConfigError)?)
@@ -414,6 +467,76 @@ fn validate_environment_arguments(config: &Config) -> Result<(), ConfigError> {
 }
 
 impl Config {
+    // A project reader uses the syntax, protection and structural switches,
+    // but never renders with the inferred settings. Strip layout-only tables
+    // once before the declaration scanner starts producing snapshots.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn for_declaration_reader(&self) -> Self {
+        let mut reader = self.fragment_settings(Vec::new());
+        reader.overrides.clear();
+        reader.files.exclude.clear();
+        reader.indent.rules.clear();
+        reader.indent.categories.clear();
+        reader.alignment.environments.clear();
+        reader.alignment.rules.clear();
+        reader.alignment.dont_measure.clear();
+        reader.alignment.dont_measure_rows.clear();
+        reader.alignment.dont_measure_literals.clear();
+        reader.wrap = crate::wrap::WrapConfig::default();
+        reader.sentences = crate::wrap::SentenceConfig::default();
+        reader.sentences.abbreviations.clear();
+        reader.bibtex = crate::bibtex::BibtexConfig::default();
+        reader.arguments.commands.clear();
+        reader.arguments.rules.clear();
+        reader
+    }
+
+    // Materialize the public, editable configuration without copying either
+    // semantic domain before replacing it.
+    pub(crate) fn with_semantics(&self, syntax: SyntaxConfig, protect: ProtectConfig) -> Self {
+        self.with_domains(syntax, protect, self.replacements.clone())
+    }
+
+    pub(crate) fn fragment_settings(
+        &self,
+        replacements: Vec<crate::replacements::ReplacementConfig>,
+    ) -> Self {
+        self.with_domains(self.syntax.clone(), self.protect.clone(), replacements)
+    }
+
+    fn with_domains(
+        &self,
+        syntax: SyntaxConfig,
+        protect: ProtectConfig,
+        replacements: Vec<crate::replacements::ReplacementConfig>,
+    ) -> Self {
+        Self {
+            syntax,
+            protect,
+            docinput_listing: self.docinput_listing,
+            project: self.project.clone(),
+            cache: self.cache.clone(),
+            indent: self.indent.clone(),
+            alignment: self.alignment.clone(),
+            bibtex: self.bibtex.clone(),
+            code: self.code.clone(),
+            math: self.math.clone(),
+            trees: self.trees.clone(),
+            arguments: self.arguments.clone(),
+            wrap: self.wrap.clone(),
+            sentences: self.sentences.clone(),
+            whitespace: self.whitespace.clone(),
+            comments: self.comments.clone(),
+            output: self.output.clone(),
+            breaks: self.breaks.clone(),
+            replacements,
+            files: self.files.clone(),
+            extend: self.extend.clone(),
+            overrides: self.overrides.clone(),
+            replacement_only: self.replacement_only,
+        }
+    }
+
     /// Return an editable TOML configuration containing the stable built-in
     /// settings. Automatically maintained lists stay omitted so later package
     /// support additions continue to apply to generated configurations.
@@ -588,6 +711,9 @@ pub struct IndentConfig {
     pub bibliography_items: bool,
     /// Indent Beamer overprint material by overlay.
     pub beamer_overprint: bool,
+    /// Indent material following standalone `onslide` declarations in flat,
+    /// non-fragile Beamer frames, independently of overprint layout.
+    pub beamer_onslide: bool,
     /// Indent nested `algpseudocode` statements.
     pub algpseudocode: bool,
     /// Optional ceiling on generated indentation width.
@@ -626,6 +752,7 @@ impl Default for IndentConfig {
             pgfplots_panels: true,
             bibliography_items: true,
             beamer_overprint: true,
+            beamer_onslide: true,
             algpseudocode: true,
             maximum: None,
             rules,

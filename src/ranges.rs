@@ -217,12 +217,40 @@ pub fn format_ranges(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<FormatOutput, FormatError> {
+    format_ranges_with(source, kind, config, ranges, || {
+        crate::format(source, kind, config)
+    })
+}
+
+/// Format selected lines, sharing the complete snapshot when full layout is needed.
+///
+/// # Errors
+/// Returns a formatting error if parsing or applying configured edits fails.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn format_ranges_shared(
+    source: &std::sync::Arc<String>,
+    kind: FileKind,
+    config: &CompiledConfig,
+    ranges: &LineRanges,
+) -> Result<FormatOutput, FormatError> {
+    format_ranges_with(source, kind, config, ranges, || {
+        crate::layout::format_document_shared(source, kind, config)
+    })
+}
+
+fn format_ranges_with(
+    source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    ranges: &LineRanges,
+    full: impl FnOnce() -> Result<FormatOutput, FormatError>,
+) -> Result<FormatOutput, FormatError> {
     crate::format_error::recover(|| {
         let selected = ranges.selected(source);
         if let Some(output) = format_selected_lines(source, kind, config, &selected) {
             return Ok(output);
         }
-        let formatted = crate::format(source, kind, config)?;
+        let formatted = full()?;
         Ok(restrict_formatted(source, formatted, ranges, kind, config))
     })?
 }
@@ -254,6 +282,34 @@ pub fn format_ranges_traced(
     config: &CompiledConfig,
     ranges: &LineRanges,
 ) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
+    format_ranges_with_trace(source, kind, config, ranges, || {
+        crate::layout::format_document_traced(source, kind, config)
+    })
+}
+
+/// Trace a line selection over a complete shared snapshot.
+///
+/// # Errors
+/// Returns a formatting error if parsing or applying configured edits fails.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn format_ranges_shared_traced(
+    source: &std::sync::Arc<String>,
+    kind: FileKind,
+    config: &CompiledConfig,
+    ranges: &LineRanges,
+) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
+    format_ranges_with_trace(source, kind, config, ranges, || {
+        crate::layout::format_document_shared_traced(source, kind, config)
+    })
+}
+
+fn format_ranges_with_trace(
+    source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    ranges: &LineRanges,
+    full: impl FnOnce() -> Result<(FormatOutput, Vec<StageTrace>), FormatError>,
+) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
     crate::format_error::recover(|| {
         let selected = ranges.selected(source);
         let started = Instant::now();
@@ -274,8 +330,7 @@ pub fn format_ranges_traced(
                 }],
             ));
         }
-        let (mut formatted, mut trace) =
-            crate::layout::format_document_traced(source, kind, config)?;
+        let (mut formatted, mut trace) = full()?;
         let started = Instant::now();
         let input_bytes = formatted.text.len();
         let realigned = refine_table_rows(source, &mut formatted, &selected, kind, config);

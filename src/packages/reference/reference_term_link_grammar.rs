@@ -564,15 +564,20 @@ pub fn command_branch_ranges(source: &str, name: &str, cursor: usize) -> Option<
         _ => return None,
     };
     let command = command(source, name, cursor)?;
-    let slots = crate::syntax::xparse::Signature::parse(command.shape)?
-        .slot_ranges(source, cursor..source.len());
-    Some(
-        slots
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|slot| (branches & (1 << slot.slot) != 0).then_some(slot.body))
-            .collect(),
-    )
+    let mut ranges = Vec::new();
+    let complete = crate::syntax::xparse::Signature::parse(command.shape)?.scan(
+        source,
+        cursor..source.len(),
+        |slot, _| {
+            if branches & (1 << slot.slot) != 0 {
+                ranges.push(slot.body);
+            }
+        },
+    );
+    if complete.is_none() {
+        ranges.clear();
+    }
+    Some(ranges)
 }
 
 /// Compatibility for consumers that can represent only a literal prefix.

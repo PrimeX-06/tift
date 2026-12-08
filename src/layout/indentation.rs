@@ -29,8 +29,43 @@ pub(super) fn indent_with_argument_ranges<'s>(
         )
     };
     let original_blocks = parsed.blocks.as_ref().expect("parsed structure");
-    let (projected_blocks, configuration_ranges) =
+    let (mut projected_blocks, configuration_ranges) =
         project_configurations(source, config, protected, original_blocks);
+    if source.contains(r"\ifstrequal") || source.contains(r"\schemestart") {
+        let analysis = parsed.analysis(&config.config);
+        let mut add = |owner: &Block, kind, body: Range<usize>| {
+            let blocks = projected_blocks.get_or_insert_with(|| original_blocks.clone());
+            blocks.push(Block {
+                kind,
+                name: owner.name.clone(),
+                begin: owner.begin.clone(),
+                end: body.end..body.end,
+                body,
+                parent: owner.parent,
+                branches: Vec::new(),
+            });
+        };
+        if source.contains(r"\ifstrequal") {
+            for block in original_blocks
+                .iter()
+                .filter(|b| b.kind == BlockKind::Command && b.name == "ifstrequal")
+            {
+                if let Some(body) =
+                    crate::packages::commands::ifstrequal_branches(source, block, config, &analysis)
+                {
+                    add(block, BlockKind::Condition, body);
+                }
+            }
+        }
+        if source.contains(r"\schemestart") {
+            crate::packages::scheme_statement_layout::indent_bodies(
+                original_blocks,
+                config,
+                &analysis,
+                |owner, body| add(owner, BlockKind::Special, body),
+            );
+        }
+    }
     let blocks = projected_blocks.as_ref().unwrap_or(original_blocks);
     let mut events = Vec::new();
     // Validated indentation widths are bounded by 256. Events borrow slices
@@ -41,12 +76,13 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let indent = &config.config.indent;
     let algorithm_lines = if indent.algpseudocode && source.contains("algorithmic") {
         let analysis = parsed.analysis(&config.config);
-        crate::packages::code_algorithms::indent_lines(source, config, protected, &analysis)
+        crate::packages::code_algorithms::indent_lines(source, config, protected, &analysis, blocks)
     } else {
         BTreeMap::new()
     };
     let algorithm_unit = indent.unit_with_spaces("environment", "algorithmic", &spaces);
     let environment_depths = structured_depths(source, config, parsed, blocks, &spaces);
+    let namespace_ranges = namespace_ranges(source, config, parsed);
     let layout = IndentLayout {
         source,
         config,
@@ -70,6 +106,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
         algorithm_lines: &algorithm_lines,
         algorithm_unit,
         environment_depths: &environment_depths,
+        namespace_ranges: &namespace_ranges,
         branches: &branches,
     };
     let edits = layout.line_edits(parsed, &scope, &events);
@@ -79,6 +116,25 @@ pub(super) fn indent_with_argument_ranges<'s>(
         history.record(mappings);
     }
     Ok(output)
+}
+
+fn namespace_ranges(
+    source: &str,
+    config: &CompiledConfig,
+    parsed: &ParsedText,
+) -> Vec<Range<usize>> {
+    if !source.contains(r"\pgfkeys") {
+        return Vec::new();
+    }
+    let analysis = parsed.analysis(&config.config);
+    let mut ranges = crate::argument_layout::namespace::namespace_indent_ranges(
+        source,
+        config,
+        &parsed.protected,
+        &analysis,
+    );
+    crate::ranges::merge_ranges(&mut ranges);
+    ranges
 }
 
 fn structured_depths<'a>(
@@ -206,6 +262,7 @@ struct LineScope<'a> {
     algorithm_lines: &'a BTreeMap<usize, usize>,
     algorithm_unit: &'a str,
     environment_depths: &'a BTreeMap<usize, (&'a str, usize)>,
+    namespace_ranges: &'a [Range<usize>],
     branches: &'a BTreeMap<usize, usize>,
 }
 
@@ -281,6 +338,75 @@ impl<'a> IndentLayout<'a> {
                         events,
                     );
                 }
+            }
+        }
+        self.beamer_onslide_events(parsed, events);
+    }
+
+    fn beamer_onslide_events(&self, parsed: &ParsedText, events: &mut Vec<Event<'a>>) {
+        let config = self.config;
+        let source = self.source;
+        let blocks = self.blocks;
+        let indent = &config.config.indent;
+        let spaces = self.spaces;
+        if indent.beamer_onslide && source.contains(r"\onslide") {
+            let analysis = parsed.analysis(&config.config);
+            if analysis.model().document_class() == Some("beamer")
+                && !source.contains("^^")
+                && ["onslide", "frame", "endframe"].iter().all(|name| {
+                    !analysis.declared_commands().contains(*name)
+                        && !config.config.syntax.commands.contains_key(*name)
+                        && !config
+                            .config
+                            .protect
+                            .commands
+                            .iter()
+                            .any(|entry| entry == name)
+                })
+                && !analysis.declared_environments().contains("frame")
+                && !config
+                    .config
+                    .protect
+                    .environments
+                    .iter()
+                    .any(|name| name == "frame")
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key("endframe")
+                && analysis.model().conditionals().is_empty()
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key("frame")
+                && config.config.syntax.command_import_events.is_empty()
+            {
+                let frames: std::collections::BTreeSet<_> = blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| {
+                        block.kind == BlockKind::Environment && block.name == "frame"
+                    })
+                    .filter(|(_, block)| {
+                        flat_onslide_frame(source, block, blocks, self.protected, &analysis)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                super::marker_indent_events_in(
+                    source,
+                    blocks,
+                    &IndentMarker {
+                        command: "onslide",
+                        environment: "frame",
+                        signature: b"",
+                        unit_category: "environment",
+                    },
+                    indent.unit_with_spaces("environment", "onslide", spaces),
+                    events,
+                    |parent| frames.contains(&parent),
+                );
             }
         }
     }
@@ -584,6 +710,11 @@ impl<'a> IndentLayout<'a> {
                 .to_mut()
                 .push_str(&unit.repeat(depth.min(indent.maximum.unwrap_or(usize::MAX))));
         }
+        if syntax::is_protected(first, scope.namespace_ranges) {
+            prefix
+                .to_mut()
+                .push_str(&indent.unit("mandatory-argument", "argument"));
+        }
         if let Some(maximum) = config.config.indent.maximum {
             let mut width = 0usize;
             let mut length = 0usize;
@@ -605,6 +736,104 @@ impl<'a> IndentLayout<'a> {
         }
         prefix
     }
+}
+
+// A declaration's overlay state is not TeX-group-local. Reject the whole
+// frame before adding marker events rather than guessing where groups end.
+fn flat_onslide_frame(
+    source: &str,
+    frame: &Block,
+    blocks: &[Block],
+    protected: &[Range<usize>],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> bool {
+    if syntax::overlaps(&frame.body, protected)
+        || analysis.model().conditionals().iter().any(|conditional| {
+            conditional.span.start < frame.end.end && frame.begin.start < conditional.span.end
+        })
+        || blocks.iter().any(|owner| {
+            owner.begin.start < frame.begin.start
+                && frame.end.end <= owner.end.end
+                && !(owner.kind == BlockKind::Environment && owner.name == "document")
+        })
+    {
+        return false;
+    }
+    let mut cursor = frame.body.start;
+    // Start with the plain header subset: no options or overlay/mode selectors.
+    // Titles and subtitles remain opaque header data, not nested body groups.
+    for _ in 0..2 {
+        let next = crate::trivia::skip_until(source, cursor, frame.body.end);
+        if matches!(source.as_bytes().get(next), Some(b'[' | b'<')) {
+            return false;
+        }
+        if source.as_bytes().get(next) != Some(&b'{') {
+            break;
+        }
+        let Some(end) =
+            syntax::balanced_end(source, next, b'{', b'}').filter(|end| *end <= frame.body.end)
+        else {
+            return false;
+        };
+        if source[next + 1..end - 1].contains(['\\', '{', '}', '$', '#', '^', '_', '&', '%']) {
+            return false;
+        }
+        cursor = end;
+    }
+    let body = &source[cursor..frame.body.end];
+    let mut offset = cursor;
+    let mut found = false;
+    for line in body.split_inclusive('\n') {
+        let first = offset + line.len() - line.trim_start_matches([' ', '\t']).len();
+        offset += line.len();
+        let text = source[first..offset].trim_end();
+        if text.is_empty() || text.starts_with('%') {
+            continue;
+        }
+        if let Some(("onslide", end)) = syntax::command_at(source, first) {
+            let Some(spec) = super::environment_argument_range(source, end, frame.body.end, b'd')
+            else {
+                return false;
+            };
+            if !literal_overlay(&source[spec.start + 1..spec.end - 1])
+                || source.as_bytes().get(crate::trivia::skip_until(
+                    source,
+                    spec.end,
+                    frame.body.end,
+                )) == Some(&b'{')
+            {
+                return false;
+            }
+            let Some(rest) = source.get(spec.end..offset) else {
+                return false;
+            };
+            if !(rest.trim().is_empty() || rest.trim_start().starts_with('%')) {
+                return false;
+            }
+            found = true;
+        } else {
+            // Ordinary flat text only: unknown macros, groups, environments,
+            // math shifts and other overlay commands all invalidate the frame.
+            let text = text.split('%').next().unwrap_or("");
+            if text.contains(['\\', '{', '}', '$', '#', '^', '_', '&']) {
+                return false;
+            }
+        }
+    }
+    found
+}
+
+fn literal_overlay(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.split(',').all(|item| {
+            let mut bounds = item.split('-');
+            let first = bounds.next().unwrap_or("");
+            let second = bounds.next();
+            bounds.next().is_none()
+                && first.bytes().all(|byte| byte.is_ascii_digit())
+                && second.is_none_or(|bound| bound.bytes().all(|byte| byte.is_ascii_digit()))
+                && (!first.is_empty() || second.is_some_and(|bound| !bound.is_empty()))
+        })
 }
 
 #[derive(Default)]

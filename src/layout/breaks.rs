@@ -39,7 +39,7 @@ struct Boundaries<'a> {
 struct BreakLayout<'a, 's> {
     source: &'a str,
     blocks: &'a [Block],
-    tokens: &'a [syntax::Token],
+    tokens: &'a [syntax::LayoutToken],
     protected: &'a [Range<usize>],
     index: BoundaryIndex<'a, 's>,
     paragraph_ends: HashSet<usize>,
@@ -141,6 +141,7 @@ pub(super) fn apply_breaks<'s>(
 
 fn has_adjacent_declaration_candidates(source: &str) -> bool {
     source.matches(r"\new").nth(1).is_some()
+        || source.contains(r"\makeglossary")
         || source
             .as_bytes()
             .windows(2)
@@ -225,8 +226,12 @@ fn braced_record_end(source: &str, cursor: usize, count: usize) -> Option<usize>
 
 #[derive(Default)]
 struct DeclarationHistory<'s> {
+    paired_declaration: Option<(&'s str, usize)>,
     anchor_end: Option<usize>,
     toggle: Option<(&'s str, usize)>,
+    boolean: Option<(&'s str, usize)>,
+    swapnumbers_end: Option<usize>,
+    makeindex_end: Option<usize>,
     previous_record: Option<(&'static str, usize)>,
     appendix_end: Option<usize>,
     previous_newif: Option<usize>,
@@ -345,6 +350,55 @@ impl<'s> Declaration<'s, '_> {
                 .bytes()
                 .all(|b| matches!(b, b' ' | b'\t'))
     }
+    fn paired_declarations(&self, history: &mut DeclarationHistory<'s>, plan: &mut Boundaries<'_>) {
+        if !self.preamble || self.context.environment().is_some() {
+            return;
+        }
+        let Self {
+            source,
+            name,
+            at,
+            end,
+            ..
+        } = *self;
+        let arity = match name {
+            "numberwithin" if self.context.has_package("amsmath") => 2,
+            "lstalias" if self.context.has_package("listings") => 2,
+            "floatname" if self.context.has_package("float") => 2,
+            "cftsetindents" if self.context.has_package("tocloft") => 3,
+            "nomenclature" if self.context.has_package("nomencl") => 2,
+            "pgfdeclarelayer"
+                if self.context.has_package("pgf") || self.context.has_package("tikz") =>
+            {
+                1
+            }
+            _ => return,
+        };
+        let line_start = syntax::line_start(source, at);
+        let line_end = syntax::line_end(source, at);
+        let adjacent = history.paired_declaration.is_some_and(|(previous, last)| {
+            previous == name
+                && last <= at
+                && source[last..at].bytes().all(|b| matches!(b, b' ' | b'\t'))
+        });
+        if (adjacent || source[line_start..at].trim().is_empty())
+            && (name != "numberwithin" || !source[at..line_end].contains('%'))
+            && let Some(finish) = braced_record_end(&source[..line_end], end, arity)
+            && (name != "pgfdeclarelayer" || {
+                let layer = &source[crate::trivia::skip(source, end) + 1..finish - 1];
+                !layer.is_empty()
+                    && layer
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            if adjacent {
+                plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+            }
+            history.paired_declaration = Some((name, finish));
+        }
+    }
+
     fn paired_commands(&self, history: &mut DeclarationHistory<'s>, plan: &mut Boundaries<'_>) {
         let Self {
             source,
@@ -354,6 +408,50 @@ impl<'s> Declaration<'s, '_> {
             ..
         } = *self;
         let environment = self.context.environment();
+        self.paired_declarations(history, plan);
+        if self.preamble
+            && environment.is_none()
+            && matches!(name, "makeindex" | "makeglossary")
+            && ![
+                "imakeidx",
+                "indextools",
+                "splitidx",
+                "index",
+                "glossary",
+                "glossaries",
+            ]
+            .iter()
+            .any(|pkg| self.context.possibly_has_package(pkg))
+        {
+            if name == "makeindex" && source[syntax::line_start(source, at)..at].trim().is_empty() {
+                history.makeindex_end = Some(end);
+            } else if name == "makeglossary"
+                && history
+                    .makeindex_end
+                    .is_some_and(|last| last == at || self.spaced_before(last))
+            {
+                let tail = source[end..syntax::line_end(source, end)].trim();
+                if tail.is_empty() || tail.starts_with('%') {
+                    plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                }
+            }
+        }
+        if self.preamble && environment.is_none() && self.context.has_package("amsthm") {
+            match name {
+                "swapnumbers" if source[syntax::line_start(source, at)..at].trim().is_empty() => {
+                    history.swapnumbers_end = Some(end);
+                }
+                "theoremstyle"
+                    if history
+                        .swapnumbers_end
+                        .is_some_and(|last| last == at || self.spaced_before(last))
+                        && braced_record_end(source, end, 1).is_some() =>
+                {
+                    plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+                }
+                _ => (),
+            }
+        }
         if environment == Some("document")
             && name == "phantomsection"
             && self.context.has_package("hyperref")
@@ -368,9 +466,23 @@ impl<'s> Declaration<'s, '_> {
         {
             plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
         }
-        if environment.is_none()
+        self.paired_toggle(history, plan);
+    }
+
+    fn paired_toggle(&self, history: &mut DeclarationHistory<'s>, plan: &mut Boundaries<'_>) {
+        let Self {
+            source,
+            name,
+            at,
+            end,
+            ..
+        } = *self;
+        if self.context.environment().is_none()
             && self.preamble
-            && matches!(name, "newtoggle" | "toggletrue" | "togglefalse")
+            && matches!(
+                name,
+                "newtoggle" | "toggletrue" | "togglefalse" | "newbool" | "booltrue" | "boolfalse"
+            )
             && self.context.has_package("etoolbox")
         {
             let start = crate::trivia::skip(source, end);
@@ -381,12 +493,17 @@ impl<'s> Declaration<'s, '_> {
                         b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'@')
                     })
                 {
-                    if name == "newtoggle" {
-                        history.toggle = Some((key, finish));
-                    } else if history
-                        .toggle
-                        .is_some_and(|(prev, last)| prev == key && self.spaced_before(last))
-                    {
+                    let boolean = matches!(name, "newbool" | "booltrue" | "boolfalse");
+                    let previous = if boolean {
+                        &mut history.boolean
+                    } else {
+                        &mut history.toggle
+                    };
+                    if matches!(name, "newtoggle" | "newbool") {
+                        *previous = Some((key, finish));
+                    } else if previous.is_some_and(|(prev, last)| {
+                        prev == key && (self.spaced_before(last) || boolean && at == last)
+                    }) {
                         plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
                     }
                 }

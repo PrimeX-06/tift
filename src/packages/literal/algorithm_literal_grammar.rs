@@ -21,6 +21,7 @@ pub fn indent_lines(
     config: &CompiledConfig,
     protected: &[Range<usize>],
     analysis: &SourceAnalysis<'_>,
+    structural_blocks: &[syntax::SharedBlock],
 ) -> BTreeMap<usize, usize> {
     let mut result = BTreeMap::new();
     if config
@@ -32,7 +33,8 @@ pub fn indent_lines(
     {
         return result;
     }
-    for block in syntax::verbatim_blocks_with_ranges(source, protected) {
+    let blocks = syntax::verbatim_blocks_with_ranges(source, protected);
+    for block in &blocks {
         if block.name != "algorithmic" {
             continue;
         }
@@ -62,7 +64,465 @@ pub fn indent_lines(
             result.insert(block.end.start, 0);
         }
     }
+    result.extend(stored_indent_lines(
+        source,
+        config,
+        &blocks,
+        structural_blocks,
+        analysis,
+    ));
     result
+}
+
+// Stored stacks are a separate, transactional path: ordinary algorithm bodies
+// and statement breaking retain the existing single-environment validation.
+struct StoredSegment<'a> {
+    block: &'a syntax::SharedBlock,
+    restore: Option<&'a str>,
+    store: Option<&'a str>,
+    statements: Vec<(usize, &'a str, Statement)>,
+}
+
+fn stored_indent_lines(
+    source: &str,
+    config: &CompiledConfig,
+    blocks: &[syntax::SharedBlock],
+    structural_blocks: &[syntax::SharedBlock],
+    analysis: &SourceAnalysis<'_>,
+) -> BTreeMap<usize, usize> {
+    let mut result = BTreeMap::new();
+    if !source.contains(r"\algstore")
+        || !source.contains(r"\algrestore")
+        || stored_context_uncertain(source, config, analysis)
+    {
+        return result;
+    }
+    let segments: Vec<_> = blocks
+        .iter()
+        .filter(|block| block.name == "algorithmic")
+        .filter_map(|block| stored_segment(source, block, structural_blocks, config, analysis))
+        .collect();
+    for first in segments
+        .iter()
+        .filter(|segment| segment.restore.is_none() && segment.store.is_some())
+    {
+        let mut chain = Vec::new();
+        let mut segment = first;
+        let mut stack = Vec::new();
+        let valid = loop {
+            let Some(lines) = stored_segment_lines(segment, &mut stack) else {
+                break false;
+            };
+            chain.extend(lines);
+            chain.push((segment.block.begin.start, 0));
+            chain.push((segment.block.end.start, 0));
+            let Some(name) = segment.store else {
+                break stack.is_empty();
+            };
+            let (stores, restores) = stored_name_counts(source, name);
+            if stores != 1 || restores != 1 {
+                break false;
+            }
+            let mut next = segments.iter().filter(|candidate| {
+                candidate.restore == Some(name)
+                    && candidate.block.begin.start > segment.block.end.end
+            });
+            let Some(candidate) = next.next().filter(|_| next.next().is_none()) else {
+                break false;
+            };
+            if crate::trivia::skip_until(source, segment.block.end.end, candidate.block.begin.start)
+                != candidate.block.begin.start
+            {
+                break false;
+            }
+            segment = candidate;
+        };
+        if valid {
+            result.extend(chain);
+        }
+    }
+    result
+}
+
+fn stored_context_uncertain(
+    source: &str,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+) -> bool {
+    // Macro expansion, external files, custom algorithm languages and uncertain
+    // execution cannot establish a unique same-file save/restore history.
+    if source.contains("^^") || source.contains("tift:") || source.contains("tex-fmt:") {
+        return true;
+    }
+    let mut pos = 0;
+    while pos < source.len() {
+        match source.as_bytes()[pos] {
+            b'%' => pos = syntax::line_end(source, pos),
+            b'\\' => {
+                let Some((name, end)) = syntax::command_at(source, pos) else {
+                    return true;
+                };
+                if matches!(name, "algstore*" | "algrestore*")
+                    || matches!(name, "algstore" | "algrestore")
+                        && stored_name(source, end).is_none()
+                    || name.starts_with("algdef")
+                    || name.starts_with("algnew")
+                    || name.starts_with("algrenew")
+                    || name.starts_with("algset")
+                    || name == "alglanguage"
+                    || matches!(
+                        name,
+                        "input"
+                            | "include"
+                            | "subfile"
+                            | "import"
+                            | "csname"
+                            | "catcode"
+                            | "scantokens"
+                            | "read"
+                            | "readline"
+                            | "endinput"
+                    )
+                    || name.starts_with("if")
+                    || config
+                        .config
+                        .syntax
+                        .conditions
+                        .iter()
+                        .any(|condition| condition == name)
+                {
+                    return true;
+                }
+                pos = end;
+            }
+            _ => {
+                pos += source[pos..]
+                    .chars()
+                    .next()
+                    .expect("valid position")
+                    .len_utf8();
+            }
+        }
+    }
+    !analysis.model().conditionals().is_empty()
+        || !config.config.syntax.command_import_events.is_empty()
+}
+
+fn stored_segment<'a>(
+    source: &'a str,
+    block: &'a syntax::SharedBlock,
+    structural_blocks: &[syntax::SharedBlock],
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+) -> Option<StoredSegment<'a>> {
+    let context = analysis.model().invocation_context_at(block.begin.start);
+    if !context.has_package("algpseudocode")
+        || ["algorithmic", "algpascal", "algc"]
+            .iter()
+            .any(|package| context.possibly_has_package(package))
+        || structural_blocks.iter().any(|owner| {
+            owner.begin.start < block.begin.start
+                && block.end.end <= owner.end.end
+                && !(owner.kind == syntax::BlockKind::Environment
+                    && matches!(owner.name.as_str(), "document" | "algorithm" | "algorithm*"))
+        })
+    {
+        return None;
+    }
+    let start = crate::layout::signature_argument_ranges(source, block.body.clone(), "o".bytes())
+        .last()
+        .map_or(block.body.start, |argument| argument.end);
+    let mut segment = StoredSegment {
+        block,
+        restore: None,
+        store: None,
+        statements: Vec::new(),
+    };
+    let mut offset = start;
+    for line in source[start..block.body.end].split_inclusive('\n') {
+        let first = offset + line.len() - line.trim_start_matches([' ', '\t']).len();
+        offset += line.len();
+        let text = source[first..offset].trim_end();
+        if text.is_empty() || text.starts_with('%') {
+            continue;
+        }
+        if segment.store.is_some() || first == start {
+            return None;
+        }
+        let (name, end) = syntax::command_at(source, first)?;
+        if analysis.declared_commands().contains(name)
+            || config.config.syntax.commands.contains_key(name)
+            || config
+                .config
+                .protect
+                .commands
+                .iter()
+                .any(|command| command == name)
+        {
+            return None;
+        }
+        let role = match name {
+            "algstore" | "algrestore" => {
+                let (saved, finish) = stored_name(source, end)?;
+                let rest = source.get(finish..offset)?.trim();
+                if !(rest.is_empty() || rest.starts_with('%')) {
+                    return None;
+                }
+                if name == "algstore" {
+                    segment.store = Some(saved);
+                } else {
+                    if segment.restore.is_some() || !segment.statements.is_empty() {
+                        return None;
+                    }
+                    segment.restore = Some(saved);
+                }
+                Statement::Simple
+            }
+            _ => {
+                let role = statement(name);
+                if matches!(role, Statement::Unknown)
+                    || !stored_statement_tail(source.get(end..offset)?, name, config, analysis)?
+                {
+                    return None;
+                }
+                role
+            }
+        };
+        segment.statements.push((first, name, role));
+    }
+    (segment.store.is_some() || segment.restore.is_some()).then_some(segment)
+}
+
+fn stored_statement_tail(
+    tail: &str,
+    name: &str,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+) -> Option<bool> {
+    if matches!(
+        name,
+        "Function"
+            | "Procedure"
+            | "Inputs"
+            | "Outputs"
+            | "Body"
+            | "EndFunction"
+            | "EndProcedure"
+            | "EndInputs"
+            | "EndOutputs"
+            | "EndBody"
+    ) {
+        return Some(false);
+    }
+    if matches!(
+        name,
+        "Else" | "EndIf" | "EndFor" | "EndWhile" | "EndLoop" | "Repeat" | "Loop"
+    ) {
+        return Some(crate::trivia::skip(tail, 0) == tail.len());
+    }
+    let protected = protected_body_ranges(tail, config)?;
+    let math = crate::code_layout::math_ranges(tail, &[]);
+    let condition = matches!(name, "If" | "ElsIf" | "For" | "ForAll" | "While" | "Until");
+    let argument = condition
+        .then(|| syntax::balanced_end(tail, crate::trivia::skip(tail, 0), b'{', b'}'))
+        .flatten();
+    if condition && argument.is_none() {
+        return Some(false);
+    }
+    let mut braces = 0usize;
+    let mut pos = 0;
+    while pos < tail.len() {
+        if argument.is_some_and(|end| pos >= end)
+            && !tail.as_bytes()[pos].is_ascii_whitespace()
+            && tail.as_bytes()[pos] != b'%'
+        {
+            return Some(false);
+        }
+        if let Some(range) = protected
+            .get(protected.partition_point(|range| range.end <= pos))
+            .filter(|range| range.start <= pos)
+        {
+            // Only mathematical atoms are transparent; literal readers and
+            // macro definitions can hide additional algorithm control tokens.
+            if !math
+                .iter()
+                .any(|atom| atom.start <= range.start && range.end <= atom.end)
+                || !stored_math_safe(&tail[range.clone()], config, analysis)
+            {
+                return Some(false);
+            }
+            pos = range.end;
+            continue;
+        }
+        match tail.as_bytes()[pos] {
+            b'%' => break,
+            b'{' => {
+                braces += 1;
+                if braces > 1 || argument.is_none_or(|end| pos >= end) {
+                    return Some(false);
+                }
+            }
+            b'}' => braces = braces.checked_sub(1)?,
+            // Unknown macros may open/close algorithm blocks or change language.
+            b'\\' => return Some(false),
+            _ => (),
+        }
+        pos += tail[pos..].chars().next()?.len_utf8();
+    }
+    Some(braces == 0)
+}
+
+fn stored_math_safe(math: &str, config: &CompiledConfig, analysis: &SourceAnalysis<'_>) -> bool {
+    let mut pos = 0;
+    while pos < math.len() {
+        match math.as_bytes()[pos] {
+            b'%' => return false,
+            b'\\' => {
+                let Some((name, end)) = syntax::command_at(math, pos) else {
+                    return false;
+                };
+                if !matches!(
+                    name,
+                    "gets"
+                        | "leftarrow"
+                        | "to"
+                        | "rightarrow"
+                        | "dots"
+                        | "ldots"
+                        | "cdots"
+                        | "times"
+                        | "cdot"
+                        | "le"
+                        | "leq"
+                        | "ge"
+                        | "geq"
+                        | "neq"
+                        | "in"
+                        | "notin"
+                        | "emptyset"
+                        | "infty"
+                        | "sum"
+                        | "prod"
+                        | "alpha"
+                        | "beta"
+                        | "gamma"
+                        | "delta"
+                        | "epsilon"
+                        | "theta"
+                        | "lambda"
+                        | "mu"
+                        | "pi"
+                        | "rho"
+                        | "sigma"
+                        | "tau"
+                        | "phi"
+                        | "psi"
+                        | "omega"
+                        | ","
+                        | ";"
+                        | ":"
+                        | "!"
+                        | " "
+                        | "{"
+                        | "}"
+                        | "_"
+                        | "%"
+                ) || analysis.declared_commands().contains(name)
+                    || config.config.syntax.commands.contains_key(name)
+                    || config
+                        .config
+                        .protect
+                        .commands
+                        .iter()
+                        .any(|command| command == name)
+                {
+                    return false;
+                }
+                pos = end;
+            }
+            _ => {
+                pos += math[pos..]
+                    .chars()
+                    .next()
+                    .expect("valid position")
+                    .len_utf8();
+            }
+        }
+    }
+    true
+}
+
+fn stored_name(source: &str, end: usize) -> Option<(&str, usize)> {
+    let start = crate::trivia::skip(source, end);
+    let finish = syntax::balanced_end(source, start, b'{', b'}')?;
+    let name = &source[start + 1..finish - 1];
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':')))
+    .then_some((name, finish))
+}
+
+fn stored_name_counts(source: &str, wanted: &str) -> (usize, usize) {
+    let mut counts = (0, 0);
+    let mut pos = 0;
+    while pos < source.len() {
+        match source.as_bytes()[pos] {
+            b'%' => pos = syntax::line_end(source, pos),
+            b'\\' => {
+                let Some((name, end)) = syntax::command_at(source, pos) else {
+                    break;
+                };
+                // Stars deliberately count as ambiguous additional occurrences.
+                let base = name.trim_end_matches('*');
+                if matches!(base, "algstore" | "algrestore")
+                    && stored_name(source, end).is_some_and(|(name, _)| name == wanted)
+                {
+                    if base == "algstore" {
+                        counts.0 += 1;
+                    } else {
+                        counts.1 += 1;
+                    }
+                }
+                pos = end;
+            }
+            _ => {
+                pos += source[pos..]
+                    .chars()
+                    .next()
+                    .expect("valid position")
+                    .len_utf8();
+            }
+        }
+    }
+    counts
+}
+
+fn stored_segment_lines(
+    segment: &StoredSegment<'_>,
+    stack: &mut Vec<&'static str>,
+) -> Option<Vec<(usize, usize)>> {
+    let mut lines = Vec::new();
+    for (index, &(first, name, ref role)) in segment.statements.iter().enumerate() {
+        let mut depth = stack.len() + 1;
+        match role {
+            Statement::Open(close) => stack.push(close),
+            Statement::Branch if stack.last() == Some(&"EndIf") => depth -= 1,
+            Statement::Close => {
+                if stack.pop() != Some(name) {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Statement::Branch | Statement::Unknown => return None,
+            Statement::Simple => (),
+        }
+        if index == 0 && segment.restore.is_some() {
+            depth = 1;
+        }
+        lines.push((first, depth));
+    }
+    Some(lines)
 }
 
 pub fn statement_breaks(

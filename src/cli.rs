@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use clap::Parser;
 use ignore::WalkBuilder;
@@ -463,47 +463,8 @@ struct Work {
 type PreparedWork = (Job, Work, Option<std::time::Duration>);
 type FileWork = (PathBuf, Result<ReportWork, String>);
 
-#[derive(Default)]
-struct ResultSpool(Mutex<Option<fs::File>>);
-
-#[derive(Clone, Copy)]
-struct SpoolSpan {
-    offset: u64,
-    len: usize,
-}
-
-impl ResultSpool {
-    fn write(&self, bytes: &[u8]) -> io::Result<SpoolSpan> {
-        let mut guard = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("result spool poisoned"))?;
-        if guard.is_none() {
-            *guard = Some(tempfile::tempfile()?);
-        }
-        let file = guard.as_mut().expect("result spool");
-        let offset = file.seek(SeekFrom::End(0))?;
-        file.write_all(bytes)?;
-        drop(guard);
-        Ok(SpoolSpan {
-            offset,
-            len: bytes.len(),
-        })
-    }
-
-    fn read(&self, span: SpoolSpan) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; span.len];
-        let mut guard = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("result spool poisoned"))?;
-        let file = guard.as_mut().expect("written result spool");
-        file.seek(SeekFrom::Start(span.offset))?;
-        file.read_exact(&mut bytes)?;
-        drop(guard);
-        Ok(bytes)
-    }
-}
+mod byte_snapshot;
+use byte_snapshot::{ByteSnapshot, ResultSpool, SpoolSpan};
 
 enum ReportPayload {
     None,
@@ -618,16 +579,15 @@ impl ReportWork {
         fingerprint: Option<blake3::Hash>,
     ) -> Result<(), String> {
         if let Some(deferred) = self.deferred.take() {
-            let load = |span| {
-                spool
-                    .read(span)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
-            };
-            deferred.request.finish(fingerprint).store(&FormatOutput {
-                text: load(deferred.formatted)?,
-                diagnostics: deferred.diagnostics,
-            });
+            deferred
+                .request
+                .finish(fingerprint)
+                .store_reader(
+                    spool.snapshot(deferred.formatted),
+                    deferred.formatted.len,
+                    &deferred.diagnostics,
+                )
+                .map_err(|error| format!("result spool: {error}"))?;
             self.cache_status = persistent_cache::Status::Miss;
         }
         Ok(())
@@ -716,12 +676,11 @@ impl Work {
         {
             self.encoded = Some(encoded.into_owned());
         }
-        for diagnostic in &mut self.formatted.diagnostics {
-            diagnostic.span = job.input.original_span(diagnostic.span.clone());
-        }
-        for detail in &mut self.details {
-            detail.original_bytes = job.input.original_span(detail.original_bytes.clone());
-        }
+        map_report_spans(
+            &job.input,
+            &mut self.formatted.diagnostics,
+            &mut self.details,
+        );
         Ok(())
     }
 
@@ -1079,7 +1038,7 @@ fn format_selected(
     for file in files {
         match file {
             SelectedWork::Group(dependency, file) => {
-                let base = Arc::as_ptr(&file.effective.config) as usize;
+                let base = project.group_key(&dependency, &file.effective.config);
                 groups
                     .entry((dependency, base))
                     .or_insert_with(Vec::new)
@@ -1170,9 +1129,11 @@ fn prepare_work(
             (config, None, deferred)
         }
         FileConfig::Graph(graph) => {
-            let prepared = graph
-                .map_err(Clone::clone)?
-                .for_source(&file.identity, &input.text)?;
+            let prepared = graph.map_err(Clone::clone)?.for_effective_source(
+                &file.identity,
+                &input.text,
+                &file.effective.config,
+            )?;
             let request = file.slot.and_then(|slot| {
                 cache.request(slot, &input.text, &prepared.config, prepared.input_graph)
             });
@@ -1195,7 +1156,13 @@ fn prepare_work(
 }
 
 fn format_groups(
-    groups: HashMap<(project_context::ProjectDependency, usize), Vec<ProjectFile>>,
+    groups: HashMap<
+        (
+            project_context::ProjectDependency,
+            project_context::ProjectAnalysisKey,
+        ),
+        Vec<ProjectFile>,
+    >,
     pool: Option<rayon::ThreadPool>,
     pipeline: &FilePipeline<'_>,
 ) -> Result<Vec<FileWork>, String> {
@@ -1226,6 +1193,9 @@ fn format_groups(
                         && args.lines.is_none()
                         && files.len() > 1
                         && matches!(dependency, project_context::ProjectDependency::Root(_))
+                        && files.iter().all(|file| {
+                            Arc::ptr_eq(&file.effective.config, &files[0].effective.config)
+                        })
                         && files.iter().any(ProjectFile::can_stream)
                     {
                         return rayon::iter::Either::Left(
@@ -1274,21 +1244,17 @@ impl ReportDestination<'_> {
         output: &mut impl Write,
     ) -> Result<bool, DeliveryError> {
         let args = self.args;
-        let read = |span| {
-            self.spool.read(span).map_err(|error| {
-                DeliveryError::Output(format!("{}: result spool: {error}", path.display()))
-            })
-        };
+        let snapshot = |span| self.spool.snapshot(span);
         match payload {
             ReportPayload::None => Ok(args.check && differs),
             ReportPayload::WriteBack {
                 original,
                 formatted,
-            } => commit_input(path, &read(original)?, &read(formatted)?, args.backup)
+            } => commit_input(path, snapshot(original), snapshot(formatted), args.backup)
                 .map_err(DeliveryError::File),
             ReportPayload::Diff(span) => {
-                output
-                    .write_all(&read(span)?)
+                snapshot(span)
+                    .copy_to(output)
                     .map_err(|error| DeliveryError::Output(format!("stdout: {error}")))?;
                 Ok(true)
             }
@@ -1298,8 +1264,8 @@ impl ReportDestination<'_> {
                     let _lock = lock_output(&target.path).map_err(DeliveryError::Output)?;
                     write_target(
                         target,
-                        work.output_bytes(),
-                        Some((path, original.as_slice())),
+                        ByteSnapshot::Memory(work.output_bytes()),
+                        Some((path, ByteSnapshot::Memory(original.as_slice()))),
                         None,
                     )
                     .map_err(DeliveryError::Output)?;
@@ -1314,8 +1280,13 @@ impl ReportDestination<'_> {
                         .map_err(DeliveryError::Output)?;
                     Ok(differs)
                 } else {
-                    commit_input(path, original.as_slice(), work.output_bytes(), args.backup)
-                        .map_err(DeliveryError::File)
+                    commit_input(
+                        path,
+                        ByteSnapshot::Memory(original.as_slice()),
+                        ByteSnapshot::Memory(work.output_bytes()),
+                        args.backup,
+                    )
+                    .map_err(DeliveryError::File)
                 }
             }
         }
@@ -1367,12 +1338,9 @@ fn report_files(
             match work.details {
                 ReportDetails::Direct(details) => print_detail_trace(&path, &details),
                 ReportDetails::Spooled(span) => {
-                    let details = spool
-                        .read(span)
-                        .map_err(|error| format!("{}: result spool: {error}", path.display()))?;
-                    io::stderr()
-                        .lock()
-                        .write_all(&details)
+                    spool
+                        .snapshot(span)
+                        .copy_to(&mut io::stderr().lock())
                         .map_err(|error| format!("stderr: {error}"))?;
                 }
             }
@@ -1509,7 +1477,7 @@ fn format_stdin(
             None
         };
         let (output, trace, details, _) = format_cached_source(
-            source,
+            &input.text,
             kind,
             &prepared.config,
             args,
@@ -1521,12 +1489,7 @@ fn format_stdin(
         (output, trace, details)
     };
     let encoded = input.encode(&formatted.text)?;
-    for diagnostic in &mut formatted.diagnostics {
-        diagnostic.span = input.original_span(diagnostic.span.clone());
-    }
-    for detail in &mut details {
-        detail.original_bytes = input.original_span(detail.original_bytes.clone());
-    }
+    map_report_spans(input, &mut formatted.diagnostics, &mut details);
     if args.trace || args.trace_detail {
         trace_configuration(path, &effective.sources, effective.matched_overrides);
         encoding_trace(path, input);
@@ -1544,7 +1507,7 @@ fn format_stdin(
     let mut output = stdout.lock();
     if let Some(target) = target {
         let _lock = lock_output(&target.path)?;
-        write_target(target, &encoded, None, None)?;
+        write_target(target, ByteSnapshot::Memory(&encoded), None, None)?;
         if !args.quiet {
             eprintln!("Formatted output: {}", target.path.display());
         }
@@ -1677,7 +1640,7 @@ type CachedFormat = (
 );
 
 fn format_cached_source(
-    source: &str,
+    source: &Arc<String>,
     kind: FileKind,
     config: &CompiledConfig,
     args: &Args,
@@ -1769,18 +1732,27 @@ fn restore_bom(output: &mut FormatOutput) {
 }
 
 fn format_source(
-    source: &str,
+    source: &Arc<String>,
     kind: FileKind,
     config: &CompiledConfig,
     args: &Args,
     ranges: Option<&tift::LineRanges>,
 ) -> Result<(FormatOutput, Vec<StageTrace>, Vec<tift::trace::DetailTrace>), tift::FormatError> {
-    let format = |text: &str| {
+    let format = |text: &str, shared: Option<&Arc<String>>| {
         if let Some(ranges) = ranges {
             let (output, stages) = if args.trace || args.trace_detail {
-                tift::ranges::format_ranges_traced(text, kind, config, ranges)?
+                match shared {
+                    Some(input) => {
+                        tift::ranges::format_ranges_shared_traced(input, kind, config, ranges)?
+                    }
+                    None => tift::ranges::format_ranges_traced(text, kind, config, ranges)?,
+                }
             } else {
-                (tift::format_ranges(text, kind, config, ranges)?, Vec::new())
+                let output = match shared {
+                    Some(input) => tift::ranges::format_ranges_shared(input, kind, config, ranges)?,
+                    None => tift::format_ranges(text, kind, config, ranges)?,
+                };
+                (output, Vec::new())
             };
             let details = if args.trace_detail {
                 tift::trace::stage_changes("selection", text, &output.text, config)
@@ -1789,16 +1761,26 @@ fn format_source(
             };
             Ok((output, stages, details))
         } else if args.trace_detail {
-            tift::layout::format_document_detailed(text, kind, config)
+            shared.map_or_else(
+                || tift::layout::format_document_detailed(text, kind, config),
+                |input| tift::layout::format_document_shared_detailed(input, kind, config),
+            )
         } else if args.trace {
-            tift::layout::format_document_traced(text, kind, config)
-                .map(|(output, trace)| (output, trace, Vec::new()))
+            let (output, stages) = match shared {
+                Some(input) => tift::layout::format_document_shared_traced(input, kind, config)?,
+                None => tift::layout::format_document_traced(text, kind, config)?,
+            };
+            Ok((output, stages, Vec::new()))
         } else {
-            tift::format(text, kind, config).map(|output| (output, Vec::new(), Vec::new()))
+            let output = match shared {
+                Some(input) => tift::layout::format_document_shared(input, kind, config)?,
+                None => tift::format(text, kind, config)?,
+            };
+            Ok((output, Vec::new(), Vec::new()))
         }
     };
-    if let Some(source) = source.strip_prefix('\u{feff}') {
-        let (mut formatted, mut trace, mut details) = format(source)?;
+    if let Some(bare) = source.strip_prefix('\u{feff}') {
+        let (mut formatted, mut trace, mut details) = format(bare, None)?;
         restore_bom(&mut formatted);
         for stage in &mut trace {
             stage.input_bytes += 3;
@@ -1814,7 +1796,7 @@ fn format_source(
         }
         Ok((formatted, trace, details))
     } else {
-        format(source)
+        format(source, Some(source))
     }
 }
 
@@ -1976,6 +1958,19 @@ fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
     failed
 }
 
+fn map_report_spans(
+    input: &source_encoding::SourceFile,
+    diagnostics: &mut [Diagnostic],
+    details: &mut [tift::trace::DetailTrace],
+) {
+    input.original_spans(
+        diagnostics
+            .iter_mut()
+            .map(|d| &mut d.span)
+            .chain(details.iter_mut().map(|d| &mut d.original_bytes)),
+    );
+}
+
 fn encoding_trace(path: &Path, input: &source_encoding::SourceFile) {
     report_encoding(path, input.encoding(), input.is_utf8());
 }
@@ -2013,12 +2008,17 @@ fn diff_text(path: &Path, source: &str, formatted: &str) -> String {
 
 struct TargetSnapshot {
     path: PathBuf,
-    contents: Option<Vec<u8>>,
+    contents: Option<SpoolSpan>,
+    spool: Arc<ResultSpool>,
     permissions: Option<fs::Permissions>,
 }
 
 impl TargetSnapshot {
     fn new(path: &Path) -> Result<Self, String> {
+        Self::capture(path, Arc::default())
+    }
+
+    fn capture(path: &Path, spool: Arc<ResultSpool>) -> Result<Self, String> {
         let filename = path
             .file_name()
             .ok_or_else(|| format!("{}: expected an output filename", path.display()))?;
@@ -2032,8 +2032,11 @@ impl TargetSnapshot {
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => Ok(Self {
                 contents: Some(
-                    fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+                    fs::File::open(&path)
+                        .and_then(|mut file| spool.write_from(&mut file))
+                        .map_err(|error| format!("{}: {error}", path.display()))?,
                 ),
+                spool,
                 permissions: Some(metadata.permissions()),
                 path,
             }),
@@ -2044,6 +2047,7 @@ impl TargetSnapshot {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 path,
                 contents: None,
+                spool,
                 permissions: None,
             }),
             Err(error) => Err(format!("{}: {error}", path.display())),
@@ -2052,8 +2056,8 @@ impl TargetSnapshot {
 
     fn unchanged(&self) -> Result<(), String> {
         let same = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) if metadata.is_file() => self.contents.as_ref().is_some_and(|previous| {
-                fs::read(&self.path).is_ok_and(|current| &current == previous)
+            Ok(metadata) if metadata.is_file() => self.contents.is_some_and(|previous| {
+                matches_path(&self.path, self.spool.snapshot(previous)).unwrap_or(false)
             }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.contents.is_none(),
             _ => false,
@@ -2081,9 +2085,13 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn source_unchanged(path: &Path, original: &[u8]) -> Result<(), String> {
+fn matches_path(path: &Path, snapshot: ByteSnapshot<'_>) -> io::Result<bool> {
+    snapshot.matches_reader(fs::File::open(path)?)
+}
+
+fn source_unchanged(path: &Path, original: ByteSnapshot<'_>) -> Result<(), String> {
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && fs::read(path).is_ok_and(|current| current == original)
+        && matches_path(path, original).unwrap_or(false)
     {
         Ok(())
     } else {
@@ -2142,56 +2150,58 @@ fn lock_output(path: &Path) -> Result<fs::File, String> {
 
 fn commit_input(
     path: &Path,
-    original: &[u8],
-    formatted: &[u8],
+    original: ByteSnapshot<'_>,
+    formatted: ByteSnapshot<'_>,
     backups: Option<usize>,
 ) -> Result<bool, String> {
     let _lock = lock_output(path)?;
-    if backups.is_none() {
-        let metadata = fs::symlink_metadata(path)
-            .ok()
-            .filter(fs::Metadata::is_file);
-        if let Some(metadata) = metadata
-            && let Ok(current) = fs::read(path)
-        {
-            if current == formatted {
-                return Ok(false);
-            }
-            if current == original {
-                atomic_write_checked(path, original, formatted, Some(metadata))?;
-                return Ok(true);
-            }
-        }
-        return Err(format!(
+    let changed = || {
+        format!(
             "{}: input changed during formatting; current content was preserved",
             path.display()
-        ));
-    }
-    // Another tift process may already have committed the same result.
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && fs::read(path).is_ok_and(|current| current == formatted)
-    {
+        )
+    };
+    let metadata = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .ok_or_else(changed)?;
+    let current = fs::File::open(path).map_err(|_| changed())?;
+    let (unchanged, already_written) = original
+        .match_pair(formatted, current)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if already_written {
         return Ok(false);
     }
-    source_unchanged(path, original)?;
-    if let Some(count) = backups {
-        create_backup(path, original, count)?;
+    if !unchanged {
+        return Err(changed());
     }
-    atomic_write(path, original, formatted)?;
+    let checked = if let Some(count) = backups {
+        create_backup(path, original, count)?;
+        None // Revalidate after rotating the backup slots.
+    } else {
+        Some(metadata)
+    };
+    atomic_write_checked(path, original, formatted, checked)?;
     Ok(true)
 }
 
 fn write_target(
     target: &TargetSnapshot,
-    formatted: &[u8],
-    source: Option<(&Path, &[u8])>,
+    formatted: ByteSnapshot<'_>,
+    source: Option<(&Path, ByteSnapshot<'_>)>,
     fallback_permissions: Option<fs::Permissions>,
 ) -> Result<(), String> {
     if let Some((path, original)) = source {
         source_unchanged(path, original)?;
     }
     target.unchanged()?;
-    if target.contents.as_deref() == Some(formatted) {
+    if let Some(previous) = target.contents
+        && target
+            .spool
+            .snapshot(previous)
+            .equals(formatted)
+            .map_err(|error| format!("{}: {error}", target.path.display()))?
+    {
         return Ok(());
     }
     let mut temporary =
@@ -2202,8 +2212,8 @@ fn write_target(
                     target.path.display()
                 )
             })?;
-    temporary
-        .write_all(formatted)
+    formatted
+        .copy_to(&mut temporary)
         .map_err(|error| format!("{}: {error}", target.path.display()))?;
     temporary
         .flush()
@@ -2242,11 +2252,12 @@ fn write_target(
     Ok(())
 }
 
-fn create_backup(path: &Path, original: &[u8], count: usize) -> Result<(), String> {
+fn create_backup(path: &Path, original: ByteSnapshot<'_>, count: usize) -> Result<(), String> {
     source_unchanged(path, original)?;
     let permissions = fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .permissions();
+    let spool = Arc::<ResultSpool>::default();
     let mut slots = Vec::with_capacity(count);
     for index in 0..count {
         let mut name = path.file_name().expect("input filename").to_os_string();
@@ -2255,15 +2266,18 @@ fn create_backup(path: &Path, original: &[u8], count: usize) -> Result<(), Strin
         } else {
             format!(".bak.{index}")
         });
-        slots.push(TargetSnapshot::new(&path.with_file_name(name))?);
+        slots.push(TargetSnapshot::capture(
+            &path.with_file_name(name),
+            Arc::clone(&spool),
+        )?);
     }
     // Read and validate all slots before changing any. Existing older slots
     // outside this requested range remain available if the count is reduced.
     for index in (1..count).rev() {
-        if let Some(previous) = &slots[index - 1].contents {
+        if let Some(previous) = slots[index - 1].contents {
             write_target(
                 &slots[index],
-                previous,
+                spool.snapshot(previous),
                 Some((path, original)),
                 Some(permissions.clone()),
             )?;
@@ -2278,13 +2292,18 @@ fn create_backup(path: &Path, original: &[u8], count: usize) -> Result<(), Strin
 }
 
 fn atomic_write(path: &Path, original: &[u8], formatted: &[u8]) -> Result<(), String> {
-    atomic_write_checked(path, original, formatted, None)
+    atomic_write_checked(
+        path,
+        ByteSnapshot::Memory(original),
+        ByteSnapshot::Memory(formatted),
+        None,
+    )
 }
 
 fn atomic_write_checked(
     path: &Path,
-    original: &[u8],
-    formatted: &[u8],
+    original: ByteSnapshot<'_>,
+    formatted: ByteSnapshot<'_>,
     checked: Option<fs::Metadata>,
 ) -> Result<(), String> {
     // tempfile passes these paths directly to MoveFileExW. Use the extended
@@ -2315,8 +2334,7 @@ fn atomic_write_checked(
                 path.display()
             ));
         }
-        let current = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if current != original {
+        if !matches_path(path, original).map_err(|e| format!("{}: {e}", path.display()))? {
             return Err(format!(
                 "{}: file changed during formatting; original content was preserved",
                 path.display()
@@ -2327,8 +2345,8 @@ fn atomic_write_checked(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("{}: cannot create temporary file: {e}", path.display()))?;
-    temporary
-        .write_all(formatted)
+    formatted
+        .copy_to(&mut temporary)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     temporary
         .flush()
@@ -2346,7 +2364,7 @@ fn atomic_write_checked(
     if !fs::symlink_metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .is_file()
-        || fs::read(path).map_err(|e| format!("{}: {e}", path.display()))? != original
+        || !matches_path(path, original).map_err(|e| format!("{}: {e}", path.display()))?
     {
         return Err(format!(
             "{}: file changed during formatting; original content was preserved",

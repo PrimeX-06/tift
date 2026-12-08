@@ -6,8 +6,10 @@ use std::ops::Range;
 use crate::block_storage::{BlockName, StructuralBlock as Block};
 use crate::config::BreakMode;
 use crate::source_analysis::SourceAnalysis;
-use crate::syntax::{self, BlockKind, Token, TokenKind};
+use crate::syntax::{self, BlockKind, LayoutToken as Token, TokenKind};
 use crate::{CompiledConfig, tikz_scan, trivia};
+
+mod graphs;
 
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     let double = source.as_bytes().get(start + 1) == Some(&b'$');
@@ -518,6 +520,7 @@ pub fn add_blocks<N: BlockName>(
     protected: &[Range<usize>],
     analysis: &SourceAnalysis<'_>,
 ) {
+    graphs::add_blocks(source, blocks, config, protected, analysis);
     if !source.contains("\\tikz")
         && !tokens.iter().any(|token| {
             token.kind == TokenKind::Command
@@ -673,6 +676,113 @@ fn series_components(
     (starts.len() >= 2).then_some(starts)
 }
 
+/// Parse only numeric relative coordinates and literal, static component options.
+/// Unlike `series_components`, this grammar is intentionally narrow and is gated
+/// on the configured line width by the caller.
+fn relative_series_components(
+    source: &str,
+    path: Range<usize>,
+    protected: &[Range<usize>],
+) -> Option<Vec<usize>> {
+    let raw = source.get(path.clone())?;
+    if raw.contains(['\\', '%', '#', ';']) || syntax::overlaps(&path, protected) {
+        return None;
+    }
+    let skip = |mut cursor: usize| {
+        while cursor < path.end && source.as_bytes()[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        cursor
+    };
+    let number = |text: &str| {
+        let value = text.trim();
+        !value.is_empty() && value.parse::<f64>().is_ok_and(f64::is_finite)
+    };
+    let coordinate = |cursor: usize| -> Option<usize> {
+        let cursor = skip(cursor);
+        if source.as_bytes().get(cursor) != Some(&b'(') {
+            return None;
+        }
+        let end = tikz_scan::group_end(source, cursor, path.end, protected)?;
+        let inside = &source[cursor + 1..end - 1];
+        let (x, y) = inside.split_once(',')?;
+        if y.contains(',') || !number(x) || !number(y) || inside.contains(['\\', '$', '#']) {
+            return None;
+        }
+        Some(end)
+    };
+    let mut cursor = coordinate(path.start)?;
+    let mut starts = Vec::new();
+    let mut relative_components = 0usize;
+    loop {
+        cursor = skip(cursor);
+        if cursor == path.end {
+            break;
+        }
+        let rest = &source[cursor..path.end];
+        if !rest.starts_with("to[") {
+            return None;
+        }
+        let option_start = cursor + 2;
+        let option_end = tikz_scan::group_end(source, option_start, path.end, protected)?;
+        if option_end <= option_start + 1 {
+            return None;
+        }
+        let options = &source[option_start + 1..option_end - 1];
+        // CircuitikZ component options are a comma-separated list of literal
+        // keys and simple numeric values. Avoid delayed TeX/key execution.
+        if options.contains(['\\', '%', '#', '{', '}', '[', ']', '$', ';'])
+            || options.split(',').any(|entry| {
+                let entry = entry.trim();
+                let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+                let assigned = entry.contains('=');
+                let key = key.trim();
+                let valid_key = matches!(
+                    key,
+                    "R" | "C"
+                        | "L"
+                        | "D"
+                        | "v"
+                        | "i"
+                        | "c"
+                        | "l"
+                        | "e"
+                        | "short"
+                        | "open"
+                        | "generic"
+                        | "name"
+                        | "bipoles/length"
+                );
+                let valid_value = !assigned
+                    || !value.is_empty()
+                        && value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'+' | b'-' | b'.' | b'_' | b' ')
+                        });
+                !valid_key || !valid_value || key.is_empty() || value.contains('=')
+            })
+        {
+            return None;
+        }
+        starts.push(cursor);
+        cursor = skip(option_end);
+        let mut endpoint = cursor;
+        let mut has_prefix = false;
+        if source.as_bytes().get(endpoint) == Some(&b'+') {
+            has_prefix = true;
+            endpoint += 1;
+            if source.as_bytes().get(endpoint) == Some(&b'+') {
+                endpoint += 1;
+            }
+        }
+        if has_prefix {
+            relative_components += 1;
+        }
+        cursor = coordinate(endpoint)?;
+    }
+    (starts.len() >= 2 && relative_components == starts.len()).then_some(starts)
+}
+
 fn matrix_regions<N: BlockName>(blocks: &[Block<N>]) -> Vec<Range<usize>> {
     let mut matrices: Vec<Range<usize>> = blocks
         .iter()
@@ -694,6 +804,37 @@ fn matrix_regions<N: BlockName>(blocks: &[Block<N>]) -> Vec<Range<usize>> {
     matrix_regions
 }
 
+fn circuit_series_breaks<N: BlockName>(
+    source: &str,
+    block: &Block<N>,
+    blocks: &[Block<N>],
+    config: &CompiledConfig,
+    protected: &[Range<usize>],
+) -> Option<Vec<usize>> {
+    if !source[block.body.clone()].contains("to[")
+        || !blocks
+            .iter()
+            .filter(|env| {
+                env.kind == BlockKind::Environment && env.body.contains(&block.begin.start)
+            })
+            .max_by_key(|env| env.body.start)
+            .is_some_and(|env| env.name == "circuitikz")
+    {
+        return None;
+    }
+    // Preserve the established absolute-coordinate behavior: it has
+    // intentionally never been gated by the configured line width.
+    series_components(source, block.begin.end..block.end.start, protected).or_else(|| {
+        source[block.begin.start..block.end.end]
+            .lines()
+            .any(|line| unicode_width::UnicodeWidthStr::width(line) > config.config.wrap.columns)
+            .then(|| {
+                relative_series_components(source, block.begin.end..block.end.start, protected)
+            })
+            .flatten()
+    })
+}
+
 pub fn boundaries<N: BlockName>(
     source: &str,
     blocks: &[Block<N>],
@@ -704,13 +845,18 @@ pub fn boundaries<N: BlockName>(
     if !config.config.breaks.enabled {
         return result;
     }
+    result.extend(
+        graphs::boundaries(source, blocks)
+            .into_iter()
+            .map(|pos| (pos, BreakMode::Line, true)),
+    );
     let matrix_regions = matrix_regions(blocks);
     for block in blocks.iter().filter(|block| {
         block.kind == BlockKind::TikzPath
             && !block.begin.is_empty()
             && !matches!(
                 block.name.as_str(),
-                "tikz-scope" | "tikz-child" | "tikz-matrix-body"
+                "tikz-scope" | "tikz-child" | "tikz-matrix-body" | "graph"
             )
             && !config.config.breaks.rules.contains_key(block.name.as_str())
             && !config.config.breaks.categories.contains_key("tikz-path")
@@ -753,16 +899,7 @@ pub fn boundaries<N: BlockName>(
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }
         if name == "draw"
-            && source[block.body.clone()].contains("to[")
-            && blocks
-                .iter()
-                .filter(|env| {
-                    env.kind == BlockKind::Environment && env.body.contains(&block.begin.start)
-                })
-                .max_by_key(|env| env.body.start)
-                .is_some_and(|env| env.name == "circuitikz")
-            && let Some(points) =
-                series_components(source, block.begin.end..block.end.start, protected)
+            && let Some(points) = circuit_series_breaks(source, block, blocks, config, protected)
         {
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }

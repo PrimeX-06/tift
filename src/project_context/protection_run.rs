@@ -5,37 +5,88 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_TAPE: usize = 4 * 1024 * 1024;
 const MAX_SCAN: usize = 24 * 1024 * 1024;
+const LIVE_CUTS: usize = 8;
+
+// A lookup pins its published checkpoint while the main traversal may retire
+// the slot. Workers computing a retired value finish against their local Arc.
+struct Checkpoint<T>(Mutex<Option<Arc<OnceLock<T>>>>);
+
+impl<T: Clone> Checkpoint<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self) -> Option<T> {
+        self.0.lock().ok()?.as_ref()?.get().cloned()
+    }
+
+    fn load(&self, first: &AtomicUsize, end: usize, build: impl FnOnce() -> T) -> Option<T> {
+        let cell = {
+            let mut slot = self.0.lock().ok()?;
+            if end < first.load(Ordering::Acquire) {
+                return None;
+            }
+            Arc::clone(slot.get_or_insert_with(Default::default))
+        };
+        Some(cell.get_or_init(build).clone())
+    }
+
+    fn retire(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.take();
+        }
+    }
+}
 
 struct Cut {
     end: usize,
     prefetch: bool,
     infer: bool,
-    ranges: OnceLock<Option<Arc<Vec<Range<usize>>>>>,
-    inference: OnceLock<Option<PredictionState>>,
-    exports: OnceLock<super::DeclarationSnapshot>,
+    // Very short plans fit entirely in one window and can lend their ranges.
+    fixed_ranges: OnceLock<Option<Arc<Vec<Range<usize>>>>>,
+    ranges: Checkpoint<Option<Arc<Vec<Range<usize>>>>>,
+    inference: Checkpoint<Option<Arc<PredictionState>>>,
+    exports: Checkpoint<Arc<super::DeclarationSnapshot>>,
 }
 
 struct LoaderProbe {
     file: Arc<ImportSource>,
     span: Range<usize>,
-    result: OnceLock<LoaderPrediction>,
+    result: Checkpoint<LoaderPrediction>,
 }
 
+#[derive(Clone)]
 pub(super) struct LoaderPrediction {
     options: Arc<Config>,
     pub(super) position: Option<LoaderPosition>,
 }
 
 pub(super) struct PredictionState {
-    pub(super) options: Config,
+    pub(super) options: Arc<Config>,
     pub(super) independent: bool,
     pub(super) boundary: syntax::DeclarationReuseBoundary,
     pub(super) reader: syntax::DeclarationIndex,
-    pub(super) exports: Option<super::DeclarationSnapshot>,
+    pub(super) exports: Option<Arc<super::DeclarationSnapshot>>,
+}
+
+impl PredictionState {
+    pub(super) fn options(&self, base: &Config, keep_aliases: bool) -> Arc<Config> {
+        let mut options = Arc::clone(&self.options);
+        if !keep_aliases
+            && options.syntax.inferred_environment_aliases
+                != base.syntax.inferred_environment_aliases
+        {
+            Arc::make_mut(&mut options)
+                .syntax
+                .inferred_environment_aliases
+                .clone_from(&base.syntax.inferred_environment_aliases);
+        }
+        options
+    }
 }
 
 pub(super) struct ProtectionRun {
@@ -44,6 +95,10 @@ pub(super) struct ProtectionRun {
     config: Config,
     compiled: Option<syntax::CompiledSyntax>,
     cancelled: AtomicBool,
+    first_end: AtomicUsize,
+    scheduled_through: AtomicUsize,
+    scanned_cuts: AtomicUsize,
+    scanned_bytes: AtomicUsize,
     loaders: HashMap<usize, LoaderProbe>,
 }
 
@@ -95,15 +150,20 @@ impl ProtectionRun {
                             end,
                             prefetch: prefetch && scan <= MAX_SCAN,
                             infer: work == CutWork::Infer,
-                            ranges: OnceLock::new(),
-                            inference: OnceLock::new(),
-                            exports: OnceLock::new(),
+                            fixed_ranges: OnceLock::new(),
+                            ranges: Checkpoint::new(),
+                            inference: Checkpoint::new(),
+                            exports: Checkpoint::new(),
                         }
                     })
                     .collect(),
                 config: config.clone(),
                 compiled: Some(compiled),
                 cancelled: AtomicBool::new(false),
+                first_end: AtomicUsize::new(0),
+                scheduled_through: AtomicUsize::new(LIVE_CUTS),
+                scanned_cuts: AtomicUsize::new(0),
+                scanned_bytes: AtomicUsize::new(0),
                 loaders,
             })
         })
@@ -183,9 +243,10 @@ impl ProtectionRun {
                 end,
                 prefetch: true,
                 infer: false,
-                ranges: OnceLock::new(),
-                inference: OnceLock::new(),
-                exports: OnceLock::new(),
+                fixed_ranges: OnceLock::new(),
+                ranges: Checkpoint::new(),
+                inference: Checkpoint::new(),
+                exports: Checkpoint::new(),
             });
             scan += end;
             cursor = input.span.end;
@@ -197,30 +258,82 @@ impl ProtectionRun {
                 compiled: syntax::compile(&config.syntax).ok(),
                 config: config.clone(),
                 cancelled: AtomicBool::new(false),
+                first_end: AtomicUsize::new(0),
+                scheduled_through: AtomicUsize::new(LIVE_CUTS),
+                scanned_cuts: AtomicUsize::new(0),
+                scanned_bytes: AtomicUsize::new(0),
                 loaders: HashMap::new(),
             })
         })
     }
 
-    fn ranges<'cut>(&self, cut: &'cut Cut) -> Option<&'cut Arc<Vec<Range<usize>>>> {
+    pub(super) fn advance(&self, end: usize) {
+        let old = self.first_end.fetch_max(end, Ordering::AcqRel);
+        if old >= end {
+            return;
+        }
+        let start = self.cuts.partition_point(|cut| cut.end < old);
+        let finish = self.cuts.partition_point(|cut| cut.end < end);
+        for cut in &self.cuts[start..finish] {
+            cut.ranges.retire();
+            cut.inference.retire();
+            cut.exports.retire();
+            if let Some(loader) = self.loaders.get(&cut.end) {
+                loader.result.retire();
+            }
+        }
+    }
+
+    fn in_window(&self, cut: &Cut) -> bool {
+        let floor = self.first_end.load(Ordering::Acquire);
+        let first = self.cuts.partition_point(|cut| cut.end < floor);
+        cut.end >= floor
+            && self
+                .cuts
+                .get(first + LIVE_CUTS)
+                .is_none_or(|limit| cut.end < limit.end)
+    }
+
+    fn scan_ranges(&self, cut: &Cut) -> Option<Arc<Vec<Range<usize>>>> {
+        self.scanned_cuts.fetch_add(1, Ordering::Relaxed);
+        self.scanned_bytes.fetch_add(cut.end, Ordering::Relaxed);
+        std::panic::catch_unwind(|| {
+            self.tape
+                .ranges(cut.end, &self.config, self.compiled.as_ref())
+        })
+        .ok()??
+        .ok()
+        .map(Arc::new)
+    }
+
+    fn ranges(&self, cut: &Cut) -> Option<Arc<Vec<Range<usize>>>> {
+        if !self.in_window(cut) {
+            return None;
+        }
+        if self.cuts.len() <= LIVE_CUTS {
+            return cut
+                .fixed_ranges
+                .get_or_init(|| self.scan_ranges(cut))
+                .clone();
+        }
         cut.ranges
-            .get_or_init(|| {
-                std::panic::catch_unwind(|| {
-                    self.tape
-                        .ranges(cut.end, &self.config, self.compiled.as_ref())
-                })
-                .ok()??
-                .ok()
-                .map(Arc::new)
-            })
-            .as_ref()
+            .load(&self.first_end, cut.end, || self.scan_ranges(cut))?
     }
 
     pub(super) fn at(&self, source: &str) -> Option<&[Range<usize>]> {
-        self.shared_at(source).map(|ranges| ranges.as_slice())
+        if self.cuts.len() > LIVE_CUTS {
+            return None;
+        }
+        let cut = self.cut_at(source)?;
+        Some(
+            cut.fixed_ranges
+                .get_or_init(|| self.scan_ranges(cut))
+                .as_ref()?
+                .as_slice(),
+        )
     }
 
-    pub(super) fn shared_at(&self, source: &str) -> Option<&Arc<Vec<Range<usize>>>> {
+    pub(super) fn shared_at(&self, source: &str) -> Option<Arc<Vec<Range<usize>>>> {
         self.ranges(self.cut_at(source)?)
     }
 
@@ -236,26 +349,25 @@ impl ProtectionRun {
             self.cancel();
             return None;
         }
-        Some(&self.cuts[index])
+        self.in_window(&self.cuts[index])
+            .then_some(&self.cuts[index])
     }
 
-    pub(super) fn inference(&self, source: &str) -> Option<&PredictionState> {
+    pub(super) fn inference(&self, source: &str) -> Option<Arc<PredictionState>> {
         let cut = self.cut_at(source)?;
         if !cut.infer || !cut.prefetch {
             return None;
         }
         if self.dense() {
-            return cut.inference.get()?.as_ref();
+            return cut.inference.get()?;
         }
-        cut.inference
-            .get_or_init(|| {
-                self.read_state(
-                    cut,
-                    &mut syntax::DeclarationIndex::default(),
-                    &mut tift::source_model::ProjectExportIndex::default(),
-                )
-            })
-            .as_ref()
+        cut.inference.load(&self.first_end, cut.end, || {
+            self.read_state(
+                cut,
+                &mut syntax::DeclarationIndex::default(),
+                &mut tift::source_model::ProjectExportIndex::default(),
+            )
+        })?
     }
 
     pub(super) fn infer_at(
@@ -263,14 +375,14 @@ impl ProtectionRun {
         source: &str,
         reader: &syntax::DeclarationIndex,
         exports: &mut tift::source_model::ProjectExportIndex,
-    ) -> Option<&PredictionState> {
+    ) -> Option<Arc<PredictionState>> {
         let cut = self.cut_at(source)?;
         if !cut.infer || !cut.prefetch {
             return None;
         }
-        cut.inference
-            .get_or_init(|| self.read_state(cut, &mut reader.clone(), exports))
-            .as_ref()
+        cut.inference.load(&self.first_end, cut.end, || {
+            self.read_state(cut, &mut reader.clone(), exports)
+        })?
     }
 
     pub(super) fn suffix_state(
@@ -278,7 +390,7 @@ impl ProtectionRun {
         source: &str,
         suffix: &str,
         newline: bool,
-    ) -> Option<&PredictionState> {
+    ) -> Option<Arc<PredictionState>> {
         let length = source
             .len()
             .checked_add(suffix.len())?
@@ -287,7 +399,10 @@ impl ProtectionRun {
             .cuts
             .binary_search_by_key(&length, |cut| cut.end)
             .ok()?;
-        let state = self.cuts[index].inference.get()?.as_ref()?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let state = self.cuts[index].inference.get()??;
         let text = self.tape.prefix(length)?;
         let text = if newline {
             text.strip_suffix('\n')?
@@ -302,21 +417,21 @@ impl ProtectionRun {
         cut: &Cut,
         reader: &mut syntax::DeclarationIndex,
         exports: &mut tift::source_model::ProjectExportIndex,
-    ) -> Option<PredictionState> {
+    ) -> Option<Arc<PredictionState>> {
         let ranges = self.ranges(cut)?;
         let source = self.tape.prefix(cut.end)?;
-        reader.supply_protection(source, &self.config, Arc::clone(ranges));
+        reader.supply_protection(source, &self.config, ranges);
         let mut snapshot = None;
         let (options, independent, boundary) = reader
             .infer_with_export_index(source, &self.config, exports, &mut snapshot)
             .ok()?;
-        Some(PredictionState {
-            options,
+        Some(Arc::new(PredictionState {
+            options: Arc::new(options),
             independent,
             boundary,
             reader: reader.clone(),
-            exports: snapshot,
-        })
+            exports: snapshot.map(Arc::new),
+        }))
     }
 
     pub(super) fn exports(
@@ -324,16 +439,15 @@ impl ProtectionRun {
         source: &str,
         reader: &syntax::DeclarationIndex,
         exports: &mut tift::source_model::ProjectExportIndex,
-    ) -> Option<&super::DeclarationSnapshot> {
+    ) -> Option<Arc<super::DeclarationSnapshot>> {
         let cut = self.cut_at(source)?;
         if cut.infer && cut.prefetch {
-            return self.infer_at(source, reader, exports)?.exports.as_ref();
+            return self.infer_at(source, reader, exports)?.exports.clone();
         }
         let ranges = self.ranges(cut)?;
-        Some(
-            cut.exports
-                .get_or_init(|| exports.snapshot(source, &self.config, Some(ranges))),
-        )
+        cut.exports.load(&self.first_end, cut.end, || {
+            Arc::new(exports.snapshot(source, &self.config, Some(&ranges)))
+        })
     }
 
     pub(super) fn loader(
@@ -342,7 +456,7 @@ impl ProtectionRun {
         file: &Arc<ImportSource>,
         input: &Input,
         options: &Config,
-    ) -> Option<&LoaderPrediction> {
+    ) -> Option<LoaderPrediction> {
         let probe = self.loaders.get(&end)?;
         let result = probe.result.get()?;
         (Arc::ptr_eq(file, &probe.file)
@@ -352,35 +466,34 @@ impl ProtectionRun {
             .then_some(result)
     }
 
+    pub(super) fn refill_due(&self) -> bool {
+        let floor = self.first_end.load(Ordering::Acquire);
+        let first = self.cuts.partition_point(|cut| cut.end < floor);
+        let end = (first + LIVE_CUTS).min(self.cuts.len());
+        let scheduled = self.scheduled_through.load(Ordering::Relaxed);
+        end > scheduled
+            && (end == self.cuts.len() || end - scheduled >= LIVE_CUTS / 2)
+            && self
+                .scheduled_through
+                .compare_exchange(scheduled, end, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    }
+
     pub(super) fn fill(&self) {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-        if self.dense() {
-            let workers = rayon::current_num_threads().saturating_sub(1).max(1);
-            let mut cost = 0usize;
-            let cumulative: Vec<_> = self
-                .cuts
-                .iter()
-                .map(|cut| {
-                    cost += if cut.prefetch { cut.end } else { 0 };
-                    cost
-                })
-                .collect();
-            let first = cost / (2 * (workers + 1));
-            let boundary = |part| {
-                cumulative.partition_point(|&sum| sum <= first + (cost - first) * part / workers)
-            };
-            (0..workers).into_par_iter().for_each(|worker| {
-                let start = boundary(worker);
-                let end = boundary(worker + 1);
-                let _ = crate::cli::recover_panic(|| self.fill_chunk(self.cuts[start..end].iter()));
-            });
-            return;
-        }
-        let next = AtomicUsize::new(0);
-        let workers = rayon::current_num_threads().saturating_sub(1).max(1);
+        let floor = self.first_end.load(Ordering::Acquire);
+        let first = self.cuts.partition_point(|cut| cut.end < floor);
+        let end = (first + LIVE_CUTS).min(self.cuts.len());
+        let next = AtomicUsize::new(first);
+        let workers = rayon::current_num_threads()
+            .saturating_sub(1)
+            .clamp(1, LIVE_CUTS);
         (0..workers).into_par_iter().for_each(|_| {
-            let cuts = std::iter::from_fn(|| self.cuts.get(next.fetch_add(1, Ordering::Relaxed)));
+            let cuts = std::iter::from_fn(|| {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                (at < end).then(|| &self.cuts[at])
+            });
             let _ = crate::cli::recover_panic(|| self.fill_chunk(cuts));
         });
     }
@@ -397,6 +510,9 @@ impl ProtectionRun {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
+            if !self.in_window(cut) {
+                continue;
+            }
             if cut.prefetch
                 && let Some(ranges) = self.ranges(cut)
             {
@@ -405,24 +521,23 @@ impl ProtectionRun {
                     .prefix(cut.end)
                     .expect("cut endpoints are recorded at tape character boundaries");
                 if !cut.infer {
-                    let _ = cut
-                        .exports
-                        .get_or_init(|| exports.snapshot(source, &self.config, Some(ranges)));
+                    let _ = cut.exports.load(&self.first_end, cut.end, || {
+                        Arc::new(exports.snapshot(source, &self.config, Some(&ranges)))
+                    });
                     continue;
                 }
-                let _ = cut
-                    .inference
-                    .get_or_init(|| self.read_state(cut, &mut reader, &mut exports));
                 prior_options = cut
                     .inference
-                    .get()
-                    .and_then(|state| state.as_ref())
-                    .map(|state| Arc::new(state.options.clone()));
+                    .load(&self.first_end, cut.end, || {
+                        self.read_state(cut, &mut reader, &mut exports)
+                    })
+                    .flatten()
+                    .map(|state| Arc::clone(&state.options));
             }
             if let Some(probe) = self.loaders.get(&cut.end)
                 && let Some(options) = &prior_options
             {
-                let _ = probe.result.get_or_init(|| {
+                let _ = probe.result.load(&self.first_end, cut.end, || {
                     let result = super::literal_inputs(&probe.file.text[..probe.span.end], options)
                         .ok()
                         .and_then(|parsed| {
@@ -448,10 +563,10 @@ impl ProtectionRun {
     }
 
     pub(super) fn scanned(&self) -> (usize, usize) {
-        self.cuts
-            .iter()
-            .filter(|cut| cut.ranges.get().is_some())
-            .fold((0, 0), |(cuts, bytes), cut| (cuts + 1, bytes + cut.end))
+        (
+            self.scanned_cuts.load(Ordering::Relaxed),
+            self.scanned_bytes.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -591,7 +706,7 @@ impl Prediction<'_> {
                         LoaderProbe {
                             file: Arc::clone(file),
                             span: input.span.clone(),
-                            result: OnceLock::new(),
+                            result: Checkpoint::new(),
                         },
                     );
                 }

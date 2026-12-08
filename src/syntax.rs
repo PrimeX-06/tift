@@ -3444,10 +3444,9 @@ type MacroBodyMarker = (String, String, Range<usize>);
 fn macro_indent_config(
     config: &crate::CompiledConfig,
 ) -> Result<crate::CompiledConfig, FormatError> {
-    let mut options = config.config.clone();
+    let mut options = config.config.fragment_settings(Vec::new());
     options.protect.format_macro_bodies = false;
     options.syntax.infer_list_environments = false;
-    options.replacements.clear();
     options.wrap.mode = "preserve".into();
     options.wrap.collapse_spaces = false;
     options.sentences.enabled = false;
@@ -3459,7 +3458,9 @@ fn macro_indent_config(
     options.output.line_ending = crate::config::LineEnding::Preserve;
     options.output.final_newline = crate::config::FinalNewline::Preserve;
     options.indent.preamble = true;
-    crate::CompiledConfig::new(options).map_err(|error| FormatError::Syntax(error.to_string()))
+    config
+        .fragment(crate::config::FragmentPolicy::MacroBody, options)
+        .map_err(|error| FormatError::Syntax(error.to_string()))
 }
 
 fn macro_body_fragment(
@@ -5038,7 +5039,12 @@ fn add_conditional_environment_protection(
     add_conditional_environment_protection_until(source, config, ranges, compiled, source.len())
 }
 
-fn balanced_conditional_interval(source: &str, tokens: &[Token], start: usize, end: usize) -> bool {
+fn balanced_conditional_interval(
+    source: &str,
+    tokens: &[LayoutToken],
+    start: usize,
+    end: usize,
+) -> bool {
     let mut groups = Vec::new();
     let mut math = Vec::new();
     let mut specials = Vec::new();
@@ -5096,7 +5102,7 @@ fn add_conditional_environment_protection_until(
     limit: usize,
 ) -> Result<(), FormatError> {
     let constructed_commands = constant_constructed_commands(source, config, ranges);
-    let tokens = lex_with_constructed_commands(
+    let tokens = lex_with_constructed_commands::<LayoutToken>(
         source,
         config,
         compiled,
@@ -6697,7 +6703,7 @@ fn extend_skipped_environments(
         return Ok(());
     }
     crate::ranges::merge_ranges(ranges);
-    let tokens = lex_with_ranges(source, config, compiled, ranges)?;
+    let tokens = lex_ranges::<LayoutToken>(source, config, compiled, ranges)?;
     let mut pending = skipped_environments.into_iter().peekable();
     let mut opens = Vec::new();
     for token in &tokens {
@@ -6864,9 +6870,9 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut pending_branches = std::collections::BTreeMap::new();
     let mut branch_ends = std::collections::BinaryHeap::new();
     let mut xparse_bindings = arguments::SignatureBindings::default();
-    let command_imports =
-        crate::source_model::SourceModel::command_imports(source, config, loader_positions);
-    let mut command_imports = command_imports.iter().peekable();
+    let mut command_imports =
+        crate::source_model::SourceModel::command_imports(source, config, loader_positions)
+            .peekable();
     let mut environment_imports = config
         .syntax
         .environment_argument_events
@@ -6945,7 +6951,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 }
             }
         }
-        while let Some(event) = command_imports.next_if(|event| event.at <= pos) {
+        while let Some((_, event)) = command_imports.next_if(|(at, _)| *at <= pos) {
             for (name, command) in &event.commands {
                 if !config.syntax.commands.contains_key(name) {
                     xparse_bindings.import(name, command);
@@ -7010,9 +7016,7 @@ fn protected_ranges_with_inferred_environments_inner(
             && macro_ranges
                 .last()
                 .is_none_or(|range| range.start < pos || range.start >= finish)
-            && command_imports
-                .peek()
-                .is_none_or(|event| event.at >= finish)
+            && command_imports.peek().is_none_or(|(at, _)| *at >= finish)
             && verbatim_imports.peek().is_none_or(|(at, _)| *at >= finish)
             && environment_imports
                 .peek()
@@ -9082,6 +9086,80 @@ impl Token {
     }
 }
 
+/// Compact record retained by internal layout snapshots. Alias handles stay
+/// valid when token spans are rebased onto a new snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct LayoutToken {
+    pub(crate) kind: TokenKind,
+    pub(crate) span: Range<usize>,
+    alias: Option<Arc<crate::config::EnvironmentAlias>>,
+}
+
+impl LayoutToken {
+    pub(crate) fn environment_at<'a>(&'a self, source: &'a str) -> Option<(&'a str, bool, usize)> {
+        self.alias.as_ref().map_or_else(
+            || env_at(source, self.span.start),
+            |alias| Some((alias.environment.as_str(), alias.begin, self.span.end)),
+        )
+    }
+}
+
+impl From<LayoutToken> for Token {
+    fn from(token: LayoutToken) -> Self {
+        Self {
+            kind: token.kind,
+            span: token.span,
+            environment: token.alias.map(Arc::unwrap_or_clone),
+        }
+    }
+}
+
+trait LexRecord {
+    type Pool: Default;
+    fn record(
+        kind: TokenKind,
+        span: Range<usize>,
+        alias: Option<&crate::config::EnvironmentAlias>,
+        pool: &mut Self::Pool,
+    ) -> Self;
+}
+
+impl LexRecord for LayoutToken {
+    type Pool = HashSet<Arc<crate::config::EnvironmentAlias>>;
+    fn record(
+        kind: TokenKind,
+        span: Range<usize>,
+        alias: Option<&crate::config::EnvironmentAlias>,
+        pool: &mut Self::Pool,
+    ) -> Self {
+        let alias = alias.map(|alias| {
+            if let Some(shared) = pool.get(alias) {
+                return Arc::clone(shared);
+            }
+            let shared = Arc::new(alias.clone());
+            pool.insert(Arc::clone(&shared));
+            shared
+        });
+        Self { kind, span, alias }
+    }
+}
+
+impl LexRecord for Token {
+    type Pool = ();
+    fn record(
+        kind: TokenKind,
+        span: Range<usize>,
+        alias: Option<&crate::config::EnvironmentAlias>,
+        (): &mut (),
+    ) -> Self {
+        Self {
+            kind,
+            span,
+            environment: alias.cloned(),
+        }
+    }
+}
+
 /// Tokenizes source using its configured protection rules.
 ///
 /// # Errors
@@ -9106,6 +9184,24 @@ pub fn lex_with_ranges(
     compiled: &CompiledSyntax,
     ranges: &[Range<usize>],
 ) -> Result<Vec<Token>, FormatError> {
+    lex_ranges(source, config, compiled, ranges)
+}
+
+pub(crate) fn lex_layout_ranges(
+    source: &str,
+    config: &Config,
+    compiled: &CompiledSyntax,
+    ranges: &[Range<usize>],
+) -> Result<Vec<LayoutToken>, FormatError> {
+    lex_ranges(source, config, compiled, ranges)
+}
+
+fn lex_ranges<T: LexRecord>(
+    source: &str,
+    config: &Config,
+    compiled: &CompiledSyntax,
+    ranges: &[Range<usize>],
+) -> Result<Vec<T>, FormatError> {
     let model = crate::source_model::SourceModel::with_ranges(source, config, ranges);
     lex_with_constructed_commands(
         source,
@@ -9124,7 +9220,7 @@ pub(crate) fn lex_with_analysis(
     compiled: &CompiledSyntax,
     ranges: &[Range<usize>],
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-) -> Result<Vec<Token>, FormatError> {
+) -> Result<Vec<LayoutToken>, FormatError> {
     let constructed_commands = analysis.constructed_commands(ranges);
     lex_with_constructed_commands(
         source,
@@ -9395,7 +9491,7 @@ impl LexMathState {
     }
 }
 
-fn lex_with_constructed_commands(
+fn lex_with_constructed_commands<T: LexRecord>(
     source: &str,
     config: &Config,
     compiled: &CompiledSyntax,
@@ -9403,7 +9499,8 @@ fn lex_with_constructed_commands(
     constructed_commands: &PositionMap<(String, usize)>,
     model: Option<&crate::source_model::SourceModel>,
     token_start_limit: usize,
-) -> Result<Vec<Token>, FormatError> {
+) -> Result<Vec<T>, FormatError> {
+    let mut pool = T::Pool::default();
     let special_matches = special_matches(source, config, compiled, false)?;
     let mut output = Vec::with_capacity((token_start_limit / 32).min(65_536));
     let mut pos = 0usize;
@@ -9421,11 +9518,12 @@ fn lex_with_constructed_commands(
             opaque_index += 1;
         }
         if let Some(range) = opaque.get(opaque_index).filter(|range| range.start <= pos) {
-            output.push(Token {
-                kind: TokenKind::Protected,
-                span: pos..range.end,
-                environment: None,
-            });
+            output.push(T::record(
+                TokenKind::Protected,
+                pos..range.end,
+                None,
+                &mut pool,
+            ));
             pos = range.end;
             continue;
         }
@@ -9433,11 +9531,12 @@ fn lex_with_constructed_commands(
             protected_index += 1;
         }
         if let Some(range) = ranges.get(protected_index).filter(|r| r.start == pos) {
-            output.push(Token {
-                kind: TokenKind::Protected,
-                span: range.clone(),
-                environment: None,
-            });
+            output.push(T::record(
+                TokenKind::Protected,
+                range.clone(),
+                None,
+                &mut pool,
+            ));
             pos = range.end;
             continue;
         }
@@ -9449,11 +9548,7 @@ fn lex_with_constructed_commands(
             &special_matches,
             &mut special_stack,
         ) {
-            output.push(Token {
-                kind,
-                span: start..end,
-                environment: None,
-            });
+            output.push(T::record(kind, start..end, None, &mut pool));
             pos = end;
             continue;
         }
@@ -9474,17 +9569,21 @@ fn lex_with_constructed_commands(
             math.plain_token(source, pos, ranges.get(protected_index), &special_matches)
         };
         pos = end;
-        output.push(Token {
-            kind,
-            span: start..pos,
-            environment: model.and_then(|model| model.boundary_at(start)).cloned(),
-        });
         if !matches!(
-            output.last().expect("token").kind,
+            kind,
             TokenKind::Space | TokenKind::Newline | TokenKind::Comment | TokenKind::Command
         ) {
             math.pending_text_mode = false;
         }
+        let alias = if matches!(
+            kind,
+            TokenKind::BeginEnvironment | TokenKind::EndEnvironment
+        ) {
+            model.and_then(|model| model.boundary_at(start))
+        } else {
+            None
+        };
+        output.push(T::record(kind, start..pos, alias, &mut pool));
     }
     Ok(output)
 }
@@ -9510,13 +9609,13 @@ pub struct Environment {
 pub fn environment_ranges(source: &str, config: &Config) -> Result<Vec<Environment>, FormatError> {
     let compiled = compile(&config.syntax).map_err(FormatError::Syntax)?;
     let protected = protected_ranges(source, config)?;
-    let tokens = lex_with_ranges(source, config, &compiled, &protected)?;
+    let tokens = lex_ranges(source, config, &compiled, &protected)?;
     environment_ranges_with_tokens(source, &tokens, &protected, config)
 }
 
 pub(crate) fn environment_ranges_with_tokens(
     source: &str,
-    tokens: &[Token],
+    tokens: &[LayoutToken],
     protected: &[Range<usize>],
     config: &Config,
 ) -> Result<Vec<Environment>, FormatError> {
@@ -9758,7 +9857,7 @@ pub(crate) fn shared_blocks_with_ranges(
     source: &str,
     config: &crate::CompiledConfig,
     protected: &[Range<usize>],
-) -> Result<(Vec<Token>, Vec<SharedBlock>), FormatError> {
+) -> Result<(Vec<LayoutToken>, Vec<SharedBlock>), FormatError> {
     // Configuration protection supplies declaration context when it is valid.
     // Explicit raw ranges also admit otherwise incomplete source fragments.
     let metadata_protected = config
@@ -9780,7 +9879,7 @@ pub(crate) fn shared_blocks_with_analysis(
     config: &crate::CompiledConfig,
     protected: &[Range<usize>],
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-) -> Result<(Vec<Token>, Vec<SharedBlock>), FormatError> {
+) -> Result<(Vec<LayoutToken>, Vec<SharedBlock>), FormatError> {
     let tokens = lex_with_analysis(source, &config.config, &config.syntax, protected, analysis)?;
     let blocks = blocks_from_tokens(source, config, protected, analysis, &tokens)?;
     Ok((tokens, blocks))
@@ -9801,7 +9900,10 @@ pub(crate) fn blocks_with_analysis(
         &tokens,
         &mut OwnedNames,
     )?;
-    Ok((tokens, blocks.into_iter().map(Block::from).collect()))
+    Ok((
+        tokens.into_iter().map(Token::from).collect(),
+        blocks.into_iter().map(Block::from).collect(),
+    ))
 }
 
 pub(crate) fn blocks_from_tokens(
@@ -9809,7 +9911,7 @@ pub(crate) fn blocks_from_tokens(
     config: &crate::CompiledConfig,
     protected: &[Range<usize>],
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-    tokens: &[Token],
+    tokens: &[LayoutToken],
 ) -> Result<Vec<SharedBlock>, FormatError> {
     parse_blocks_from_tokens(
         source,
@@ -9977,7 +10079,7 @@ struct BlockBoundaryScan {
 }
 
 impl BlockBoundaryScan {
-    fn observe_bracket(&mut self, token: &Token) {
+    fn observe_bracket(&mut self, token: &LayoutToken) {
         // Square brackets in prose are printable characters. Infer an
         // unowned bracket group only when it closes in the same TeX scope.
         match token.kind {
@@ -10002,7 +10104,12 @@ impl BlockBoundaryScan {
         }
     }
 
-    fn observe(&mut self, source: &str, token: &Token, model: &crate::source_model::SourceModel) {
+    fn observe(
+        &mut self,
+        source: &str,
+        token: &LayoutToken,
+        model: &crate::source_model::SourceModel,
+    ) {
         while self
             .environment_headers
             .last()
@@ -10167,7 +10274,7 @@ fn block_argument_ranges(
     source: &str,
     config: &Config,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-    tokens: &[Token],
+    tokens: &[LayoutToken],
 ) -> BlockArgumentRanges {
     let mut deferred_ranges: Vec<Range<usize>> = analysis
         .model()
@@ -10256,7 +10363,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
     config: &crate::CompiledConfig,
     protected: &[Range<usize>],
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-    tokens: &[Token],
+    tokens: &[LayoutToken],
     names: &mut S,
 ) -> Result<Vec<StructuralBlock<S::Name>>, FormatError> {
     let mut blocks: Vec<StructuralBlock<S::Name>> = Vec::new();
@@ -11762,13 +11869,13 @@ pub fn declaration_neutral_segment_with_syntax(
             return false;
         }
     }
-    let Ok(tokens) = lex_with_ranges(source, config, compiled, &ranges) else {
+    let Ok(tokens) = lex_ranges(source, config, compiled, &ranges) else {
         return false;
     };
     neutral_segment_scopes(source, &tokens)
 }
 
-fn neutral_segment_scopes(source: &str, tokens: &[Token]) -> bool {
+fn neutral_segment_scopes(source: &str, tokens: &[LayoutToken]) -> bool {
     struct NeutralCondition<'a> {
         case: bool,
         had_else: bool,

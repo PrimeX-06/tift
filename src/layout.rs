@@ -54,6 +54,17 @@ impl std::ops::Deref for StageText<'_> {
 }
 
 impl StageText<'_> {
+    fn analyze(&self, source: &str, config: &CompiledConfig) -> crate::source_model::SourceModel {
+        use crate::source_document::SourceDocument;
+        let document = match self {
+            Self::Shared(text) if std::ptr::eq(text.as_str(), source) => {
+                SourceDocument::from_shared(Arc::clone(text))
+            }
+            _ => SourceDocument::new(source),
+        };
+        crate::source_model::SourceModel::for_formatting(document, config)
+    }
+
     fn owned(text: String) -> Self {
         Self::Shared(Arc::new(text))
     }
@@ -208,7 +219,25 @@ pub fn format_document(
     kind: FileKind,
     config: &CompiledConfig,
 ) -> Result<FormatOutput, FormatError> {
-    format_document_inner(source, kind, config, None, None)
+    format_document_inner(StageText::Borrowed(source), kind, config, None, None)
+}
+
+/// Format a complete shared UTF-8 snapshot using the ordinary pipeline.
+///
+/// # Errors
+/// Returns an error when parsing or a formatting stage fails.
+pub fn format_document_shared(
+    source: &Arc<String>,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> Result<FormatOutput, FormatError> {
+    format_document_inner(
+        StageText::Shared(Arc::clone(source)),
+        kind,
+        config,
+        None,
+        None,
+    )
 }
 
 /// Format a document and collect per-stage trace records.
@@ -218,6 +247,26 @@ pub fn format_document(
 /// Returns an error when parsing or a formatting stage fails.
 pub fn format_document_traced(
     source: &str,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
+    traced_input(StageText::Borrowed(source), kind, config)
+}
+
+/// Collect the usual stage trace for a complete shared snapshot.
+///
+/// # Errors
+/// Returns an error when parsing or a formatting stage fails.
+pub fn format_document_shared_traced(
+    source: &Arc<String>,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
+    traced_input(StageText::Shared(Arc::clone(source)), kind, config)
+}
+
+fn traced_input(
+    source: StageText<'_>,
     kind: FileKind,
     config: &CompiledConfig,
 ) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
@@ -243,6 +292,32 @@ pub fn format_document_detailed(
     ),
     FormatError,
 > {
+    detailed_input(StageText::Borrowed(source), kind, config)
+}
+
+type DetailedOutput = (
+    FormatOutput,
+    Vec<StageTrace>,
+    Vec<crate::trace::DetailTrace>,
+);
+
+/// Collect stage timings and edit records for a complete shared snapshot.
+///
+/// # Errors
+/// Returns an error when parsing or a formatting stage fails.
+pub fn format_document_shared_detailed(
+    source: &Arc<String>,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> Result<DetailedOutput, FormatError> {
+    detailed_input(StageText::Shared(Arc::clone(source)), kind, config)
+}
+
+fn detailed_input(
+    source: StageText<'_>,
+    kind: FileKind,
+    config: &CompiledConfig,
+) -> Result<DetailedOutput, FormatError> {
     let mut trace = Vec::new();
     let mut details = crate::trace::DetailJournal::default();
     let output = format_document_inner(source, kind, config, Some(&mut trace), Some(&mut details))?;
@@ -300,7 +375,7 @@ pub(crate) fn project_document_close_in(
     start: usize,
     config: &CompiledConfig,
 ) -> Option<usize> {
-    let (_, model) = document_prefix(source, config, start)?;
+    let (_, model) = document_prefix(source, &StageText::Borrowed(source), config, start)?;
     let block = root_document(&model)?;
     (block.begin.start == opener && !block.end.is_empty()).then_some(block.end.end)
 }
@@ -309,6 +384,7 @@ pub(crate) fn project_document_close_in(
 /// close the root environment. Validate the candidate with the normal parser.
 fn document_prefix(
     source: &str,
+    input: &StageText<'_>,
     config: &CompiledConfig,
     start: usize,
 ) -> Option<(usize, crate::source_model::SourceModel)> {
@@ -343,7 +419,7 @@ fn document_prefix(
             return None;
         }
     }
-    let model = crate::source_model::SourceModel::analyze(&source[..limit], config);
+    let model = input.analyze(&source[..limit], config);
     if let Some(close) = root_document(&model).map(|block| &block.end)
         && source[close.clone()].starts_with(r"\end")
         && matches!(syntax::env_after_command(source, "end", close.start + 4),
@@ -357,7 +433,7 @@ fn document_prefix(
         if tail == limit {
             return Some((limit, model));
         }
-        let prefix = crate::source_model::SourceModel::analyze(&source[..tail], config);
+        let prefix = input.analyze(&source[..tail], config);
         if root_document(&prefix).map(|block| &block.end) == Some(close) {
             return Some((tail, prefix));
         }
@@ -375,7 +451,7 @@ fn document_prefix(
             continue;
         }
         let tail = prefix_end(end);
-        let prefix = crate::source_model::SourceModel::analyze(&source[..tail], config);
+        let prefix = input.analyze(&source[..tail], config);
         if root_document(&prefix).map(|block| &block.end) == Some(&(at..end)) {
             return Some((tail, prefix));
         }
@@ -384,7 +460,7 @@ fn document_prefix(
 }
 
 fn format_document_inner(
-    source: &str,
+    source: StageText<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     trace: Option<&mut Vec<StageTrace>>,
@@ -394,12 +470,13 @@ fn format_document_inner(
 }
 
 fn format_document_impl(
-    source: &str,
+    input: StageText<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     mut trace: Option<&mut Vec<StageTrace>>,
     mut details: Option<&mut crate::trace::DetailJournal>,
 ) -> Result<FormatOutput, FormatError> {
+    let source = input.as_ref();
     let (end, model) = if !config.config.replacement_only
         && matches!(
             kind,
@@ -421,14 +498,9 @@ fn format_document_impl(
             _ => source,
         };
         let (end, model) = (kind == FileKind::Tex)
-            .then(|| document_prefix(source, config, 0))
+            .then(|| document_prefix(source, &input, config, 0))
             .flatten()
-            .unwrap_or_else(|| {
-                (
-                    source.len(),
-                    crate::source_model::SourceModel::analyze(source, config),
-                )
-            });
+            .unwrap_or_else(|| (source.len(), input.analyze(source, config)));
         (end, Some(model))
     } else {
         (source.len(), None)
@@ -457,7 +529,7 @@ fn format_document_impl(
                 details.records.clear();
             }
             Ok(FormatOutput {
-                text: source.into(),
+                text: input.into_owned(),
                 diagnostics: vec![Diagnostic {
                     severity: Severity::Error,
                     message: format!(
@@ -474,7 +546,7 @@ fn format_document_impl(
                 .iter()
                 .any(|d| d.severity == Severity::Error)
             {
-                output.text = source.into();
+                output.text = input.into_owned();
             } else {
                 output.text.push_str(&source[end..]);
                 output.diagnostics.push(Diagnostic {
@@ -648,6 +720,17 @@ fn marker_indent_events<'a>(
     unit: &'a str,
     events: &mut Vec<Event<'a>>,
 ) {
+    marker_indent_events_in(source, blocks, marker, unit, events, |_| true);
+}
+
+fn marker_indent_events_in<'a>(
+    source: &str,
+    blocks: &[Block],
+    marker: &IndentMarker,
+    unit: &'a str,
+    events: &mut Vec<Event<'a>>,
+    eligible: impl Fn(usize) -> bool,
+) {
     let mut active = BTreeMap::new();
     for (i, block) in blocks.iter().enumerate() {
         if block.name != marker.command
@@ -661,6 +744,9 @@ fn marker_indent_events<'a>(
         }) else {
             continue;
         };
+        if !eligible(parent) {
+            continue;
+        }
         let limit = blocks[parent].body.end;
         let mut after = block.begin.end;
         if marker.command == "onslide" {
@@ -989,7 +1075,7 @@ fn environment_can_split_outer_boundaries(
 fn automatic_environment_begin(
     source: &str,
     block: &Block,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     paragraph_ends: &std::collections::HashSet<usize>,
     split_outer: bool,
 ) -> BreakMode {
@@ -1026,7 +1112,7 @@ fn automatic_environment_begin(
 fn automatic_environment_after(
     source: &str,
     block: &Block,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     config: &CompiledConfig,
     declared_commands: &std::collections::HashSet<String>,
     split_outer: bool,
@@ -1459,7 +1545,7 @@ fn environment_index(blocks: &[Block]) -> BTreeMap<usize, usize> {
 
 fn row_boundaries(
     source: &str,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     blocks: &[Block],
     declared_environments: &std::collections::HashSet<String>,
     index: &BoundaryIndex<'_, '_>,
@@ -1577,7 +1663,7 @@ fn row_break_origin(config: &CompiledConfig, name: &str) -> EditOrigin {
     }
 }
 
-fn gloss_row_break(source: &str, token: &syntax::Token) -> Option<bool> {
+fn gloss_row_break(source: &str, token: &syntax::LayoutToken) -> Option<bool> {
     let start = syntax::line_start(source, token.span.start);
     let line = source[start..].split('\n').next()?;
     crate::packages::gb4e::row_count(line)?;

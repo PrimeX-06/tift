@@ -241,6 +241,7 @@ pub(crate) fn apply_recording<'s>(
     mut history: Option<&mut EditHistory>,
 ) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     let mut text = std::borrow::Cow::Borrowed(source);
+    let mut protected = None;
     let stage_rules = config.replacements.iter().filter(|rule| rule.when == when);
     for rule in stage_rules {
         let mut remaining = rule.count.unwrap_or(usize::MAX);
@@ -248,11 +249,16 @@ pub(crate) fn apply_recording<'s>(
         if rule.scope == Scope::All {
             rule.propose_edits(&text, 0, &mut remaining, &mut edits)?;
         } else {
-            let ranges = match kind {
-                FileKind::Bibtex => crate::bibtex::protected_ranges(&text),
-                FileKind::Bst => crate::bst::protected_ranges(&text, true),
-                FileKind::Ist => crate::ist::protected_ranges(&text, true),
-                _ => syntax::protected_ranges(&text, &config.config)?,
+            let ranges = match &mut protected {
+                Some(ranges) => ranges,
+                slot @ None => slot.insert(match kind {
+                    FileKind::Bibtex => crate::bibtex::protected_ranges(&text),
+                    FileKind::Bst => crate::bst::protected_ranges(&text, true),
+                    FileKind::Ist => crate::ist::protected_ranges(&text, true),
+                    _ => {
+                        syntax::protected_ranges_with_syntax(&text, &config.config, &config.syntax)?
+                    }
+                }),
             };
             let mut pos = 0usize;
             for range in ranges {
@@ -263,6 +269,7 @@ pub(crate) fn apply_recording<'s>(
         }
         if !edits.is_empty() {
             text = std::borrow::Cow::Owned(edits.apply_recording(&text, history.as_deref_mut())?);
+            protected = None;
         }
     }
     Ok(text)

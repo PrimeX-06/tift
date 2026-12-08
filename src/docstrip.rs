@@ -13,7 +13,7 @@ pub fn format_docstrip(
     kind: FileKind,
     config: &CompiledConfig,
 ) -> Result<FormatOutput, FormatError> {
-    let mut protection = config.config.clone();
+    let mut protection = config.config.fragment_settings(Vec::new());
     if config.config.code.expl3 {
         protection.protect.expl3 = false;
     }
@@ -51,15 +51,16 @@ pub fn format_docstrip(
         .entry("generate".into())
         .or_default()
         .arguments = Some(1);
-    let structural = CompiledConfig::try_new(settings)
+    let structural = config
+        .fragment(crate::config::FragmentPolicy::DocstripStructure, settings)
         .map_err(|error| FormatError::Syntax(error.to_string()))?;
     let input = opaque.source();
     let formatted = if kind == FileKind::Dtx {
         let documentation = documentation_config(class.as_deref(), &structural)?;
-        let mut code = config.config.clone();
+        let mut code = config.config.fragment_settings(Vec::new());
         code.output.final_newline = FinalNewline::Preserve;
-        code.replacements.clear();
-        let code = CompiledConfig::try_new(code)
+        let code = config
+            .fragment(crate::config::FragmentPolicy::DocstripCode, code)
             .map_err(|error| FormatError::Syntax(error.to_string()))?;
         format_dtx_structure(input, documentation.as_ref().unwrap_or(&structural), &code)?
     } else {
@@ -347,15 +348,16 @@ pub fn documentation_config(
     {
         return Ok(None);
     }
-    let mut settings = config.config.clone();
-    settings.syntax.special.push(SpecialRule {
+    let mut syntax = config.config.syntax.clone();
+    syntax.special.push(SpecialRule {
         name: "ltxdocShortVerb".into(),
         begin: delimiter.into(),
         end: delimiter.into(),
         verbatim: true,
         ..Default::default()
     });
-    CompiledConfig::try_new(settings)
+    config
+        .with_project_syntax(syntax, config.config.protect.clone())
         .map(Some)
         .map_err(|error| FormatError::Syntax(error.to_string()))
 }

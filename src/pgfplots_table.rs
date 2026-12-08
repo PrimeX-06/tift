@@ -4,7 +4,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
+use crate::source_analysis::SourceAnalysis;
+use crate::source_model::{RuleMeaning, RuleOrigin};
 use crate::{CompiledConfig, FormatError, syntax};
+use std::ops::Range;
 
 fn slash_rows(options: &str) -> Option<bool> {
     let mut slash = false;
@@ -138,6 +141,152 @@ fn render(data: &str, slash: bool, base: &str, unit: &str, newline: &str) -> Opt
 
 // The first and last records can share their lines with the surrounding
 // braces. Preserve every physical boundary of a named table.
+fn csv_options(options: &str) -> Option<()> {
+    let mut saw_separator = false;
+    let mut saw_trim = false;
+    let parts = crate::alignment::comma_parts(options)?;
+    for part in parts {
+        let (key, value) = part.split_once('=')?;
+        let key = key.trim().trim_start_matches("/pgfplots/table/");
+        let value = value.trim();
+        let value = value
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .unwrap_or(value);
+        match key {
+            "col sep" if !saw_separator && value == "comma" => saw_separator = true,
+            "trim cells" if !saw_trim && value == "true" => saw_trim = true,
+            _ => return None,
+        }
+    }
+    (saw_separator && saw_trim).then_some(())
+}
+
+fn numeric_cell(cell: &str) -> bool {
+    let cell = cell
+        .strip_prefix('+')
+        .or_else(|| cell.strip_prefix('-'))
+        .unwrap_or(cell);
+    let (mantissa, exponent) = cell
+        .find(['e', 'E'])
+        .map_or((cell, None), |at| (&cell[..at], Some(&cell[at + 1..])));
+    if let Some(exponent) = exponent {
+        let exponent = exponent
+            .strip_prefix('+')
+            .or_else(|| exponent.strip_prefix('-'))
+            .unwrap_or(exponent);
+        if exponent.is_empty() || !exponent.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    if mantissa.matches('.').count() > 1
+        || mantissa
+            .bytes()
+            .any(|byte| !byte.is_ascii_digit() && byte != b'.')
+    {
+        return false;
+    }
+    digits > 0
+}
+
+fn identifier_cell(cell: &str) -> bool {
+    let mut bytes = cell.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn csv_cell(cell: &str, header: bool) -> Option<&str> {
+    let trimmed = cell.trim_matches(' ');
+    if trimmed.bytes().any(|byte| byte == b'\t' || byte == b'\r')
+        || !(if header {
+            identifier_cell(trimmed)
+        } else {
+            trimmed.is_empty() || numeric_cell(trimmed)
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn comma_rows(data: &str, base: &str, unit: &str, newline: &str) -> Option<String> {
+    // Only the physical newlines framing the data group are removed. Record
+    // validation happens before any trimming or splitting that could hide an
+    // empty first, last, or interior row.
+    let frame = if data.starts_with("\r\n") {
+        "\r\n"
+    } else if data.starts_with('\n') {
+        "\n"
+    } else {
+        return None;
+    };
+    if frame != newline || !data.ends_with(frame) || data.len() < frame.len() * 2 {
+        return None;
+    }
+    let records = &data[frame.len()..data.len() - frame.len()];
+    if records.is_empty() || records.starts_with(frame) || records.ends_with(frame) {
+        return None;
+    }
+    let rows = records.split(frame).collect::<Vec<_>>();
+    if rows.len() < 2 || rows.iter().any(|row| row.trim().is_empty()) {
+        return None;
+    }
+    let mut formatted = Vec::with_capacity(rows.len());
+    let mut widths = Vec::new();
+    let mut columns = None;
+    for (index, row) in rows.into_iter().enumerate() {
+        if row.contains(['\r', '\n']) {
+            return None;
+        }
+        let fields = row.split(',').collect::<Vec<_>>();
+        if fields.len() < 2 || columns.is_some_and(|count| count != fields.len()) {
+            return None;
+        }
+        columns = Some(fields.len());
+        if widths.is_empty() {
+            widths.resize(fields.len(), 0);
+        }
+        let cells = fields
+            .into_iter()
+            .map(|field| csv_cell(field, index == 0))
+            .collect::<Option<Vec<_>>>()?;
+        for (width, field) in widths.iter_mut().zip(&cells) {
+            *width = (*width).max(UnicodeWidthStr::width(*field));
+        }
+        formatted.push(cells);
+    }
+    if widths.len() < 2 {
+        return None;
+    }
+    let mut output = String::with_capacity(data.len() + formatted.len() * unit.len());
+    output.push_str(frame);
+    for (row_index, row) in formatted.iter().enumerate() {
+        if row_index > 0 {
+            output.push_str(frame);
+        }
+        output.push_str(base);
+        output.push_str(unit);
+        for (column, field) in row.iter().enumerate() {
+            output.push_str(field);
+            if column + 1 < row.len() {
+                output.push(',');
+                if !field.is_empty() {
+                    output.extend(std::iter::repeat_n(
+                        ' ',
+                        widths[column] - UnicodeWidthStr::width(*field) + 1,
+                    ));
+                }
+            }
+        }
+    }
+    output.push_str(frame);
+    output.push_str(base);
+    Some(output)
+}
+
 fn named_rows(data: &str, slash: bool, base: &str, unit: &str) -> Option<String> {
     if !data.contains('\n') || data.contains(['%', '#']) {
         return None;
@@ -199,8 +348,175 @@ fn named_rows(data: &str, slash: bool, base: &str, unit: &str) -> Option<String>
     Some(output)
 }
 
+fn simple_group_after(source: &str, end: usize) -> Option<(Range<usize>, usize)> {
+    let open = crate::trivia::skip(source, end);
+    let close = syntax::balanced_end(source, open, b'{', b'}')?;
+    Some((open..close, close))
+}
+
+fn builtin_arguments_at<'a>(
+    analysis: &'a SourceAnalysis<'_>,
+    at: usize,
+    name: &str,
+) -> Option<(&'a str, RuleOrigin, &'a RuleMeaning)> {
+    let model = analysis.model();
+    model
+        .invocation_rule(at)
+        .map(|rule| (rule.name.as_str(), rule.origin, &rule.meaning))
+        .or_else(|| {
+            if model
+                .rules()
+                .iter()
+                .any(|rule| rule.name == name && rule.origin != RuleOrigin::Builtin)
+            {
+                return None;
+            }
+            model
+                .resolved_rule(name)
+                .map(|rule| (rule.name.as_str(), rule.origin, &rule.meaning))
+        })
+}
+
+fn direct_table_package_load(
+    source: &str,
+    at: usize,
+    command_end: usize,
+    analysis: &SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> Option<usize> {
+    let model = analysis.model();
+    let known_builtin = match builtin_arguments_at(analysis, at, "usepackage") {
+        Some((name, origin, meaning)) => {
+            name == "usepackage"
+                && origin == RuleOrigin::Builtin
+                && matches!(meaning, RuleMeaning::Arguments(_))
+        }
+        // usepackage participates in package context but has no ordinary
+        // invocation-rule entry in this command registry.
+        None => {
+            !config.config.syntax.commands.contains_key("usepackage")
+                && !config.config.arguments.rules.contains_key("usepackage")
+                && !model
+                    .rules()
+                    .iter()
+                    .any(|rule| rule.name == "usepackage" && rule.origin != RuleOrigin::Builtin)
+                && !model
+                    .declarations()
+                    .iter()
+                    .any(|declaration| declaration.span.contains(&at))
+                && !model
+                    .environment_declarations()
+                    .iter()
+                    .any(|declaration| declaration.span.contains(&at))
+                && !model
+                    .opaque_ranges()
+                    .iter()
+                    .any(|range| range.contains(&at))
+        }
+    };
+    if !known_builtin
+        || model
+            .invocation_context_at(at)
+            .possibly_has_package("pgfplotstable")
+        || model
+            .conditionals()
+            .iter()
+            .any(|condition| condition.span.contains(&at))
+        || model
+            .declarations()
+            .iter()
+            .any(|declaration| declaration.span.contains(&at))
+        || model
+            .environment_declarations()
+            .iter()
+            .any(|declaration| declaration.span.contains(&at))
+    {
+        return None;
+    }
+    let cursor = crate::trivia::skip(source, command_end);
+    if source.as_bytes().get(cursor) == Some(&b'[') {
+        return None;
+    }
+    let (package, package_end) = simple_group_after(source, command_end)?;
+    (source[package.start + 1..package.end - 1].trim() == "pgfplotstable").then_some(package_end)
+}
+
+fn strict_csv_prefix(
+    table_at: usize,
+    local_load: (usize, usize),
+    analysis: &SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> bool {
+    let model = analysis.model();
+    let table_context = model.invocation_context_at(table_at);
+    if !config.config.syntax.package_load_events.is_empty()
+        || !config.config.syntax.command_import_events.is_empty()
+        || !config.config.syntax.environment_alias_events.is_empty()
+        || !config.config.syntax.environment_argument_events.is_empty()
+        || !config.config.syntax.verbatim_environment_events.is_empty()
+        || model
+            .opaque_ranges()
+            .iter()
+            .any(|range| range.start < table_at)
+        || model
+            .conditionals()
+            .iter()
+            .any(|condition| condition.span.contains(&table_at))
+        || !builtin_arguments_at(analysis, table_at, "pgfplotstableread").is_some_and(
+            |(name, origin, meaning)| {
+                name == "pgfplotstableread"
+                    && origin == RuleOrigin::Builtin
+                    && matches!(meaning, RuleMeaning::Arguments(_))
+            },
+        )
+        || !table_context.has_package("pgfplotstable")
+    {
+        return false;
+    }
+
+    // Require this direct, option-free built-in package load to establish
+    // package state, but permit safe content around it and TeX fragments.
+    let builtin_load = match builtin_arguments_at(analysis, local_load.0, "usepackage") {
+        Some((name, origin, meaning)) => {
+            name == "usepackage"
+                && origin == RuleOrigin::Builtin
+                && matches!(meaning, RuleMeaning::Arguments(_))
+        }
+        None => {
+            !config.config.syntax.commands.contains_key("usepackage")
+                && !config.config.arguments.rules.contains_key("usepackage")
+                && !model
+                    .rules()
+                    .iter()
+                    .any(|rule| rule.name == "usepackage" && rule.origin != RuleOrigin::Builtin)
+                && !model
+                    .declarations()
+                    .iter()
+                    .any(|declaration| declaration.span.contains(&local_load.0))
+                && !model
+                    .environment_declarations()
+                    .iter()
+                    .any(|declaration| declaration.span.contains(&local_load.0))
+                && !model
+                    .opaque_ranges()
+                    .iter()
+                    .any(|range| range.contains(&local_load.0))
+        }
+    };
+    builtin_load
+        && !model
+            .invocation_context_at(local_load.0)
+            .possibly_has_package("pgfplotstable")
+        && !model
+            .conditionals()
+            .iter()
+            .any(|condition| condition.span.contains(&local_load.0))
+        && local_load.1 <= table_at
+        && table_context.package_position("pgfplotstable") == Some(local_load.1)
+}
+
 fn changes_table_reader(name: &str, options: &str) -> bool {
-    if name != r"\pgfplotstableset" {
+    if name != "pgfplotstableset" {
         return options.contains("table/") || options.contains("/pgfplots/table");
     }
     crate::alignment::comma_parts(options).is_none_or(|parts| {
@@ -214,6 +530,33 @@ fn changes_table_reader(name: &str, options: &str) -> bool {
                 && !key.starts_with("every last row/")
         })
     })
+}
+
+fn table_read_range(source: &str, at: usize, data_end: usize, named: bool) -> Range<usize> {
+    let line_start = source[..at].rfind('\n').map_or(0, |at| at + 1);
+    let read_end = if named {
+        source[data_end..]
+            .find('\n')
+            .map_or(source.len(), |at| data_end + at)
+    } else {
+        data_end
+    };
+    line_start..read_end
+}
+
+fn table_row_separator(
+    options: &str,
+    named: bool,
+    inherited_reader: bool,
+    csv: bool,
+) -> Option<bool> {
+    if csv {
+        Some(false)
+    } else if !named || !inherited_reader {
+        slash_rows(options)
+    } else {
+        None
+    }
 }
 
 pub fn table_edits(
@@ -230,59 +573,72 @@ pub fn table_edits(
     let unit = config.config.indent.unit("tikz-path", "addplot");
     let mut plan = RuleEdits::default();
     let mut inherited_reader = false;
+    let mut csv_inherited_settings = false;
+    let mut local_table_load = None;
+    let analysis = parsed.analysis(&config.config);
     for token in parsed.tokens.as_deref().expect("plot tokens") {
         if token.kind != syntax::TokenKind::Command {
             continue;
         }
-        let name = &source[token.span.clone()];
-        if matches!(name, r"\pgfplotstableset" | r"\pgfplotsset" | r"\pgfkeys") {
-            let arg = crate::trivia::skip(source, token.span.end);
+        let Some((name, command_end)) = syntax::command_at(source, token.span.start) else {
+            continue;
+        };
+        let name = name.trim_end_matches('*');
+        if name == "usepackage"
+            && let Some(end) =
+                direct_table_package_load(source, token.span.start, command_end, &analysis, config)
+        {
+            local_table_load = Some((token.span.start, end));
+        }
+        if matches!(name, "pgfplotstableset" | "pgfplotsset" | "pgfkeys") {
+            let arg = crate::trivia::skip(source, command_end);
             if let Some(end) = syntax::balanced_end(source, arg, b'{', b'}') {
                 plan.reads.push(token.span.start..end);
                 let options = &source[arg + 1..end - 1];
-                inherited_reader |= changes_table_reader(name, options);
+                let changed_reader = changes_table_reader(name, options);
+                inherited_reader |= changed_reader;
+                csv_inherited_settings |= name == "pgfplotstableset" || changed_reader;
             }
             continue;
         }
-        let named = name == r"\pgfplotstableread";
+        let named = name == "pgfplotstableread";
         let args = match name {
-            r"\addplot" if config.config.breaks.pgfplots_tables => {
-                crate::packages::circuits_timing::plot_table(source, token.span.end)
+            "addplot" if config.config.breaks.pgfplots_tables => {
+                crate::packages::circuits_timing::plot_table(source, command_end)
             }
-            r"\pgfplotstableread"
-                if config.config.breaks.pgfplots_named_tables && !inherited_reader =>
-            {
-                crate::packages::circuits_timing::table_arguments(source, token.span.end)
+            "pgfplotstableread" if config.config.breaks.pgfplots_named_tables => {
+                crate::packages::circuits_timing::table_arguments(source, command_end)
             }
             _ => continue,
         };
         let Some((options, data)) = args else {
             continue;
         };
-        let line_start = source[..token.span.start]
-            .rfind('\n')
-            .map_or(0, |at| at + 1);
-        let read_end = if named {
-            source[data.end..]
-                .find('\n')
-                .map_or(source.len(), |at| data.end + at)
-        } else {
-            data.end
-        };
-        plan.reads.push(line_start..read_end);
-        // The lexical pass assigns this range only to a recognized package reader.
-        let owner = options.start..data.end;
-        let index = parsed.protected.partition_point(|r| r.end <= owner.start);
-        if parsed.protected.get(index) != Some(&owner) {
+        let read_range = table_read_range(source, token.span.start, data.end, named);
+        let line_start = read_range.start;
+        plan.reads.push(read_range);
+        // Token::Protected spans the complete package reader, while the
+        // table-specific options/data ranges are derived from its same opener.
+        if !parsed.tokens.as_deref().is_some_and(|tokens| {
+            tokens.iter().any(|token| {
+                token.kind == syntax::TokenKind::Protected
+                    && token.span.start <= options.start
+                    && token.span.end >= data.end
+            })
+        }) {
             continue;
         }
         let options = &source[options];
-        let Some(slash) = slash_rows(
-            options
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(""),
-        ) else {
+        let options_inner = options
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or("");
+        let csv = named
+            && csv_options(options_inner).is_some()
+            && local_table_load
+                .is_some_and(|load| strict_csv_prefix(token.span.start, load, &analysis, config))
+            && !csv_inherited_settings;
+        let Some(slash) = table_row_separator(options_inner, named, inherited_reader, csv) else {
             continue;
         };
         let line = &source[line_start..token.span.start];
@@ -292,7 +648,9 @@ pub fn table_edits(
             continue;
         }
         let original = &source[body.clone()];
-        let rendered = if named {
+        let rendered = if csv {
+            comma_rows(original, base, &unit, newline)
+        } else if named {
             named_rows(original, slash, base, &unit)
         } else {
             render(original, slash, base, &unit, newline)

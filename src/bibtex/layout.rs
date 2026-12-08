@@ -61,15 +61,20 @@ pub fn format_embedded(
             .iter()
             .any(|rule| rule.enabled && rule.scope == Scope::All)
     {
-        let mut settings = config.config.clone();
+        let replacements = config
+            .config
+            .replacements
+            .iter()
+            .filter(|rule| rule.scope != Scope::All)
+            .cloned()
+            .collect();
+        let mut settings = config.config.fragment_settings(replacements);
         if settings.output.final_newline == FinalNewline::Never {
             settings.output.final_newline = FinalNewline::Preserve;
         }
-        settings
-            .replacements
-            .retain(|rule| rule.scope != Scope::All);
         Some(
-            CompiledConfig::try_new(settings)
+            config
+                .fragment(crate::config::FragmentPolicy::EmbeddedFile, settings)
                 .map_err(|err| FormatError::Syntax(err.to_string()))?,
         )
     } else {

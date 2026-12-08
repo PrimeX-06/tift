@@ -31,7 +31,7 @@ pub struct MathRegion {
 
 struct MathInvocation {
     signature: math::Signature,
-    arguments: Vec<MathArgument>,
+    arguments: Range<usize>,
 }
 
 #[derive(Default)]
@@ -41,6 +41,7 @@ pub struct MathModes {
     source_overrides: HashSet<usize>,
     pub(super) relation_joins: HashSet<usize>,
     invocations: HashMap<usize, MathInvocation>,
+    arguments: Vec<MathArgument>,
     environments: HashMap<usize, usize>,
     literal_environments: HashMap<usize, Range<usize>>,
 }
@@ -79,15 +80,17 @@ impl MathModes {
             .drain()
             .map(|at| positions.position(at, InsertionSide::After))
             .collect::<Option<_>>()?;
-        let mut invocations = HashMap::with_capacity(self.invocations.len());
-        for (start, mut invocation) in self.invocations.drain() {
-            for argument in &mut invocation.arguments {
-                positions.remap_range(&mut argument.range)?;
-                positions.remap_range(&mut argument.body)?;
-            }
-            invocations.insert(positions.position(start, InsertionSide::After)?, invocation);
+        for argument in &mut self.arguments {
+            positions.remap_range(&mut argument.range)?;
+            positions.remap_range(&mut argument.body)?;
         }
-        self.invocations = invocations;
+        self.invocations = self
+            .invocations
+            .drain()
+            .map(|(start, invocation)| {
+                Some((positions.position(start, InsertionSide::After)?, invocation))
+            })
+            .collect::<Option<_>>()?;
         Some(())
     }
 
@@ -131,7 +134,7 @@ impl MathModes {
         signature: math::Signature,
     ) -> Cow<'_, [MathArgument]> {
         if let Some(invocation) = self.invocations.get(&at) {
-            let arguments = &invocation.arguments;
+            let arguments = &self.arguments[invocation.arguments.clone()];
             let count = arguments.partition_point(|argument| argument.range.end <= limit);
             return Cow::Borrowed(&arguments[..count]);
         }
@@ -319,7 +322,7 @@ impl MathModes {
         source: &str,
         config: &CompiledConfig,
         model: &SourceModel,
-        tokens: &[syntax::Token],
+        tokens: &[syntax::LayoutToken],
     ) {
         for token in tokens {
             if token.kind != TokenKind::Command {
@@ -363,24 +366,20 @@ impl MathModes {
                 continue;
             };
             let end = invocation_cursor(source, end, signature);
-            let invocation_arguments = model
-                .invocation_argument_ranges_at(token.span.start)
-                .map_or_else(
-                    || argument_ranges(source, end, source.len(), signature),
-                    |slots| {
-                        slots
-                            .iter()
-                            .filter_map(|slot| {
-                                Some(MathArgument {
-                                    range: slot.range.clone(),
-                                    body: slot.body.clone(),
-                                    domain: *signature.domains.as_bytes().get(slot.slot)?,
-                                })
-                            })
-                            .collect()
-                    },
-                );
-            for argument in &invocation_arguments {
+            let start = self.arguments.len();
+            if let Some(slots) = model.invocation_argument_ranges_at(token.span.start) {
+                self.arguments.extend(slots.iter().filter_map(|slot| {
+                    Some(MathArgument {
+                        range: slot.range.clone(),
+                        body: slot.body.clone(),
+                        domain: *signature.domains.as_bytes().get(slot.slot)?,
+                    })
+                }));
+            } else {
+                append_arguments(source, end, source.len(), signature, &mut self.arguments);
+            }
+            let invocation_arguments = start..self.arguments.len();
+            for argument in &self.arguments[invocation_arguments.clone()] {
                 if argument.domain == b'M' {
                     self.regions.push(MathRegion {
                         body: argument.body.clone(),
@@ -484,19 +483,32 @@ pub fn argument_ranges(
     limit: usize,
     signature: math::Signature,
 ) -> Vec<MathArgument> {
+    let mut arguments = Vec::new();
+    append_arguments(source, cursor, limit, signature, &mut arguments);
+    arguments
+}
+
+fn append_arguments(
+    source: &str,
+    cursor: usize,
+    limit: usize,
+    signature: math::Signature,
+    arguments: &mut Vec<MathArgument>,
+) {
     let Some(shape) = syntax::xparse::Signature::parse(signature.shape) else {
-        return Vec::new();
+        return;
     };
-    shape
-        .slot_ranges(source, cursor..limit)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|argument| {
-            Some(MathArgument {
-                range: argument.range,
-                body: argument.body,
-                domain: *signature.domains.as_bytes().get(argument.slot)?,
-            })
-        })
-        .collect()
+    let checkpoint = arguments.len();
+    let end = shape.scan(source, cursor..limit, |slot, _| {
+        if let Some(&domain) = signature.domains.as_bytes().get(slot.slot) {
+            arguments.push(MathArgument {
+                range: slot.range,
+                body: slot.body,
+                domain,
+            });
+        }
+    });
+    if end.is_none() {
+        arguments.truncate(checkpoint);
+    }
 }

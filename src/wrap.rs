@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod balanced;
 mod cjk_newline;
+mod package_text;
 mod typography;
 
 /// Selects how eligible prose breakpoints are chosen.
@@ -439,7 +440,7 @@ struct Region {
     newline_before: Option<Cow<'static, str>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Canonical {
     cjk_newlines: bool,
     text: String,
@@ -646,7 +647,14 @@ pub(crate) fn format_text_with_context<'s>(
     stage: Stage,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
-    format_text_with_arguments(source, config, stage, parsing, true)
+    format_text_with_arguments(
+        source,
+        config,
+        stage,
+        parsing,
+        true,
+        &mut ProseScratch::default(),
+    )
 }
 
 fn format_text_with_arguments<'s>(
@@ -655,6 +663,7 @@ fn format_text_with_arguments<'s>(
     stage: Stage,
     parsing: &mut ParseContext<'_>,
     arguments: bool,
+    scratch: &mut ProseScratch,
 ) -> Result<Cow<'s, str>, FormatError> {
     let wrap_here = config.config.wrap.mode != "preserve" && config.config.wrap.when == stage;
     let headings_here =
@@ -664,7 +673,8 @@ fn format_text_with_arguments<'s>(
         return Ok(Cow::Borrowed(source));
     }
     let mut output = if headings_here {
-        format_heading_arguments(source, config, parsing)?.map_or(Cow::Borrowed(source), Cow::Owned)
+        format_heading_arguments(source, config, parsing, scratch)?
+            .map_or(Cow::Borrowed(source), Cow::Owned)
     } else {
         Cow::Borrowed(source)
     };
@@ -705,6 +715,7 @@ fn format_text_with_arguments<'s>(
         preserve_lines,
         edits: EditPlan::new(),
         paragraph: None,
+        scratch,
         blocked_item: None,
     })
     .run()?
@@ -719,7 +730,7 @@ fn format_text_with_arguments<'s>(
         )
         && !config.text.text_commands.is_empty()
     {
-        let (formatted, unblocked) = format_text_arguments(&output, config, parsing)?;
+        let (formatted, unblocked) = format_text_arguments(&output, config, parsing, scratch)?;
         if let Cow::Owned(formatted) = formatted {
             output = Cow::Owned(formatted);
         }
@@ -728,7 +739,7 @@ fn format_text_with_arguments<'s>(
             // Reflow that newly available prose with the final argument text;
             // argument layout is already complete for this stage.
             if let Cow::Owned(formatted) =
-                format_text_with_arguments(&output, config, stage, parsing, false)?
+                format_text_with_arguments(&output, config, stage, parsing, false, scratch)?
             {
                 output = Cow::Owned(formatted);
             }
@@ -786,13 +797,20 @@ fn paragraph_opaque(
     Ok(opaque)
 }
 
-struct ParagraphPass<'a> {
+#[derive(Default)]
+struct ProseScratch {
+    canonical: Canonical,
+    balanced: balanced::Scratch,
+}
+
+struct ParagraphPass<'a, 'scratch> {
     cjk_text: Range<usize>,
     source: &'a str,
     config: &'a CompiledConfig,
     opaque: Vec<Range<usize>>,
     blocked: Vec<Range<usize>>,
     paragraph: Option<Paragraph>,
+    scratch: &'scratch mut ProseScratch,
     edits: EditPlan<'static>,
     blocked_item: Option<(usize, String)>,
     wrap_active: bool,
@@ -826,7 +844,7 @@ impl<'a> ProseLine<'a> {
     }
 }
 
-impl<'a> ParagraphPass<'a> {
+impl<'a> ParagraphPass<'a, '_> {
     fn run(mut self) -> Result<Cow<'a, str>, FormatError> {
         let source = self.source;
         let config = self.config;
@@ -933,6 +951,7 @@ impl<'a> ParagraphPass<'a> {
                         &self.opaque,
                         config,
                         self.sentences_active,
+                        &mut self.scratch.canonical,
                     )?
                 } else {
                     None
@@ -1292,6 +1311,7 @@ fn blocked_continuation(
     opaque: &[Range<usize>],
     config: &CompiledConfig,
     sentences_active: bool,
+    canonical: &mut Canonical,
 ) -> Result<Option<String>, FormatError> {
     if item_body(&source[range.clone()], &config.config.syntax.items).is_some() {
         return Ok(None);
@@ -1329,7 +1349,13 @@ fn blocked_continuation(
         space_before: paragraph.join_with_space,
         newline_before: paragraph_boundary(&paragraph.ending),
     });
-    let canonical = canonicalize(source, &regions, opaque, config.config.wrap.collapse_spaces);
+    canonicalize_into(
+        canonical,
+        source,
+        &regions,
+        opaque,
+        config.config.wrap.collapse_spaces,
+    );
     let excluded = config
         .text
         .sentence_exclude
@@ -1339,13 +1365,14 @@ fn blocked_continuation(
         .map_err(FormatError::Syntax)?
         .unwrap_or(false);
     if !excluded
-        && sentence_ranges(&canonical, &config.text)
+        && sentence_ranges(canonical, &config.text)
             .map_err(FormatError::Syntax)?
             .len()
             > 1
     {
         prefix.push_str(&config.config.sentences.indent);
     }
+    canonical.release_large_buffers();
     Ok(Some(prefix))
 }
 
@@ -1372,10 +1399,18 @@ fn paragraph_boundary(text: &str) -> Option<Cow<'static, str>> {
 /// Each segment ends with a printable, braced argument. Previous slots
 /// describe its optional short entry, colour, or float type.
 fn text_argument_signature(name: &str) -> Option<&'static [&'static str]> {
+    if package_text::legacy_command(name) {
+        return Some(if matches!(name, "intertext" | "shortintertext") {
+            &["m"]
+        } else {
+            &["mmm"]
+        });
+    }
     Some(match name {
-        "caption" | "caption*" | "footnote" | "footnotetext" => &["om"],
+        "caption" | "caption*" | "footnote" | "footnotetext" | "blockquote" => &["om"],
+        "longnewglossaryentry" => &["mmm"],
         "captionof" | "captionof*" => &["mom"],
-        "textcolor" => &["omm"],
+        "textcolor" | "href" => &["omm"],
         "bicaption" | "bisubcaption" | "subbicaption" => &["om", "om"],
         "bicaption*" | "bisubcaption*" | "subbicaption*" => &["m", "m"],
         "emph" | "textbf" | "textit" | "textsf" | "textrm" | "textsc" | "textnormal" | "textup"
@@ -1413,6 +1448,11 @@ fn default_text_commands() -> &'static [String] {
             "textsl",
             "underline",
             "textcolor",
+            "href",
+            "blockquote",
+            "intertext",
+            "shortintertext",
+            "longnewglossaryentry",
         ]
         .map(String::from)
         .into()
@@ -1425,6 +1465,9 @@ fn standard_arguments(
     name: &str,
     protected: &[Range<usize>],
 ) -> Option<Vec<Range<usize>>> {
+    if package_text::command(name) {
+        return None;
+    }
     let mut segments = text_argument_signature(name)?;
     if matches!(segments, ["om", "om"]) {
         let star = crate::trivia::skip(source, cursor);
@@ -1480,7 +1523,10 @@ fn safe_text_body(
                     return false;
                 };
                 let base = name.trim_end_matches('*');
-                if declared.contains(base) || config.config.syntax.commands.contains_key(base) {
+                if declared.contains(base)
+                    || config.config.syntax.commands.contains_key(base)
+                    || package_text::legacy_command(name)
+                {
                     return false;
                 }
                 if !matches!(
@@ -1575,31 +1621,48 @@ fn format_text_arguments<'s>(
     source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
+    scratch: &mut ProseScratch,
 ) -> Result<(Cow<'s, str>, bool), FormatError> {
     if !can_wrap_text_arguments(source, config) {
         return Ok((Cow::Borrowed(source), false));
     }
-    let mut protected = parsing.snapshot(source, false, false)?.protected.clone();
     let Ok(parsed) = parsing.snapshot(source, true, true) else {
         return Ok((Cow::Borrowed(source), false));
     };
     let blocks = parsed.blocks.as_deref().expect("text argument structure");
+    let declared = parsed.analysis(&config.config).declared_commands().clone();
+    let mut arguments = package_text::arguments(source, config, parsed, &declared);
+    let mut protected = parsed.protected.clone();
     for block in blocks {
         if block.kind == BlockKind::Environment && is_non_prose_environment(&block.name, config) {
             protected.push(block.begin.start..block.end.end);
         }
     }
     crate::ranges::merge_ranges(&mut protected);
-    let declared = if crate::syntax::has_analysis_declaration_tokens(source) {
-        let definitions = crate::syntax::macro_definitions_with_ranges(source, &protected);
-        crate::syntax::declared_command_names_with_ranges(source, &protected, &definitions)
-    } else {
-        HashSet::new()
-    };
+    collect_standard_text_arguments(source, config, &protected, &declared, &mut arguments);
+    arguments.sort_unstable_by_key(|(_, body)| body.start);
     let mut layout = ArgumentEdits::default();
+    let mut consumed = 0;
+    for (name, body) in arguments {
+        if body.start < consumed {
+            continue;
+        }
+        consumed = body.end;
+        layout.wrap_body(source, body, name, blocks, config, &declared, scratch);
+    }
+    Ok((layout.edits.apply_borrowing(source)?, layout.unblocked))
+}
+
+fn collect_standard_text_arguments<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+    protected: &[Range<usize>],
+    declared: &HashSet<String>,
+    arguments: &mut Vec<(&'s str, Range<usize>)>,
+) {
     let mut cursor = 0;
     while cursor < source.len() {
-        if let Some(range) = containing(cursor, &protected) {
+        if let Some(range) = containing(cursor, protected) {
             cursor = range.end;
             continue;
         }
@@ -1616,7 +1679,7 @@ fn format_text_arguments<'s>(
                     cursor,
                     open,
                     if open == b'{' { b'}' } else { b']' },
-                    &protected,
+                    protected,
                 )
                 .unwrap_or(source.len());
             }
@@ -1627,7 +1690,7 @@ fn format_text_arguments<'s>(
                     } else {
                         "\\]"
                     };
-                    cursor = math_end(source, cursor + 2, delimiter, &protected);
+                    cursor = math_end(source, cursor + 2, delimiter, protected);
                     continue;
                 }
                 let Some((name, end)) = crate::syntax::command_at(source, cursor) else {
@@ -1635,20 +1698,23 @@ fn format_text_arguments<'s>(
                     continue;
                 };
                 cursor = end;
-                if !is_wrappable_command(name, config, &declared) {
+                if package_text::command(name) {
                     continue;
                 }
-                let Some(bodies) = standard_arguments(source, cursor, name, &protected) else {
+                if !is_wrappable_command(name, config, declared) {
+                    continue;
+                }
+                let Some(bodies) = standard_arguments(source, cursor, name, protected) else {
                     continue;
                 };
                 for body in bodies {
                     cursor = body.end + 1;
-                    if intersects(body.clone(), &protected)
-                        || !safe_text_body(source, body.clone(), &declared, config)
+                    if intersects(body.clone(), protected)
+                        || !safe_text_body(source, body.clone(), declared, config)
                     {
                         continue;
                     }
-                    layout.wrap_body(source, body, name, blocks, config, &declared);
+                    arguments.push((name, body));
                 }
             }
             b'$' => {
@@ -1657,7 +1723,7 @@ fn format_text_arguments<'s>(
                 } else {
                     "$"
                 };
-                cursor = math_end(source, cursor + delimiter.len(), delimiter, &protected);
+                cursor = math_end(source, cursor + delimiter.len(), delimiter, protected);
             }
             _ => {
                 cursor += source[cursor..]
@@ -1668,7 +1734,6 @@ fn format_text_arguments<'s>(
             }
         }
     }
-    Ok((layout.edits.apply_borrowing(source)?, layout.unblocked))
 }
 
 fn is_wrappable_command(name: &str, config: &CompiledConfig, declared: &HashSet<String>) -> bool {
@@ -1691,6 +1756,7 @@ struct ArgumentEdits {
 }
 
 impl ArgumentEdits {
+    #[allow(clippy::too_many_arguments)]
     fn wrap_body(
         &mut self,
         source: &str,
@@ -1699,6 +1765,7 @@ impl ArgumentEdits {
         blocks: &[SharedBlock],
         config: &CompiledConfig,
         declared: &HashSet<String>,
+        scratch: &mut ProseScratch,
     ) {
         let original = &source[body.clone()];
         let pending = &source[self.copied..body.start];
@@ -1715,6 +1782,7 @@ impl ArgumentEdits {
             name,
             config,
             declared,
+            scratch,
         );
         if replacement != original {
             self.unblocked |= original.contains('\n') && !replacement.contains('\n');
@@ -1735,6 +1803,7 @@ fn format_heading_arguments(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
+    scratch: &mut ProseScratch,
 ) -> Result<Option<String>, FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("heading structure");
@@ -1808,6 +1877,7 @@ fn format_heading_arguments(
             name,
             config,
             declared,
+            scratch,
         );
         if replacement != source[body.clone()] {
             edits.replace(body, replacement);
@@ -1897,6 +1967,48 @@ fn protect_argument_words(canonical: &mut Canonical) {
     crate::ranges::merge_ranges(&mut canonical.opaque);
 }
 
+fn protect_short_prepositional_phrases(
+    canonical: &mut Canonical,
+    continuation: &str,
+    config: &CompiledConfig,
+) {
+    // These package bodies are plain prose. Keep a short English preposition
+    // with its following word rather than stranding it at a source-line end.
+    // Articles are deliberately not bound: that would join whole noun phrases.
+    static PHRASE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?i:of|to|in|on|at|by|for|from|with)[ \t]+[A-Za-z]+\b")
+            .expect("built-in prepositional-phrase pattern must compile")
+    });
+    let tab_width = config.config.indent.width;
+    let indent = display_width(continuation, 0, tab_width);
+    canonical.opaque.extend(
+        PHRASE
+            .find_iter(&canonical.text)
+            .filter(|phrase| {
+                indent + display_width(phrase.as_str(), indent, tab_width)
+                    <= config.config.wrap.columns
+            })
+            .map(|phrase| phrase.range()),
+    );
+    crate::ranges::merge_ranges(&mut canonical.opaque);
+}
+
+fn retain_argument_suffix(canonical: &mut Canonical, trailing: &str) -> usize {
+    // Measure the real trailing whitespace and closing brace with the final
+    // word, not with the header or every continuation line. Keeping this span
+    // atomic also prevents either emitter from putting the brace on its own.
+    let last_word = canonical
+        .text
+        .rfind([' ', '\t'])
+        .map_or(0, |space| space + 1);
+    canonical.text.push_str(trailing);
+    canonical.text.push('}');
+    canonical.opaque.push(last_word..canonical.text.len());
+    crate::ranges::merge_ranges(&mut canonical.opaque);
+    trailing.len() + 1
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wrap_text_argument(
     source: &str,
     body: Range<usize>,
@@ -1905,6 +2017,7 @@ fn wrap_text_argument(
     name: &str,
     config: &CompiledConfig,
     declared: &HashSet<String>,
+    scratch: &mut ProseScratch,
 ) -> String {
     let original = &source[body.clone()];
     let mut atoms = Vec::new();
@@ -1927,7 +2040,9 @@ fn wrap_text_argument(
             header,
             continuation,
             fallback_newline,
+            name,
             config,
+            scratch,
         )
     } else {
         wrap_argument_lines(
@@ -1938,6 +2053,7 @@ fn wrap_text_argument(
             name,
             fallback_newline,
             config,
+            scratch,
         )
     };
     if matches!(name, "author" | "thanks") && original.contains(r"\and") {
@@ -1966,7 +2082,9 @@ fn wrap_text_argument(
                 continuation,
                 continuation,
                 fallback_newline,
+                name,
                 config,
+                scratch,
             )
         } else {
             output
@@ -2036,6 +2154,7 @@ fn hanging_authors(
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_argument_lines(
     original: &str,
     atoms: &[Range<usize>],
@@ -2044,6 +2163,7 @@ fn wrap_argument_lines(
     name: &str,
     fallback_newline: &str,
     config: &CompiledConfig,
+    scratch: &mut ProseScratch,
 ) -> String {
     let mut output = String::with_capacity(original.len());
     let mut offset = 0;
@@ -2062,8 +2182,12 @@ fn wrap_argument_lines(
             space_before: false,
             newline_before: None,
         };
-        let mut canonical = canonicalize(original, &[region], atoms, false);
-        protect_argument_words(&mut canonical);
+        let canonical = &mut scratch.canonical;
+        canonicalize_into(canonical, original, &[region], atoms, false);
+        protect_argument_words(canonical);
+        if matches!(name, "href" | "blockquote") {
+            protect_short_prepositional_phrases(canonical, continuation, config);
+        }
         let external = if index == 0 { header } else { "" };
         let indent =
             if index > 0 && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph") {
@@ -2072,10 +2196,18 @@ fn wrap_argument_lines(
                 &content[..leading]
             };
         let prefix = format!("{external}{indent}");
+        let retained_suffix = if matches!(name, "href" | "blockquote")
+            && offset + line.len() == original.len()
+            && ending.is_empty()
+        {
+            retain_argument_suffix(canonical, &content[trailing..])
+        } else {
+            0
+        };
         let mut formatted = String::new();
         // The specialized emitter ignores no-space and huge-word break modes.
         emit_argument_layout(
-            &canonical,
+            canonical,
             &prefix,
             continuation,
             if ending.is_empty() {
@@ -2085,8 +2217,11 @@ fn wrap_argument_lines(
             },
             config,
             &mut formatted,
+            &mut scratch.balanced,
         );
-        output.push_str(&formatted[external.len()..]);
+        canonical.release_large_buffers();
+        scratch.balanced.release_large_buffers();
+        output.push_str(&formatted[external.len()..formatted.len() - retained_suffix]);
         output.push_str(&content[trailing..]);
         output.push_str(ending);
         offset += line.len();
@@ -2094,13 +2229,16 @@ fn wrap_argument_lines(
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrap_text_argument(
     original: &str,
     atoms: &[Range<usize>],
     header: &str,
     continuation: &str,
     newline: &str,
+    name: &str,
     config: &CompiledConfig,
+    scratch: &mut ProseScratch,
 ) -> String {
     let mut output = String::with_capacity(original.len());
     let mut lines = original.split_inclusive('\n').peekable();
@@ -2136,23 +2274,37 @@ fn rewrap_text_argument(
                 break (&content[end..], line_ending(current).unwrap_or(""));
             }
         };
-        let mut canonical = canonicalize(
+        let canonical = &mut scratch.canonical;
+        canonicalize_into(
+            canonical,
             original,
             &regions,
             atoms,
             config.config.wrap.collapse_spaces,
         );
-        protect_argument_words(&mut canonical);
+        protect_argument_words(canonical);
+        let package_body = matches!(name, "href" | "blockquote");
+        if package_body {
+            protect_short_prepositional_phrases(canonical, continuation, config);
+        }
+        let retained_suffix = if package_body && offset == original.len() && ending.is_empty() {
+            retain_argument_suffix(canonical, trailing)
+        } else {
+            0
+        };
         let mut formatted = String::new();
         emit_argument_layout(
-            &canonical,
+            canonical,
             &prefix,
             continuation,
             newline,
             config,
             &mut formatted,
+            &mut scratch.balanced,
         );
-        output.push_str(&formatted[external.len()..]);
+        canonical.release_large_buffers();
+        scratch.balanced.release_large_buffers();
+        output.push_str(&formatted[external.len()..formatted.len() - retained_suffix]);
         output.push_str(trailing);
         output.push_str(ending);
     }
@@ -2166,6 +2318,7 @@ fn emit_argument_layout(
     newline: &str,
     config: &CompiledConfig,
     output: &mut String,
+    balanced: &mut balanced::Scratch,
 ) {
     output.push_str(prefix);
     if config.config.wrap.strategy == WrapStrategy::Balanced
@@ -2178,6 +2331,7 @@ fn emit_argument_layout(
             balanced::Domain::Argument,
             config,
             output,
+            balanced,
         )
     {
         return;
@@ -2209,13 +2363,15 @@ fn emit_argument_layout(
     });
 }
 
-impl ParagraphPass<'_> {
+impl ParagraphPass<'_, '_> {
     fn flush(&mut self) -> Result<(), FormatError> {
         let Some(paragraph) = self.paragraph.take() else {
             return Ok(());
         };
         let config = self.config;
-        let mut canonical = canonicalize(
+        let canonical = &mut self.scratch.canonical;
+        canonicalize_into(
+            canonical,
             self.source,
             &paragraph.regions,
             &self.opaque,
@@ -2231,9 +2387,18 @@ impl ParagraphPass<'_> {
                 "wrap" | "stable" | "rewrap"
             )
         {
-            keep_prose_pairs(&mut canonical, &paragraph.continuation, config);
+            keep_prose_pairs(canonical, &paragraph.continuation, config);
         }
-        let output = self.render_paragraph(&paragraph, &canonical)?;
+        let output = Self::render_paragraph(
+            &paragraph,
+            canonical,
+            config,
+            self.wrap_active,
+            self.sentences_active,
+            &mut self.scratch.balanced,
+        )?;
+        canonical.release_large_buffers();
+        self.scratch.balanced.release_large_buffers();
         if output != self.source[paragraph.span.clone()] {
             self.edits.replace(paragraph.span, output);
         }
@@ -2241,13 +2406,13 @@ impl ParagraphPass<'_> {
     }
 
     fn render_paragraph(
-        &self,
         paragraph: &Paragraph,
         canonical: &Canonical,
+        config: &CompiledConfig,
+        wrap_active: bool,
+        sentences_active: bool,
+        balanced: &mut balanced::Scratch,
     ) -> Result<String, FormatError> {
-        let config = self.config;
-        let wrap_active = self.wrap_active;
-        let sentences_active = self.sentences_active;
         let sentence_excluded = config
             .text
             .sentence_exclude
@@ -2337,6 +2502,7 @@ impl ParagraphPass<'_> {
                 paragraph.comment,
                 config,
                 &mut output,
+                balanced,
             )?;
         }
         output.push_str(&paragraph.ending);
@@ -2345,6 +2511,17 @@ impl ParagraphPass<'_> {
 }
 
 impl Canonical {
+    fn release_large_buffers(&mut self) {
+        const LIMIT: usize = 256 * 1024;
+        if self.text.capacity() > LIMIT
+            || self.opaque.capacity() > LIMIT / size_of::<Range<usize>>()
+            || self.quantities.capacity() > LIMIT / size_of::<Range<usize>>()
+            || self.hard_breaks.capacity() > LIMIT / size_of::<HardBreak>()
+        {
+            *self = Self::default();
+        }
+    }
+
     fn hard_newline_at(&self, start: usize) -> Option<&str> {
         let index = self
             .hard_breaks
@@ -2363,7 +2540,7 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledC
         keep_initial_names(text, continuation, config, &mut pairs);
     }
     if wrap.keep_number_units {
-        text.quantities = quantity_ranges(text);
+        collect_quantity_ranges(text);
     }
     if wrap.keep_reference_names && text.text.contains("ref") {
         static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -2446,7 +2623,7 @@ fn keep_initial_names(
     }
 }
 
-fn quantity_ranges(text: &Canonical) -> Vec<Range<usize>> {
+fn collect_quantity_ranges(text: &mut Canonical) {
     static QUANTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t]+",
@@ -2456,37 +2633,38 @@ fn quantity_ranges(text: &Canonical) -> Vec<Range<usize>> {
         .expect("built-in quantity pattern must compile")
     });
     let word_char = |c: char| c == '_' || (c.is_alphanumeric() && !is_cjk(c));
-    QUANTITY
-        .find_iter(&text.text)
-        .map(|m| m.range())
-        .filter(|r| {
-            !intersects(r.clone(), &text.opaque)
-                && !text.text[..r.start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| word_char(c) || matches!(c, '\\' | '.'))
-                && !text.text[r.end..].chars().next().is_some_and(word_char)
-        })
-        .collect()
+    text.quantities.extend(
+        QUANTITY
+            .find_iter(&text.text)
+            .map(|m| m.range())
+            .filter(|r| {
+                !intersects(r.clone(), &text.opaque)
+                    && !text.text[..r.start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| word_char(c) || matches!(c, '\\' | '.'))
+                    && !text.text[r.end..].chars().next().is_some_and(word_char)
+            }),
+    );
 }
 
-fn canonicalize(
+fn canonicalize_into(
+    result: &mut Canonical,
     source: &str,
     regions: &[Region],
     opaque: &[Range<usize>],
     collapse: bool,
-) -> Canonical {
+) {
     let capacity = regions
         .iter()
         .map(|region| region.range.len())
         .sum::<usize>();
-    let mut result = Canonical {
-        cjk_newlines: false,
-        text: String::with_capacity(capacity),
-        opaque: Vec::new(),
-        quantities: Vec::new(),
-        hard_breaks: Vec::new(),
-    };
+    result.text.clear();
+    result.text.reserve(capacity);
+    result.cjk_newlines = false;
+    result.opaque.clear();
+    result.quantities.clear();
+    result.hard_breaks.clear();
     for region in regions {
         let text = &source[region.range.clone()];
         let start = region.range.start + text.len() - text.trim_start_matches([' ', '\t']).len();
@@ -2568,7 +2746,6 @@ fn canonicalize(
             }
         }
     }
-    result
 }
 
 fn sentence_ranges(text: &Canonical, config: &CompiledText) -> Result<Vec<Range<usize>>, String> {
@@ -2878,6 +3055,7 @@ fn emit_lines(
     comment: bool,
     config: &CompiledConfig,
     output: &mut String,
+    balanced: &mut balanced::Scratch,
 ) -> Result<(), FormatError> {
     let mut start = sentence.start;
     let mut current_prefix = prefix;
@@ -2900,6 +3078,7 @@ fn emit_lines(
                 comment,
                 config,
                 output,
+                balanced,
             )?;
             if wrap
                 && config.config.wrap.mode == "stable"
@@ -2937,6 +3116,7 @@ fn emit_lines(
         comment,
         config,
         output,
+        balanced,
     )
     .map(|_| ())
 }
@@ -3038,6 +3218,7 @@ fn emit_layout(
     comment: bool,
     config: &CompiledConfig,
     output: &mut String,
+    balanced: &mut balanced::Scratch,
 ) -> Result<Option<(usize, usize)>, FormatError> {
     output.push_str(prefix);
     if !wrap {
@@ -3057,6 +3238,7 @@ fn emit_layout(
             },
             config,
             output,
+            balanced,
         )?
     {
         return Ok(carry);

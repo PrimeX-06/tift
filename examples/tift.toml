@@ -7,6 +7,7 @@ beamer-columns = true # Indent the body of a standalone column command in Beamer
 pgfplots-panels = true # Indent each panel after a standalone \nextgroupplot.
 bibliography-items = true # Indent existing text lines after a standalone \bibitem.
 beamer-overprint = true # Indent overlay declarations inside overprint.
+beamer-onslide = true # 为普通平面 frame 中的声明式 \onslide 正文增加缩进。
 algpseudocode = true # Indent matched control flow inside algorithmic environments.
 maximum = 40
 
@@ -41,6 +42,7 @@ align-last-row-break = true
 align-content-after-row-break = false
 format-children = true
 multicolumn = true
+allow-full-span-overflow = true # Let a full-width multicolumn row extend beyond the data columns. Set false to widen them.
 column-spec = "preserve" # "expand" puts each literal column on its own line; "auto" uses wrap.columns.
 short-rows = "align"
 justification = "columns" # Follow recognized l/c/r specifications; "left" uses uniform left alignment.

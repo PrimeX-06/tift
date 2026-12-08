@@ -85,7 +85,12 @@ pub(crate) fn tree_edits(
             if let Some(root) = forest_root(tokens, header..env.body.end)
                 && !syntax::overlaps(&root, &parsed.protected)
             {
-                roots.push((root, false));
+                let context = analysis.model().invocation_context_at(env.begin.start);
+                let options_certain = context.has_package("forest")
+                    && !analysis.model().conditionals().iter().any(|region| {
+                        region.span.start < env.end.end && env.begin.start < region.span.end
+                    });
+                roots.push((root, false, options_certain));
             }
         }
     }
@@ -99,10 +104,10 @@ pub(crate) fn tree_edits(
                 .filter_map(|token| {
                     qtree_root(source, token, &analysis, &parsed.protected, &mut plan.reads)
                 })
-                .map(|root| (root, true)),
+                .map(|root| (root, true, false)),
         );
     }
-    roots.sort_by_key(|(range, _)| range.start);
+    roots.sort_by_key(|(range, _, _)| range.start);
     if directory
         && !config.config.syntax.commands.contains_key("dirtree")
         && !analysis.declared_commands().contains("dirtree")
@@ -110,7 +115,7 @@ pub(crate) fn tree_edits(
         collect_directory_edits(source, tokens, &parsed.protected, config, &mut plan);
     }
     let mut last_end = 0;
-    for (root, qtree) in roots {
+    for (root, qtree, options_certain) in roots {
         if root.start < last_end {
             continue;
         }
@@ -118,7 +123,7 @@ pub(crate) fn tree_edits(
         let line = source[..root.start].rfind('\n').map_or(0, |at| at + 1);
         let prefix = &source[line..root.start];
         let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
-        if let Some(text) = render(source, root.clone(), qtree, indent, config) {
+        if let Some(text) = render(source, root.clone(), qtree, options_certain, indent, config) {
             plan.edits.replace(root, text);
         }
     }
@@ -127,7 +132,7 @@ pub(crate) fn tree_edits(
 
 fn qtree_root(
     source: &str,
-    token: &syntax::Token,
+    token: &syntax::LayoutToken,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
     protected: &[Range<usize>],
     reads: &mut Vec<Range<usize>>,
@@ -160,7 +165,7 @@ fn qtree_root(
 
 fn collect_directory_edits(
     source: &str,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     protected: &[Range<usize>],
     config: &CompiledConfig,
     plan: &mut RuleEdits,
@@ -289,7 +294,7 @@ fn literal_directory_name(name: &str) -> bool {
     true
 }
 
-fn forest_root(tokens: &[syntax::Token], body: Range<usize>) -> Option<Range<usize>> {
+fn forest_root(tokens: &[syntax::LayoutToken], body: Range<usize>) -> Option<Range<usize>> {
     use syntax::TokenKind;
 
     let first = tokens.partition_point(|token| token.span.start < body.start);
@@ -330,7 +335,7 @@ pub(crate) enum ForestGroup<'s> {
 pub(crate) fn forest_groups<'s>(
     source: &'s str,
     body: Range<usize>,
-    tokens: &[syntax::Token],
+    tokens: &[syntax::LayoutToken],
     groups: &mut std::collections::HashMap<usize, ForestGroup<'s>>,
 ) {
     use syntax::TokenKind;
@@ -395,6 +400,193 @@ pub(crate) fn forest_groups<'s>(
             _ => key = None,
         }
     }
+}
+
+fn forest_option_edits(
+    source: &str,
+    root: &Range<usize>,
+    prefix: &str,
+    unit: &str,
+    config: &CompiledConfig,
+) -> Option<Vec<(Range<usize>, String)>> {
+    let mut at = root.start + 1;
+    let mut first_comma = None;
+    let mut child = None;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    while at < root.end {
+        match source.as_bytes()[at] {
+            b'%' | b'\\' | b'$' | b'#' | b'^' => return None,
+            b'{' => {
+                brace += 1;
+                if brace > 1 {
+                    return None;
+                }
+            }
+            b'}' => brace = brace.checked_sub(1)?,
+            b'[' if brace == 0 => {
+                if bracket == 0 {
+                    child = Some(at);
+                    break;
+                }
+                bracket += 1;
+            }
+            b']' if brace == 0 => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket = bracket.checked_sub(1)?;
+            }
+            b',' if brace == 0 && bracket == 0 => {
+                first_comma.get_or_insert(at);
+            }
+            _ => (),
+        }
+        at += source[at..].chars().next()?.len_utf8();
+    }
+    let comma = first_comma?;
+    let child = child?;
+    let content = source[root.start + 1..comma].trim();
+    if content.is_empty()
+        || !content
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" _-.:".contains(&byte))
+    {
+        return None;
+    }
+    let raw_options = &source[comma + 1..child];
+    let options_end = raw_options.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let options = &raw_options[..options_end];
+    let header_width = crate::wrap::display_width(prefix, 0, config.config.indent.width)
+        + crate::wrap::display_width(
+            &source[root.start..comma + 1 + options_end],
+            crate::wrap::display_width(prefix, 0, config.config.indent.width),
+            config.config.indent.width,
+        );
+    if options.is_empty()
+        || options.contains(['\n', '\r', '%'])
+        || header_width <= config.config.wrap.columns
+    {
+        return None;
+    }
+    if config.config.wrap.mode == "preserve" {
+        return None;
+    }
+    let spans = literal_forest_options(options)?;
+    if spans.is_empty()
+        || spans
+            .iter()
+            .any(|span| span.is_empty() || !safe_forest_option(&options[span.clone()]))
+    {
+        return None;
+    }
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let continuation_indent = capped_indent(prefix, unit, config);
+    let continuation = format!("{newline}{continuation_indent}");
+    let mut edits = Vec::new();
+    let first = &spans[0];
+    if first.start == 0
+        || !options[..first.start]
+            .bytes()
+            .all(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    edits.push((comma + 1..comma + 1 + first.start, continuation.clone()));
+    for span in spans.iter().skip(1) {
+        let previous_comma = options[..span.start].rfind(',')?;
+        let gap = &options[previous_comma + 1..span.start];
+        if gap.is_empty() || !gap.bytes().all(|byte| byte.is_ascii_whitespace()) {
+            return None;
+        }
+        edits.push((
+            comma + 1 + previous_comma + 1..comma + 1 + span.start,
+            continuation.clone(),
+        ));
+    }
+    Some(edits)
+}
+
+fn capped_indent(prefix: &str, unit: &str, config: &CompiledConfig) -> String {
+    let mut indent = format!("{prefix}{unit}");
+    if let Some(maximum) = config.config.indent.maximum {
+        let mut width = 0;
+        let mut length = 0;
+        for character in indent.chars() {
+            let next = if character == '\t' {
+                config.config.indent.width
+            } else {
+                1
+            };
+            if width + next > maximum {
+                break;
+            }
+            width += next;
+            length += character.len_utf8();
+        }
+        indent.truncate(length);
+    }
+    indent
+}
+
+fn literal_forest_options(options: &str) -> Option<Vec<Range<usize>>> {
+    let mut result = Vec::new();
+    let mut start = 0usize;
+    let mut brace = 0usize;
+    for (at, byte) in options.bytes().enumerate() {
+        match byte {
+            b'{' => {
+                brace += 1;
+                if brace > 1 {
+                    return None;
+                }
+            }
+            b'}' => brace = brace.checked_sub(1)?,
+            b',' if brace == 0 => {
+                let previous = &options[start..at];
+                let left = previous.len() - previous.trim_start_matches([' ', '\t']).len();
+                let right = previous.trim_end_matches([' ', '\t']).len();
+                if left >= right {
+                    return None;
+                }
+                result.push(start + left..start + right);
+                start = at + 1;
+            }
+            b'%' | b'\\' | b'$' | b'#' | b'^' => return None,
+            _ => (),
+        }
+    }
+    if brace != 0 {
+        return None;
+    }
+    let tail = &options[start..];
+    let left = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+    let right = tail.trim_end_matches([' ', '\t']).len();
+    if left >= right {
+        return None;
+    }
+    result.push(start + left..start + right);
+    Some(result)
+}
+
+fn safe_forest_option(option: &str) -> bool {
+    let option = option.trim();
+    if option.contains(['{', '}', '[', ']', '(', ')', '%', '\\', '$', '#', '^']) {
+        return false;
+    }
+    let (key, value) = option.split_once('=').unwrap_or((option, ""));
+    let key = key.trim();
+    matches!(
+        key,
+        "draw" | "rounded corners" | "minimum width" | "minimum height"
+    ) && value
+        .trim()
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b".-/".contains(&byte))
 }
 
 fn tree_boundaries(
@@ -494,6 +686,7 @@ fn render(
     source: &str,
     root: Range<usize>,
     qtree: bool,
+    options_certain: bool,
     prefix: &str,
     config: &CompiledConfig,
 ) -> Option<String> {
@@ -529,7 +722,11 @@ fn render(
     } else {
         "\n"
     };
-    let mut edits = Vec::new();
+    let mut edits = if qtree || !options_certain {
+        Vec::new()
+    } else {
+        forest_option_edits(source, &root, prefix, &unit, config).unwrap_or_default()
+    };
     for (position, depth) in boundaries {
         let mut start = position;
         while start > root.start && source.as_bytes()[start - 1].is_ascii_whitespace() {

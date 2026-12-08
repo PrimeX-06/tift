@@ -304,21 +304,21 @@ fn join_conditional_data(
     }
 }
 
-struct SourceImportEvent {
-    at: usize,
-    aliases: BTreeMap<String, Option<EnvironmentAlias>>,
-    arguments: BTreeMap<String, Option<EnvironmentArguments>>,
-    commands: BTreeMap<String, crate::config::ImportedCommand>,
+#[derive(Default)]
+struct SourceImportEvent<'a> {
+    aliases: BTreeMap<&'a str, &'a Option<EnvironmentAlias>>,
+    arguments: BTreeMap<&'a str, &'a Option<EnvironmentArguments>>,
+    commands: BTreeMap<&'a str, &'a crate::config::ImportedCommand>,
 }
 
-impl SourceImportEvent {
+impl SourceImportEvent<'_> {
     fn apply(
         &self,
         config: &Config,
         bindings: &mut HashMap<String, Binding>,
         scopes: &mut [BindingScope],
     ) {
-        for (name, alias) in &self.aliases {
+        for (&name, &alias) in &self.aliases {
             if !config.syntax.environment_aliases.contains_key(name) {
                 let command = self.commands.get(name);
                 let replacement = match alias {
@@ -350,7 +350,7 @@ impl SourceImportEvent {
                 );
             }
         }
-        for (name, signature) in &self.arguments {
+        for (&name, &signature) in &self.arguments {
             assign(
                 bindings,
                 scopes,
@@ -369,7 +369,7 @@ impl SourceImportEvent {
                 false,
             );
         }
-        for (name, command) in &self.commands {
+        for (&name, &command) in &self.commands {
             if !config.syntax.commands.contains_key(name) && !self.aliases.contains_key(name) {
                 assign(
                     bindings,
@@ -410,7 +410,7 @@ pub struct SourceModel {
     protection_diagnostics: usize,
     pub(crate) mismatch: Option<Range<usize>>,
     semantic: SemanticIndex,
-    pub(crate) structure: Option<(Vec<syntax::Token>, Vec<syntax::SharedBlock>)>,
+    pub(crate) structure: Option<(Vec<syntax::LayoutToken>, Vec<syntax::SharedBlock>)>,
 }
 
 /// Protected ranges, warnings and reader windows from the protection scan.
@@ -423,6 +423,7 @@ type Protection = (
 #[derive(Clone, Copy)]
 enum IndexPurpose<'a> {
     Document,
+    Formatting,
     Definitions,
     Exports,
     IndexedExports {
@@ -439,7 +440,102 @@ enum ExportTables {
     All,
 }
 
+enum ExportPass<'a> {
+    Aliases,
+    All(Option<&'a mut Option<ExportCheckpoint>>),
+}
+
 mod export_reuse;
+
+/// State after a fully consumed top-level declaration. The prefix may also
+/// contain terminated comments and literal class, package and file loaders.
+struct ExportCheckpoint {
+    end: usize,
+    bindings: HashMap<String, Binding>,
+    context: crate::packages::context::ContextIndex,
+    document_class: Option<String>,
+}
+
+impl ExportCheckpoint {
+    // Only accept these readers *before* a declaration the interpreter actually
+    // consumed. A cut at the end of a loader might still acquire a date option,
+    // filename or another operand when the next file is appended.
+    fn closed_preamble(mut gap: &str) -> bool {
+        loop {
+            gap = gap.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if gap.is_empty() {
+                return true;
+            }
+            if gap.starts_with('%') {
+                let Some((_, rest)) = gap.split_once('\n') else {
+                    return false;
+                };
+                gap = rest;
+                continue;
+            }
+            let Some((name, end)) = syntax::command_at(gap, 0) else {
+                return false;
+            };
+            if !matches!(
+                name,
+                "documentclass" | "usepackage" | "RequirePackage" | "input" | "include"
+            ) {
+                return false;
+            }
+            let mut args = gap[end..].trim_ascii_start();
+            if !matches!(name, "input" | "include") && args.starts_with('[') {
+                let Some((options, rest)) = args[1..].split_once(']') else {
+                    return false;
+                };
+                if !options.bytes().all(Self::literal_byte) {
+                    return false;
+                }
+                args = rest.trim_ascii_start();
+            }
+            let Some((value, rest)) = args.strip_prefix('{').and_then(|s| s.split_once('}')) else {
+                return false;
+            };
+            if value.is_empty() || !value.bytes().all(Self::literal_byte) {
+                return false;
+            }
+            gap = rest;
+        }
+    }
+
+    fn literal_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || b" -_./,=".contains(&byte)
+    }
+
+    fn settled_end(source: &str, mut end: usize, declarations: &[Declaration]) -> Option<usize> {
+        for declaration in declarations {
+            let span = &declaration.span;
+            if span.start < end || !Self::closed_preamble(&source[end..span.start]) {
+                return None;
+            }
+            let (name, _) = syntax::command_at(source, span.start)?;
+            if !matches!(
+                name,
+                "def"
+                    | "gdef"
+                    | "edef"
+                    | "xdef"
+                    | "newcommand"
+                    | "renewcommand"
+                    | "providecommand"
+                    | "NewDocumentCommand"
+                    | "RenewDocumentCommand"
+                    | "ProvideDocumentCommand"
+                    | "DeclareDocumentCommand"
+            ) || declaration.body.end.checked_add(1) != Some(span.end)
+                || source.as_bytes().get(declaration.body.end) != Some(&b'}')
+            {
+                return None;
+            }
+            end = span.end;
+        }
+        (end != 0 && source[end..].bytes().all(|b| b.is_ascii_whitespace())).then_some(end)
+    }
+}
 
 #[derive(Default)]
 struct ExportReaderPositions {
@@ -524,7 +620,7 @@ impl ExportReaderPositions {
             tokens,
             loaders.as_ref(),
             constructed,
-            ExportTables::Aliases,
+            ExportPass::Aliases,
         );
         (semantic.exported, loader_bytes)
     }
@@ -536,8 +632,12 @@ impl ExportReaderPositions {
         tokens: &[SourceToken],
         loaders: Option<&LoaderPositions>,
         constructed: PositionMap<(String, usize)>,
-        tables: ExportTables,
+        pass: ExportPass<'_>,
     ) -> SemanticIndex {
+        let (tables, checkpoint) = match pass {
+            ExportPass::Aliases => (ExportTables::Aliases, None),
+            ExportPass::All(checkpoint) => (ExportTables::All, checkpoint),
+        };
         let mut semantic = SemanticIndex::for_source(config, loaders);
         semantic.constructed = constructed;
         let groups = std::cell::RefCell::new(&mut self.groups);
@@ -547,7 +647,7 @@ impl ExportReaderPositions {
             semantic: &mut semantic,
             diagnostics: &mut Vec::new(),
         }
-        .index(
+        .index_from(
             config,
             loaders,
             IndexPurpose::IndexedExports {
@@ -556,6 +656,7 @@ impl ExportReaderPositions {
                 closing_group: &|open| groups.borrow_mut().closing_group(tokens, open),
                 tables,
             },
+            checkpoint,
         );
         semantic
     }
@@ -622,6 +723,8 @@ pub struct ProjectExportIndex {
     protection: syntax::ExportProtectionCursor,
     positions: ExportReaderPositions,
     projection: export_reuse::ExportProjection,
+    checkpoint: Option<ExportCheckpoint>,
+    last_semantic_start: usize,
     raw_loaders: Vec<usize>,
     last_lexed_bytes: usize,
     may_construct: bool,
@@ -636,6 +739,13 @@ impl ProjectExportIndex {
         self.last_lexed_bytes
     }
 
+    /// Byte boundary from which the most recent export interpretation resumed.
+    /// Zero indicates a full replay or a protection failure.
+    #[must_use]
+    pub const fn last_semantic_start(&self) -> usize {
+        self.last_semantic_start
+    }
+
     /// Protection from this index's last scan, when it covers exactly these
     /// bytes under these protection settings.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -645,6 +755,28 @@ impl ProjectExportIndex {
         config: &Config,
     ) -> Option<std::sync::Arc<Vec<Range<usize>>>> {
         self.protection.settled(source, config)
+    }
+
+    fn update_raw_loaders(&mut self, source: &str, restart: usize) -> LoaderPositions {
+        let raw = self.lexical.raw();
+        let keep = raw.partition_point(|token| token.span.end <= restart);
+        self.raw_loaders
+            .truncate(self.raw_loaders.partition_point(|&index| index < keep));
+        self.raw_loaders.extend(
+            raw.iter()
+                .enumerate()
+                .skip(keep)
+                .filter_map(|(index, token)| {
+                    token
+                        .control(source)
+                        .filter(|(name, _)| syntax::project_loader(name))
+                        .map(|_| index)
+                }),
+        );
+        SourceModel::loader_positions_from_tokens(
+            source,
+            self.raw_loaders.iter().map(|&index| &raw[index]),
+        )
     }
 
     /// The previous source must remain an exact prefix. Supplied ranges must be
@@ -659,28 +791,8 @@ impl ProjectExportIndex {
         let previous_len = self.lexical.raw().last().map_or(0, |token| token.span.end);
         let (restart, scanned_bytes) = self.lexical.append_raw(source);
         self.last_lexed_bytes = scanned_bytes;
-        let raw = self.lexical.raw();
-        let loaders = SourceModel::has_anchored_loader_events(config).then(|| {
-            let keep = raw.partition_point(|token| token.span.end <= restart);
-            self.raw_loaders
-                .truncate(self.raw_loaders.partition_point(|&index| index < keep));
-            self.raw_loaders
-                .extend(
-                    raw.iter()
-                        .enumerate()
-                        .skip(keep)
-                        .filter_map(|(index, token)| {
-                            token
-                                .control(source)
-                                .filter(|(name, _)| syntax::project_loader(name))
-                                .map(|_| index)
-                        }),
-                );
-            SourceModel::loader_positions_from_tokens(
-                source,
-                self.raw_loaders.iter().map(|&index| &raw[index]),
-            )
-        });
+        let loaders = SourceModel::has_anchored_loader_events(config)
+            .then(|| self.update_raw_loaders(source, restart));
         let restart = self
             .pending_restart
             .map_or(restart, |pending| pending.min(restart));
@@ -709,6 +821,8 @@ impl ProjectExportIndex {
                 }
                 Err(error) => {
                     self.pending_restart = Some(restart);
+                    self.checkpoint = None;
+                    self.last_semantic_start = 0;
                     return SourceModel::failed_document(
                         SourceDocument::new(source),
                         config,
@@ -721,7 +835,32 @@ impl ProjectExportIndex {
         };
         self.pending_restart = None;
         let (tokens, keep) = self.lexical.project(source, ranges, restart);
+        let stable_bytes = tokens
+            .get(keep)
+            .map_or(source.len(), |token| token.span.start);
         let (tokens, keep) = self.projection.update(source, config, tokens, keep);
+        let syntax = &config.syntax;
+        let resumable = !self.may_construct
+            && syntax.inferred_environment_aliases.is_empty()
+            && syntax.command_import_events.is_empty()
+            && syntax.environment_alias_events.is_empty()
+            && syntax.environment_argument_events.is_empty()
+            && syntax.package_load_events.is_empty()
+            && syntax.verbatim_environment_events.is_empty();
+        let stable_projection = tokens
+            .get(keep)
+            .map_or(source.len(), |token| token.span.start);
+        if !resumable
+            || self.checkpoint.as_ref().is_some_and(|saved| {
+                saved.end > stable_bytes.min(stable_projection)
+                    || tokens
+                        .get(tokens.partition_point(|t| t.span.end <= saved.end))
+                        .is_some_and(|token| token.span.start < saved.end)
+            })
+        {
+            self.checkpoint = None;
+        }
+        self.last_semantic_start = self.checkpoint.as_ref().map_or(0, |saved| saved.end);
         self.positions.truncate(keep);
         for (index, token) in tokens.iter().enumerate().skip(keep) {
             self.positions.observe(source, index, token);
@@ -738,7 +877,7 @@ impl ProjectExportIndex {
                 tokens,
                 loaders.as_ref(),
                 constructed,
-                ExportTables::All,
+                ExportPass::All(resumable.then_some(&mut self.checkpoint)),
             )
             .into_exports()
     }
@@ -755,13 +894,32 @@ impl SourceModel {
     /// Builds a model using the configuration and its precompiled syntax matchers.
     #[must_use]
     pub fn analyze(source: &str, config: &CompiledConfig) -> Self {
-        Self::build(source, &config.config, Some(config))
+        Self::build(
+            SourceDocument::new(source),
+            &config.config,
+            Some(config),
+            IndexPurpose::Document,
+        )
+    }
+
+    pub(crate) fn for_formatting(document: SourceDocument, config: &CompiledConfig) -> Self {
+        Self::build(
+            document,
+            &config.config,
+            Some(config),
+            IndexPurpose::Formatting,
+        )
     }
 
     /// Builds a model for UTF-8 source with the supplied settings.
     #[must_use]
     pub fn from_config(source: &str, config: &Config) -> Self {
-        Self::build(source, config, None)
+        Self::build(
+            SourceDocument::new(source),
+            config,
+            None,
+            IndexPurpose::Document,
+        )
     }
 
     /// Source metadata for the project loader without formatting validation.
@@ -803,8 +961,17 @@ impl SourceModel {
         config: &Config,
         error: &crate::FormatError,
     ) -> Self {
+        Self::failed_with_purpose(document, config, error, IndexPurpose::Document)
+    }
+
+    fn failed_with_purpose(
+        document: SourceDocument,
+        config: &Config,
+        error: &crate::FormatError,
+        purpose: IndexPurpose<'_>,
+    ) -> Self {
         let range = 0..document.len();
-        let mut model = Self::with_document(document, config, std::slice::from_ref(&range));
+        let mut model = Self::index_ranges(document, config, std::slice::from_ref(&range), purpose);
         model.record_error(error);
         model
     }
@@ -878,15 +1045,20 @@ impl SourceModel {
         Ok(model)
     }
 
-    fn build(source: &str, config: &Config, compiled: Option<&CompiledConfig>) -> Self {
-        let document = SourceDocument::new(source);
+    fn build(
+        document: SourceDocument,
+        config: &Config,
+        compiled: Option<&CompiledConfig>,
+        purpose: IndexPurpose<'_>,
+    ) -> Self {
+        let source = document.as_str();
         match Self::scan_document(
             document.clone(),
             config,
             compiled.map(CompiledConfig::compiled_syntax),
             None,
             true,
-            IndexPurpose::Document,
+            purpose,
         ) {
             Ok(mut model) => {
                 let owned = compiled
@@ -925,7 +1097,7 @@ impl SourceModel {
                 }
                 model
             }
-            Err(error) => Self::failed_document(document, config, &error),
+            Err(error) => Self::failed_with_purpose(document, config, &error, purpose),
         }
     }
 
@@ -1066,11 +1238,11 @@ impl SourceModel {
         )
     }
 
-    fn import_events(
+    fn import_events<'a>(
         source: &str,
-        config: &Config,
+        config: &'a Config,
         loader_positions: Option<&LoaderPositions>,
-    ) -> Vec<SourceImportEvent> {
+    ) -> Vec<(usize, SourceImportEvent<'a>)> {
         if config.syntax.environment_alias_events.is_empty()
             && config.syntax.environment_argument_events.is_empty()
             && config.syntax.command_import_events.is_empty()
@@ -1096,67 +1268,54 @@ impl SourceModel {
                     .map_or(source.len(), |n| start + n)
             })
         };
-        let mut result = Vec::new();
+        let mut groups = BTreeMap::<usize, SourceImportEvent<'_>>::new();
         for event in &config.syntax.environment_alias_events {
             if let Some(at) = offset(event.at, &event.loader) {
-                result.push(SourceImportEvent {
-                    at,
-                    aliases: event.aliases.clone(),
-                    arguments: BTreeMap::new(),
-                    commands: BTreeMap::new(),
-                });
+                groups.entry(at).or_default().aliases.extend(
+                    event
+                        .aliases
+                        .iter()
+                        .map(|(name, alias)| (name.as_str(), alias)),
+                );
             }
         }
         for event in &config.syntax.environment_argument_events {
             if let Some(at) = offset(event.at, &event.loader) {
-                result.push(SourceImportEvent {
-                    at,
-                    aliases: BTreeMap::new(),
-                    arguments: event.arguments.clone(),
-                    commands: BTreeMap::new(),
-                });
+                groups.entry(at).or_default().arguments.extend(
+                    event
+                        .arguments
+                        .iter()
+                        .map(|(name, args)| (name.as_str(), args)),
+                );
             }
         }
         for event in &config.syntax.command_import_events {
             if let Some(at) = offset(event.at, &event.loader) {
-                result.push(SourceImportEvent {
-                    at,
-                    aliases: BTreeMap::new(),
-                    arguments: BTreeMap::new(),
-                    commands: event.commands.clone(),
-                });
+                groups.entry(at).or_default().commands.extend(
+                    event
+                        .commands
+                        .iter()
+                        .map(|(name, command)| (name.as_str(), command)),
+                );
             }
         }
-        result.sort_by_key(|event| event.at);
-        let mut merged: Vec<SourceImportEvent> = Vec::new();
-        for event in result {
-            if let Some(previous) = merged.last_mut().filter(|previous| previous.at == event.at) {
-                previous.aliases.extend(event.aliases);
-                previous.arguments.extend(event.arguments);
-                previous.commands.extend(event.commands);
-            } else {
-                merged.push(event);
-            }
-        }
-        merged
+        groups.into_iter().collect()
     }
 
-    pub(crate) fn command_imports(
-        source: &str,
-        config: &Config,
-        loader_positions: Option<&LoaderPositions>,
-    ) -> Vec<crate::config::CommandImportEvent> {
+    pub(crate) fn command_imports<'a>(
+        source: &'a str,
+        config: &'a Config,
+        loader_positions: Option<&'a LoaderPositions>,
+    ) -> impl Iterator<Item = (usize, &'a crate::config::CommandImportEvent)> {
         config
             .syntax
             .command_import_events
             .iter()
-            .filter_map(|event| {
-                let mut event = event.clone();
-                event.at =
+            .filter_map(move |event| {
+                let at =
                     Self::import_offset(source, event.at, event.loader.as_ref(), loader_positions)?;
-                Some(event)
+                Some((at, event))
             })
-            .collect()
     }
 
     pub(crate) fn import_offset(
@@ -1192,7 +1351,7 @@ impl SourceModel {
         config: &Config,
         ranges: &[Range<usize>],
     ) -> Self {
-        Self::index_ranges(source, config, ranges, IndexPurpose::Document)
+        Self::index_ranges(source, config, ranges, IndexPurpose::Formatting)
     }
 
     pub(crate) fn for_definition_scan(
@@ -1324,9 +1483,61 @@ impl SourceModel {
             Some(config.compiled_syntax()),
             previous,
             true,
-            IndexPurpose::Document,
+            IndexPurpose::Formatting,
         )
     }
+
+    pub(crate) fn rescan_snapshot(
+        document: SourceDocument,
+        config: &CompiledConfig,
+        previous: Option<&mut std::rc::Rc<crate::source_analysis::AnalysisMemo>>,
+        change: Option<&crate::source_document::SourceChange>,
+    ) -> Result<Self, crate::FormatError> {
+        let Some(memo) = previous else {
+            return Self::rescan_document(document, config, None);
+        };
+        if Self::has_anchored_loader_events(&config.config)
+            || !memo.exclusive_model()
+            || std::rc::Rc::get_mut(memo).is_none()
+        {
+            return Self::rescan_document(document, config, memo.existing_model());
+        }
+        // Protection can fail. Finish it before moving the previous partition.
+        let mut windows = Vec::new();
+        let (ranges, diagnostics) = syntax::protection_snapshot(
+            document.as_str(),
+            &config.config,
+            Some(config.compiled_syntax()),
+            Some(&mut windows),
+            None,
+        )?;
+        let Self {
+            source: old_source,
+            mut tokens,
+            ..
+        } = std::rc::Rc::get_mut(memo)
+            .and_then(crate::source_analysis::AnalysisMemo::take_model)
+            .expect("exclusive semantic snapshot");
+        tokens.advance(
+            old_source.as_str(),
+            document.as_str(),
+            ranges.clone(),
+            change,
+        );
+        let mut model = Self::with_lexical_index(
+            document,
+            &config.config,
+            &ranges,
+            tokens,
+            None,
+            IndexPurpose::Formatting,
+        );
+        model.reader_windows = windows;
+        model.protection_diagnostics = diagnostics.len();
+        model.diagnostics.extend(diagnostics);
+        Ok(model)
+    }
+
     /// Returns the lexical partition in source order, with half-open byte spans.
     #[must_use]
     pub fn tokens(&self) -> &[SourceToken] {
@@ -1389,7 +1600,7 @@ impl SourceModel {
                 &ranges,
                 tokens,
                 None,
-                IndexPurpose::Document,
+                IndexPurpose::Formatting,
             );
             model.reader_windows = windows;
             model.protection_diagnostics = diagnostics.len();
@@ -1400,7 +1611,7 @@ impl SourceModel {
             document,
             &config.config,
             Some(self),
-            IndexPurpose::Document,
+            IndexPurpose::Formatting,
             |_, _| Ok((ranges, diagnostics, windows)),
         )
         .ok()
@@ -1420,8 +1631,12 @@ impl SourceModel {
         change: &crate::source_document::SourceChange,
     ) {
         let (document, ranges) = self.projected_protection(document, change);
-        self.tokens
-            .relex_in_place(self.source.as_str(), document.as_str(), ranges);
+        self.tokens.advance(
+            self.source.as_str(),
+            document.as_str(),
+            ranges,
+            Some(change),
+        );
         self.source = document;
         self.relocate_semantics(change);
     }
@@ -1448,7 +1663,9 @@ impl SourceModel {
         remove_local: impl FnOnce(&mut SemanticIndex),
     ) -> Self {
         let (document, ranges) = self.projected_protection(document, change);
-        let tokens = self.tokens.relex(self.source(), document.as_str(), &ranges);
+        let tokens =
+            self.tokens
+                .relex_with_change(self.source(), document.as_str(), &ranges, Some(change));
         let mut updated = Self {
             source: document,
             tokens,
@@ -2002,7 +2219,7 @@ impl SemanticReader<'_> {
                         }
                 })
         };
-        if matches!(purpose, IndexPurpose::Document)
+        if matches!(purpose, IndexPurpose::Document | IndexPurpose::Formatting)
             || !config.syntax.command_import_events.is_empty()
             || !config.syntax.environment_alias_events.is_empty()
             || !config.syntax.environment_argument_events.is_empty()
@@ -2191,17 +2408,30 @@ impl SemanticReader<'_> {
         Some((name, arguments))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Imports must be applied before resolving each token; its scope and conditional effects must be recorded before advancing past its consumed operands."
-    )]
     fn index(
         &mut self,
         config: &Config,
         loader_positions: Option<&LoaderPositions>,
         purpose: IndexPurpose<'_>,
     ) {
-        let record_invocations = matches!(purpose, IndexPurpose::Document | IndexPurpose::Exports);
+        self.index_from(config, loader_positions, purpose, None);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Source-ordered reader effects must settle before advancing to the next token."
+    )]
+    fn index_from(
+        &mut self,
+        config: &Config,
+        loader_positions: Option<&LoaderPositions>,
+        purpose: IndexPurpose<'_>,
+        continuation: Option<&mut Option<ExportCheckpoint>>,
+    ) {
+        let record_invocations = matches!(
+            purpose,
+            IndexPurpose::Document | IndexPurpose::Formatting | IndexPurpose::Exports
+        );
         let mut invocation_rules = InvocationRules::default();
         let stop_after = self.reader_limit(config, purpose);
         let transparent = self.transparent_groups(purpose);
@@ -2228,7 +2458,16 @@ impl SemanticReader<'_> {
             IndexPurpose::IndexedExports { closing_group, .. } => closing_group(index),
             _ => pairs.get(&index).copied(),
         };
-        let mut bindings = self.initial_bindings(config, purpose, &closing_group);
+        let mut continuation = continuation;
+        let prior = continuation.as_deref_mut().and_then(Option::take);
+        let start = prior.as_ref().map_or(0, |saved| saved.end);
+        let mut bindings = if let Some(saved) = prior {
+            self.semantic.context = saved.context;
+            self.semantic.document_class = saved.document_class;
+            saved.bindings
+        } else {
+            self.initial_bindings(config, purpose, &closing_group)
+        };
         let mut unresolved_alias_suffix: Option<usize> = None;
         let mut unconditional_document = false;
         let mut scopes = vec![BindingScope::default()];
@@ -2243,11 +2482,15 @@ impl SemanticReader<'_> {
         let imports = SourceModel::import_events(self.source, config, loader_positions);
         let mut import_index = 0;
         let mut restore_depth = None;
-        let mut pos = 0;
+        let mut pos = if start == 0 {
+            0
+        } else {
+            self.tokens.partition_point(|token| token.span.end <= start)
+        };
         'tokens: while pos < self.tokens.len() {
             if pos >= stop_after
                 && match purpose {
-                    IndexPurpose::Document => false,
+                    IndexPurpose::Document | IndexPurpose::Formatting => false,
                     IndexPurpose::Definitions => conditions.is_empty(),
                     IndexPurpose::Exports | IndexPurpose::IndexedExports { .. } => {
                         let depth = restore_depth.get_or_insert_with(|| {
@@ -2289,9 +2532,11 @@ impl SemanticReader<'_> {
             let certain = conditions.is_empty() && active_conditions.is_empty();
             while imports
                 .get(import_index)
-                .is_some_and(|event| event.at <= start)
+                .is_some_and(|(at, _)| *at <= start)
             {
-                imports[import_index].apply(config, &mut bindings, &mut scopes);
+                imports[import_index]
+                    .1
+                    .apply(config, &mut bindings, &mut scopes);
                 import_index += 1;
             }
             if token.kind == SourceTokenKind::OpenGroup {
@@ -3585,7 +3830,31 @@ impl SemanticReader<'_> {
                 pos + 1
             };
         }
-        self.finish_bindings(bindings, purpose);
+        if let Some(slot) = continuation
+            && scopes.len() == 1
+            && conditions.is_empty()
+            && pending_conditions.is_empty()
+            && active_conditions.is_empty()
+            && pending_operands.is_empty()
+            && foreach_variables.is_empty()
+            && conditional_proofs.is_empty()
+            && !global_prefix
+            && !unconditional_document
+            && unresolved_alias_suffix.is_none()
+            && self.diagnostics.is_empty()
+            && let Some(end) =
+                ExportCheckpoint::settled_end(self.source, start, &self.semantic.declarations)
+        {
+            self.export_bindings(&bindings);
+            *slot = Some(ExportCheckpoint {
+                end,
+                bindings,
+                context: self.semantic.context.clone(),
+                document_class: self.semantic.document_class.take(),
+            });
+        } else {
+            self.finish_bindings(bindings, purpose);
+        }
     }
 
     fn finish_bindings(&mut self, bindings: HashMap<String, Binding>, purpose: IndexPurpose<'_>) {
@@ -3611,6 +3880,16 @@ impl SemanticReader<'_> {
                 .collect();
             return;
         }
+        if matches!(purpose, IndexPurpose::Document | IndexPurpose::Formatting) {
+            self.register_bindings(&bindings);
+        }
+        if matches!(purpose, IndexPurpose::Formatting) {
+            return;
+        }
+        self.export_bindings(&bindings);
+    }
+
+    fn export_bindings(&mut self, bindings: &HashMap<String, Binding>) {
         for name in bindings.keys() {
             if let Some(letter) = name.strip_prefix("column:") {
                 let declaration = match &bindings[name].replacement {
@@ -3653,16 +3932,13 @@ impl SemanticReader<'_> {
             );
             if let Replacement::Boundary(alias) = &bindings[name].replacement {
                 self.semantic.exported.insert(name.clone(), alias.clone());
-            } else if bindings[name].candidate || resolve(name, &bindings).is_some() {
+            } else if bindings[name].candidate || resolve(name, bindings).is_some() {
                 self.semantic.exported_unknown.insert(name.clone());
             }
         }
-        if matches!(
-            purpose,
-            IndexPurpose::Exports | IndexPurpose::IndexedExports { .. }
-        ) {
-            return;
-        }
+    }
+
+    fn register_bindings(&mut self, bindings: &HashMap<String, Binding>) {
         // Every provider produces the same rule shape and enters the same
         // precedence resolver. Source scope has settled before export.
         for rule in self
@@ -3673,11 +3949,11 @@ impl SemanticReader<'_> {
         {
             register(&mut self.semantic.registry, rule.clone());
         }
-        for (name, binding) in &bindings {
+        for (name, binding) in bindings {
             if name.starts_with("environment:") {
                 continue;
             }
-            let meaning = binding_meaning(name, binding, &bindings).into();
+            let meaning = binding_meaning(name, binding, bindings).into();
             register(
                 &mut self.semantic.registry,
                 SyntaxRule {

@@ -742,13 +742,13 @@ pub fn domain_ranges(
 ) -> Option<Vec<Range<usize>>> {
     let signature = xparse::Signature::parse(shape)?;
     let cursor = signature.invocation_cursor(source, cursor);
-    let slots = signature.slot_ranges(source, cursor..source.len())?;
     let mut ranges = Vec::new();
-    for argument in slots {
+    signature.try_scan(source, cursor..source.len(), |argument, _| {
         if *domains.as_bytes().get(argument.slot)? == b'U' {
             ranges.push(argument.range);
         }
-    }
+        Some(())
+    })?;
     Some(ranges)
 }
 

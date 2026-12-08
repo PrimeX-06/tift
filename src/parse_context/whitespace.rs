@@ -159,6 +159,14 @@ impl ParseContext<'_> {
     /// a space is active. Inserted or deleted space must not join or split a
     /// control word, an argument or a moved boundary.
     pub(super) fn project_whitespace(&mut self, document: &SourceDocument) -> bool {
+        self.project_whitespace_change(document, None)
+    }
+
+    pub(super) fn project_whitespace_change(
+        &mut self,
+        document: &SourceDocument,
+        known: Option<&crate::source_document::SourceChange>,
+    ) -> bool {
         if !position_independent_grammar(self.config) {
             return false;
         }
@@ -173,7 +181,10 @@ impl ParseContext<'_> {
         if model.has_errors() || old.contains("^^") {
             return false;
         }
-        let Some(edits) = WhitespaceEdits::between(old, new) else {
+        let Some(edits) = known.map_or_else(
+            || WhitespaceEdits::between(old, new),
+            |change| WhitespaceEdits::for_change(old, new, Some(change)),
+        ) else {
             return false;
         };
         if edits.runs.is_empty() {

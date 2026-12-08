@@ -200,7 +200,17 @@ impl LexicalIndex {
     /// touching the first changed byte, since a command, comment, space run or
     /// CRLF can consume text appended at its end.
     pub(crate) fn relex(&self, old: &str, new: &str, protected: &[Range<usize>]) -> Self {
-        let (prefix, suffix) = self.reusable_bytes(old, new, protected);
+        self.relex_with_change(old, new, protected, None)
+    }
+
+    pub(crate) fn relex_with_change(
+        &self,
+        old: &str,
+        new: &str,
+        protected: &[Range<usize>],
+        change: Option<&crate::source_document::SourceChange>,
+    ) -> Self {
+        let (prefix, suffix) = self.reusable_bytes_for_change(old, new, protected, change);
         if prefix == 0 && suffix == 0 {
             return Self::new(new, protected);
         }
@@ -228,8 +238,14 @@ impl LexicalIndex {
         }
     }
 
-    pub(crate) fn relex_in_place(&mut self, old: &str, new: &str, protected: Vec<Range<usize>>) {
-        let (prefix, suffix) = self.reusable_bytes(old, new, &protected);
+    pub(crate) fn advance(
+        &mut self,
+        old: &str,
+        new: &str,
+        protected: Vec<Range<usize>>,
+        change: Option<&crate::source_document::SourceChange>,
+    ) {
+        let (prefix, suffix) = self.reusable_bytes_for_change(old, new, &protected, change);
         if prefix == 0 && suffix == 0 {
             self.tokens.clear();
             self.tokens.extend(SourceTokens::new(new, &protected));
@@ -246,12 +262,22 @@ impl LexicalIndex {
         self.protected = protected.into_boxed_slice();
     }
 
-    fn reusable_bytes(&self, old: &str, new: &str, protected: &[Range<usize>]) -> (usize, usize) {
-        let mut prefix = old
-            .bytes()
-            .zip(new.bytes())
-            .position(|(a, b)| a != b)
-            .unwrap_or_else(|| old.len().min(new.len()));
+    fn reusable_bytes_for_change(
+        &self,
+        old: &str,
+        new: &str,
+        protected: &[Range<usize>],
+        change: Option<&crate::source_document::SourceChange>,
+    ) -> (usize, usize) {
+        let mut prefix = change.map_or_else(
+            || {
+                old.bytes()
+                    .zip(new.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| old.len().min(new.len()))
+            },
+            |change| change.old.start,
+        );
         let same_ranges = self
             .protected
             .iter()
@@ -267,12 +293,17 @@ impl LexicalIndex {
         // Two Unicode scalars can start with the same byte while only one
         // continues a control word. Restart before that whole scalar.
         prefix = old.floor_char_boundary(prefix);
-        let mut suffix = old.as_bytes()[prefix..]
-            .iter()
-            .rev()
-            .zip(new.as_bytes()[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let mut suffix = change.map_or_else(
+            || {
+                old.as_bytes()[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(new.as_bytes()[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            },
+            |change| old.len() - change.old.end,
+        );
         // A shifted protection interval agrees only when both boundaries
         // have the same distance from the end of their respective source.
         let old_ranges = &self.protected;

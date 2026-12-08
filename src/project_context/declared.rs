@@ -95,7 +95,7 @@ pub(super) fn store(
 }
 
 pub(super) mod files {
-    use super::super::{Config, FileImports, FileState, InferredSyntax};
+    use super::super::{FileImports, FileState, InferredSyntax};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -115,7 +115,10 @@ pub(super) mod files {
                         .entry((&options.syntax, &options.protect))
                         .or_insert_with(|| {
                             let index = table.len();
-                            table.push(InferredSyntax::from_config(options));
+                            table.push(InferredSyntax::from_domains(
+                                &options.syntax,
+                                &options.protect,
+                            ));
                             index
                         })
                 });
@@ -130,10 +133,9 @@ pub(super) mod files {
     ) -> Result<HashMap<PathBuf, FileState>, D::Error> {
         type Entry = (PathBuf, usize, Option<usize>, FileImports);
         let (table, entries) = <(Vec<InferredSyntax>, Vec<Entry>)>::deserialize(deserializer)?;
-        let base = Config::default();
         let table: Vec<_> = table
             .into_iter()
-            .map(|options| Arc::new(options.apply(&base)))
+            .map(|options| Arc::new(options.into_semantics()))
             .collect();
         entries
             .into_iter()

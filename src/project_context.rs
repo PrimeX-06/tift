@@ -23,6 +23,8 @@ mod protection_run;
 use protection_run::ProtectionRun;
 mod dynamic_inputs;
 
+pub mod analysis_key;
+pub use analysis_key::ProjectAnalysisKey;
 mod declared;
 
 mod standalone;
@@ -357,7 +359,8 @@ pub enum ProjectDependency {
 pub struct ProjectSnapshot {
     chapter_context: bool,
     chapter: OnceLock<(PreparedSource, Option<String>)>,
-    declared: Mutex<HashMap<(usize, PathBuf), RootSlot>>,
+    declared: Mutex<HashMap<(ProjectAnalysisKey, PathBuf), RootSlot>>,
+    analysis_keys: Mutex<HashMap<usize, (Arc<CompiledConfig>, ProjectAnalysisKey)>>,
     sources: Arc<Sources>,
     cache_enabled: bool,
     reports: Option<Box<ProjectReports>>,
@@ -671,12 +674,40 @@ impl ProjectSnapshot {
         self.build_inner(dependency, base, selected, Some(ready))
     }
 
+    pub(super) fn group_key(
+        &self,
+        dependency: &ProjectDependency,
+        base: &Arc<CompiledConfig>,
+    ) -> ProjectAnalysisKey {
+        let identity = Arc::as_ptr(base) as usize;
+        if !matches!(dependency, ProjectDependency::Root(_)) {
+            return ProjectAnalysisKey::Instance(identity);
+        }
+        self.analysis_key(base)
+    }
+
+    fn analysis_key(&self, base: &Arc<CompiledConfig>) -> ProjectAnalysisKey {
+        let identity = Arc::as_ptr(base) as usize;
+        let Ok(mut keys) = self.analysis_keys.lock() else {
+            return ProjectAnalysisKey::Instance(identity);
+        };
+        keys.entry(identity)
+            .or_insert_with(|| {
+                let key = analysis_key::fingerprint(&base.config, true).map_or(
+                    ProjectAnalysisKey::Instance(identity),
+                    ProjectAnalysisKey::Digest,
+                );
+                (Arc::clone(base), key)
+            })
+            .1
+    }
+
     fn declared_graph(
         &self,
         root: &Path,
         base: &Arc<CompiledConfig>,
     ) -> Result<Arc<PreparedGraph>, String> {
-        let key = (Arc::as_ptr(base) as usize, root.to_owned());
+        let key = (self.analysis_key(base), root.to_owned());
         let slot = Arc::clone(
             self.declared
                 .lock()
@@ -835,6 +866,7 @@ impl ProjectSnapshot {
             }
         } else if cache_enabled {
             graph.cache_root = Some(root.to_owned());
+            graph.cache_base = Some(Arc::clone(base));
         }
         let source = self
             .sources
@@ -923,7 +955,8 @@ impl ProjectContext {
                 .as_ref()
                 .is_some_and(ProjectCache::has_saved_entries)
             && (graph.cache_root.is_none() || ProjectCache::absent(root, &base.config));
-        let predict_config = &base.config;
+        let reader = base.config.for_declaration_reader();
+        let predict_config = &reader;
         let traced = graph.trace.is_some();
         let predict = predict.then(|| {
             let selected = graph.selected.clone();
@@ -957,7 +990,7 @@ impl ProjectContext {
             let result = self.expand_inputs(
                 root,
                 source,
-                base,
+                (base, &reader),
                 graph,
                 schedule,
                 &mut |path, state, versions| {
@@ -1035,10 +1068,10 @@ type CompiledStateSlot = Arc<OnceLock<Result<Arc<CompiledConfig>, String>>>;
 type FileReady<'a> = dyn FnMut(&Path, Arc<CompiledConfig>) + 'a;
 
 #[derive(Default)]
-struct CompiledStates(Mutex<HashMap<u64, Vec<CompiledState>>>);
+struct CompiledStates(Mutex<HashMap<(usize, u64), Vec<CompiledState>>>);
 
 struct CompiledState {
-    options: Arc<Config>,
+    options: Arc<ProjectSemanticState>,
     imports: Option<FileImports>,
     slot: CompiledStateSlot,
 }
@@ -1047,7 +1080,7 @@ impl CompiledStates {
     fn resolve(
         &self,
         base: &Arc<CompiledConfig>,
-        options: &Arc<Config>,
+        options: &Arc<ProjectSemanticState>,
         file: Option<(&FileState, &DeclarationVersions)>,
     ) -> Result<Arc<CompiledConfig>, String> {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1057,7 +1090,9 @@ impl CompiledStates {
         key.hash(&mut hash);
         let slot = {
             let mut states = self.0.lock().map_err(|_| "compiled state index poisoned")?;
-            let bucket = states.entry(hash.finish()).or_default();
+            let bucket = states
+                .entry((Arc::as_ptr(base) as usize, hash.finish()))
+                .or_default();
             let hit = bucket
                 .iter()
                 .find(|state| {
@@ -1282,6 +1317,7 @@ struct InputGraph {
     selected: HashSet<PathBuf>,
     trace: Option<Box<ProjectTrace>>,
     cache_root: Option<PathBuf>,
+    cache_base: Option<Arc<CompiledConfig>>,
     cache: Option<ProjectCache>,
     cache_complete_graph: bool,
     checkpoint_exports: Option<(blake3::Hash, Arc<DeclarationSnapshot>)>,
@@ -1299,7 +1335,7 @@ struct InputGraph {
     exact_exports: Option<(usize, Arc<DeclarationSnapshot>)>,
     versions: DeclarationVersions,
     version_snapshot: Arc<DeclarationSnapshot>,
-    inferred_exports: Option<(usize, DeclarationSnapshot)>,
+    inferred_exports: Option<(usize, Arc<DeclarationSnapshot>)>,
     // Literal binding targets, including definitions with unknown signatures.
     // Their calls may invalidate later dynamic names and must stay in history.
     binding_targets: HashSet<String>,
@@ -1320,9 +1356,23 @@ struct InputGraph {
     metrics: Option<ProjectMetrics>,
 }
 
+struct ProjectSemanticState {
+    syntax: SyntaxConfig,
+    protect: ProtectConfig,
+}
+
+impl From<Config> for ProjectSemanticState {
+    fn from(options: Config) -> Self {
+        Self {
+            syntax: options.syntax,
+            protect: options.protect,
+        }
+    }
+}
+
 struct FileState {
     end: usize,
-    options: Option<Arc<Config>>,
+    options: Option<Arc<ProjectSemanticState>>,
     imports: FileImports,
 }
 
@@ -1455,27 +1505,38 @@ struct InferredSyntax {
 
 impl InferredSyntax {
     fn from_config(options: &Config) -> Self {
+        Self::from_domains(&options.syntax, &options.protect)
+    }
+
+    fn from_domains(syntax: &SyntaxConfig, protect: &ProtectConfig) -> Self {
+        let mut syntax = syntax.clone();
         Self {
-            syntax: options.syntax.clone(),
-            protect: options.protect.clone(),
-            aliases: options.syntax.inferred_environment_aliases.clone(),
-            arguments: options.syntax.inferred_environment_arguments.clone(),
+            aliases: std::mem::take(&mut syntax.inferred_environment_aliases),
+            arguments: std::mem::take(&mut syntax.inferred_environment_arguments),
+            syntax,
+            protect: protect.clone(),
+        }
+    }
+
+    fn into_semantics(mut self) -> ProjectSemanticState {
+        self.syntax.inferred_environment_aliases = self.aliases;
+        self.syntax.inferred_environment_arguments = self.arguments;
+        ProjectSemanticState {
+            syntax: self.syntax,
+            protect: self.protect,
         }
     }
 
     fn apply(self, base: &Config) -> Config {
-        let mut config = base.clone();
-        config.syntax = self.syntax;
-        config.syntax.inferred_environment_aliases = self.aliases;
-        config.syntax.inferred_environment_arguments = self.arguments;
-        config.protect = self.protect;
-        config
+        let state = self.into_semantics();
+        base.with_semantics(state.syntax, state.protect)
     }
 }
 
 struct DeclarationMemo {
     revision: u64,
     options: Arc<Config>,
+    semantic: OnceLock<Arc<ProjectSemanticState>>,
     safe: bool,
     independent_append_safe: bool,
     reader_settled: bool,
@@ -1493,6 +1554,17 @@ enum DeclarationBoundary {
     Current,
     BeforeSeparator,
     RootEnd,
+}
+
+impl DeclarationBoundary {
+    const fn checkpoint_kind(self, policy_refused: bool) -> u8 {
+        match (self, policy_refused) {
+            (Self::RootEnd, false) => 4,
+            (Self::RootEnd, true) => 5,
+            (_, false) => 1,
+            (_, true) => 2,
+        }
+    }
 }
 
 struct LiteralInputState {
@@ -1799,7 +1871,8 @@ impl InputGraph {
             return None;
         }
         if let Some(root) = self.cache_root.take() {
-            self.cache = ProjectCache::open(&root, config);
+            let base = self.cache_base.take();
+            self.cache = ProjectCache::open(&root, base.as_ref().map_or(config, |c| &c.config));
         }
         let cache = self.cache.as_mut()?;
         let full = self.full_hash.of(&self.source);
@@ -1848,17 +1921,21 @@ impl InputGraph {
         self.declaration_snapshot_with_preview(config, None)
     }
 
+    fn current_declaration_snapshot(&self) -> Option<&Arc<DeclarationSnapshot>> {
+        self.declarations.as_ref().or_else(|| {
+            self.pending_snapshot
+                .as_ref()
+                .filter(|(end, _)| *end == self.source.len())
+                .map(|(_, snapshot)| snapshot)
+        })
+    }
+
     fn declaration_snapshot_with_preview(
         &mut self,
         config: &Config,
         preview: Option<&syntax::DeclarationIndex>,
     ) -> Arc<DeclarationSnapshot> {
-        if let Some(snapshot) = &self.declarations {
-            return Arc::clone(snapshot);
-        }
-        if let Some((end, snapshot)) = &self.pending_snapshot
-            && *end == self.source.len()
-        {
+        if let Some(snapshot) = self.current_declaration_snapshot() {
             return Arc::clone(snapshot);
         }
         let key = if self.cache_complete_graph {
@@ -1886,7 +1963,7 @@ impl InputGraph {
                     if let Some(metrics) = &mut self.metrics {
                         metrics.export_ahead_hits += 1;
                     }
-                    exports.clone()
+                    exports
                 }
                 _ => {
                     let protection = if self.source.has_compactions() {
@@ -1896,26 +1973,34 @@ impl InputGraph {
                             .unwrap_or(&self.declaration_index)
                             .protected_prefix(&self.source)
                     };
-                    let ahead = protection
+                    let run = self.protection_run.as_ref();
+                    let borrowed = protection
                         .is_none()
-                        .then(|| self.protection_run.as_ref()?.at(&self.source))
+                        .then(|| run?.at(&self.source))
                         .flatten();
-                    let protection = protection.or(ahead);
+                    let ahead = (protection.is_none() && borrowed.is_none())
+                        .then(|| run?.shared_at(&self.source))
+                        .flatten();
+                    let protection = protection
+                        .or(borrowed)
+                        .or_else(|| ahead.as_ref().map(|ranges| ranges.as_slice()));
                     let exports = self.export_index.snapshot(&self.source, config, protection);
                     if let (Some(metrics), Some(started)) = (&mut self.metrics, started) {
                         metrics.export_calls += 1;
-                        metrics.export_ahead_hits += usize::from(ahead.is_some());
+                        metrics.export_ahead_hits +=
+                            usize::from(borrowed.is_some() || ahead.is_some());
                         metrics.export_input_bytes += self.source.len();
-                        metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
+                        metrics.record_export_index(&self.export_index);
                         if protection.is_none() {
                             metrics.export_protection_input_bytes += self.source.len();
                         }
                         metrics.export_elapsed += started.elapsed();
                         eprintln!(
-                            "trace: project-export: end={}, raw-read={}, protection={}, \
+                            "trace: project-export: end={}, raw-read={}, semantic-start={}, protection={}, \
                                 elapsed={:.3} ms",
                             self.source.len(),
                             self.export_index.last_lexed_bytes(),
+                            self.export_index.last_semantic_start(),
                             if protection.is_some() {
                                 "shared"
                             } else {
@@ -1924,7 +2009,7 @@ impl InputGraph {
                             started.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    exports
+                    Arc::new(exports)
                 }
             };
             let boundary =
@@ -1932,7 +2017,7 @@ impl InputGraph {
             if let Some(key) = &key {
                 self.save_export_checkpoint(key, &exports, boundary);
             }
-            (Arc::new(exports), boundary)
+            (exports, boundary)
         };
         if let Some(key) = key {
             self.checkpoint_exports = Some((blake3::hash(key.as_bytes()), Arc::clone(&snapshot)));
@@ -2057,6 +2142,9 @@ impl InputGraph {
         self.has_short_verbs |= mentions_short_verbs(source);
         self.record_binding_targets(source);
         self.source.append(source);
+        if let Some(run) = &self.protection_run {
+            run.advance(self.source.len());
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -2109,6 +2197,9 @@ impl InputGraph {
             }
             self.has_short_verbs |= mentions_short_verbs(source);
             self.source.append_compacted(source);
+            if let Some(run) = &self.protection_run {
+                run.advance(self.source.len());
+            }
             self.revision = self.revision.wrapping_add(1);
         } else {
             self.append(source);
@@ -2276,7 +2367,7 @@ impl InputGraph {
                     && syntax::project_export_boundary(&self.source[self.export_boundary_end..])
             })
         {
-            self.declarations = Some(Arc::new(exports));
+            self.declarations = Some(exports);
             if self.source.ends_with('\n') {
                 self.export_boundary_end = self.source.len();
             }
@@ -2321,12 +2412,7 @@ impl InputGraph {
             return Ok(Arc::clone(&memo.options));
         }
 
-        let key_kind = match (location, self.boundary_policy_refused) {
-            (DeclarationBoundary::RootEnd, false) => 4,
-            (DeclarationBoundary::RootEnd, true) => 5,
-            (_, false) => 1,
-            (_, true) => 2,
-        };
+        let key_kind = location.checkpoint_kind(self.boundary_policy_refused);
         let key = self.checkpoint(key_kind, "", config);
         if self.cache.is_some() || self.cache_root.is_some() {
             self.index_history
@@ -2342,13 +2428,21 @@ impl InputGraph {
         let (inferred, independent_append_safe, safe, refused, reader_settled) =
             if let Some((options, append, safe, refused, reader)) = cached {
                 self.deferred_scans.push(self.source.inference_len());
-                (options.apply(config), append, safe, refused, reader)
+                (
+                    Arc::new(options.apply(config)),
+                    append,
+                    safe,
+                    refused,
+                    reader,
+                )
             } else {
                 let result = self.scan_boundary(config, location);
                 let (inferred, independent_append_safe, inferred_boundary) = result
                     .or_else(|error| {
                         if self.source.has_compactions() {
-                            syntax::infer_declaration_config_with_reuse(&self.source, config)
+                            syntax::infer_declaration_config_with_reuse(&self.source, config).map(
+                                |(options, safe, boundary)| (Arc::new(options), safe, boundary),
+                            )
                         } else {
                             Err(error)
                         }
@@ -2387,15 +2481,22 @@ impl InputGraph {
             .filter(|memo| {
                 memo.options.syntax == inferred.syntax && memo.options.protect == inferred.protect
             })
-            .map_or_else(|| Arc::new(inferred), |memo| Arc::clone(&memo.options));
+            .map_or(inferred, |memo| Arc::clone(&memo.options));
         let compiled = self
             .last_options
             .as_ref()
             .filter(|memo| memo.options.syntax == options.syntax)
             .and_then(|memo| memo.compiled.as_ref().map(Arc::clone))
             .or_else(|| syntax::compile(&options.syntax).ok().map(Arc::new));
+        let semantic = self
+            .last_options
+            .as_mut()
+            .filter(|memo| Arc::ptr_eq(&memo.options, &options))
+            .map(|memo| std::mem::take(&mut memo.semantic))
+            .unwrap_or_default();
         self.last_options = Some(DeclarationMemo {
             revision: self.revision,
+            semantic,
             options: Arc::clone(&options),
             safe,
             independent_append_safe,
@@ -2409,7 +2510,7 @@ impl InputGraph {
         &mut self,
         config: &Config,
         location: DeclarationBoundary,
-    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+    ) -> Result<(Arc<Config>, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
         self.restore_index(config);
         let started = self.metrics.as_ref().map(|_| Instant::now());
         let mut reader_elapsed = None;
@@ -2430,7 +2531,7 @@ impl InputGraph {
                 .and_then(|run| run.shared_at(&self.source))
         {
             self.declaration_index
-                .supply_protection(&self.source, config, Arc::clone(ranges));
+                .supply_protection(&self.source, config, ranges);
         } else if predicted.is_none()
             && !self.source.has_compactions()
             && let Some(ranges) = self.export_index.settled_protection(&self.source, config)
@@ -2452,19 +2553,18 @@ impl InputGraph {
             if let Some(exports) = &state.exports {
                 self.inferred_exports = Some((self.source.len(), exports.clone()));
             }
-            let mut options = state.options.clone();
-            if location == DeclarationBoundary::RootEnd {
-                options
-                    .syntax
-                    .inferred_environment_aliases
-                    .clone_from(&config.syntax.inferred_environment_aliases);
-            }
-            Ok((options, state.independent, state.boundary))
+            Ok((
+                state.options(config, location != DeclarationBoundary::RootEnd),
+                state.independent,
+                state.boundary,
+            ))
         } else if location == DeclarationBoundary::RootEnd {
-            self.declaration_index.infer_without_exported_aliases(
-                self.inference.prefix(&self.source, self.source.len()),
-                config,
-            )
+            self.declaration_index
+                .infer_without_exported_aliases(
+                    self.inference.prefix(&self.source, self.source.len()),
+                    config,
+                )
+                .map(|(options, safe, boundary)| (Arc::new(options), safe, boundary))
         } else if (self.source.has_compactions() || self.protection_run.is_none())
             && location == DeclarationBoundary::BeforeSeparator
             && self.declarations.is_none()
@@ -2477,8 +2577,10 @@ impl InputGraph {
                 .is_some_and(ProjectCache::has_saved_entries)
         {
             self.scan_with_parallel_exports(config, started, &mut reader_elapsed)
+                .map(|(options, safe, boundary)| (Arc::new(options), safe, boundary))
         } else {
             self.scan_with_current_exports(config)
+                .map(|(options, safe, boundary)| (Arc::new(options), safe, boundary))
         };
         let work = self.declaration_index.scan_work();
         let protection_bytes = self.declaration_index.protection_scan_bytes();
@@ -2515,8 +2617,12 @@ impl InputGraph {
                 let protection = self
                     .protection_run
                     .as_ref()
-                    .and_then(|run| run.at(&self.source));
-                let exports = self.export_index.snapshot(&self.source, config, protection);
+                    .and_then(|run| run.shared_at(&self.source));
+                let exports = self.export_index.snapshot(
+                    &self.source,
+                    config,
+                    protection.as_ref().map(|r| r.as_slice()),
+                );
                 (
                     exports,
                     started.map(|start| start.elapsed()),
@@ -2524,13 +2630,13 @@ impl InputGraph {
                 )
             },
         );
-        self.inferred_exports = Some((self.source.len(), exports));
+        self.inferred_exports = Some((self.source.len(), Arc::new(exports)));
         if let (Some(metrics), Some(elapsed)) = (&mut self.metrics, export_elapsed) {
             metrics.export_calls += 1;
             metrics.export_input_bytes += self.source.len();
             metrics.export_ahead_hits += usize::from(ahead);
             metrics.export_protection_input_bytes += usize::from(!ahead) * self.source.len();
-            metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
+            metrics.record_export_index(&self.export_index);
             metrics.export_elapsed += elapsed;
         }
         self.source.full.truncate(end);
@@ -2559,9 +2665,9 @@ impl InputGraph {
                 &mut exports,
             );
             if let Some(exports) = exports {
-                self.inferred_exports = Some((self.source.len(), exports));
+                self.inferred_exports = Some((self.source.len(), Arc::new(exports)));
                 if let Some(metrics) = &mut self.metrics {
-                    metrics.export_lexed_bytes += self.export_index.last_lexed_bytes();
+                    metrics.record_export_index(&self.export_index);
                 }
             }
             result
@@ -2591,15 +2697,8 @@ impl InputGraph {
                 .as_ref()
                 .and_then(|run| run.suffix_state(&self.source, suffix, false))
         {
-            let mut options = state.options.clone();
-            if !dynamic {
-                options
-                    .syntax
-                    .inferred_environment_aliases
-                    .clone_from(&config.syntax.inferred_environment_aliases);
-            }
             return Ok(PreparedPrefix {
-                options: Arc::new(options),
+                options: state.options(config, dynamic),
                 reusable: false,
                 preview: None,
             });
@@ -2664,34 +2763,29 @@ impl InputGraph {
                 .as_ref()
                 .and_then(|run| run.shared_at(&self.source))
         {
-            preview_index.supply_protection(&self.source, config, Arc::clone(ranges));
+            preview_index.supply_protection(&self.source, config, ranges);
         }
         let inferred = if let Some(state) = predicted {
             preview_index = state.reader.clone();
-            let mut options = state.options.clone();
-            if !dynamic {
-                options
-                    .syntax
-                    .inferred_environment_aliases
-                    .clone_from(&config.syntax.inferred_environment_aliases);
-            }
-            Ok((options, state.independent, state.boundary))
+            Ok(state.options(config, dynamic))
         } else if dynamic {
             syntax::infer_declaration_config_indexed(
                 self.inference.prefix(&self.source, self.source.len()),
                 config,
                 &mut preview_index,
             )
+            .map(|(options, _, _)| Arc::new(options))
         } else {
-            preview_index.infer_without_exported_aliases(
-                self.inference.prefix(&self.source, self.source.len()),
-                config,
-            )
+            preview_index
+                .infer_without_exported_aliases(
+                    self.inference.prefix(&self.source, self.source.len()),
+                    config,
+                )
+                .map(|(options, _, _)| Arc::new(options))
         }
-        .map(|(options, _, _)| options)
         .or_else(|error| {
             if self.source.has_compactions() {
-                syntax::infer_declaration_config(&self.source, config)
+                syntax::infer_declaration_config(&self.source, config).map(Arc::new)
             } else {
                 Err(error)
             }
@@ -2707,7 +2801,7 @@ impl InputGraph {
         }
         inferred
             .map(|options| PreparedPrefix {
-                options: Arc::new(options),
+                options,
                 reusable: false,
                 preview: (!self.source.has_compactions()).then_some(preview_index),
             })
@@ -2731,7 +2825,7 @@ impl InputGraph {
             self.source.full.push_str(suffix);
             let result = run.shared_at(&self.source).and_then(|ranges| {
                 let mut reader = self.declaration_index.clone();
-                reader.supply_protection(&self.source, config, Arc::clone(ranges));
+                reader.supply_protection(&self.source, config, ranges);
                 reader.literal_loader_shadowed(&self.source, config, command)
             });
             self.source.full.truncate(previous);
@@ -2892,12 +2986,11 @@ impl ProjectContext {
         &mut self,
         root: &Path,
         input_source: Arc<ImportSource>,
-        compiled: &CompiledConfig,
+        (compiled, config): (&CompiledConfig, &Config),
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
         ready: &mut dyn FnMut(&Path, &FileState, &DeclarationVersions) -> bool,
     ) -> Result<(), String> {
-        let config = &compiled.config;
         let mut active = HashSet::from([root.to_path_buf()]);
         let mut stack = vec![InputFrame::new(
             root.to_path_buf(),
@@ -2909,6 +3002,11 @@ impl ProjectContext {
         )];
         while let Some(frame) = stack.last_mut() {
             graph.take_forecast();
+            if let (Some(run), Some(schedule)) = (&graph.protection_run, schedule)
+                && run.refill_due()
+            {
+                schedule(Arc::clone(run));
+            }
             if let Some(pending) = &mut frame.pending {
                 let options = Arc::clone(&pending.options);
                 if let Some(child) = pending.children.next() {
@@ -2938,7 +3036,7 @@ impl ProjectContext {
                     frame.finish_loader(before, config, graph);
                 }
             } else if let Some(pending) =
-                self.next_loader(frame, root, compiled, &active, graph, schedule)?
+                self.next_loader(frame, root, (compiled, config), &active, graph, schedule)?
             {
                 frame.pending = Some(pending);
             } else {
@@ -3101,12 +3199,11 @@ impl ProjectContext {
         &mut self,
         frame: &mut InputFrame,
         root: &Path,
-        compiled: &CompiledConfig,
+        (compiled, config): (&CompiledConfig, &Config),
         active: &HashSet<PathBuf>,
         graph: &mut InputGraph,
         schedule: Option<&dyn Fn(Arc<ProtectionRun>)>,
     ) -> Result<Option<PendingLoader>, String> {
-        let config = &compiled.config;
         let input_source = Arc::clone(&frame.file);
         let source = input_source.text.as_str();
         let cursor = frame.cursor;
@@ -3469,7 +3566,14 @@ impl InputFrame {
                 .last_options
                 .as_ref()
                 .filter(|memo| memo.revision == graph.revision);
-            let options = memo.map(|memo| Arc::clone(&memo.options));
+            let options = memo.map(|memo| {
+                Arc::clone(memo.semantic.get_or_init(|| {
+                    Arc::new(ProjectSemanticState {
+                        syntax: memo.options.syntax.clone(),
+                        protect: memo.options.protect.clone(),
+                    })
+                }))
+            });
             let state = FileState {
                 end: graph.source.len(),
                 options,
@@ -3687,8 +3791,17 @@ impl PreparedProject {
     /// Expand imports once in TeX execution order, then use the frozen
     /// declarations of each file independently.
     pub(super) fn for_source(&self, path: &Path, source: &str) -> Result<PreparedSource, String> {
+        self.for_effective_source(path, source, &self.base)
+    }
+
+    pub(super) fn for_effective_source(
+        &self,
+        path: &Path,
+        source: &str,
+        base: &Arc<CompiledConfig>,
+    ) -> Result<PreparedSource, String> {
         let started = self.trace.then(Instant::now);
-        let result = self.prepare_source(path, source);
+        let result = self.prepare_source(path, source, base);
         if let Some(started) = started {
             eprintln!(
                 "trace: {}: project-config: elapsed={:.3} ms",
@@ -3699,11 +3812,15 @@ impl PreparedProject {
         result
     }
 
-    fn prepare_source(&self, path: &Path, source: &str) -> Result<PreparedSource, String> {
-        let config = &self.base;
+    fn prepare_source(
+        &self,
+        path: &Path,
+        source: &str,
+        config: &Arc<CompiledConfig>,
+    ) -> Result<PreparedSource, String> {
         let Some(graph) = &self.graph else {
             return Ok(PreparedSource {
-                config: Arc::clone(config),
+                config: Arc::clone(&self.base),
                 input_graph: self.chapter_fingerprint,
             });
         };
@@ -3721,7 +3838,7 @@ impl PreparedProject {
                     }
                 })
                 .map_err(|error| format!("{}: project declarations: {error}", path.display()))?;
-            Arc::new(options)
+            Arc::new(ProjectSemanticState::from(options))
         } else {
             // A not-yet-included chapter can use the explicit root's
             // preamble without importing unrelated chapters.
@@ -3743,7 +3860,7 @@ impl PreparedProject {
             {
                 options.syntax.entry_short_verbs = active;
             }
-            Arc::new(options)
+            Arc::new(ProjectSemanticState::from(options))
         };
         let config = self.compiled_states.resolve(
             config,
@@ -3897,7 +4014,7 @@ fn root_marker(source: &str, config: &CompiledConfig) -> Result<Option<String>, 
         if syntax::is_protected(percent, &ranges) {
             continue;
         }
-        let tokens = syntax::lex_with_ranges(prefix, &options, compiled, &ranges)
+        let tokens = syntax::lex_layout_ranges(prefix, &options, compiled, &ranges)
             .map_err(|error| error.to_string())?;
         let mut depth = 0usize;
         let mut environments = 0usize;
@@ -3958,7 +4075,7 @@ fn literal_inputs_with_syntax(
     let protected = syntax::protected_ranges_with_syntax(source, &options, compiled)
         .map_err(|error| error.to_string())?;
     let tokens = {
-        syntax::lex_with_ranges(source, &options, compiled, &protected)
+        syntax::lex_layout_ranges(source, &options, compiled, &protected)
             .map_err(|error| error.to_string())?
     };
     let mut inputs = Vec::new();

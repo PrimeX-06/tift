@@ -8,6 +8,42 @@ use crate::config::CommandRule;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+/// Indent only complete, parameterless definitions inside the bookmark hook.
+pub fn bookmark_definitions(group: &str, base: &str, unit: &str) -> Option<String> {
+    let (opening, rest) = group.split_once('\n')?;
+    let after_brace = opening.strip_prefix('{')?.trim_start();
+    if !after_brace.is_empty() && !after_brace.starts_with('%') {
+        return None;
+    }
+    let (body, closing) = rest.rsplit_once('\n')?;
+    if closing.trim_start_matches([' ', '\t']) != "}" {
+        return None;
+    }
+    let mut rendered = format!("{opening}\n");
+    for physical in body.split('\n') {
+        let line = physical.trim_start_matches([' ', '\t']);
+        let (command, end) = crate::syntax::command_at(line, 0)?;
+        if command != "def" {
+            return None;
+        }
+        let (target, end) = crate::syntax::command_at(line, crate::trivia::skip(line, end))?;
+        if !target.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let end = crate::syntax::balanced_end(line, crate::trivia::skip(line, end), b'{', b'}')?;
+        let tail = line[end..].trim_start();
+        if !tail.is_empty() && !tail.starts_with('%') {
+            return None;
+        }
+        rendered.push_str(base);
+        rendered.push_str(unit);
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    rendered.push_str(closing);
+    (rendered != group).then_some(rendered)
+}
+
 pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // paracol.sty:1989--1995,2089--2091: [left columns]*{total}[span].
@@ -121,6 +157,15 @@ command_signatures! {
     // geometry.sty:1169--1208. restoregeometry consumes no argument.
     "geometry" | "newgeometry" | "savegeometry" | "loadgeometry" => "m",
     "restoregeometry" => "",
+}
+
+pub fn context_command_signature(
+    _source: &str,
+    name: &str,
+    _cursor: usize,
+    context: &crate::packages::InvocationContext<'_>,
+) -> Option<&'static str> {
+    (name == "href" && context.has_package("hyperref")).then_some("omm")
 }
 
 pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {

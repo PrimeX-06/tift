@@ -86,7 +86,7 @@ impl<'opaque> Layout<'opaque> {
 
     pub(super) fn extract<'a>(
         self,
-        rows: &mut [MeasuredRow<'a>],
+        rows: &mut [MeasuredRow<'a, '_>],
         source: &'a str,
         width: Width,
     ) -> Option<Labels<'a>> {
@@ -219,7 +219,7 @@ impl<'source> Labels<'source> {
         &mut self,
         output: &str,
         end: usize,
-        row: &MeasuredRow<'source>,
+        row: &MeasuredRow<'source, '_>,
         align_break: bool,
         settings: &AlignmentConfig,
         tab_width: usize,

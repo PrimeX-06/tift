@@ -28,6 +28,22 @@ struct Boundary {
 const MAX_BREAKS: usize = 8192;
 const MAX_EDGES: usize = 131_072;
 
+#[derive(Default)]
+pub(super) struct Scratch {
+    breaks: Vec<Boundary>,
+    costs: Vec<i64>,
+    next: Vec<usize>,
+}
+
+impl Scratch {
+    pub(super) fn release_large_buffers(&mut self) {
+        // Scores and back-pointers already have a small hard limit (MAX_BREAKS).
+        if self.breaks.capacity() > 256 * 1024 / size_of::<Boundary>() {
+            self.breaks = Vec::new();
+        }
+    }
+}
+
 type Carry = Option<(usize, usize)>;
 
 /// The caller has emitted the first prefix. Return None to use streaming layout;
@@ -42,6 +58,7 @@ pub(super) fn emit(
     domain: Domain<'_>,
     config: &CompiledConfig,
     output: &mut String,
+    scratch: &mut Scratch,
 ) -> Result<Option<Carry>, FormatError> {
     let wrap = &config.config.wrap;
     let tab = config.config.indent.width;
@@ -56,14 +73,28 @@ pub(super) fn emit(
     if source.contains('\t') || (wrap.huge == "break" && matches!(domain, Domain::Prose { .. })) {
         return Ok(None);
     }
-    let Some(breaks) = paragraph_boundaries(text, range.clone(), domain, config, newline)? else {
+    let Scratch {
+        breaks,
+        costs,
+        next,
+    } = scratch;
+    if !paragraph_boundaries(text, range.clone(), domain, config, newline, breaks)? {
         return Ok(None);
-    };
+    }
     let comment = matches!(domain, Domain::Prose { comment: true, .. });
     let continuation_width = display_width(continuation, 0, tab);
-    let Some(next) = plan(&breaks, first_width, continuation_width, wrap.columns) else {
+    if plan(
+        breaks,
+        first_width,
+        continuation_width,
+        wrap.columns,
+        costs,
+        next,
+    )
+    .is_none()
+    {
         return Ok(None);
-    };
+    }
     let mut start = range.start;
     let mut i = 0;
     let mut carry = None;
@@ -95,7 +126,8 @@ fn paragraph_boundaries(
     domain: Domain,
     config: &CompiledConfig,
     newline: &str,
-) -> Result<Option<Vec<Boundary>>, FormatError> {
+    breaks: &mut Vec<Boundary>,
+) -> Result<bool, FormatError> {
     let wrap = &config.config.wrap;
     let tab = config.config.indent.width;
     let argument_sentences;
@@ -116,7 +148,7 @@ fn paragraph_boundaries(
         let first = sentences.partition_point(|s| s.start < range.start);
         sentences[first..].iter().map(|s| s.start).peekable()
     });
-    let mut breaks = Vec::new();
+    breaks.clear();
     let mut offset = range.start;
     let mut column = 0;
     let mut first = true;
@@ -184,7 +216,7 @@ fn paragraph_boundaries(
         return Err(error);
     }
     if breaks.len() > MAX_BREAKS || breaks.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     column += display_width(&text.text[offset..range.end], column, tab);
     breaks.push(Boundary {
@@ -194,7 +226,7 @@ fn paragraph_boundaries(
         suffix_width: 0,
         bonus: 0,
     });
-    Ok(Some(breaks))
+    Ok(true)
 }
 
 fn fits_first_line(source: &str, mut column: usize, columns: usize, tab: usize) -> bool {
@@ -227,7 +259,9 @@ fn plan(
     first: usize,
     continuation: usize,
     columns: usize,
-) -> Option<Vec<usize>> {
+    costs: &mut Vec<i64>,
+    next: &mut Vec<usize>,
+) -> Option<()> {
     let n = breaks.len();
     // Continuation lines share one capacity. Cache their ordinary edge costs
     // for common line widths, keeping storage bounded for arbitrary settings.
@@ -239,8 +273,9 @@ fn plan(
             *penalty = DEMERITS[slack_percent(gap, common)];
         }
     }
-    let mut costs = vec![i64::MAX; n + 1];
-    let mut next = vec![0; n];
+    costs.clear();
+    costs.resize(n + 1, i64::MAX);
+    next.resize(n, 0);
     costs[n] = 0;
     let mut edges = 0;
     for i in (0..n).rev() {
@@ -286,7 +321,7 @@ fn plan(
         costs[i] = best;
         next[i] = best_end;
     }
-    (costs[0] != i64::MAX).then_some(next)
+    (costs[0] != i64::MAX).then_some(())
 }
 
 // With rightskip stretch of 1/5 line, 100 * (slack/stretch)^3 is p^3/80

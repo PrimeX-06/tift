@@ -298,7 +298,9 @@ fn format_documented_math<'s>(
         source,
         &docstrip::literal_regions(source, config.config.docinput_listing)?,
     );
-    let source_model = SourceModel::analyze(&documentation, documentation_config);
+    let documentation =
+        crate::source_document::SourceDocument::from_shared(std::sync::Arc::new(documentation));
+    let source_model = SourceModel::for_formatting(documentation.clone(), documentation_config);
     // Each contiguous documentation fragment already received normal layout. A
     // shared math pass can additionally resolve scopes spanning a listing when
     // the complete documentation view has a validated token and block tree.
@@ -635,7 +637,32 @@ fn valid_sized_delimiters(source: &str, range: &Range<usize>, modes: &MathModes)
     depth == 0
 }
 
+#[derive(Default)]
+struct GapScratch {
+    links: Vec<usize>,
+    keep: Vec<bool>,
+    delimiters: Vec<usize>,
+    removed: Vec<usize>,
+}
+
+const SCRATCH_BYTES: usize = 256 * 1024;
+
+impl GapScratch {
+    fn recycle(&mut self) {
+        if self.links.capacity() > SCRATCH_BYTES / size_of::<usize>()
+            || self.keep.capacity() > SCRATCH_BYTES
+            || self.delimiters.capacity() > SCRATCH_BYTES / size_of::<usize>()
+            || self.removed.capacity() > SCRATCH_BYTES / size_of::<usize>()
+        {
+            *self = Self::default();
+        }
+    }
+}
+
 struct Editor<'document> {
+    // A nested group can be analyzed while its parent's atoms are still live.
+    atom_pool: Vec<Vec<Atom>>,
+    gaps: GapScratch,
     source: &'document str,
     config: &'document CompiledConfig,
     modes: &'document MathModes,
@@ -660,6 +687,8 @@ impl<'document> Editor<'document> {
             modes,
             protected,
             edits: EditPlan::new(),
+            atom_pool: Vec::new(),
+            gaps: GapScratch::default(),
             visited: HashSet::new(),
             opaque: BTreeMap::new(),
             depth: 0,
@@ -1055,7 +1084,7 @@ impl<'document> Editor<'document> {
     }
 
     fn atoms(&mut self, range: Range<usize>, script: bool, text_cases: bool) -> Vec<Atom> {
-        let mut atoms: Vec<Atom> = Vec::new();
+        let mut atoms = self.atom_pool.pop().unwrap_or_default();
         let mut cursor = range.start;
         let mut text_column = false;
         while cursor < range.end {
@@ -1149,7 +1178,14 @@ impl<'document> Editor<'document> {
         atoms
     }
 
-    fn retained_gaps(&self, atoms: &[Atom]) -> Vec<bool> {
+    fn recycle_atoms(&mut self, mut atoms: Vec<Atom>) {
+        if atoms.capacity() <= SCRATCH_BYTES / size_of::<Atom>() && atoms.capacity() > 0 {
+            atoms.clear();
+            self.atom_pool.push(atoms);
+        }
+    }
+
+    fn retained_gaps(source: &str, atoms: &[Atom], scratch: &mut GapScratch) {
         // A gap has at most one delimiter partner and two slash neighbours.
         // Store (delimiter index + 1) above two slash bits. Zero is the common
         // unconstrained gap, which needs no propagation or text comparisons.
@@ -1157,23 +1193,27 @@ impl<'document> Editor<'document> {
         const SLASH_NEXT: usize = 2;
         const DELIMITER_SHIFT: usize = 2;
         // Ordinary expressions need no delimiter/slash propagation buffers.
+        let GapScratch {
+            links: gap_links,
+            keep: keep_gap,
+            delimiters,
+            removed,
+        } = scratch;
+        keep_gap.clear();
         if atoms.len() < 3
             || !atoms.iter().any(|atom| {
-                atom.delimiter == Some(DelimiterRole::Open)
-                    || &self.source[atom.range.clone()] == "/"
+                atom.delimiter == Some(DelimiterRole::Open) || &source[atom.range.clone()] == "/"
             })
         {
-            return Vec::new();
+            return;
         }
-        let mut gap_links = vec![0usize; atoms.len().saturating_sub(1)];
-        let mut keep_gap: Vec<_> = atoms
-            .windows(2)
-            .map(|pair| {
-                let gap = &self.source[pair[0].range.end..pair[1].range.start];
-                gap.starts_with(' ') && gap.ends_with(' ') && !gap.contains(['\r', '\n'])
-            })
-            .collect();
-        let mut delimiters = Vec::new();
+        gap_links.clear();
+        gap_links.resize(atoms.len() - 1, 0);
+        keep_gap.extend(atoms.windows(2).map(|pair| {
+            let gap = &source[pair[0].range.end..pair[1].range.start];
+            gap.starts_with(' ') && gap.ends_with(' ') && !gap.contains(['\r', '\n'])
+        }));
+        delimiters.clear();
         for (index, atom) in atoms.iter().enumerate() {
             if atom.delimiter == Some(DelimiterRole::Open) {
                 delimiters.push(index);
@@ -1184,7 +1224,7 @@ impl<'document> Editor<'document> {
                 gap_links[open] |= index << DELIMITER_SHIFT;
                 gap_links[index - 1] |= (open + 1) << DELIMITER_SHIFT;
             }
-            if &self.source[atom.range.clone()] == "/" {
+            if &source[atom.range.clone()] == "/" {
                 if index > 0 && index + 1 < atoms.len() {
                     gap_links[index - 1] |= SLASH_NEXT;
                     gap_links[index] |= SLASH_PREVIOUS;
@@ -1197,11 +1237,13 @@ impl<'document> Editor<'document> {
         }
         // A shared gap must satisfy every adjacent slash/delimiter pair. This
         // propagates one-sided compaction through runs such as `a / /b` once.
-        let mut removed: Vec<_> = keep_gap
-            .iter()
-            .enumerate()
-            .filter_map(|(index, keep)| (!keep && gap_links[index] != 0).then_some(index))
-            .collect();
+        removed.clear();
+        removed.extend(
+            keep_gap
+                .iter()
+                .enumerate()
+                .filter_map(|(index, keep)| (!keep && gap_links[index] != 0).then_some(index)),
+        );
         while let Some(index) = removed.pop() {
             let links = gap_links[index];
             if links == 0 {
@@ -1226,10 +1268,9 @@ impl<'document> Editor<'document> {
                 }
             }
         }
-        for (keep, links) in keep_gap.iter_mut().zip(gap_links) {
+        for (keep, links) in keep_gap.iter_mut().zip(gap_links.iter().copied()) {
             *keep &= links != 0;
         }
-        keep_gap
     }
 
     fn follows_empty_alignment_cell(&self, preceding_atoms: &[Atom]) -> bool {
@@ -1261,7 +1302,7 @@ impl<'document> Editor<'document> {
         if let Some(last) = atoms.last() {
             self.collapse(last.range.end..range.end);
         }
-        let retained = self.retained_gaps(&atoms);
+        Self::retained_gaps(self.source, &atoms, &mut self.gaps);
         for (index, pair) in atoms.windows(2).enumerate() {
             let left = &pair[0];
             let right = &pair[1];
@@ -1286,7 +1327,7 @@ impl<'document> Editor<'document> {
             {
                 continue;
             }
-            if retained.get(index).copied().unwrap_or(false) {
+            if self.gaps.keep.get(index).copied().unwrap_or(false) {
                 self.collapse(gap);
                 continue;
             }
@@ -1344,6 +1385,8 @@ impl<'document> Editor<'document> {
                 self.collapse(gap);
             }
         }
+        self.gaps.recycle();
+        self.recycle_atoms(atoms);
     }
 
     fn finish(self, original: &str) -> Cow<'_, str> {
@@ -1407,7 +1450,8 @@ pub(crate) fn break_alignment_cell(
         return None;
     }
     let priority = &config.config.math.break_priority;
-    let (candidates, _) = break_candidates(text, &atoms, priority);
+    let mut candidates = Vec::new();
+    break_candidates(text, &atoms, priority, &mut candidates);
     let indent = " ".repeat(column);
     let layout = BreakLayout {
         final_width: columns.saturating_sub(tail),
@@ -1419,7 +1463,13 @@ pub(crate) fn break_alignment_cell(
         spacing: false,
         priority,
     };
-    let mut result = line_breaks::layout(text, &atoms, &candidates, &layout)?;
+    let mut result = line_breaks::layout(
+        text,
+        &atoms,
+        &candidates,
+        &layout,
+        &mut line_breaks::Scratch::default(),
+    )?;
     result.drain(..column);
     Some(result)
 }
@@ -1474,10 +1524,22 @@ fn single_line_display(
     }
     let atoms = editor.atoms(region.body.clone(), false, false);
     if std::mem::take(&mut editor.limit_hit) {
+        editor.recycle_atoms(atoms);
         return None;
     }
+    let replacement = single_line_replacement(source, region, layout, &atoms);
+    editor.recycle_atoms(atoms);
+    replacement
+}
+
+fn single_line_replacement(
+    source: &str,
+    region: &modes::MathRegion,
+    layout: &BreakLayout,
+    atoms: &[Atom],
+) -> Option<String> {
     if let Some((first, last)) = atoms.first().zip(atoms.last())
-        && let Some(flat) = flat_piece(source, &atoms, &(first.range.start..last.range.end))
+        && let Some(flat) = flat_piece(source, atoms, &(first.range.start..last.range.end))
     {
         let leading = &source[region.body.start..first.range.start];
         let trailing = &source[last.range.end..region.body.end];
@@ -1524,6 +1586,8 @@ fn layout_displays<'s>(
     }
     let mut editor = Editor::new(source, config, modes, protected);
     let mut replacements = Vec::new();
+    let mut candidates = Vec::new();
+    let mut scratch = line_breaks::Scratch::default();
     let ending = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -1584,13 +1648,18 @@ fn layout_displays<'s>(
         }
         let atoms = editor.atoms(region.body.clone(), false, false);
         if std::mem::take(&mut editor.limit_hit) {
+            editor.recycle_atoms(atoms);
             continue;
         }
-        let (candidates, relations) = break_candidates(source, &atoms, layout.priority);
+        let relations = break_candidates(source, &atoms, layout.priority, &mut candidates);
         let lines = (relations >= 2)
-            .then(|| relations::layout(source, &atoms, &candidates, &layout))
+            .then(|| relations::layout(source, &atoms, &candidates, &layout, &mut scratch))
             .flatten()
-            .or_else(|| line_breaks::layout(source, &atoms, &candidates, &layout));
+            .or_else(|| line_breaks::layout(source, &atoms, &candidates, &layout, &mut scratch));
+        editor.recycle_atoms(atoms);
+        if candidates.capacity() > SCRATCH_BYTES {
+            candidates = Vec::new();
+        }
         if let Some(lines) = lines
             && let replacement = format!("{ending}{lines}{ending}{prefix}")
             && replacement != body
@@ -1627,8 +1696,10 @@ fn break_candidates(
     source: &str,
     atoms: &[Atom],
     priority: &[MathBreakKind],
-) -> (Vec<bool>, usize) {
-    let mut candidates = Vec::with_capacity(atoms.len());
+    candidates: &mut Vec<bool>,
+) -> usize {
+    candidates.clear();
+    candidates.reserve(atoms.len());
     let mut relations = 0;
     let mut depth = 0usize;
     let mut conditional = false;
@@ -1651,7 +1722,7 @@ fn break_candidates(
             _ => (),
         }
     }
-    (candidates, relations)
+    relations
 }
 
 fn can_break_after(source: &str, atom: &Atom) -> bool {
@@ -1663,7 +1734,7 @@ struct BreakPieces<'layout> {
     source: &'layout str,
     atoms: &'layout [Atom],
     layout: &'layout BreakLayout<'layout>,
-    pieces: Vec<Range<usize>>,
+    pieces: &'layout [Range<usize>],
     first_relation: Option<&'layout Atom>,
     relation_indent: usize,
     rhs_indent: usize,
@@ -1674,10 +1745,11 @@ impl<'layout> BreakPieces<'layout> {
         atoms: &'layout [Atom],
         candidates: &[bool],
         layout: &'layout BreakLayout<'layout>,
+        pieces: &'layout mut Vec<Range<usize>>,
     ) -> Option<Self> {
         let first = atoms.first()?;
         let last = atoms.last()?;
-        let mut pieces = Vec::new();
+        pieces.clear();
         let mut start = first.range.start;
         let mut preceding_end = start;
         let mut first_relation = None;
@@ -1698,13 +1770,13 @@ impl<'layout> BreakPieces<'layout> {
         let rhs_indent = first_relation
             .and_then(|relation| {
                 flat_piece(source, atoms, &(first.range.start..relation.range.end))
-                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_str()) + 1)
+                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_ref()) + 1)
             })
             .unwrap_or(layout.unit_width);
         let relation_indent = first_relation
             .and_then(|relation| {
                 flat_piece(source, atoms, &(first.range.start..relation.range.start))
-                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_str()))
+                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_ref()))
             })
             .unwrap_or(layout.unit_width);
         Some(Self {
@@ -1774,7 +1846,11 @@ fn break_kind(source: &str, atom: &Atom) -> MathBreakKind {
     }
 }
 
-fn flat_piece(source: &str, atoms: &[Atom], range: &Range<usize>) -> Option<String> {
+fn flat_piece<'s>(source: &'s str, atoms: &[Atom], range: &Range<usize>) -> Option<Cow<'s, str>> {
+    let authored = &source[range.clone()];
+    if !authored.contains(['\r', '\n']) {
+        return Some(Cow::Borrowed(authored));
+    }
     let mut output = String::new();
     let mut cursor = range.start;
     let first = atoms.partition_point(|atom| atom.range.start < range.start);
@@ -1815,7 +1891,7 @@ fn flat_piece(source: &str, atoms: &[Atom], range: &Range<usize>) -> Option<Stri
     } else {
         output.push_str(tail);
     }
-    Some(output)
+    Some(Cow::Owned(output))
 }
 
 fn sized_delimiter(text: &str) -> bool {

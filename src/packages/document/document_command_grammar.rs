@@ -195,8 +195,11 @@ pub fn filename_ranges(
     };
     let signature = crate::syntax::xparse::Signature::parse(shape)?;
     let cursor = signature.invocation_cursor(source, cursor);
-    let file = signature.slot_ranges(source, cursor..source.len())?.pop()?;
-    Some(std::iter::once(file.body).collect())
+    let mut file = None;
+    signature.scan(source, cursor..source.len(), |argument, _| {
+        file = Some(argument.body);
+    })?;
+    Some(std::iter::once(file?).collect())
 }
 
 // One declaration generates both the fast signature match and command registry.

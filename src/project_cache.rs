@@ -37,6 +37,24 @@ struct Slots {
     size: usize,
 }
 
+impl Slots {
+    fn write_payload(&self, writer: &mut impl Write) -> io::Result<()> {
+        let mut size = 0;
+        for (key, slot) in &self.entries {
+            let value = slot.bytes(&self.file);
+            for length in [key.len(), value.len()] {
+                let length = u32::try_from(length).map_err(|_| io::ErrorKind::FileTooLarge)?;
+                writer.write_all(&length.to_le_bytes())?;
+            }
+            writer.write_all(key.as_bytes())?;
+            writer.write_all(value)?;
+            size += SLOT_HEADER_BYTES + key.len() + value.len();
+        }
+        debug_assert_eq!(size, self.size);
+        Ok(())
+    }
+}
+
 pub struct ProjectCache {
     path: PathBuf,
     lease: OnceLock<super::cache_retention::Lease>,
@@ -58,13 +76,7 @@ impl ProjectCache {
         let path = Self::path(root, config)?;
         let mut base = blake3::Hasher::new();
         base.update(engine.as_bytes());
-        if config.project.mains.is_some() {
-            let mut options = config.clone();
-            options.project.mains = None;
-            serde_json::to_writer(&mut base, &options).ok()?;
-        } else {
-            serde_json::to_writer(&mut base, config).ok()?;
-        }
+        base.update(super::project_context::analysis_key::fingerprint(config, false)?.as_bytes());
         let lease = OnceLock::new();
         let slots = if path.is_file() {
             lease
@@ -212,17 +224,8 @@ impl ProjectCache {
             return Ok(());
         }
         let parent = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut payload = Vec::with_capacity(self.slots.size);
-        for (key, slot) in &self.slots.entries {
-            let value = slot.bytes(&self.slots.file);
-            for length in [key.len(), value.len()] {
-                let length = u32::try_from(length).map_err(|_| io::ErrorKind::FileTooLarge)?;
-                payload.extend_from_slice(&length.to_le_bytes());
-            }
-            payload.extend_from_slice(key.as_bytes());
-            payload.extend_from_slice(value);
-        }
-        debug_assert_eq!(payload.len(), self.slots.size);
+        let mut checksum = blake3::Hasher::new();
+        self.slots.write_payload(&mut checksum)?;
         let lease = if let Some(lease) = self.lease.get() {
             lease
         } else {
@@ -235,9 +238,13 @@ impl ProjectCache {
             super::cache_retention::LockMode::Exclusive,
         )?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(MAGIC)?;
-        temp.write_all(blake3::hash(&payload).as_bytes())?;
-        temp.write_all(&payload)?;
+        {
+            let mut writer = io::BufWriter::new(&mut temp);
+            writer.write_all(MAGIC)?;
+            writer.write_all(checksum.finalize().as_bytes())?;
+            self.slots.write_payload(&mut writer)?;
+            writer.flush()?;
+        }
         let old = fs::metadata(&self.path).map_or(0, |meta| meta.len());
         super::cache_retention::publish(temp.into_temp_path(), &self.path)?;
         lease.published(old, fs::metadata(&self.path)?.len());

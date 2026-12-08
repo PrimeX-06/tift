@@ -142,7 +142,10 @@ impl Recovery {
             let mut placeholder = marker.clone();
             placeholder.extend(std::iter::repeat_n(' ', padding));
             masked.replace_range(range.start..range.start + content.len(), &placeholder);
-            let next = SourceModel::analyze(&masked, config);
+            let next = SourceModel::for_formatting(
+                crate::source_document::SourceDocument::new(&masked),
+                config,
+            );
             let at = next
                 .tokens()
                 .partition_point(|token| token.span.end <= range.start);
@@ -187,7 +190,10 @@ impl Recovery {
             let range = recovery.range;
             let damaged = &source[range.clone()];
             output.text.replace_range(line.clone(), damaged);
-            let restored = SourceModel::analyze(&output.text, config);
+            let restored = SourceModel::for_formatting(
+                crate::source_document::SourceDocument::new(&output.text),
+                config,
+            );
             let actual = Self::find(&output.text, &restored, config)?;
             if actual.range != (line.start..line.start + damaged.len())
                 || actual.opener != recovery.opener

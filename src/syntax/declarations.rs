@@ -58,8 +58,8 @@ pub struct DeclarationIndex {
     source_len: usize,
     protection: Option<ProtectionSnapshot>,
     supplied: Option<Arc<SuppliedProtection>>,
-    markers: super::protection_tape::MarkerCursor,
-    state: DeclarationScanState,
+    markers: Arc<super::protection_tape::MarkerCursor>,
+    state: Arc<DeclarationScanState>,
     output: Option<Arc<InferredSettings>>,
     aliases_match_base: bool,
     reusable: bool,
@@ -305,6 +305,7 @@ impl DeclarationIndex {
     /// Project loader membership at an exactly validated cut. `None` requires the
     /// full preview.
     #[doc(hidden)]
+    #[must_use]
     pub fn literal_loader_shadowed(
         &self,
         source: &str,
@@ -375,6 +376,12 @@ impl DeclarationIndex {
             }
         }
         Some(shadowed)
+    }
+
+    fn begin_scan(&mut self) -> bool {
+        self.last_scan_bytes = 0;
+        self.last_incremental = false;
+        std::mem::take(&mut self.reusable)
     }
 
     fn can_extend_reader(&self, source: &str, config: &Config) -> bool {
@@ -478,11 +485,13 @@ impl DeclarationIndex {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn reader_settled(&self) -> bool {
         self.reusable
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn scan_work(&self) -> (usize, bool) {
         (self.last_scan_bytes, self.last_incremental)
     }
@@ -490,6 +499,7 @@ impl DeclarationIndex {
     /// Bytes submitted to a full protection scan by the most recent call.
     /// Cached protection reuse reports zero.
     #[doc(hidden)]
+    #[must_use]
     pub const fn protection_scan_bytes(&self) -> usize {
         self.last_protection_scan_bytes
     }
@@ -497,6 +507,7 @@ impl DeclarationIndex {
     /// Borrow original-byte protection for the same append-only source and base
     /// settings.
     #[doc(hidden)]
+    #[must_use]
     pub fn protected_prefix(&self, source: &str) -> Option<&[Range<usize>]> {
         let snapshot = self.protection.as_ref()?;
         let suffix = source.get(snapshot.end..)?;
@@ -593,7 +604,7 @@ impl<'a> DeclarationProtection<'a> {
         if previous.is_none()
             && let Some(index) = index.as_mut()
         {
-            index.markers = super::protection_tape::MarkerCursor::default();
+            index.markers = Arc::default();
         }
         let protection_incremental = previous.as_ref().is_some_and(|snapshot| {
             snapshot.plain_append
@@ -637,8 +648,7 @@ impl<'a> DeclarationProtection<'a> {
                 )
                 .map(Arc::new);
             }
-            let markers = index
-                .markers
+            let markers = Arc::make_mut(&mut index.markers)
                 .update(source, self.previous.as_ref().map(|snapshot| snapshot.end));
             super::protected_ranges_indexed(
                 source,
@@ -1175,11 +1185,9 @@ fn infer_declaration_config_impl(
 ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
     let protection = DeclarationProtection::prepare(source, config, index.as_deref_mut());
     let indexed = index.is_some();
-    let was_reusable = index.as_mut().is_some_and(|index| {
-        index.last_scan_bytes = 0;
-        index.last_incremental = false;
-        std::mem::take(&mut index.reusable)
-    });
+    let was_reusable = index
+        .as_deref_mut()
+        .is_some_and(DeclarationIndex::begin_scan);
     if !syntax::has_context_declaration(source) {
         return protection.without_declarations(reuse, index);
     }
@@ -1220,7 +1228,12 @@ fn infer_declaration_config_impl(
                 },
             )
         },
-        |index| (index.source_len, std::mem::take(&mut index.state)),
+        |index| {
+            (
+                index.source_len,
+                Arc::unwrap_or_clone(std::mem::take(&mut index.state)),
+            )
+        },
     );
     if let Some(index) = index.as_mut() {
         index.reusable = false;
@@ -1259,7 +1272,7 @@ fn infer_declaration_config_impl(
     if let Some(index) = index {
         index.source_len = source.len();
         index.protection = Some(protection.snapshot(protected));
-        index.state = state;
+        index.state = Arc::new(state);
         index.aliases_match_base = !file_options
             && output.syntax.inferred_environment_aliases
                 == config.syntax.inferred_environment_aliases;

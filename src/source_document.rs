@@ -100,19 +100,30 @@ pub struct WhitespaceEdits {
 
 impl WhitespaceEdits {
     pub(crate) fn between(old: &str, new: &str) -> Option<Self> {
+        Self::for_change(old, new, None)
+    }
+
+    pub(crate) fn for_change(old: &str, new: &str, known: Option<&SourceChange>) -> Option<Self> {
         let (old, new) = (old.as_bytes(), new.as_bytes());
-        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let mut start = known.map_or_else(
+            || old.iter().zip(new).take_while(|(a, b)| a == b).count(),
+            |change| change.old.start,
+        );
         while start > 0 && is_space(old[start - 1]) {
             start -= 1;
         }
         let common = old.len().min(new.len()) - start;
-        let suffix = old
-            .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .take(common)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let suffix = known.map_or_else(
+            || {
+                old.iter()
+                    .rev()
+                    .zip(new.iter().rev())
+                    .take(common)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            },
+            |change| old.len() - change.old.end,
+        );
         let old_end = space_end(old, old.len() - suffix);
         let new_end = new.len() - (old.len() - old_end);
         let (mut i, mut j) = (start, start);

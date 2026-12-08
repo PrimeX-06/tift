@@ -2,7 +2,7 @@
 //! before lookup; in-process analysis reuse is independent of this storage.
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -344,6 +344,73 @@ impl Request {
             diagnostics: warnings,
             checksum: digest.as_str(),
         };
+        self.publish(|writer| serde_json::to_writer(writer, &entry).map_err(io::Error::from));
+    }
+
+    /// Publish the same v3 record from a known-length UTF-8 snapshot. Source
+    /// errors remain reportable; cache I/O is best effort, as in `store`.
+    pub fn store_reader(
+        &self,
+        mut source: impl Read,
+        len: u64,
+        diagnostics: &[Diagnostic],
+    ) -> io::Result<()> {
+        if len > MAX_ENTRY_BYTES || diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Ok(());
+        }
+        let warnings = Warnings(diagnostics);
+        let mut source_error = Ok(());
+        self.publish(|writer| {
+            write!(writer, "{{\"schema\":{SCHEMA},\"key\":")?;
+            serde_json::to_writer(&mut *writer, &self.key)?;
+            writer.write_all(b",\"text\":\"")?;
+            let mut hash = blake3::Hasher::new();
+            hash.update(&len.to_le_bytes());
+            let mut remaining = len;
+            let mut buffer = [0; 8192];
+            let mut carry = 0;
+            let mut quoted = Vec::new();
+            while remaining > 0 {
+                let n = usize::try_from(remaining.min((buffer.len() - carry) as u64))
+                    .expect("chunk length");
+                let chunk = &mut buffer[carry..carry + n];
+                if let Err(error) = source.read_exact(chunk) {
+                    source_error = Err(error);
+                    return Err(io::Error::other("cache snapshot read failed"));
+                }
+                hash.update(chunk);
+                remaining -= n as u64;
+                let used = carry + n;
+                let valid = match std::str::from_utf8(&buffer[..used]) {
+                    Ok(text) => text,
+                    Err(error) if error.error_len().is_none() && remaining != 0 => {
+                        std::str::from_utf8(&buffer[..error.valid_up_to()])
+                            .expect("validated prefix")
+                    }
+                    Err(error) => {
+                        source_error = Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                        return Err(io::Error::other("invalid cache snapshot"));
+                    }
+                };
+                let end = valid.len();
+                quoted.clear();
+                serde_json::to_writer(&mut quoted, valid)?;
+                writer.write_all(&quoted[1..quoted.len() - 1])?;
+                buffer.copy_within(end..used, 0);
+                carry = used - end;
+            }
+            writer.write_all(b"\",\"diagnostics\":")?;
+            serde_json::to_writer(&mut *writer, &warnings)?;
+            let digest = finish_checksum(hash, warnings.iter());
+            write!(writer, ",\"checksum\":\"{}\"}}", digest.to_hex())
+        });
+        source_error
+    }
+
+    fn publish(
+        &self,
+        emit: impl FnOnce(&mut BufWriter<&mut tempfile::NamedTempFile>) -> io::Result<()>,
+    ) {
         let path = &self.slot.path;
         let Some(parent) = path.parent() else {
             return;
@@ -363,7 +430,7 @@ impl Request {
         };
         let written = {
             let mut writer = BufWriter::new(&mut temporary);
-            serde_json::to_writer(&mut writer, &entry).is_ok() && writer.flush().is_ok()
+            emit(&mut writer).is_ok() && writer.flush().is_ok()
         };
         if !written {
             return;
@@ -388,6 +455,13 @@ fn checksum<'a>(
 ) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     field(&mut hash, text.as_bytes());
+    finish_checksum(hash, diagnostics)
+}
+
+fn finish_checksum<'a>(
+    mut hash: blake3::Hasher,
+    diagnostics: impl IntoIterator<Item = StoredDiagnostic<&'a str>>,
+) -> blake3::Hash {
     for diagnostic in diagnostics {
         hash.update(&[diagnostic.severity]);
         hash.update(&(diagnostic.start as u64).to_le_bytes());

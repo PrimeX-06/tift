@@ -5,26 +5,85 @@ use std::ops::Range;
 use super::{CompiledRule, DEFAULT_ROW_BREAK, equation_labels};
 use crate::{FormatError, layout, package_tables, packages, syntax, trivia};
 
-#[derive(Debug)]
-pub(super) struct Row {
-    pub(super) cells: Vec<Range<usize>>,
-    pub(super) delimiters: Vec<Range<usize>>,
+pub(super) struct Row<'a> {
+    pub(super) cells: &'a [Range<usize>],
+    pub(super) delimiters: &'a [Range<usize>],
     pub(super) tail: Range<usize>,
     pub(super) full: Range<usize>,
     pub(super) terminator_length: usize,
     pub(super) standalone: bool,
 }
 
-impl Row {
-    fn standalone(full: Range<usize>) -> Self {
-        Self {
-            cells: std::iter::once(full.clone()).collect(),
-            delimiters: Vec::new(),
-            tail: full.end..full.end,
-            full,
-            terminator_length: 0,
-            standalone: true,
+impl Row<'_> {
+    pub(super) const fn measured_cells(&self, measure_standalone: bool) -> &[Range<usize>] {
+        if self.standalone && !measure_standalone {
+            &[]
+        } else {
+            self.cells
         }
+    }
+}
+
+struct RowEnd {
+    cells: usize,
+    delimiters: usize,
+    tail: Range<usize>,
+    full: Range<usize>,
+    terminator_length: usize,
+    standalone: bool,
+}
+
+#[derive(Default)]
+pub(super) struct AlignmentRows {
+    ends: Vec<RowEnd>,
+    cells: Vec<Range<usize>>,
+    delimiters: Vec<Range<usize>>,
+}
+
+impl AlignmentRows {
+    fn at_row_start(&self) -> bool {
+        self.cells.len() == self.ends.last().map_or(0, |row| row.cells)
+    }
+
+    fn finish(
+        &mut self,
+        full: Range<usize>,
+        tail: Range<usize>,
+        terminator_length: usize,
+        standalone: bool,
+    ) {
+        self.ends.push(RowEnd {
+            cells: self.cells.len(),
+            delimiters: self.delimiters.len(),
+            tail,
+            full,
+            terminator_length,
+            standalone,
+        });
+    }
+
+    fn standalone(&mut self, full: Range<usize>) {
+        self.cells.push(full.clone());
+        let end = full.end;
+        self.finish(full, end..end, 0, true);
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = Row<'_>> {
+        let (mut cell_start, mut delimiter_start) = (0, 0);
+        self.ends.iter().map(move |end| {
+            let cells = &self.cells[cell_start..end.cells];
+            let delimiters = &self.delimiters[delimiter_start..end.delimiters];
+            cell_start = end.cells;
+            delimiter_start = end.delimiters;
+            Row {
+                cells,
+                delimiters,
+                tail: end.tail.clone(),
+                full: end.full.clone(),
+                terminator_length: end.terminator_length,
+                standalone: end.standalone,
+            }
+        })
     }
 }
 
@@ -98,9 +157,7 @@ struct RowScanner {
     opaque_index: usize,
     row_start: usize,
     cell_start: usize,
-    rows: Vec<Row>,
-    cells: Vec<Range<usize>>,
-    delimiters: Vec<Range<usize>>,
+    rows: AlignmentRows,
 }
 impl RowScanner {
     fn skip_opaque(
@@ -136,12 +193,12 @@ impl RowScanner {
                     (bytes.get(after) == Some(&b'\n')).then_some(after + 1)
                 };
             if self.depth == 0
-                && self.cells.is_empty()
+                && self.rows.at_row_start()
                 && source[self.row_start..protected.start].trim().is_empty()
                 && let Some(end) = standalone_end
                 && !(fold_rows && delimiters_follow(source, end, range.end, candidates))
             {
-                self.rows.push(Row::standalone(self.row_start..end));
+                self.rows.standalone(self.row_start..end);
                 self.row_start = end;
                 self.cell_start = end;
                 self.cursor = end;
@@ -170,23 +227,17 @@ impl RowScanner {
             && source[boundary..self.cursor].trim().is_empty()
             && !source[self.row_start..boundary].trim().is_empty()
         {
-            self.cells.push(self.cell_start..boundary);
-            self.rows.push(Row {
-                cells: std::mem::take(&mut self.cells),
-                delimiters: std::mem::take(&mut self.delimiters),
-                tail: boundary..boundary,
-                full: self.row_start..boundary,
-                terminator_length: 0,
-                standalone: false,
-            });
-            self.rows.push(Row::standalone(boundary..end));
+            self.rows.cells.push(self.cell_start..boundary);
+            self.rows
+                .finish(self.row_start..boundary, boundary..boundary, 0, false);
+            self.rows.standalone(boundary..end);
             self.row_start = end;
             self.cell_start = end;
             self.cursor = end;
             return true;
         }
         if self.depth == 0
-            && self.cells.is_empty()
+            && self.rows.at_row_start()
             && bytes[self.cursor] == b'\\'
             && let Some(end) = standalone_rule_end(source, self.cursor, range.end, environment)
                 .or_else(|| {
@@ -200,7 +251,7 @@ impl RowScanner {
                         && source[self.cursor..].starts_with(r"\cmidrule"))
                     && trivia::skip_until(source, self.row_start, self.cursor) == self.cursor)
         {
-            self.rows.push(Row::standalone(self.row_start..end));
+            self.rows.standalone(self.row_start..end);
             self.row_start = end;
             self.cell_start = end;
             self.cursor = end;
@@ -216,16 +267,10 @@ impl RowScanner {
             && trailing_diagram_arrows(source, self.cursor, range.end, rule.settings.tikzcd_arrows)
         {
             let end = self.cell_start + newline + 1;
-            self.cells.push(self.cell_start..end);
-            self.rows.push(Row {
-                cells: std::mem::take(&mut self.cells),
-                delimiters: std::mem::take(&mut self.delimiters),
-                tail: range.end..range.end,
-                full: self.row_start..end,
-                terminator_length: 0,
-                standalone: false,
-            });
-            self.rows.push(Row::standalone(end..range.end));
+            self.rows.cells.push(self.cell_start..end);
+            self.rows
+                .finish(self.row_start..end, range.end..range.end, 0, false);
+            self.rows.standalone(end..range.end);
             self.cell_start = range.end;
             self.cursor = range.end;
             return true;
@@ -250,7 +295,7 @@ impl RowScanner {
                 .get(self.candidate_index)
                 .filter(|candidate| candidate.start == self.cursor)
         {
-            self.cells.push(self.cell_start..self.cursor);
+            self.rows.cells.push(self.cell_start..self.cursor);
             if kind == DelimiterKind::Row {
                 let (terminator_end, mut tail_end) = row_suffix_end(source, end, range.end);
                 if rule.settings.align_content_after_row_break {
@@ -262,19 +307,17 @@ impl RowScanner {
                         tail_end = physical_end;
                     }
                 }
-                self.rows.push(Row {
-                    cells: std::mem::take(&mut self.cells),
-                    delimiters: std::mem::take(&mut self.delimiters),
-                    tail: self.cursor..tail_end,
-                    full: self.row_start..tail_end,
-                    terminator_length: terminator_end - self.cursor,
-                    standalone: false,
-                });
+                self.rows.finish(
+                    self.row_start..tail_end,
+                    self.cursor..tail_end,
+                    terminator_end - self.cursor,
+                    false,
+                );
                 self.row_start = tail_end;
                 self.cell_start = tail_end;
                 self.cursor = tail_end;
             } else {
-                self.delimiters.push(self.cursor..end);
+                self.rows.delimiters.push(self.cursor..end);
                 self.cell_start = end;
                 self.cursor = end;
             }
@@ -362,7 +405,7 @@ pub(super) fn split_rows(
     environment: &str,
     fold_rows: bool,
     intertext: bool,
-) -> Result<Vec<Row>, FormatError> {
+) -> Result<AlignmentRows, FormatError> {
     let candidates = row_delimiters(source, &range, rule)?;
     let mut scan = RowScanner {
         cursor: range.start,
@@ -387,16 +430,10 @@ pub(super) fn split_rows(
         }
         scan.advance(source, &range, opaque, &candidates);
     }
-    if scan.cell_start < range.end || !scan.cells.is_empty() {
-        scan.cells.push(scan.cell_start..range.end);
-        scan.rows.push(Row {
-            cells: std::mem::take(&mut scan.cells),
-            delimiters: std::mem::take(&mut scan.delimiters),
-            tail: range.end..range.end,
-            full: scan.row_start..range.end,
-            terminator_length: 0,
-            standalone: false,
-        });
+    if scan.cell_start < range.end || !scan.rows.at_row_start() {
+        scan.rows.cells.push(scan.cell_start..range.end);
+        scan.rows
+            .finish(scan.row_start..range.end, range.end..range.end, 0, false);
     }
     Ok(scan.rows)
 }

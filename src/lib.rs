@@ -34,6 +34,7 @@ pub mod code_layout;
 pub mod config;
 mod description;
 mod docstrip;
+mod easylist;
 mod edit_plan;
 mod foreach;
 mod format_error;

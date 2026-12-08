@@ -492,7 +492,7 @@ impl Signature {
     ) -> Option<Vec<Range<usize>>> {
         let mut ranges = Vec::new();
         let mut previous = start;
-        for argument in self.slot_ranges(source, start..source.len())? {
+        self.try_scan(source, start..source.len(), |argument, _| {
             let range = argument.range;
             let gap = &source[previous..range.start];
             let operand = &source[range.clone()];
@@ -507,7 +507,7 @@ impl Signature {
                         name.chars().count() > 1
                             && !name.bytes().all(|byte| byte.is_ascii_alphabetic())
                     })
-                || source.as_bytes()[range.start] == b'['
+                || source.as_bytes().get(range.start) == Some(&b'[')
                     && argument.body.start == range.start + 1
                     && source[argument.body.clone()].contains(']')
                     && until_end(source, argument.body.start, range.end, "]") != Some(range.end)
@@ -518,7 +518,8 @@ impl Signature {
             if mask & (1 << argument.slot) != 0 {
                 ranges.push(range);
             }
-        }
+            Some(())
+        })?;
         Some(ranges)
     }
 
@@ -531,6 +532,20 @@ impl Signature {
         source: &str,
         body: Range<usize>,
         mut visit: impl FnMut(ArgumentSlot, bool),
+    ) -> Option<usize> {
+        self.try_scan(source, body, |slot, literal| {
+            visit(slot, literal);
+            Some(())
+        })
+    }
+
+    /// Visits are provisional until the complete signature succeeds. Returning
+    /// `None` from the visitor also stops the scan.
+    pub(crate) fn try_scan(
+        &self,
+        source: &str,
+        body: Range<usize>,
+        mut visit: impl FnMut(ArgumentSlot, bool) -> Option<()>,
     ) -> Option<usize> {
         let mut cursor = body.start;
         let mut argument_slot = 0;
@@ -551,7 +566,7 @@ impl Signature {
                             slot: argument_slot,
                         },
                         source.as_bytes()[start] == b'\\',
-                    );
+                    )?;
                     cursor = end;
                 }
                 Kind::Optional {
@@ -568,7 +583,7 @@ impl Signature {
                                 slot: argument_slot,
                             },
                             open != "[" && open != "{",
-                        );
+                        )?;
                         cursor = end;
                     } else if *required {
                         return None;
@@ -584,7 +599,7 @@ impl Signature {
                                 slot: argument_slot,
                             },
                             token.starts_with('\\'),
-                        );
+                        )?;
                     }
                 }
                 Kind::Embellishments(tokens) => {
@@ -607,7 +622,7 @@ impl Signature {
                             slot: argument_slot,
                         },
                         true,
-                    );
+                    )?;
                     cursor = end;
                 }
                 Kind::Verbatim => {
@@ -620,7 +635,7 @@ impl Signature {
                             slot: argument_slot,
                         },
                         true,
-                    );
+                    )?;
                     cursor = end;
                 }
                 Kind::Body | Kind::VerbatimBody => (),
@@ -641,7 +656,7 @@ fn scan_embellishments(
     skip_space: bool,
     tokens: &[String],
     argument_slot: usize,
-    visit: &mut impl FnMut(ArgumentSlot, bool),
+    visit: &mut impl FnMut(ArgumentSlot, bool) -> Option<()>,
 ) -> Option<()> {
     let mut seen = [false; 9];
     let mut next = *cursor;
@@ -668,7 +683,7 @@ fn scan_embellishments(
                 slot: argument_slot + index,
             },
             true,
-        );
+        )?;
         seen[index] = true;
         next = end;
         *cursor = end;

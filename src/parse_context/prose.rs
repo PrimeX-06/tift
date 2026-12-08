@@ -219,6 +219,25 @@ impl ParsedText {
 
 impl ParseContext<'_> {
     pub(super) fn project_plain_text(&mut self, document: &SourceDocument) -> bool {
+        let Some(parsed) = self.parsed.as_ref().filter(|parsed| {
+            parsed.tokens.is_some()
+                && parsed.blocks.is_some()
+                && parsed
+                    .metadata
+                    .existing_model()
+                    .is_some_and(|model| !model.has_errors())
+        }) else {
+            return false;
+        };
+        let change = SourceChange::between(parsed.document.as_str(), document.as_str());
+        self.project_plain_change(document, &change)
+    }
+
+    pub(super) fn project_plain_change(
+        &mut self,
+        document: &SourceDocument,
+        change: &SourceChange,
+    ) -> bool {
         let Some(parsed) = self.parsed.as_ref().filter(|p| p.tokens.is_some()) else {
             return false;
         };
@@ -230,20 +249,19 @@ impl ParseContext<'_> {
         if model.has_errors() {
             return false;
         }
-        let change = SourceChange::between(parsed.document.as_str(), document.as_str());
-        if parsed.can_project_comment(document, &change, self.config)
-            || parsed.can_project_literal(document, &change, self.config)
+        if parsed.can_project_comment(document, change, self.config)
+            || parsed.can_project_literal(document, change, self.config)
         {
-            self.project_inert_text(document, &change);
+            self.project_inert_text(document, change);
             return true;
         }
         let old = &parsed.document.as_str()[change.old.clone()];
         let new = &document.as_str()[change.new.clone()];
         if old.contains('\\') || new.contains('\\') {
-            return self.project_printed_paragraph(document, &change);
+            return self.project_printed_paragraph(document, change);
         }
         if old.contains(['{', '}']) || new.contains(['{', '}']) {
-            return self.project_group_edit(document, &change);
+            return self.project_group_edit(document, change);
         }
         if !prose_token(new) || !prose_token(old) {
             return false;
@@ -286,7 +304,7 @@ impl ParseContext<'_> {
         }) {
             return false;
         }
-        self.project_inert_text(document, &change);
+        self.project_inert_text(document, change);
         true
     }
 

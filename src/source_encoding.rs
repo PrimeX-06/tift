@@ -83,6 +83,13 @@ enum EncodingFallback {
     Default(Codec),
 }
 
+#[derive(Clone, Copy)]
+struct EncodedPoint {
+    utf8: usize,
+    before_shift: usize,
+    after_shift: usize,
+}
+
 pub struct EncodingProbe {
     bom: Option<Codec>,
     declared: Result<Option<Codec>, String>,
@@ -386,52 +393,126 @@ impl SourceFile {
         Ok(bytes)
     }
 
-    /// Diagnostics address the original encoded file, including any BOM.
-    pub fn original_span(&self, range: Range<usize>) -> Range<usize> {
-        if self.codec == Codec::Utf8 {
-            return range;
+    /// Translate a whole batch of diagnostic and trace ranges, including any BOM.
+    pub(super) fn original_spans<'a>(
+        &self,
+        mut ranges: impl Iterator<Item = &'a mut Range<usize>>,
+    ) {
+        if self.is_utf8() {
+            return;
         }
-        if self.codec == Codec::Legacy(encoding_rs::ISO_2022_JP) {
-            // Encoding a Unicode prefix would append a reset sequence even
-            // in the middle of a JIS run. Walk the validated original stream.
-            let bytes = self.original_bytes();
-            let mut encoded = 0;
-            let mut width = 1;
-            let mut start = None;
-            let end = self
-                .text
-                .floor_char_boundary(range.end.min(self.text.len()));
-            for (at, ch) in self.text.char_indices() {
-                while bytes.get(encoded) == Some(&0x1b) {
-                    width = if bytes[encoded + 1] == b'$' { 2 } else { 1 };
-                    encoded += 3;
-                }
-                if at + ch.len_utf8() > range.start && start.is_none() {
-                    start = Some(encoded);
-                }
-                if at >= end {
-                    return start.unwrap_or(encoded)..encoded;
-                }
-                encoded += width;
-                if let Some(start) = start
-                    && at + ch.len_utf8() == end
-                {
-                    return start..encoded;
-                }
-            }
-            return start.unwrap_or(bytes.len())..bytes.len();
-        }
-        let offset = |mut end: usize| {
-            end = end.min(self.text.len());
-            while !self.text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.codec
-                .encode(&self.text[..end])
-                .expect("validated source prefix is encodable")
-                .len()
+        let Some(first) = ranges.next() else { return };
+        let floor = |offset: usize| self.text.floor_char_boundary(offset.min(self.text.len()));
+        let point = |utf8| EncodedPoint {
+            utf8,
+            before_shift: 0,
+            after_shift: 0,
         };
-        offset(range.start)..offset(range.end)
+        let Some(second) = ranges.next() else {
+            let (start, end) = (floor(first.start), floor(first.end));
+            let mut points = [point(start.min(end)), point(start.max(end))];
+            let used = if start == end { 1 } else { 2 };
+            self.translate_points(&mut points[..used]);
+            *first = self.encoded_range(
+                points[usize::from(start > end)],
+                points[usize::from(start < end)],
+            );
+            return;
+        };
+        let ranges: Vec<_> = [first, second].into_iter().chain(ranges).collect();
+        let mut points: Vec<_> = ranges
+            .iter()
+            .flat_map(|r| [point(floor(r.start)), point(floor(r.end))])
+            .collect();
+        points.sort_unstable_by_key(|point| point.utf8);
+        points.dedup_by_key(|point| point.utf8);
+        self.translate_points(&mut points);
+        let lookup = |offset| {
+            points[points
+                .binary_search_by_key(&floor(offset), |p| p.utf8)
+                .expect("requested endpoint")]
+        };
+        for range in ranges {
+            *range = self.encoded_range(lookup(range.start), lookup(range.end));
+        }
+    }
+
+    fn encoded_range(&self, start: EncodedPoint, end: EncodedPoint) -> Range<usize> {
+        if self.codec == Codec::Legacy(encoding_rs::ISO_2022_JP) && start.utf8 >= end.utf8 {
+            // An empty selection belongs after the shift into the next character's mode.
+            end.after_shift..end.after_shift
+        } else {
+            start.after_shift..end.before_shift
+        }
+    }
+
+    fn translate_points(&self, points: &mut [EncodedPoint]) {
+        if self.codec == Codec::Legacy(encoding_rs::ISO_2022_JP) {
+            self.map_jis_points(points);
+        } else {
+            self.map_stateless_points(points);
+        }
+    }
+
+    fn map_jis_points(&self, points: &mut [EncodedPoint]) {
+        let bytes = self.original_bytes();
+        let mut encoded = 0;
+        let mut width = 1;
+        let mut points = points.iter_mut().peekable();
+        for (at, _) in self
+            .text
+            .char_indices()
+            .chain(std::iter::once((self.text.len(), '\0')))
+        {
+            let before = encoded;
+            while bytes.get(encoded) == Some(&0x1b) {
+                width = if bytes[encoded + 1] == b'$' { 2 } else { 1 };
+                encoded += 3;
+            }
+            if let Some(point) = points.next_if(|point| point.utf8 == at) {
+                point.before_shift = before;
+                point.after_shift = encoded;
+                if points.peek().is_none() {
+                    break;
+                }
+            }
+            encoded += width;
+        }
+    }
+
+    fn map_stateless_points(&self, points: &mut [EncodedPoint]) {
+        let mut previous = 0;
+        let mut byte_offset = 0;
+        let mut encoder = match self.codec {
+            Codec::Legacy(codec) if !codec.is_single_byte() => Some(codec.new_encoder()),
+            _ => None,
+        };
+        let mut buffer = [0; 4096];
+        for point in points {
+            let mut segment = &self.text[previous..point.utf8];
+            if let Some(encoder) = &mut encoder {
+                // Stateless multibyte legacy codecs have no shift/reset at a boundary.
+                loop {
+                    let (result, read, written) =
+                        encoder.encode_from_utf8_without_replacement(segment, &mut buffer, false);
+                    byte_offset += written;
+                    match result {
+                        encoding_rs::EncoderResult::InputEmpty => break,
+                        encoding_rs::EncoderResult::OutputFull => segment = &segment[read..],
+                        encoding_rs::EncoderResult::Unmappable(_) => {
+                            unreachable!("validated round-trip encoding")
+                        }
+                    }
+                }
+            } else if matches!(self.codec, Codec::Utf16Le | Codec::Utf16Be) {
+                byte_offset += segment.encode_utf16().count() * 2;
+            } else {
+                byte_offset += segment.chars().count();
+            }
+            point.before_shift = byte_offset;
+            point.after_shift = byte_offset;
+            previous = point.utf8;
+        }
     }
 }
 
@@ -664,7 +745,8 @@ fn cjk_document_codec(source: &str) -> Option<Codec> {
     let mut selected = None;
     let mut active = None;
     let mut outside = 0;
-    for token in tift::syntax::lex(source, &config, &syntax).ok()? {
+    let ranges = tift::syntax::protected_ranges_with_syntax(source, &config, &syntax).ok()?;
+    for token in tift::syntax::lex_layout_ranges(source, &config, &syntax, &ranges).ok()? {
         if !matches!(
             token.kind,
             tift::syntax::TokenKind::BeginEnvironment | tift::syntax::TokenKind::EndEnvironment

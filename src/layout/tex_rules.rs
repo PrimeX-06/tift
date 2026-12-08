@@ -32,6 +32,7 @@ enum TexRule {
     PlotTables,
     Foreach,
     Consecutive,
+    Easylist,
     TrailingComments,
 }
 
@@ -61,6 +62,7 @@ impl TexRule {
         Self::PlotTables,
         Self::Foreach,
         Self::Consecutive,
+        Self::Easylist,
         Self::TrailingComments,
     ];
 
@@ -90,6 +92,7 @@ impl TexRule {
             Self::PlotTables => "pgfplots-tables",
             Self::Foreach => "foreach-lists",
             Self::Consecutive => "consecutive-arguments",
+            Self::Easylist => "easylist-lists",
             Self::TrailingComments => "trailing-comments",
         }
     }
@@ -112,6 +115,7 @@ impl TexRule {
             | Self::PlotTables
             | Self::Foreach
             | Self::Consecutive
+            | Self::Easylist
             | Self::TrailingComments => true,
             Self::Alignment => crate::alignment::single_pass_alignment(text, config),
             _ => false,
@@ -152,13 +156,14 @@ impl TexRule {
             Self::Trees => crate::tree_layout::tree_edits(source, config, parsing),
             Self::PlotTables => crate::pgfplots_table::table_edits(source, config, parsing),
             Self::Foreach => crate::foreach::list_edits(source, config, parsing),
+            Self::Easylist => crate::easylist::collect_edits(source, config, parsing),
             _ => unreachable!("nonlocal rule cannot submit to the local layout batch"),
         }
     }
 }
 
 use TexRule::{
-    Alignment, Arguments, Code, ColumnSpecs, Consecutive, Description, Foreach, Macros,
+    Alignment, Arguments, Code, ColumnSpecs, Consecutive, Description, Easylist, Foreach, Macros,
     MacrosFinal, Math, MathFinal, PlotTables, ProseSpaces, TextAfter, TextBefore, TrailingComments,
     Trees, WhitespaceAfter, WhitespaceFinal,
 };
@@ -173,7 +178,13 @@ struct RuleState {
 }
 
 impl RuleState {
-    fn configured(&self, rule: TexRule, kind: FileKind, config: &CompiledConfig) -> bool {
+    fn configured(
+        &self,
+        rule: TexRule,
+        kind: FileKind,
+        config: &CompiledConfig,
+        text: &str,
+    ) -> bool {
         let settings = &config.config;
         match rule {
             TexRule::IndexPages => settings.whitespace.index_page_spacing,
@@ -219,7 +230,14 @@ impl RuleState {
                 settings.arguments.foreach_lists
                     != crate::argument_layout::ForeachListMode::Preserve
             }
-            Consecutive => settings.arguments.align_consecutive,
+            Consecutive => {
+                settings.arguments.align_consecutive
+                    || settings.alignment.enabled
+                        && (text.contains(r"\definecolor")
+                            || text.contains(r"\DeclareSIUnit")
+                            || text.contains(r"\columnseprule"))
+            }
+            Easylist => settings.breaks.enabled,
             TrailingComments => settings.comments.align_trailing,
             _ => true,
         }
@@ -256,6 +274,7 @@ impl RuleState {
                     || settings.trees.qtree && text.contains(r"\Tree")
                     || settings.trees.dirtree && text.contains(r"\dirtree")
             }
+            Easylist => text.contains(r"\begin{easylist}"),
             PlotTables => {
                 settings.breaks.pgfplots_tables && text.contains(r"\addplot")
                     || settings.breaks.pgfplots_named_tables && text.contains(r"\pgfplotstableread")
@@ -324,6 +343,7 @@ impl RuleState {
             | PlotTables
             | Foreach
             | Consecutive
+            | Easylist
             | TrailingComments => rule
                 .local_edits(source, config, parsing, &mut false, false)?
                 .edits
@@ -332,6 +352,19 @@ impl RuleState {
         };
         result.map(StageText::from)
     }
+}
+
+fn flush_batch(
+    batch: &mut crate::edit_plan::LayoutBatch,
+    text: &mut StageText<'_>,
+    parsing: &mut ParseContext<'_>,
+) -> Result<(), FormatError> {
+    if let Some((output, change)) = batch.flush_with_change(text)? {
+        let output = std::sync::Arc::new(output);
+        parsing.bind_batch_change(text, &output, change);
+        *text = StageText::Shared(output);
+    }
+    Ok(())
 }
 
 pub(super) fn format_tex_rules(
@@ -352,7 +385,7 @@ pub(super) fn format_tex_rules(
         if matches!(rule, WhitespaceAfter) && state.changed & CLEANUP_INPUTS == 0 {
             continue;
         }
-        let configured = state.configured(rule, kind, config);
+        let configured = state.configured(rule, kind, config, text);
         if trace.is_none() && (!configured || matches!(rule, TrailingComments) && combine_columns) {
             continue;
         }
@@ -370,14 +403,12 @@ pub(super) fn format_tex_rules(
         {
             continue;
         }
-        if batch.requires_snapshot()
-            && let Some(output) = batch.flush(text)?
-        {
-            *text = StageText::owned(output);
+        if batch.requires_snapshot() {
+            flush_batch(&mut batch, text, parsing)?;
         }
         let local = batchable && configured && rule.can_batch(text, config);
-        if !local && let Some(output) = batch.flush(text)? {
-            *text = StageText::owned(output);
+        if !local {
+            flush_batch(&mut batch, text, parsing)?;
         }
         text.bind(parsing);
         let enabled = configured && state.enabled(rule, text, config);
@@ -389,10 +420,7 @@ pub(super) fn format_tex_rules(
                     .as_ref()
                     .map_or(true, |rule| batch.conflicts(rule))
             {
-                if let Some(output) = batch.flush(text)? {
-                    *text = StageText::owned(output);
-                    text.bind(parsing);
-                }
+                flush_batch(&mut batch, text, parsing)?;
                 joined = false;
                 rule.local_edits(text, config, parsing, &mut joined, combine_columns)?
             } else {
@@ -408,10 +436,7 @@ pub(super) fn format_tex_rules(
                 }
             }
             if joined {
-                if let Some(output) = batch.flush(text)? {
-                    *text = StageText::owned(output);
-                    text.bind(parsing);
-                }
+                flush_batch(&mut batch, text, parsing)?;
                 if let std::borrow::Cow::Owned(output) =
                     crate::alignment::recheck_joined_cells(text, kind, config, parsing)?
                 {
@@ -433,8 +458,5 @@ pub(super) fn format_tex_rules(
             state.changed |= rule.bit();
         }
     }
-    if let Some(output) = batch.flush(text)? {
-        *text = StageText::owned(output);
-    }
-    Ok(())
+    flush_batch(&mut batch, text, parsing)
 }

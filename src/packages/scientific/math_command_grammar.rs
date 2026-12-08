@@ -22,8 +22,8 @@ pub fn tabstack_matrix(name: &str) -> bool {
 
 pub fn substack_breaks(
     source: &str,
-    command: &crate::syntax::Token,
-    following: &[crate::syntax::Token],
+    command: &crate::syntax::LayoutToken,
+    following: &[crate::syntax::LayoutToken],
     config: &crate::CompiledConfig,
 ) -> Option<Vec<usize>> {
     use crate::syntax::TokenKind;

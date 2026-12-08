@@ -149,6 +149,23 @@ impl LayoutBatch {
         }
         batch.edits.apply_ordered(text).map(Some)
     }
+
+    pub(crate) fn flush_with_change(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<(String, crate::source_document::SourceChange)>, FormatError> {
+        let Some(first) = self.edits.edits.first() else {
+            return Ok(None);
+        };
+        let start = first.range.start;
+        let end = self.edits.edits.last().expect("nonempty batch").range.end;
+        let output = self.flush(text)?.expect("nonempty batch");
+        let change = crate::source_document::SourceChange {
+            old: start..end,
+            new: start..output.len() - (text.len() - end),
+        };
+        Ok(Some((output, change)))
+    }
 }
 
 /// Maps diagnostics back through consecutive edit plans, each relative to

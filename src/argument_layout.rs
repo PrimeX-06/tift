@@ -15,6 +15,9 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) mod consecutive;
 mod declaration_lists;
 mod declaration_records;
+mod literal_list;
+pub(crate) mod namespace;
+mod repeated;
 
 /// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,13 +354,7 @@ fn optional_group(
         if !signature.starts_with('o') {
             return None;
         }
-        let ranges = signature_groups(source, cursor, signature, protected)?;
-        let selected = ranges
-            .iter()
-            .filter(|range| source.as_bytes()[range.start] == b'[')
-            .nth(index)?
-            .clone();
-        return Some((selected, ranges.last()?.end));
+        return signature_bracket(source, cursor, signature, protected, index);
     }
     // Local declarations can change both the bracket's role and its grammar.
     // Keep these invocations intact rather than applying a package signature.
@@ -367,24 +364,16 @@ fn optional_group(
     if matches!(base, "documentclass" | "usepackage")
         && !config.config.syntax.commands.contains_key(base)
     {
-        let groups = signature_groups(source, cursor, "om", protected)?;
-        let first = groups.first()?;
-        let resume = groups.last()?.end;
-        return (index == 0 && source.as_bytes()[first.start] == b'[')
-            .then(|| (first.clone(), resume));
+        return (index == 0)
+            .then(|| signature_bracket(source, cursor, "om", protected, 0))
+            .flatten();
     }
     if let Some(rule) = config.config.syntax.commands.get(base) {
         if !rule.optional_arguments || rule.verbatim || rule.preserve_body {
             return None;
         }
     } else if let Some(signature) = packages::command_signature(source, name, cursor) {
-        let ranges = signature_groups(source, cursor, signature, protected)?;
-        let selected = ranges
-            .iter()
-            .filter(|range| source.as_bytes()[range.start] == b'[')
-            .nth(index)?
-            .clone();
-        return Some((selected, ranges.last()?.end));
+        return signature_bracket(source, cursor, signature, protected, index);
     } else if !crate::package_commands::builtin_command_rule(base)
         .is_some_and(|rule| rule.optional_arguments && !rule.verbatim && !rule.preserve_body)
     {
@@ -431,13 +420,33 @@ fn mandatory_end(source: &str, start: usize, protected: &[Range<usize>]) -> Opti
     })
 }
 
-fn signature_groups(
+fn signature_bracket(
+    source: &str,
+    cursor: usize,
+    signature: &str,
+    protected: &[Range<usize>],
+    mut index: usize,
+) -> Option<(Range<usize>, usize)> {
+    let mut selected = None;
+    let end = visit_signature_groups(source, cursor, signature, protected, |range| {
+        if selected.is_none() && source.as_bytes()[range.start] == b'[' {
+            if index == 0 {
+                selected = Some(range);
+            } else {
+                index -= 1;
+            }
+        }
+    })?;
+    Some((selected?, end))
+}
+
+fn visit_signature_groups(
     source: &str,
     mut cursor: usize,
     signature: &str,
     protected: &[Range<usize>],
-) -> Option<Vec<Range<usize>>> {
-    let mut ranges = Vec::new();
+    mut visit: impl FnMut(Range<usize>),
+) -> Option<usize> {
     for slot in signature.bytes() {
         let start = trivia::skip(source, cursor);
         if protected_at(start, protected).is_some_and(|range| range.start < start) {
@@ -458,10 +467,10 @@ fn signature_groups(
             b'm' => mandatory_end(source, start, protected)?,
             _ => return None,
         };
-        ranges.push(start..end);
+        visit(start..end);
         cursor = end;
     }
-    Some(ranges)
+    Some(cursor)
 }
 
 pub(crate) fn literal_argument_ranges(
@@ -494,10 +503,14 @@ pub(crate) fn literal_argument_ranges(
         {
             continue;
         }
-        if let Some(groups) = signature_groups(source, end, signature, protected)
-            && let Some(group) = groups
-                .into_iter()
-                .find(|range| source.as_bytes()[range.start] == b'{')
+        let mut first_braced = None;
+        let complete = visit_signature_groups(source, end, signature, protected, |range| {
+            if first_braced.is_none() && source.as_bytes()[range.start] == b'{' {
+                first_braced = Some(range);
+            }
+        });
+        if complete.is_some()
+            && let Some(group) = first_braced
         {
             // Nested commands in optional metadata can precede a previously
             // recorded literal argument.
@@ -742,7 +755,7 @@ fn copy_children(
     output.push_str(&source[copied..range.end]);
 }
 
-fn format_ctex_keys(
+fn format_key_entries(
     source: &str,
     group: Range<usize>,
     config: &CompiledConfig,
@@ -821,10 +834,26 @@ fn format_group(
         });
     if candidate.ctex_keys {
         return (expand && settings.commas)
-            .then(|| format_ctex_keys(source, group, config, newline))
+            .then(|| format_key_entries(source, group, config, newline))
             .flatten();
     }
-    let expanded = expand
+    if expand
+        && settings.commas
+        && settings.align_equals
+        && children.is_empty()
+        && (!candidate.namespaces || !source[group.clone()].contains("/.cd"))
+        && !syntax::overlaps(&group, protected)
+        && let Some(text) = literal_list::render(
+            source,
+            &group,
+            config,
+            newline,
+            literal_list::Layout::Argument(settings),
+        )
+    {
+        return Some(text);
+    }
+    let mut expanded = expand
         .then(|| {
             expand_group(
                 source,
@@ -864,16 +893,48 @@ fn format_group(
             copy_children(&mut output, source, start..group.end, children);
             Some(output)
         });
-    if settings.align_equals {
+    if candidate.namespaces {
+        let text = expanded.unwrap_or_else(|| {
+            let mut text = String::new();
+            copy_children(&mut text, source, group.clone(), children);
+            text
+        });
+        expanded = namespace::render_indent(source, &group, Some(text), true, config);
+    }
+    align_group_result(source, candidate, expanded, children, config)
+}
+
+fn align_group_result(
+    source: &str,
+    candidate: &Candidate<'_>,
+    expanded: Option<String>,
+    children: &[Replacement<'_>],
+    config: &CompiledConfig,
+) -> Option<String> {
+    let group = &candidate.group;
+    if candidate.settings.align_equals {
         if expanded.is_none() && children.is_empty() {
-            return align_group_equals(&source[group], config, settings.width, Some(0));
+            return align_namespace_group_equals(
+                &source[group.clone()],
+                config,
+                candidate.settings.width,
+                Some(0),
+                candidate.namespaces,
+            );
         }
         let mut text = expanded.unwrap_or_else(|| {
             let mut text = String::new();
-            copy_children(&mut text, source, group, children);
+            copy_children(&mut text, source, group.clone(), children);
             text
         });
-        text = align_group_equals(&text, config, settings.width, Some(0)).unwrap_or(text);
+        text = align_namespace_group_equals(
+            &text,
+            config,
+            candidate.settings.width,
+            Some(0),
+            candidate.namespaces,
+        )
+        .unwrap_or(text);
         Some(text)
     } else {
         expanded
@@ -888,6 +949,16 @@ fn align_group_equals(
     config: &CompiledConfig,
     width: Option<usize>,
     pgf_style_depth: Option<usize>,
+) -> Option<String> {
+    align_namespace_group_equals(source, config, width, pgf_style_depth, false)
+}
+
+fn align_namespace_group_equals(
+    source: &str,
+    config: &CompiledConfig,
+    width: Option<usize>,
+    pgf_style_depth: Option<usize>,
+    namespaces: bool,
 ) -> Option<String> {
     if pgf_style_depth.is_some_and(|depth| depth >= 64)
         || !source.contains('\n')
@@ -909,7 +980,8 @@ fn align_group_equals(
     }
     entries.push(start..body.end);
     let mut edits = EditPlan::new();
-    let mut assignments = Vec::new();
+    let mut assignments = BTreeMap::<usize, Vec<Assignment>>::new();
+    let namespace_entries = namespaces.then(|| namespace::entries(source)).flatten();
     let tab = config.config.indent.width;
     for entry in entries {
         let key_start = trivia::skip(source, entry.start);
@@ -969,7 +1041,8 @@ fn align_group_equals(
                     .bytes()
                     .take_while(|byte| matches!(byte, b' ' | b'\t'))
                     .count();
-            assignments.push(Assignment {
+            let axis = namespace::axis(namespace_entries.as_deref(), key_start);
+            assignments.entry(axis).or_default().push(Assignment {
                 key_end,
                 equal,
                 after,
@@ -977,7 +1050,9 @@ fn align_group_equals(
             });
         }
     }
-    apply_assignment_padding(source, assignments, tab, width, &mut edits);
+    for assignments in assignments.into_values() {
+        apply_assignment_padding(source, assignments, tab, width, &mut edits);
+    }
     if edits.is_empty() {
         return None;
     }
@@ -1210,16 +1285,50 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     width_layout_is_active(config)
         || load_arguments_present(source, config)
         || declaration_lists::is_active(source, config)
-        || citation_candidates(source, config)
+        || repeated::is_active(source, config)
+        || bibliographic_list_candidates(source, config)
 }
 
-fn citation_candidates(source: &str, config: &CompiledConfig) -> bool {
+fn bibliographic_list_candidates(source: &str, config: &CompiledConfig) -> bool {
     config.config.arguments.mode != "preserve"
         && source.contains(',')
-        && (source.contains("cite") || source.contains("Cite"))
+        && (source.contains("cite")
+            || source.contains("Cite")
+            || source.contains(r"\bibliography")
+            || source.contains(r"\addtocategory"))
 }
 
-fn citation_keys(
+fn is_bibliographic_list_command(name: &str) -> bool {
+    matches!(
+        name,
+        "bibliography"
+            | "addtocategory"
+            | "cite"
+            | "nocite"
+            | "Cite"
+            | "citet"
+            | "citep"
+            | "citealp"
+            | "citealt"
+            | "citeauthor"
+            | "citeyear"
+            | "citeyearpar"
+            | "parencite"
+            | "Parencite"
+            | "autocite"
+            | "Autocite"
+            | "textcite"
+            | "Textcite"
+            | "footcite"
+            | "smartcite"
+            | "Smartcite"
+            | "supercite"
+            | "fullcite"
+            | "footfullcite"
+    )
+}
+
+fn bibliographic_list_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
@@ -1235,42 +1344,44 @@ fn citation_keys(
             continue;
         };
         let name = raw.trim_end_matches('*');
-        if !matches!(
-            name,
-            "cite"
-                | "nocite"
-                | "Cite"
-                | "citet"
-                | "citep"
-                | "citealp"
-                | "citealt"
-                | "citeauthor"
-                | "citeyear"
-                | "citeyearpar"
-                | "parencite"
-                | "Parencite"
-                | "autocite"
-                | "Autocite"
-                | "textcite"
-                | "Textcite"
-                | "footcite"
-                | "smartcite"
-                | "Smartcite"
-                | "supercite"
-                | "fullcite"
-                | "footfullcite"
-        ) || analysis.declared_commands().contains(name)
+        if !is_bibliographic_list_command(name)
+            || analysis.declared_commands().contains(name)
             || config.config.syntax.commands.contains_key(name)
             || config.config.protect.commands.iter().any(|s| s == name)
             || config.config.arguments.rules.contains_key(name)
         {
             continue;
         }
+        let slots: &[u8] = if name == "bibliography" {
+            let context = analysis.model().invocation_context_at(token.span.start);
+            if raw != name
+                || context.possibly_has_package("biblatex")
+                || context.possibly_has_package("multibbl")
+            {
+                continue;
+            }
+            b"g"
+        } else if name == "addtocategory" {
+            if raw != name
+                || !analysis
+                    .model()
+                    .invocation_context_at(token.span.start)
+                    .has_package("biblatex")
+            {
+                continue;
+            }
+            b"gg"
+        } else {
+            b"oom"
+        };
         let groups = crate::layout::signature_argument_ranges(
             source,
             end..source.len(),
-            b"oom".iter().copied(),
+            slots.iter().copied(),
         );
+        if name == "addtocategory" && groups.len() != 2 {
+            continue;
+        }
         let Some(group) = groups.last().filter(|r| source.as_bytes()[r.start] == b'{') else {
             continue;
         };
@@ -1327,6 +1438,7 @@ struct Candidate<'config> {
     group: Range<usize>,
     ctex_keys: bool,
     hyper_options: bool,
+    namespaces: bool,
     settings: Settings<'config>,
     children: Vec<usize>,
     resume: usize,
@@ -1350,18 +1462,25 @@ pub(crate) fn format_arguments_with_context<'s>(
     use std::borrow::Cow;
 
     let mut text = if load_arguments_present(source, config) {
-        Cow::Owned(normalize_load_arguments(source, config, parsing)?)
+        normalize_load_arguments(source, config, parsing)?
     } else {
         Cow::Borrowed(source)
     };
-    if citation_candidates(&text, config)
+    if bibliographic_list_candidates(&text, config)
         && let Cow::Owned(updated) =
-            citation_keys(&text, config, parsing)?.apply_borrowing(&text)?
+            bibliographic_list_edits(&text, config, parsing)?.apply_borrowing(&text)?
     {
         text = Cow::Owned(updated);
     }
-    if declaration_lists::is_active(&text, config) {
-        text = Cow::Owned(declaration_lists::format(&text, config, parsing)?);
+    if declaration_lists::is_active(&text, config)
+        && let Cow::Owned(updated) = declaration_lists::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if repeated::is_active(&text, config)
+        && let Cow::Owned(updated) = repeated::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
     }
     if !width_layout_is_active(config) {
         return Ok(text);
@@ -1528,12 +1647,13 @@ fn selected_argument(
         && settings.argument == 0
         && !config.config.syntax.commands.contains_key(base)
     {
-        signature_groups(source, command_end, "oom", protected).and_then(|groups| {
-            let group = groups.last()?;
-            (source.as_bytes()[group.start] == b'{'
-                && protected_at(group.start, protected).is_none())
-            .then(|| (group.clone(), group.end))
-        })
+        let mut last = None;
+        let end = visit_signature_groups(source, command_end, "oom", protected, |group| {
+            last = Some(group);
+        })?;
+        let group = last?;
+        (source.as_bytes()[group.start] == b'{' && protected_at(group.start, protected).is_none())
+            .then_some((group, end))
     } else if let Some(index) = settings.optional_argument {
         optional_group(
             source,
@@ -1682,7 +1802,6 @@ fn scan_candidates<'a>(
                 .flatten()
             {
                 let base = name.trim_end_matches('*');
-                let ctex_keys = name == "ctexset";
                 let selected = selected_argument(
                     source,
                     name,
@@ -1700,10 +1819,13 @@ fn scan_candidates<'a>(
                         cursor = resume;
                     } else if let Some(next) = tree.insert(Candidate {
                         group,
-                        ctex_keys,
+                        ctex_keys: name == "ctexset",
                         hyper_options: name == "hypersetup"
                             && settings.argument == 0
                             && settings.optional_argument.is_none(),
+                        namespaces: namespace::eligible(
+                            source, token, name, &settings, config, analysis,
+                        ),
                         settings,
                         children: Vec::new(),
                         resume,
@@ -1821,11 +1943,11 @@ fn load_arguments_present(source: &str, config: &CompiledConfig) -> bool {
 
 /// Loader names and outer option separators have a literal grammar. Keep
 /// nested option values and commented arguments byte-for-byte intact.
-fn normalize_load_arguments(
-    source: &str,
+fn normalize_load_arguments<'s>(
+    source: &'s str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
-) -> Result<String, FormatError> {
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut edits = EditPlan::new();
@@ -1906,5 +2028,5 @@ fn normalize_load_arguments(
             }
         }
     }
-    edits.apply_first_wins(source)
+    edits.resolve_first_wins().apply_borrowing(source)
 }

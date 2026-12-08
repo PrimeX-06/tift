@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::source_analysis::{AnalysisMemo, SourceAnalysis};
 use crate::source_document::{SourceChange, SourceDocument};
-use crate::syntax::{self, Environment, SharedBlock as Block, Token};
+use crate::syntax::{self, Environment, LayoutToken as Token, SharedBlock as Block};
 use crate::{CompiledConfig, FormatError};
 
 pub fn position_independent_grammar(config: &CompiledConfig) -> bool {
@@ -128,6 +128,13 @@ pub struct ParseContext<'a> {
     config: &'a CompiledConfig,
     parsed: Option<ParsedText>,
     stage_text: Option<std::sync::Weak<String>>,
+    batch_change: Option<BatchChange>,
+}
+
+struct BatchChange {
+    before: std::sync::Weak<String>,
+    after: std::sync::Weak<String>,
+    change: crate::source_document::SourceChange,
 }
 
 /// Holds one source snapshot and the token, block and metadata caches derived from it.
@@ -201,6 +208,7 @@ impl<'a> ParseContext<'a> {
             config,
             parsed,
             stage_text: None,
+            batch_change: None,
         }
     }
     pub(crate) const fn new(config: &'a CompiledConfig) -> Self {
@@ -208,11 +216,30 @@ impl<'a> ParseContext<'a> {
             config,
             parsed: None,
             stage_text: None,
+            batch_change: None,
         }
     }
 
     pub(crate) fn bind_stage_text(&mut self, text: Option<&std::sync::Arc<String>>) {
         self.stage_text = text.map(std::sync::Arc::downgrade);
+    }
+
+    pub(crate) fn bind_batch_change(
+        &mut self,
+        before: &str,
+        after: &std::sync::Arc<String>,
+        change: crate::source_document::SourceChange,
+    ) {
+        self.batch_change = self
+            .parsed
+            .as_ref()
+            .filter(|parsed| parsed.document.matches(before))
+            .map(|parsed| BatchChange {
+                before: std::sync::Arc::downgrade(parsed.document.shared_text()),
+                after: std::sync::Arc::downgrade(after),
+                change,
+            });
+        self.bind_stage_text(Some(after));
     }
 
     fn source_document(&self, source: &str) -> SourceDocument {
@@ -326,13 +353,32 @@ impl<'a> ParseContext<'a> {
             .is_none_or(|parsed| !parsed.document.matches(source))
         {
             let document = self.source_document(source);
-            if !self.project_whitespace(&document) && !self.project_plain_text(&document) {
-                let model = crate::source_model::SourceModel::rescan_document(
+            let change = self
+                .batch_change
+                .take()
+                .filter(|batch| {
+                    self.parsed.as_ref().is_some_and(|parsed| {
+                        batch
+                            .before
+                            .ptr_eq(&std::sync::Arc::downgrade(parsed.document.shared_text()))
+                    }) && batch
+                        .after
+                        .ptr_eq(&std::sync::Arc::downgrade(document.shared_text()))
+                })
+                .map(|batch| batch.change);
+            let projected = match change.as_ref() {
+                Some(change) => {
+                    self.project_whitespace_change(&document, Some(change))
+                        || self.project_plain_change(&document, change)
+                }
+                None => self.project_whitespace(&document) || self.project_plain_text(&document),
+            };
+            if !projected {
+                let model = crate::source_model::SourceModel::rescan_snapshot(
                     document.clone(),
                     self.config,
-                    self.parsed
-                        .as_ref()
-                        .and_then(|parsed| parsed.metadata.existing_model()),
+                    self.parsed.as_mut().map(|parsed| &mut parsed.metadata),
+                    change.as_ref(),
                 )?;
                 let mut parsed =
                     ParsedText::from_analysis(Rc::new(AnalysisMemo::with_model(model)));
