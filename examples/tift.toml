@@ -9,7 +9,6 @@ bibliography-items = true # Indent existing text lines after a standalone \bibit
 beamer-overprint = true # Indent overlay declarations inside overprint.
 beamer-onslide = true # 为普通平面 frame 中的声明式 \onslide 正文增加缩进。
 algpseudocode = true # Indent matched control flow inside algorithmic environments.
-maximum = 40
 
 [indent.rules.document]
 additional = false
@@ -41,7 +40,6 @@ wrap-rows = false # Fold wide table rows at outer cell boundaries using wrap.col
 align-last-row-break = true
 align-content-after-row-break = false
 format-children = true
-multicolumn = true
 allow-full-span-overflow = true # Let a full-width multicolumn row extend beyond the data columns. Set false to widen them.
 column-spec = "preserve" # "expand" puts each literal column on its own line; "auto" uses wrap.columns.
 short-rows = "align"
@@ -50,12 +48,7 @@ regex-engine = "enhanced"
 backtrack-limit = 1000000
 
 [alignment.rules.tabular]
-justification = "columns" # Override this to "left", "right", or "center" for uniform alignment.
 dont-measure = ['\\phantom\{[^}]*\}']
-
-[alignment.rules.align]
-spaces-before = 1
-spaces-after = 1
 
 # Disable selected default alignment rules:
 # [alignment.rules.matrix]
@@ -69,13 +62,12 @@ spaces-after = 1
 mode = "preserve" # "wrap" folds long lines; "rewrap" joins then folds; "unwrap" joins prose.
 # "stable" carries overflow onto the next prose line, preserving later line breaks.
 columns = 88
+collapse-spaces = true # Collapse repeated prose spaces; set false to preserve them.
 # strategy = "balanced" # Optimize each prose paragraph. Default: "greedy".
 prefer-sentence-ends = true # On overflow, prefer a nearby sentence end, then a Chinese comma, semicolon, or colon.
 keep-reference-names = true # Keep references such as Section \ref, Eq. \eqref and page \pageref together when they fit.
 keep-number-units = true # Keep plain quantities such as 250 ms, 37 °C, and 10 km together.
 avoid-lone-last-word = false # Keep a final English word with its predecessor when both fit.
-stage = "after"
-collapse-spaces = true
 long-words = "overflow" # "break" allows grapheme-safe splitting of long plain words.
 # prose-commands = ['mytext'] # Permit custom commands at prose line starts.
 # text-commands = ['caption', 'footnote'] # Limit safe standard text parameters; [] disables them.
@@ -96,17 +88,16 @@ align-equals = true # Align assignments in multiline option lists.
 listings-literate = true # Put each literal substitution rule on its own line.
 # Standalone glossary declarations expand at wrap.columns.
 # Hyphenation lists also expand at four words, font shapes at two font mappings.
-graphics-paths = "auto" # Expand four or more directories, multiline lists or over-width lines. Also accepts "expand" or "preserve".
+graphics-paths = "auto" # Expand multiline or over-width path lists. Also accepts "expand" or "preserve".
 foreach-lists = "preserve" # "expand" uses one record per line; "auto" checks wrap.columns.
 # [arguments.rules.customkeys]
-# argument = 1 # Select the second mandatory brace group.
+# mandatory-argument = 1 # Select the second mandatory brace group.
 # [arguments.rules.includegraphics]
-# optional-argument = 0 # Keep selecting options when overriding the automatic rule.
+# optional-argument = 0 # Only needed when explicitly changing the built-in selector.
 
 [sentences]
 enabled = false
 preserve-line-breaks = true
-stage = "after"
 indent = ""
 
 [whitespace]
@@ -173,18 +164,9 @@ pgfplots-named-tables = true # Align existing rows in standalone pgfplotstablere
 # optional-arguments = true
 # arguments = 1
 
-[syntax.commands.raw]
-arguments = 1
-optional-arguments = false
-preserve-body = true
-
 [syntax]
 infer-list-environments = true
 foreach = true # Set false to disable dedicated loop recognition.
-
-[syntax.headings.section]
-level = 3
-indent = false
 
 # Custom specials conservatively disable ordinary-text parameter wrapping.
 # [[syntax.special]]
@@ -203,6 +185,10 @@ indent = false
 # middle = ['\ElsIf', '\Else']
 # nested = true
 
+[embedded]
+# Format BibTeX payloads only; use "supported" for every recognized file type or "preserve" to leave payloads unchanged.
+filecontents = "bibtex"
+
 [bibtex]
 separate-entries = true # Leave one blank line between regular bibliography entries.
 compact-strings = true # Group short literal @string assignments within wrap.columns.
@@ -210,7 +196,6 @@ wrap-name-lists = false # Wrap literal author and editor lists at wrap.columns.
 wrap-keyword-lists = false # Wrap literal keyword lists at wrap.columns.
 wrap-related-lists = false # Wrap literal related-key lists at wrap.columns.
 wrap-values = false # Wrap long literal values at wrap.columns.
-format-filecontents = true # Format supported payload file types in filecontents.
 normalize = true # Normalize field assignments.
 name-case = "preserve" # "lower" or "upper" selects uniform type and field spelling.
 align-fields = true # Applied during normalization.
@@ -280,15 +265,6 @@ enabled = false
 
 [files]
 exclude = ["generated/", "vendor/", "*.generated.tex"]
-
-[[overrides]]
-files = ["slides/**/*.tex"]
-
-[overrides.indent]
-width = 2
-
-[overrides.wrap]
-mode = "preserve"
 
 [cache]
 # Disable optional performance caches with false or CLI --no-cache.

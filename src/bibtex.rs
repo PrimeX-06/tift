@@ -14,7 +14,7 @@ mod normalization;
 
 pub use cleanup::CleanupConfig;
 pub use layout::{format_bibtex, format_bibtex_detailed};
-pub(crate) use layout::{format_embedded, protected_ranges};
+pub(crate) use layout::{format_embedded_filecontents, protected_ranges};
 
 /// BibTeX layout and sorting, with optional data edits in `cleanup`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,8 +24,6 @@ pub(crate) use layout::{format_embedded, protected_ranges};
     reason = "Each flag controls a separately configurable bibliography option."
 )]
 pub struct BibtexConfig {
-    /// Format supported file types inside literal filecontents environments.
-    pub format_filecontents: bool,
     /// Normalize assignment layout. Field alignment also requires `align_fields`.
     pub normalize: bool,
     /// `preserve`, `lower`, or `upper` for entry types and regular field names.
@@ -67,7 +65,6 @@ pub struct BibtexConfig {
 impl Default for BibtexConfig {
     fn default() -> Self {
         Self {
-            format_filecontents: true,
             normalize: true,
             name_case: "preserve".into(),
             align_fields: true,

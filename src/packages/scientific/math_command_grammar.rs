@@ -20,6 +20,27 @@ pub fn tabstack_matrix(name: &str) -> bool {
     )
 }
 
+pub fn is_display_block(block: &crate::syntax::SharedBlock) -> bool {
+    use crate::syntax::BlockKind;
+    !block.end.is_empty()
+        && (block.kind == BlockKind::Special
+            && matches!(block.name.as_str(), "displayMath" | "displayMathTeX")
+            || block.kind == BlockKind::Environment
+                && matches!(
+                    block.name.trim_end_matches('*'),
+                    "equation"
+                        | "displaymath"
+                        | "align"
+                        | "alignat"
+                        | "xalignat"
+                        | "xxalignat"
+                        | "eqnarray"
+                        | "gather"
+                        | "multline"
+                        | "flalign"
+                ))
+}
+
 pub fn substack_breaks(
     source: &str,
     command: &crate::syntax::LayoutToken,
@@ -30,12 +51,23 @@ pub fn substack_breaks(
     let start = crate::trivia::skip(source, command.span.end);
     let end = crate::syntax::balanced_end(source, start, b'{', b'}')?;
     let call = &source[command.span.start..end];
-    if !call.contains(r"\\")
-        || (!call.contains('\n')
-            && crate::wrap::display_width(call, 0, config.config.indent.width)
-                <= config.config.wrap.columns)
-    {
+    if !call.contains(r"\\") || source[command.span.end..start].contains('%') {
         return None;
+    }
+    let full_stack = &source[command.span.clone()] == r"\substack" && !call.contains('\n');
+    if !call.contains('\n') {
+        let measured = if full_stack {
+            let line = crate::syntax::line_start(source, command.span.start)
+                ..crate::syntax::line_end(source, end);
+            source[line].trim_end_matches(['\r', '\n'])
+        } else {
+            call
+        };
+        if crate::wrap::display_width(measured, 0, config.config.indent.width)
+            <= config.config.wrap.columns
+        {
+            return None;
+        }
     }
     let mut breaks = Vec::new();
     let mut depth = 0usize;
@@ -70,6 +102,10 @@ pub fn substack_breaks(
     }
     if breaks.is_empty() || source[row_start..end - 1].trim().is_empty() {
         return None;
+    }
+    if full_stack {
+        breaks.insert(0, start + 1);
+        breaks.push(end - 1);
     }
     Some(breaks)
 }

@@ -1,19 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.9
 
-- Long full-width `\multicolumn` rows no longer push apart the data columns in tables with a known column count. Set `alignment.allow-full-span-overflow = false` to restore the previous spacing.
-- Wrap repeated biblatex `\parencites` groups and literal siunitx number lists at the shared width; keep PGF `\pgfkeys` namespace sections indented with separate alignment axes.
-- Extend mathematical cell wrapping to amsmath `aligned` and `alignedat`, and wrap ordinary inter-equation explanations and long glossary descriptions without touching their data arguments.
-- Carry validated algpseudocode control-flow indentation across `\algstore`/`\algrestore` pairs. Indent standalone `\onslide` declarations in plain, flat Beamer frames; set `indent.beamer-onslide = false` to disable this independently of overprint layout.
-
-- Indent literal ampersand easylist entries by depth; expand simple TikZ graphs statements and wide CircuitikZ relative component chains.
-- Wrap safe static forest node options and simple chemfig chains, leaving dynamic diagram syntax unchanged.
-- Wrap ordinary visible `\href` text and no-option `\blockquote` bodies without changing their data arguments; align simple inline CSV tables with explicit `col sep=comma,trim cells=true`.
+- Breaking configuration cleanup: replace `bibtex.format-filecontents` with `embedded.filecontents`, rename argument-rule `argument` to `mandatory-argument`, and use `wrap.description-mode` / `wrap.paragraph-mode` for label layout. Old keys and aliases are rejected.
+- Collapse repeated prose spaces by default (`wrap.collapse-spaces = true`); set it to `false` to preserve them. Command rules inherit built-in argument selection when neither selector is specified; `arguments.graphics-paths = "auto"` expands only multiline or over-width path lists.
+- Add consecutive alignment for xcolor palettes, siunitx units, multicol lengths and simple cleveref names; align inline CSV tables when `col sep=comma,trim cells=true` is explicit.
+- Expand safe layout for declarations and lists, including outlines, reledmac, biblatex, fontspec, acro, LNCS institutes, Beamer notes and epigraph attributions. Wrap amsmath substacks, aligned cells, inter-equation prose, glossary descriptions, href text and simple blockquotes without altering data arguments.
+- Improve table and diagram layout for full-width multicolumn rows, PGF key namespaces, easylist, TikZ graphs, relative CircuitikZ chains, static forest options and simple chemfig chains. Dynamic diagram syntax remains unchanged.
+- Carry validated algpseudocode indentation across stored segments, indent standalone onslide declarations in plain Beamer frames, and split paired parallel text commands onto separate lines.
 
 ## 0.2.8
 
-- Forest and qtree split branches by default. Replace `trees.mode = "auto"` or `"preserve"` with `"branches"`. To preserve existing layout, set `trees.forest` or `trees.qtree` to `false`.
+- Apply strict Clippy fixes and stabilize the 0.2.7 formatter improvements without changing the documented feature set.
 - Set `wrap.strategy = "balanced"` for paragraph-wide wrapping. Default wrapping fills lines more evenly and respects multilingual word boundaries, punctuation and initials.
 - Long display formulas can break inside parentheses or before `/`. Starred mathtools matrices honor column alignment, and selected table rows use only their own column widths.
 - Improve alignment in tabbing, bytefield and gb4e glosses, and indentation in proofs, index entries and chemfig branches. Preserve ASCII diagrams in comments.

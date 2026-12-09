@@ -25,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 #[path = "column_spec.rs"]
 mod column_spec;
 mod equation_labels;
+mod full_span;
 mod row_scanner;
 mod table_cells;
 pub(crate) use equation_labels::annotation_name;
@@ -792,26 +793,6 @@ pub(crate) fn indented_edits(
 #[path = "packages/alignment/repeated_heads.rs"]
 mod repeated_heads;
 
-fn is_matrix_display(block: &SharedBlock) -> bool {
-    !block.end.is_empty()
-        && (block.kind == BlockKind::Special
-            && matches!(block.name.as_str(), "displayMath" | "displayMathTeX")
-            || block.kind == BlockKind::Environment
-                && matches!(
-                    block.name.trim_end_matches('*'),
-                    "equation"
-                        | "displaymath"
-                        | "align"
-                        | "alignat"
-                        | "xalignat"
-                        | "xxalignat"
-                        | "eqnarray"
-                        | "gather"
-                        | "multline"
-                        | "flalign"
-                ))
-}
-
 fn command_matrices(
     source: &str,
     config: &CompiledConfig,
@@ -825,7 +806,7 @@ fn command_matrices(
             .as_deref()
             .expect("matrix blocks")
             .iter()
-            .filter(|block| is_matrix_display(block))
+            .filter(|block| packages::math::is_display_block(block))
             .map(|block| block.body.clone())
             .collect(),
     );
@@ -1954,6 +1935,7 @@ impl AlignmentDocument<'_> {
             && !self.analysis.declared_commands().contains("intertext")
             && !self.analysis.declared_commands().contains("shortintertext")
     }
+    #[allow(clippy::too_many_lines)]
     fn render(
         &self,
         tree: &AlignmentTree,
@@ -2048,6 +2030,40 @@ impl AlignmentDocument<'_> {
                 input: tree.input,
                 tab_width: config.config.indent.width,
                 column_spec: columns.as_ref(),
+                wrap_columns: (columns.is_some()
+                    && matches!(
+                        block.name.as_str(),
+                        "tabular"
+                            | "tabular*"
+                            | "tabularx"
+                            | "longtable"
+                            | "xltabular"
+                            | "tabulary"
+                    )
+                    && rule.settings.allows_table_overflow(&block.name)
+                    && rule.settings.delimiter == "&"
+                    && rule.settings.row_break == DEFAULT_ROW_BREAK
+                    && (matches!(
+                        config.config.wrap.mode.as_str(),
+                        "wrap" | "stable" | "rewrap"
+                    ) || rule.settings.wrap_rows)
+                    && !self.analysis.declared_commands().contains("multicolumn")
+                    && !config.config.syntax.commands.contains_key("multicolumn")
+                    && !config.config.arguments.rules.contains_key("multicolumn")
+                    && !config
+                        .config
+                        .protect
+                        .commands
+                        .iter()
+                        .any(|n| n == "multicolumn"))
+                .then(|| full_span::Layout {
+                    limit: config.config.wrap.columns,
+                    newline: self.newline(),
+                    unit: config
+                        .config
+                        .indent
+                        .unit("mandatory-argument", "multicolumn"),
+                }),
                 column_environment: block.environment.then_some(block.name.as_str()),
                 label_layout,
                 declared_column_types,
@@ -2588,6 +2604,7 @@ struct RowLayoutContext<'layout> {
     tab_width: usize,
     column_spec: Option<&'layout column_spec::TableSpec>,
     column_environment: Option<&'layout str>,
+    wrap_columns: Option<full_span::Layout>,
     declared_column_types: &'layout column_spec::DeclaredTypes,
 }
 
@@ -3161,6 +3178,7 @@ fn format_rows(
         tab_width,
         column_spec,
         column_environment,
+        wrap_columns,
         declared_column_types,
     } = context;
     let settings = &rule.settings;
@@ -3222,6 +3240,9 @@ fn format_rows(
     let writer = SectionWriter {
         source,
         settings,
+        header_wrap: wrap_columns.as_ref(),
+        opaque,
+        declared_column_types,
         overflow_span: column_environment
             .filter(|name| settings.allows_table_overflow(name))
             .and(column_spec)
@@ -3396,6 +3417,9 @@ struct ColumnWidths {
     delimiter_width: usize,
 }
 struct SectionWriter<'source, 'layout> {
+    header_wrap: Option<&'layout full_span::Layout>,
+    opaque: &'layout [Range<usize>],
+    declared_column_types: &'layout column_spec::DeclaredTypes,
     overflow_span: Option<usize>,
     source: &'source str,
     settings: &'layout AlignmentConfig,
@@ -4055,7 +4079,14 @@ impl<'source> SectionWriter<'source, '_> {
             let align_row_break = grid.aligns_break(row, settings);
             let delimiter_overflows =
                 math.is_some_and(|math| grid.delimiter_overflows(row, math, settings, indent));
-            let formula_end = if let Some(fold) =
+            let formula_end = if let Some(header) = self
+                .header_wrap
+                .and_then(|layout| layout.wrap(row, self, columns))
+            {
+                output.push_str(&header);
+                output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
+                None
+            } else if let Some(fold) =
                 fold.filter(|_| row.folded || delimiter_overflows && row.equation_label.is_none())
             {
                 fold.write(

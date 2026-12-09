@@ -123,7 +123,8 @@ pub struct SemanticIndex {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) environment_declarations: Vec<EnvironmentDeclaration>,
     pub(crate) environment_declaration_names: HashSet<String>,
-    pub(crate) environment_arguments: PositionMap<EnvironmentArguments>,
+    /// Scoped signature and whether the opening reads an amsthm theorem note.
+    pub(crate) environment_arguments: PositionMap<(EnvironmentArguments, bool)>,
     pub(crate) environment_header_starts: PositionMap<usize>,
     pub(crate) explicit_wrapper_ends: PositionMap<usize>,
     pub(crate) context: ContextIndex,

@@ -110,7 +110,7 @@ pub(super) fn format<'s>(
     edits.resolve_first_wins().apply_borrowing(source)
 }
 
-fn known_call(
+pub(super) fn known_call(
     source: &str,
     at: usize,
     name: &str,

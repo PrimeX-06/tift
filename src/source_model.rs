@@ -204,6 +204,7 @@ pub(crate) enum Replacement {
     Column(String),
     VerbatimEnvironment(crate::config::VerbatimTerminator),
     WrappedEnvironment(String),
+    AmsthmTheorem,
     RestartEnvironment(String),
     RestartArgument,
     RestartVia {
@@ -1987,13 +1988,21 @@ impl SourceModel {
         &self,
         at: usize,
     ) -> Option<&EnvironmentArguments> {
-        self.semantic.environment_arguments.get(at)
+        self.semantic
+            .environment_arguments
+            .get(at)
+            .map(|(args, _)| args)
     }
 
     pub(crate) fn environment_arguments_after(&self, at: usize) -> Option<&EnvironmentArguments> {
+        self.environment_arguments_at_begin(*self.semantic.environment_header_starts.get(at)?)
+    }
+
+    pub(crate) fn amsthm_theorem_at(&self, at: usize) -> bool {
         self.semantic
             .environment_arguments
-            .get(*self.semantic.environment_header_starts.get(at)?)
+            .get(at)
+            .is_some_and(|(_, theorem)| *theorem)
     }
     pub(crate) const fn invocation_context_at(
         &self,
@@ -3004,9 +3013,13 @@ impl SemanticReader<'_> {
                                     .and_then(|binding| binding.signature.as_ref())
                             });
                         if let Some(arguments) = arguments {
+                            let theorem = bindings.get(&key).is_some_and(|binding| {
+                                matches!(binding.replacement, Replacement::AmsthmTheorem)
+                            }) && !bindings.contains_key(&alias.environment)
+                                && !bindings.contains_key(&format!("end{}", alias.environment));
                             self.semantic
                                 .environment_arguments
-                                .insert(start, arguments.clone());
+                                .insert(start, (arguments.clone(), theorem));
                             self.semantic
                                 .environment_header_starts
                                 .insert(finish, start);
@@ -3074,7 +3087,12 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         &key,
                         Binding {
-                            replacement: if certain {
+                            replacement: if certain
+                                && name == "newtheorem"
+                                && self.semantic.context.at(start).has_package("amsthm")
+                            {
+                                Replacement::AmsthmTheorem
+                            } else if certain {
                                 wrapped_environment(self.source, &declaration)
                                     .map_or(Replacement::Unknown, Replacement::WrappedEnvironment)
                             } else {

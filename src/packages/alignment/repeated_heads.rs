@@ -157,6 +157,7 @@ pub(super) fn format(
                 input: AlignmentInput::Indented,
                 tab_width: config.config.indent.width,
                 column_spec: columns.as_ref(),
+                wrap_columns: None,
                 column_environment: Some(name),
                 label_layout: None,
                 declared_column_types: declarations,

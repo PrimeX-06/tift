@@ -72,7 +72,10 @@ pub(crate) use packages::{
     lua as luadraw_syntax, table_rules, tables as package_tables,
 };
 
-pub use config::{CompiledConfig, Config, ConfigError, FileKind, compile_config};
+pub use config::{
+    CompiledConfig, Config, ConfigError, EmbeddedConfig, EmbeddedFilecontents, FileKind,
+    compile_config,
+};
 pub use format_error::FormatError;
 pub use format_output::{Diagnostic, FormatOutput, Severity};
 #[doc(inline)]

@@ -1,5 +1,8 @@
 //! Locate standalone declarations and reflow their literal list arguments.
 
+mod package_options;
+mod sourcemap;
+
 use super::ForeachListMode;
 use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
@@ -10,6 +13,7 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
     arguments.mode != "preserve"
         && (source.contains(r"\lstdefinelanguage")
+            || package_options::is_active(source, config)
             || source.contains(r"\newgeometry")
             || source.contains(r"\captionsetup")
             || source.contains(r"\lstset") && arguments.split_commas
@@ -18,6 +22,10 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
             || source.contains("glossaryentry")
             || source.contains(r"\hyphenation")
             || source.contains(r"\DeclareFontShape")
+            || source.contains(r"\affiliation")
+            || source.contains(r"\address") && source.contains(r"\\")
+            || source.contains(r"\DeclareCiteCommand")
+            || source.contains(r"\DeclareSourcemap")
             || arguments.graphics_paths != ForeachListMode::Preserve
                 && source.contains(r"\graphicspath")
             || arguments.listings_literate
@@ -25,6 +33,7 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
                 && source.contains(r"\lst"))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,
@@ -43,6 +52,7 @@ pub(super) fn format<'s>(
         let raw_name = &source[token.span.start + 1..token.span.end];
         let name = match raw_name {
             "longnewglossaryentry*" => "longnewglossaryentry",
+            "DeclareCiteCommand*" => "DeclareCiteCommand",
             _ => raw_name,
         };
         let Some(signature) = declaration_signature(name, options) else {
@@ -76,11 +86,49 @@ pub(super) fn format<'s>(
             argument_start..source.len(),
             signature.iter().copied(),
         );
+        if package_options::package(name).is_some()
+            && let Some((target, text)) = package_options::format(
+                source,
+                token,
+                &groups,
+                &parsed.protected,
+                &analysis,
+                config,
+            )
+        {
+            consumed = groups.last().expect("complete declaration").end;
+            edits.replace(target, text);
+            continue;
+        }
+        if matches!(name, "declaretheorem" | "newacronym" | "sisetup") {
+            continue;
+        }
         let Some(group) =
             editable_declaration_group(source, name, token.span.start, &groups, &parsed.protected)
         else {
             continue;
         };
+        if name == "address" {
+            consumed = group.end;
+            if let Some(text) = letter_address(source, token, group, base, config, &analysis) {
+                edits.replace(group.clone(), text);
+            }
+            continue;
+        }
+        if name == "DeclareSourcemap" {
+            consumed = group.end;
+            if let Some(text) = sourcemap::format(source, token, base, group, &analysis, config) {
+                edits.replace(group.clone(), text);
+            }
+            continue;
+        }
+        if matches!(name, "affiliation" | "DeclareCiteCommand") {
+            consumed = group.end;
+            super::declaration_records::authoring_breaks(
+                source, token, base, &groups, &analysis, config, &mut edits,
+            );
+            continue;
+        }
         let simple_listings = name == "lstset"
             && options.split_commas
             && options.commands.iter().any(|command| command == name)
@@ -149,7 +197,7 @@ fn editable_declaration_group<'g>(
                 .iter()
                 .filter(|span| span.start < header.end && header.start < span.end)
                 .all(|span| span.start == groups[0].start && span.end == group.end),
-            "chemfig" | "pdfstringdefDisableCommands" => protected
+            "chemfig" | "pdfstringdefDisableCommands" | "DeclareSourcemap" => protected
                 .iter()
                 .filter(|span| span.start < header.end && header.start < span.end)
                 .all(|span| groups.contains(span)),
@@ -164,6 +212,80 @@ fn editable_declaration_group<'g>(
     }
     let tail = source[group.end..].split('\n').next().unwrap_or("").trim();
     (tail.is_empty() || tail.starts_with('%')).then_some(group)
+}
+
+fn letter_address(
+    source: &str,
+    token: &syntax::LayoutToken,
+    group: &Range<usize>,
+    base: &str,
+    config: &CompiledConfig,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Option<String> {
+    let body = &source[group.start + 1..group.end - 1];
+    let model = analysis.model();
+    let at = token.span.start;
+    if !body.contains(r"\\")
+        || !config.config.breaks.enabled
+        || config.config.breaks.rules.contains_key("address")
+        || ["\\", "fromaddress"].iter().any(|&name| {
+            analysis.declared_commands().contains(name)
+                || config.config.syntax.commands.contains_key(name)
+                || config.config.protect.commands.iter().any(|cmd| cmd == name)
+        })
+        || model.invocation_context_at(at).environment().is_some()
+        || model
+            .conditionals()
+            .iter()
+            .any(|region| region.span.contains(&at))
+        || model
+            .invocation_rule(at)
+            .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin)
+        || source[token.span.end..group.start].contains(['%', '\n', '\r'])
+    {
+        return None;
+    }
+    let unit = config.config.indent.unit("mandatory-argument", "argument");
+    let prefix = format!("{base}{unit}");
+    if config
+        .config
+        .indent
+        .maximum
+        .is_some_and(|n| super::column(&prefix, config.config.indent.width) > n)
+    {
+        return None;
+    }
+    let newline = if source[at..syntax::line_end(source, at)].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = String::from("{");
+    for (i, row) in body.split(r"\\").enumerate() {
+        if row.trim().is_empty()
+            || !row.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, ' ' | '\t' | ',' | '.' | '-' | '\'' | '/' | ':')
+            })
+        {
+            return None;
+        }
+        if i == 0 {
+            output.push_str(row);
+            continue;
+        }
+        output.push_str(r"\\");
+        let text = row.trim_start_matches([' ', '\t']);
+        // The letter class stores the token list verbatim. A bare endline
+        // after a control symbol would add a space that was absent before.
+        if text.len() == row.len() {
+            output.push('%');
+        }
+        output.push_str(newline);
+        output.push_str(&prefix);
+        output.push_str(text);
+    }
+    output.push('}');
+    Some(output)
 }
 
 fn format_chemfig(
@@ -214,6 +336,10 @@ fn declaration_header<'a>(
         "newgeometry" => Some("geometry"),
         "captionsetup" => Some("caption"),
         "pdfstringdefDisableCommands" => Some("hyperref"),
+        "address" if analysis.model().document_class() == Some("letter") => Some("letter"),
+        "affiliation" if analysis.model().document_class() == Some("acmart") => Some("acmart"),
+        "address" | "affiliation" => return None,
+        "DeclareCiteCommand" | "DeclareSourcemap" => Some("biblatex"),
         _ => None,
     };
     if package.is_some_and(|pkg| {
@@ -266,15 +392,20 @@ fn declaration_signature(
     Some(match name {
         "newgeometry" if options.split_commas && options.commands.iter().any(|c| c == name) => b"m",
         "captionsetup" if options.split_commas => b"og",
-        "pdfstringdefDisableCommands" | "hyphenation" => b"m",
+        "pdfstringdefDisableCommands" | "hyphenation" | "DeclareSourcemap" | "address" => b"m",
         "newglossaryentry" | "provideglossaryentry" => b"mm",
         "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
         "lstdefinelanguage" => b"omomm",
         "chemfig" => b"om",
         "DeclareFontShape" => b"mmmmmm",
+        "affiliation" => b"og",
+        "DeclareCiteCommand" => b"mogggg",
         "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
         "lstset" if options.listings_literate || options.split_commas => b"m",
-        "lstdefinestyle" if options.listings_literate => b"omom",
+        "lstdefinestyle" if options.listings_literate || options.split_commas => b"omom",
+        "declaretheorem" if options.split_commas => b"ogo",
+        "newacronym" if options.split_commas => b"oggg",
+        "sisetup" if options.split_commas => b"g",
         _ => return None,
     })
 }
@@ -690,12 +821,7 @@ fn graphics_paths(
             _ => return None,
         }
     }
-    if paths.len() < 2
-        || mode == ForeachListMode::Auto
-            && paths.len() < 4
-            && !body.contains('\n')
-            && width <= limit
-    {
+    if paths.len() < 2 || mode == ForeachListMode::Auto && !body.contains('\n') && width <= limit {
         return None;
     }
     let mut result = String::new();

@@ -95,7 +95,7 @@ pub fn list_edits(
         "\n"
     };
     let unit = config.config.indent.unit("item", "item");
-    let mode = config.config.wrap.description_layout();
+    let mode = config.config.wrap.description_mode;
     let edits = &mut plan.edits;
     let columns = config.config.wrap.columns;
     for items in lists.values() {

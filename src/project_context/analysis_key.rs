@@ -17,6 +17,7 @@ pub fn fingerprint(config: &Config, include_mains: bool) -> Option<blake3::Hash>
         cache,
         indent: _,
         alignment,
+        embedded: _,
         bibtex,
         code,
         math,

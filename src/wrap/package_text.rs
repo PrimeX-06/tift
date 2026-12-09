@@ -10,10 +10,18 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 pub(super) fn command(name: &str) -> bool {
-    matches!(
-        name,
-        "intertext" | "shortintertext" | "longnewglossaryentry" | "href" | "blockquote"
-    )
+    legacy_command(name) || prose_package(name).is_some()
+}
+
+pub(super) fn prose_package(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "href" => "hyperref",
+        "blockquote" | "foreignquote" => "csquotes",
+        "todo" => "todonotes",
+        "affil" => "authblk",
+        "added" => "changes",
+        _ => return None,
+    })
 }
 
 pub(super) fn legacy_command(name: &str) -> bool {
@@ -41,7 +49,7 @@ pub(super) fn arguments<'s>(
         let Some((name, end)) = syntax::command_at(source, block.begin.start) else {
             continue;
         };
-        let package_owned = matches!(name, "href" | "blockquote");
+        let package_owned = !legacy_command(name);
         if !command(name)
             || (!package_owned && !is_wrappable_command(name, config, declared))
             || (package_owned && !is_configured_text_command(name, config))
@@ -49,8 +57,8 @@ pub(super) fn arguments<'s>(
         {
             continue;
         }
-        let body = if matches!(name, "href" | "blockquote") {
-            link_or_quote_body(source, end, block, blocks, config, parsed, &analysis)
+        let body = if package_owned {
+            standalone_prose_body(source, end, block, blocks, config, parsed, &analysis)
         } else if name == "longnewglossaryentry" {
             glossary_body(source, end, block, blocks, config, parsed, &analysis)
         } else {
@@ -58,9 +66,11 @@ pub(super) fn arguments<'s>(
         };
         if let Some(body) = body
             && !intersects(body.clone(), &parsed.protected)
-            && (matches!(name, "href" | "blockquote")
-                .then(|| plain_prose_body(&source[body.clone()]))
-                .unwrap_or_else(|| safe_text_body(source, body.clone(), declared, config)))
+            && (if package_owned {
+                plain_prose_body(&source[body.clone()])
+            } else {
+                safe_text_body(source, body.clone(), declared, config)
+            })
         {
             arguments.push((name, body));
         }
@@ -68,7 +78,7 @@ pub(super) fn arguments<'s>(
     arguments
 }
 
-fn link_or_quote_body(
+fn standalone_prose_body(
     source: &str,
     end: usize,
     block: &SharedBlock,
@@ -87,11 +97,7 @@ fn link_or_quote_body(
         return None;
     }
     let context = model.invocation_context_at(block.begin.start);
-    let package = match name {
-        "href" => "hyperref",
-        "blockquote" => "csquotes",
-        _ => return None,
-    };
+    let package = prose_package(name)?;
     if !context.has_package(package)
         || !ordinary_ancestors(block, blocks, config, analysis)
         || model
@@ -132,9 +138,22 @@ fn link_or_quote_body(
         }
         (visible.start + 1..visible.end - 1, visible.end)
     } else {
-        let cursor = trivia::skip(source, end);
-        // Do not consume the citation/attribution option in this first
-        // supported shape. Only the exact no-option form is eligible.
+        let mut cursor = trivia::skip(source, end);
+        if matches!(name, "todo" | "affil") && source.as_bytes().get(cursor) == Some(&b'[') {
+            cursor = trivia::skip(source, syntax::balanced_end(source, cursor, b'[', b']')?);
+        }
+        if name == "foreignquote" {
+            let language_end = syntax::literal_group_end(source, cursor)?;
+            let language = &source[cursor + 1..language_end - 1];
+            if language.is_empty()
+                || !language
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            cursor = trivia::skip(source, language_end);
+        }
         if source.as_bytes().get(cursor) != Some(&b'{') {
             return None;
         }
@@ -142,8 +161,22 @@ fn link_or_quote_body(
         (cursor + 1..group - 1, group)
     };
     let call = block.begin.start..call_end;
+    if matches!(name, "todo" | "affil" | "added" | "foreignquote") {
+        let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
+        if source[call.clone()].contains('\n')
+            || !source[call.end..line.end].trim().is_empty()
+            || super::display_width(
+                source[line].trim_end_matches(['\r', '\n']),
+                0,
+                config.config.indent.width,
+            ) <= config.config.wrap.columns
+            || (name == "affil" && !source[body.clone()].contains(", "))
+        {
+            return None;
+        }
+    }
     if !standalone_call(source, call.clone())
-        || !standalone_predecessor(source, call.clone())
+        || (!matches!(name, "todo" | "affil") && !standalone_predecessor(source, call.clone()))
         || intersects(body.clone(), parsed.protected.as_slice())
         || intersects(body.clone(), model.lexical_protection())
         || intersects(call.clone(), model.stored_argument_ranges())
@@ -179,7 +212,7 @@ fn standalone_predecessor(source: &str, call: Range<usize>) -> bool {
         || previous.starts_with('\\') && previous.ends_with('}')
 }
 
-fn plain_prose_body(body: &str) -> bool {
+pub fn plain_prose_body(body: &str) -> bool {
     !body.trim().is_empty()
         && !body.chars().any(|character| {
             character.is_control() && !matches!(character, '\n' | '\r' | '\t')

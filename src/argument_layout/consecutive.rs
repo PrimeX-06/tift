@@ -21,8 +21,7 @@ impl Row<'_> {
     fn matches(&self, other: &Self) -> bool {
         self.indent == other.indent
             && self.group_key == other.group_key
-            && (self.signature == other.signature
-                || self.name == "setlength" && self.group_key == Some("multicol"))
+            && self.signature == other.signature
             && self.slots == other.slots
             && self.cells.len() == other.cells.len()
     }
@@ -103,14 +102,6 @@ fn row<'a>(
     reads: &mut Vec<Range<usize>>,
 ) -> Option<Row<'a>> {
     let trimmed = line.trim_start_matches([' ', '\t']);
-    let package_only = !config.config.arguments.align_consecutive;
-    if package_only
-        && !trimmed.starts_with(r"\definecolor")
-        && !trimmed.starts_with(r"\DeclareSIUnit")
-        && !trimmed.starts_with(r"\setlength")
-    {
-        return None;
-    }
     let model = analysis.model();
     let indent = &line[..line.len() - trimmed.len()];
     let (control, end) = syntax::command_at(line, indent.len())?;
@@ -136,23 +127,7 @@ fn row<'a>(
         indent,
         name,
     };
-    if package_only
-        && control == "setlength"
-        && model.invocation_context_at(at).has_package("multicol")
-        && !analysis.declared_commands().contains(name)
-        && !config.config.syntax.commands.contains_key(name)
-        && !config.config.arguments.rules.contains_key(name)
-    {
-        return row_source.multicol(end);
-    }
     let rule = model.invocation_rule(at)?;
-    let unit_declaration = name == "DeclareSIUnit"
-        && rule.origin == crate::source_model::RuleOrigin::Builtin
-        && model.invocation_context_at(at).has_package("siunitx");
-    let palette = name == "definecolor" && model.invocation_context_at(at).has_package("xcolor");
-    if package_only && !(unit_declaration || palette) {
-        return None;
-    }
     let RuleMeaning::Arguments(arguments) = &rule.meaning else {
         return None;
     };
@@ -172,21 +147,38 @@ fn row<'a>(
     if !matches_domain_arguments(model, at, offset, &args) {
         return None;
     }
-    let unit_row = unit_declaration
+    if name == "DeclareSIUnit"
         && args
             .iter()
             .rev()
             .nth(1)
-            .is_some_and(|arg| line[arg.range.clone()].starts_with('\\'));
-    if unit_row || package_only {
+            .is_some_and(|arg| line[arg.range.clone()].starts_with('\\'))
+    {
         if rule.origin != crate::source_model::RuleOrigin::Builtin
+            || !model.invocation_context_at(at).has_package("siunitx")
             || analysis.declared_commands().contains(name)
             || config.config.syntax.commands.contains_key(name)
             || config.config.arguments.rules.contains_key(name)
         {
             return None;
         }
-        return row_source.package_row(&args, spec, unit_row, palette);
+        return row_source.unit_row(&args, spec);
+    }
+    if matches!(name, "crefname" | "Crefname")
+        && (rule.origin != crate::source_model::RuleOrigin::Builtin
+            || !model.invocation_context_at(at).has_package("cleveref")
+            || config.config.arguments.rules.contains_key(name)
+            || analysis.declared_commands().contains(name)
+            || !tail.is_empty()
+            || !args.iter().all(|arg| {
+                let value = &line[arg.body.clone()];
+                !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\''))
+            }))
+    {
+        return None;
     }
     let mut row = row_source.argument_row(
         &args,
@@ -195,6 +187,17 @@ fn row<'a>(
         start,
         grammar.boolean_slots() & 1 != 0,
     )?;
+    if name == "definecolor"
+        && rule.origin == crate::source_model::RuleOrigin::Builtin
+        && model.invocation_context_at(at).has_package("xcolor")
+        && let [.., color_model, _] = args.as_slice()
+    {
+        let key = &line[color_model.body.clone()];
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        row.group_key = Some(key);
+    }
     row.family = row_family(name, rule.origin, &row.slots, &row.gaps, tail);
     Some(row)
 }
@@ -236,83 +239,25 @@ impl<'a> RowSource<'a> {
         (tail.is_empty() || tail.starts_with('%')).then_some(tail)
     }
 
-    fn multicol(&self, end: usize) -> Option<Row<'a>> {
+    fn unit_row(&self, args: &[syntax::xparse::ArgumentSlot], spec: String) -> Option<Row<'a>> {
         let Self {
             line,
             offset,
             indent,
             name,
         } = *self;
-        let args =
-            crate::layout::signature_argument_ranges(line, end..line.len(), b"gg".iter().copied());
-        let [length, value] = args.as_slice() else {
+        let [options @ .., unit, symbol] = args else {
             return None;
         };
-        let register = &line[length.start + 1..length.end - 1];
-        let tail = line[value.end..].trim_start();
-        if !matches!(register, r"\columnsep" | r"\columnseprule")
-            || !tail.is_empty() && !tail.starts_with('%')
+        if !line[unit.range.start + 1..unit.range.end]
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic())
+            || !line[symbol.range.clone()].starts_with('{')
         {
             return None;
         }
-        Some(Row {
-            name,
-            family: None,
-            group_key: Some("multicol"),
-            indent,
-            signature: register.to_owned(),
-            slots: vec![],
-            cells: vec![&line[..length.end], &line[value.start..]],
-            gaps: std::iter::once(offset + length.end..offset + value.start).collect(),
-        })
-    }
-
-    fn package_row(
-        &self,
-        args: &[syntax::xparse::ArgumentSlot],
-        spec: String,
-        unit_row: bool,
-        palette: bool,
-    ) -> Option<Row<'a>> {
-        let Self {
-            line,
-            offset,
-            indent,
-            name,
-        } = *self;
-        let (key, left, right) = if unit_row {
-            let [options @ .., unit, symbol] = args else {
-                return None;
-            };
-            if !line[unit.range.start + 1..unit.range.end]
-                .bytes()
-                .all(|b| b.is_ascii_alphabetic())
-                || !line[symbol.range.clone()].starts_with('{')
-            {
-                return None;
-            }
-            (
-                options.first().map_or("", |opt| &line[opt.range.clone()]),
-                unit.range.end,
-                symbol.range.start,
-            )
-        } else if palette {
-            // xcolor takes the model and specification after the name and optional prefix.
-            let [.., prefix, model, value] = args else {
-                return None;
-            };
-            let key = &line[model.body.clone()];
-            if !line[model.range.clone()].starts_with('{')
-                || !line[value.range.clone()].starts_with('{')
-                || key.is_empty()
-                || !key.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return None;
-            }
-            (key, prefix.range.end, model.range.start)
-        } else {
-            return None;
-        };
+        let key = options.first().map_or("", |opt| &line[opt.range.clone()]);
+        let (left, right) = (unit.range.end, symbol.range.start);
         Some(Row {
             name,
             family: None,
@@ -467,13 +412,6 @@ fn fitting_column_starts(rows: &[Row<'_>], limit: usize, tab: usize) -> Option<V
 }
 
 fn align(source: &str, mut rows: &[Row<'_>], limit: usize, tab: usize, edits: &mut EditPlan<'_>) {
-    if let Some(first) = rows
-        .first()
-        .filter(|r| r.name == "setlength" && r.group_key == Some("multicol"))
-        && rows.iter().all(|r| r.signature == first.signature)
-    {
-        return;
-    }
     if rows.first().is_some_and(|row| row.group_key.is_some())
         && fitting_column_starts(rows, limit, tab).is_none()
     {

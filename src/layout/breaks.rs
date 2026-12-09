@@ -1,3 +1,5 @@
+mod beamer_notes;
+
 use super::{BoundaryIndex, opening_line, table_breaks};
 use crate::config::{BoundaryRules, BreakMode, LineEnding};
 use crate::edit_plan::{EditOrigin, EditPlan};
@@ -57,7 +59,6 @@ pub(super) fn apply_breaks<'s>(
         && !source.contains("\\begin")
         && !source.contains("\\foreach")
         && !source.contains("\\tikz")
-        && !source.contains("substack")
         && !has_adjacent_declaration_candidates(source)
         && !source.contains(r"\schemestart")
         && config.config.syntax.environment_aliases.is_empty()
@@ -133,10 +134,89 @@ pub(super) fn apply_breaks<'s>(
     for (block_index, block) in blocks.iter().enumerate() {
         layout.block_boundaries(block_index, block, &mut plan);
     }
+    beamer_notes::record(&layout, &mut plan);
     layout.package_boundaries(&mut plan);
     plan.render(source, protected, ending, local_newlines)
         .resolve_priorities()
         .apply_borrowing_recorded(source, history)
+}
+
+// The width of a stack includes its enclosing formula and the indentation
+// already applied to the physical line. Measure it after both are settled.
+pub(super) fn break_substacks<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Cow<'s, str>, FormatError> {
+    let parsed = parsing.snapshot(source, true, true)?;
+    let analysis = parsed.analysis(&config.config);
+    let displays = crate::code_layout::merged(
+        parsed
+            .blocks
+            .as_deref()
+            .expect("stack blocks")
+            .iter()
+            .filter(|block| crate::packages::math::is_display_block(block))
+            .filter(|block| {
+                !analysis
+                    .declared_environments()
+                    .contains(block.name.as_str())
+            })
+            .map(|block| block.body.clone())
+            .collect(),
+    );
+    let tokens = parsed.tokens.as_deref().expect("stack tokens");
+    let excluded =
+        crate::math_layout::stack_exclusions(source, tokens, &displays, analysis.model(), config);
+    let mut plan = Boundaries::default();
+    for (i, token) in tokens.iter().enumerate() {
+        if token.kind != syntax::TokenKind::Command {
+            continue;
+        }
+        let name = &source[token.span.start + 1..token.span.end];
+        if !matches!(name, "substack" | "crampedsubstack") {
+            continue;
+        }
+        let context = analysis.model().invocation_context_at(token.span.start);
+        if !(context.has_package("mathtools")
+            || name == "substack" && context.has_package("amsmath"))
+            || name == "substack"
+                && (!syntax::is_protected(token.span.start, &displays)
+                    || syntax::is_protected(token.span.start, &excluded))
+            || analysis.declared_commands().contains(name)
+            || config.config.syntax.commands.contains_key(name)
+            || config.config.breaks.rules.contains_key(name)
+        {
+            continue;
+        }
+        if let Some(breaks) =
+            crate::packages::math::substack_breaks(source, token, &tokens[i + 1..], config)
+        {
+            for pos in breaks {
+                let before = source.as_bytes()[pos] == b'}';
+                plan.record(pos, BreakMode::Line, before, EditOrigin::Layout);
+            }
+        }
+    }
+    let local_newlines = (config.config.output.line_ending == LineEnding::Preserve
+        && source.contains("\r\n"))
+    .then(|| parsed.document.newlines());
+    let edited = plan
+        .render(
+            source,
+            &parsed.protected,
+            super::preferred_ending(source, config),
+            local_newlines,
+        )
+        .resolve_priorities()
+        .apply_borrowing_recorded(source, None)?;
+    match edited {
+        Cow::Borrowed(_) => Ok(edited),
+        Cow::Owned(text) => {
+            super::indent_after_arguments(&text, config, kind, parsing, &[]).map(Cow::Owned)
+        }
+    }
 }
 
 fn has_adjacent_declaration_candidates(source: &str) -> bool {
@@ -1265,6 +1345,90 @@ impl BreakLayout<'_, '_> {
         }
     }
 
+    fn parallel_paragraphs(&self, plan: &mut Boundaries<'_>) {
+        let analysis = self.index.analysis;
+        let config = &self.index.config.config;
+        let model = analysis.model();
+        if analysis.declared_environments().contains("Parallel")
+            || config.syntax.environment_arguments.contains_key("Parallel")
+            || config
+                .syntax
+                .inferred_environment_arguments
+                .contains_key("Parallel")
+            || [
+                "ParallelLText",
+                "ParallelRText",
+                "ParallelPar",
+                "Parallel",
+                "endParallel",
+            ]
+            .iter()
+            .any(|&name| {
+                analysis.declared_commands().contains(name)
+                    || config.syntax.commands.contains_key(name)
+                    || config.syntax.environment_aliases.contains_key(name)
+                    || config.breaks.rules.contains_key(name)
+            })
+            || config.breaks.categories.contains_key("command")
+        {
+            return;
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            if block.kind != BlockKind::Command || block.name != "ParallelLText" {
+                continue;
+            }
+            let Some(parent) = block.parent else { continue };
+            let env = &self.blocks[parent];
+            let at = block.begin.start;
+            if env.kind != BlockKind::Environment
+                || env.name != "Parallel"
+                || self.index.filecontents_ancestors[i]
+                || !model.invocation_context_at(at).has_package("parallel")
+            {
+                continue;
+            }
+            // The environment's own header and closer can also move to separate
+            // lines in this stage. Evaluate the same body on both passes.
+            let start = self
+                .index
+                .header(parent)
+                .max(syntax::line_start(self.source, at));
+            let end = env.body.end.min(syntax::line_end(self.source, at));
+            if start > at
+                || !self.source[start..at].trim_matches([' ', '\t']).is_empty()
+                || syntax::overlaps(&(at..end), self.protected)
+            {
+                continue;
+            }
+            let line = self.source[at..end].trim_end_matches([' ', '\t', '\r', '\n']);
+            let is_builtin = |pos, name: &str| {
+                model.invocation_rule(at + pos).is_none_or(|rule| {
+                    rule.origin == crate::source_model::RuleOrigin::Builtin && rule.name == name
+                })
+            };
+            let next_column = |pos, name: &str| {
+                let (command, end) = syntax::command_at(line, pos)?;
+                if command != name || !is_builtin(pos, name) {
+                    return None;
+                }
+                let arg = line[end..].trim_start_matches([' ', '\t']);
+                let close = syntax::balanced_end(arg, 0, b'{', b'}')?;
+                let gap = &arg[close..];
+                let next = gap.trim_start_matches([' ', '\t']);
+                (next.len() < gap.len()).then_some(line.len() - next.len())
+            };
+            if let Some(right) = next_column(0, "ParallelLText")
+                && let Some(par) = next_column(right, "ParallelRText")
+                && &line[par..] == r"\ParallelPar"
+                && is_builtin(par, "ParallelPar")
+            {
+                for pos in [at + right, at + par] {
+                    plan.record(pos, BreakMode::Line, true, EditOrigin::Layout);
+                }
+            }
+        }
+    }
+
     fn package_boundaries(&self, plan: &mut Boundaries<'_>) {
         let source = self.source;
         let blocks = self.blocks;
@@ -1274,34 +1438,8 @@ impl BreakLayout<'_, '_> {
         let declared_environments = analysis.declared_environments();
         let tokens = self.tokens;
         let protected = self.protected;
-        if config.config.math.enabled
-            && config.config.math.wrap == crate::math_layout::MathWrap::Break
-            && source.contains("substack")
-        {
-            for (index, token) in tokens.iter().enumerate() {
-                if token.kind == syntax::TokenKind::Command
-                    && let name = &source[token.span.start + 1..token.span.end]
-                    && (name == "substack"
-                        || name == "crampedsubstack"
-                            && analysis
-                                .model()
-                                .invocation_context_at(token.span.start)
-                                .has_package("mathtools"))
-                    && !declared_commands.contains(name)
-                    && !config.config.syntax.commands.contains_key(name)
-                    && !config.config.breaks.rules.contains_key(name)
-                    && let Some(breaks) = crate::packages::math::substack_breaks(
-                        source,
-                        token,
-                        &tokens[index + 1..],
-                        config,
-                    )
-                {
-                    for pos in breaks {
-                        plan.record(pos, BreakMode::Line, false, EditOrigin::Layout);
-                    }
-                }
-            }
+        if source.contains(r"\ParallelLText") {
+            self.parallel_paragraphs(plan);
         }
         if source.contains(r"\schemestart") {
             for (pos, mode, before) in crate::packages::scheme_statement_layout::boundaries(

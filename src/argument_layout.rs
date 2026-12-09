@@ -15,8 +15,10 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) mod consecutive;
 mod declaration_lists;
 mod declaration_records;
+mod institute_epigraph;
 mod literal_list;
 pub(crate) mod namespace;
+mod package_key_lists;
 mod repeated;
 
 /// Controls which command arguments may be split and how their entries are aligned.
@@ -104,8 +106,7 @@ pub enum ForeachListMode {
     /// Leave list line breaks unchanged by the dedicated list formatter.
     #[default]
     Preserve,
-    /// Expand an over-width list. Graphics paths also expand when already multiline or when
-    /// at least four literal paths are present.
+    /// Expand an over-width list. Graphics paths also expand when already multiline.
     Auto,
     /// Expand eligible lists regardless of width. Compact `\foreach` ranges remain intact.
     Expand,
@@ -117,9 +118,9 @@ pub enum ForeachListMode {
 pub struct ArgumentLayoutRule {
     /// Inherit the global layout mode when omitted.
     pub mode: Option<String>,
-    /// Zero-based mandatory brace argument selected for this command.
-    pub argument: usize,
-    /// Select a zero-based optional bracket argument instead of `argument`.
+    /// Select a zero-based mandatory brace argument. Inherits the command's built-in selector.
+    pub mandatory_argument: Option<usize>,
+    /// Select a zero-based optional bracket argument instead of a mandatory argument.
     /// A known signature or explicit optional-argument syntax is required.
     pub optional_argument: Option<usize>,
     /// Override whether top-level commas separate lines when this argument is expanded.
@@ -143,11 +144,18 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
     };
     mode(&config.mode)?;
     for (name, rule) in &config.rules {
-        if name.is_empty() || rule.argument > 255 || rule.optional_argument.is_some_and(|i| i > 255)
+        if name.is_empty()
+            || rule.mandatory_argument.is_some_and(|i| i > 255)
+            || rule.optional_argument.is_some_and(|i| i > 255)
         {
             return Err(
                 "argument rules require a command name and an argument index below 256".into(),
             );
+        }
+        if rule.mandatory_argument.is_some() && rule.optional_argument.is_some() {
+            return Err(format!(
+                "argument rule {name:?} cannot set both mandatory-argument and optional-argument"
+            ));
         }
         if let Some(value) = &rule.mode {
             mode(value)?;
@@ -173,14 +181,26 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
     let base = &config.config.arguments;
     let unstarred = name.trim_end_matches('*');
     let rule = base.rules.get(name).or_else(|| base.rules.get(unstarred));
-    let default_optional = rule.is_none()
-        && (matches!(unstarred, "documentclass" | "usepackage")
-            || matches!(
+    let builtin_optional = matches!(
+        unstarred,
+        "documentclass"
+            | "usepackage"
+            | "RequirePackage"
+            | "LoadClass"
+            | "includegraphics"
+            | "begin{tcolorbox}"
+    )
+    .then_some(0);
+    let builtin_mandatory =
+        matches!(unstarred, "setkeys" | "keys_define:nn" | "keys_set:nn").then_some(1);
+    let implicitly_selected_optional = matches!(unstarred, "documentclass" | "usepackage")
+        || unstarred == "includegraphics"
+            && matches!(
                 config.config.wrap.mode.as_str(),
                 "wrap" | "stable" | "rewrap"
-            ) && unstarred == "includegraphics");
+            );
     if rule.is_none()
-        && !(default_optional && unstarred == "includegraphics")
+        && !implicitly_selected_optional
         && !base
             .commands
             .iter()
@@ -193,6 +213,8 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         unstarred,
         "documentclass"
             | "usepackage"
+            | "RequirePackage"
+            | "LoadClass"
             | "usetikzlibrary"
             | "usepgflibrary"
             | "usepgfplotslibrary"
@@ -210,14 +232,12 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         "wrap" | "stable" | "rewrap"
     ))
     .then_some(config.config.wrap.columns);
-    let optional_argument = rule
-        .and_then(|r| r.optional_argument)
-        .or_else(|| default_optional.then_some(0))
-        .or_else(|| {
-            (unstarred == "begin{tcolorbox}")
-                .then_some(0)
-                .filter(|_| base.commands.iter().any(|command| command == unstarred))
-        });
+    let optional_argument = rule.and_then(|r| r.optional_argument).or_else(|| {
+        rule.and_then(|r| r.mandatory_argument)
+            .is_none()
+            .then_some(builtin_optional)
+            .flatten()
+    });
     // Loader options can be reparsed as a comma list. Padding after `=` can
     // expose commas inside a braced value during option processing.
     let loader_options = optional_argument == Some(0)
@@ -234,15 +254,15 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         .then_some(Settings {
             mode,
             width,
-            argument: rule.map_or_else(
-                || {
-                    usize::from(matches!(
-                        unstarred,
-                        "setkeys" | "keys_define:nn" | "keys_set:nn"
-                    ))
-                },
-                |r| r.argument,
-            ),
+            argument: rule
+                .and_then(|r| r.mandatory_argument)
+                .or_else(|| {
+                    rule.and_then(|r| r.optional_argument)
+                        .is_none()
+                        .then_some(builtin_mandatory)
+                        .flatten()
+                })
+                .unwrap_or(0),
             optional_argument,
             commas: rule
                 .and_then(|r| r.split_commas)
@@ -361,8 +381,10 @@ fn optional_group(
     if declared.contains(base) {
         return None;
     }
-    if matches!(base, "documentclass" | "usepackage")
-        && !config.config.syntax.commands.contains_key(base)
+    if matches!(
+        base,
+        "documentclass" | "usepackage" | "RequirePackage" | "LoadClass"
+    ) && !config.config.syntax.commands.contains_key(base)
     {
         return (index == 0)
             .then(|| signature_bracket(source, cursor, "om", protected, 0))
@@ -765,8 +787,14 @@ fn format_key_entries(
     let entries = packages::keys::definition_entries(body);
     let before = source[..group.start].rsplit('\n').next()?;
     let base = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
-    let unit = config.config.indent.unit("mandatory-argument", "argument");
-    let mut output = String::from("{");
+    let optional = source.as_bytes()[group.start] == b'[';
+    let kind = if optional {
+        "optional-argument"
+    } else {
+        "mandatory-argument"
+    };
+    let unit = config.config.indent.unit(kind, "argument");
+    let mut output = String::from(if optional { "[" } else { "{" });
     let mut keys = 0;
     for entry in entries {
         let start = trivia::skip_until(body, entry.start, entry.end);
@@ -791,7 +819,7 @@ fn format_key_entries(
         output.push_str(newline);
     }
     output.push_str(base);
-    output.push('}');
+    output.push(if optional { ']' } else { '}' });
     Some(output)
 }
 
@@ -1285,6 +1313,8 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     width_layout_is_active(config)
         || load_arguments_present(source, config)
         || declaration_lists::is_active(source, config)
+        || institute_epigraph::is_active(source, config)
+        || package_key_lists::is_active(source, config)
         || repeated::is_active(source, config)
         || bibliographic_list_candidates(source, config)
 }
@@ -1477,6 +1507,16 @@ pub(crate) fn format_arguments_with_context<'s>(
     {
         text = Cow::Owned(updated);
     }
+    if institute_epigraph::is_active(&text, config)
+        && let Cow::Owned(updated) = institute_epigraph::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if package_key_lists::is_active(&text, config)
+        && let Cow::Owned(updated) = package_key_lists::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
     if repeated::is_active(&text, config)
         && let Cow::Owned(updated) = repeated::format(&text, config, parsing)?
     {
@@ -1568,6 +1608,7 @@ fn environment_selector<'a>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn selected_argument(
     source: &str,
     name: &str,
@@ -1633,7 +1674,15 @@ fn selected_argument(
                 (group, end)
             })
     } else if library_loader(base)
-        && !config.config.arguments.rules.contains_key(name)
+        && !config
+            .config
+            .arguments
+            .rules
+            .get(name)
+            .or_else(|| config.config.arguments.rules.get(base))
+            .is_some_and(|rule| {
+                rule.mandatory_argument.is_some() || rule.optional_argument.is_some()
+            })
         && !config.config.syntax.commands.contains_key(name)
     {
         let start = trivia::skip(source, command_end);
@@ -1962,9 +2011,23 @@ fn normalize_load_arguments<'s>(
         else {
             continue;
         };
+        let rule = config.config.arguments.rules.get(name).or_else(|| {
+            config
+                .config
+                .arguments
+                .rules
+                .get(name.trim_end_matches('*'))
+        });
         if !LOADERS.contains(&name)
             || config.config.syntax.commands.contains_key(name)
-            || config.config.arguments.rules.contains_key(name)
+            || rule.is_some_and(|rule| {
+                rule.mode
+                    .as_deref()
+                    .unwrap_or(&config.config.arguments.mode)
+                    == "preserve"
+                    || rule.mandatory_argument.is_some()
+                    || rule.optional_argument.is_some()
+            })
             || analysis
                 .model()
                 .invocation_rule(token.span.start)

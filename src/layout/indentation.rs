@@ -6,6 +6,9 @@ use crate::{CompiledConfig, FileKind, FormatError};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+mod numbered;
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn indent_with_argument_ranges<'s>(
     source: &'s str,
     kind: FileKind,
@@ -31,7 +34,8 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let original_blocks = parsed.blocks.as_ref().expect("parsed structure");
     let (mut projected_blocks, configuration_ranges) =
         project_configurations(source, config, protected, original_blocks);
-    if source.contains(r"\ifstrequal") || source.contains(r"\schemestart") {
+    let branch_commands = source.contains(r"\ifstrequal") || source.contains(r"\iftoggle");
+    if branch_commands || source.contains(r"\schemestart") || source.contains(r"\beginnumbering") {
         let analysis = parsed.analysis(&config.config);
         let mut add = |owner: &Block, kind, body: Range<usize>| {
             let blocks = projected_blocks.get_or_insert_with(|| original_blocks.clone());
@@ -45,17 +49,28 @@ pub(super) fn indent_with_argument_ranges<'s>(
                 branches: Vec::new(),
             });
         };
-        if source.contains(r"\ifstrequal") {
-            for block in original_blocks
-                .iter()
-                .filter(|b| b.kind == BlockKind::Command && b.name == "ifstrequal")
-            {
-                if let Some(body) =
-                    crate::packages::commands::ifstrequal_branches(source, block, config, &analysis)
-                {
+        if branch_commands {
+            for block in original_blocks.iter().filter(|b| {
+                b.kind == BlockKind::Command && matches!(b.name.as_str(), "ifstrequal" | "iftoggle")
+            }) {
+                if let Some(body) = crate::packages::commands::etoolbox_branches(
+                    source, block, config, &analysis, protected,
+                ) {
                     add(block, BlockKind::Condition, body);
                 }
             }
+        }
+        if source.contains(r"\beginnumbering") {
+            numbered::reledmac_bodies(
+                source,
+                original_blocks,
+                protected,
+                config,
+                &analysis,
+                |block, body| {
+                    add(block, BlockKind::Special, body);
+                },
+            );
         }
         if source.contains(r"\schemestart") {
             crate::packages::scheme_statement_layout::indent_bodies(
@@ -94,7 +109,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
     };
     layout.marker_events(parsed, &mut events);
     layout.code_after_events(parsed, &mut events);
-    layout.block_events(newlines, &mut events, &mut branches)?;
+    layout.block_events(parsed, newlines, &mut events, &mut branches)?;
     events.sort_unstable_by_key(|e| (e.pos, e.start));
     let preamble_end = layout.preamble_end(kind);
     let filecontents = layout.filecontents();
@@ -146,6 +161,15 @@ fn structured_depths<'a>(
 ) -> BTreeMap<usize, (&'a str, usize)> {
     let protected = &parsed.protected;
     let mut environment_depths = BTreeMap::new();
+    if source.contains("outline") {
+        numbered::outline_depths(source, blocks, parsed, config, |at, depth| {
+            let unit = config
+                .config
+                .indent
+                .unit_with_spaces("environment", "outline", spaces);
+            environment_depths.insert(at, (unit, depth));
+        });
+    }
     if source.contains("theindex") || source.contains("prooftree") || source.contains("{tabbing}") {
         let analysis = parsed.analysis(&config.config);
         for block in blocks.iter().filter(|b| {
@@ -449,6 +473,7 @@ impl<'a> IndentLayout<'a> {
 
     fn block_events(
         &self,
+        parsed: &ParsedText,
         newlines: &[usize],
         events: &mut Vec<Event<'a>>,
         branches: &mut BTreeMap<usize, usize>,
@@ -481,8 +506,38 @@ impl<'a> IndentLayout<'a> {
             if unit.is_empty() {
                 continue;
             }
+            // The optional argument owns its indentation. Start the frame body
+            // only after the package's header reader has consumed its options.
+            let body_start = if block.kind == BlockKind::Environment
+                && block.name == "mdframed"
+                && let analysis = parsed.analysis(&self.config.config)
+                && !analysis.declared_environments().contains("mdframed")
+                && analysis
+                    .model()
+                    .invocation_context_at(block.begin.start)
+                    .has_package("mdframed")
+                && !self
+                    .config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key("mdframed")
+            {
+                super::environment_header_end(
+                    self.source,
+                    block.body.clone(),
+                    &block.name,
+                    &self.config.config,
+                    &analysis,
+                )
+            } else {
+                block.body.start
+            };
+            if body_start >= block.body.end {
+                continue;
+            }
             events.push(Event {
-                pos: block.body.start,
+                pos: body_start,
                 block: i,
                 start: true,
                 unit,

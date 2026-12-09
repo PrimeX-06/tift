@@ -103,6 +103,190 @@ pub(super) fn format(
     Some(out)
 }
 
+/// Break acmart field separators or biblatex's four mandatory code-argument
+/// boundaries. Keep all field and argument contents in their original spans.
+pub(super) fn authoring_breaks(
+    source: &str,
+    token: &crate::syntax::LayoutToken,
+    base: &str,
+    groups: &[Range<usize>],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+    edits: &mut crate::edit_plan::EditPlan<'_>,
+) {
+    let at = token.span.start;
+    let last = groups.last().expect("editable declaration group");
+    let model = analysis.model();
+    if model
+        .conditionals()
+        .iter()
+        .any(|region| region.span.contains(&at))
+        || model
+            .invocation_rule(at)
+            .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin)
+        || source[at..last.end].contains("^^")
+    {
+        return;
+    }
+    let affiliation = &source[token.span.clone()] == r"\affiliation";
+    let multiline = source[at..last.end].contains('\n');
+    let forced = config.config.arguments.mode == "expand";
+    if (!forced && config.config.wrap.mode == "preserve")
+        || (!multiline
+            && !forced
+            && super::column(
+                &source[at - base.len()..last.end],
+                config.config.indent.width,
+            ) <= config.config.wrap.columns)
+        || (affiliation && multiline)
+        || source[token.span.end..groups[0].start].contains(['%', '\n', '\r'])
+    {
+        return;
+    }
+    let breaks = if affiliation {
+        affiliation_separators(source, last, analysis, config)
+    } else {
+        cite_code_separators(source, groups)
+    };
+    let Some(breaks) = breaks.filter(|gaps| !gaps.is_empty()) else {
+        return;
+    };
+    // The only multiline shape we revisit is a complete series of four
+    // code arguments. The structural indent pass can remove its hanging indent.
+    if multiline && !breaks.iter().all(|g| source[g.clone()].contains('\n')) {
+        return;
+    }
+    let first_line = &source[at..crate::syntax::line_end(source, at)];
+    let newline = if first_line.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let unit = config.config.indent.unit("mandatory-argument", "argument");
+    let prefix = format!("{base}{unit}");
+    if config
+        .config
+        .indent
+        .maximum
+        .is_some_and(|n| super::column(&prefix, config.config.indent.width) > n)
+    {
+        return;
+    }
+    let continuation = format!("{newline}{prefix}");
+    for gap in breaks {
+        if source[gap.clone()] != continuation {
+            edits.replace(gap, continuation.clone());
+        }
+    }
+}
+
+fn affiliation_separators(
+    source: &str,
+    group: &Range<usize>,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> Option<Vec<Range<usize>>> {
+    let body = &source[..group.end - 1];
+    let skip = |at: usize| body.len() - body[at..].trim_start_matches([' ', '\t']).len();
+    let mut cursor = skip(group.start + 1);
+    let mut gaps = Vec::new();
+    while cursor < body.len() {
+        let (field, end) = crate::syntax::command_at(body, cursor)?;
+        if !matches!(
+            field,
+            "institution"
+                | "department"
+                | "streetaddress"
+                | "city"
+                | "state"
+                | "postcode"
+                | "country"
+                | "position"
+        ) || analysis.declared_commands().contains(field)
+            || config.config.syntax.commands.contains_key(field)
+            || config
+                .config
+                .protect
+                .commands
+                .iter()
+                .any(|name| name == field)
+        {
+            return None;
+        }
+        let mut arg = skip(end);
+        if field == "department" && body[arg..].starts_with('[') {
+            arg = skip(crate::syntax::balanced_end(body, arg, b'[', b']')?);
+        }
+        let end = crate::syntax::balanced_end(body, arg, b'{', b'}')?;
+        cursor = skip(end);
+        if end < cursor && cursor < body.len() {
+            gaps.push(end..cursor);
+        }
+    }
+    Some(gaps)
+}
+
+fn cite_code_separators(source: &str, groups: &[Range<usize>]) -> Option<Vec<Range<usize>>> {
+    let (head, code) = groups.split_at(groups.len().checked_sub(4)?);
+    let target = match head {
+        [target] => target,
+        [target, wrapper]
+            if source[wrapper.clone()].starts_with('[')
+                && !source[target.end..wrapper.end].contains(['\r', '\n'])
+                && simple_wrapper(&source[wrapper.start + 1..wrapper.end - 1]) =>
+        {
+            target
+        }
+        _ => return None,
+    };
+    let name = &source[target.clone()];
+    let name = name
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(name);
+    let (control, end) = crate::syntax::command_at(name, 0)?;
+    if end != name.len() || control.ends_with('*') {
+        return None;
+    }
+    let mut prev = head.last()?.end;
+    let mut gaps = Vec::with_capacity(4);
+    for group in code {
+        let gap = &source[prev..group.start];
+        if !source[group.clone()].starts_with('{')
+            || source[group.clone()].contains('\n')
+            || !gap
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            || gap.bytes().filter(|&b| b == b'\n').count() > 1
+        {
+            return None;
+        }
+        gaps.push(prev..group.start);
+        prev = group.end;
+    }
+    Some(gaps)
+}
+
+fn simple_wrapper(body: &str) -> bool {
+    // biblatex's delimited argument ends at the first unbraced `]`.
+    let mut at = 0;
+    while at < body.len() {
+        match body.as_bytes()[at] {
+            b'{' => match crate::syntax::balanced_end(body, at, b'{', b'}') {
+                Some(end) => at = end,
+                None => return false,
+            },
+            b'\\' => match crate::syntax::command_at(body, at) {
+                Some((_, end)) => at = end,
+                None => return false,
+            },
+            b'[' | b']' | b'}' | b'%' => return false,
+            _ => at += 1,
+        }
+    }
+    true
+}
+
 pub(super) fn literal_glossary_key(key: &str) -> bool {
     !key.is_empty()
         && key

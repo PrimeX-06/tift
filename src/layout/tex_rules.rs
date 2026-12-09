@@ -178,13 +178,7 @@ struct RuleState {
 }
 
 impl RuleState {
-    fn configured(
-        &self,
-        rule: TexRule,
-        kind: FileKind,
-        config: &CompiledConfig,
-        text: &str,
-    ) -> bool {
+    fn configured(&self, rule: TexRule, kind: FileKind, config: &CompiledConfig) -> bool {
         let settings = &config.config;
         match rule {
             TexRule::IndexPages => settings.whitespace.index_page_spacing,
@@ -197,7 +191,7 @@ impl RuleState {
                     && settings.wrap.mode == "preserve"
                     && settings.wrap.collapse_spaces
             }
-            Description => settings.wrap.align_description,
+            Description => settings.wrap.description_mode != crate::wrap::LabelMode::Inline,
             TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
             Alignment
             | TexRule::FlushFields
@@ -230,13 +224,7 @@ impl RuleState {
                 settings.arguments.foreach_lists
                     != crate::argument_layout::ForeachListMode::Preserve
             }
-            Consecutive => {
-                settings.arguments.align_consecutive
-                    || settings.alignment.enabled
-                        && (text.contains(r"\definecolor")
-                            || text.contains(r"\DeclareSIUnit")
-                            || text.contains(r"\columnseprule"))
-            }
+            Consecutive => settings.arguments.align_consecutive,
             Easylist => settings.breaks.enabled,
             TrailingComments => settings.comments.align_trailing,
             _ => true,
@@ -296,6 +284,21 @@ impl RuleState {
                 syntax::format_macro_definitions_with_context(source, config, parsing)
             }
             Math | MathFinal => {
+                if config.config.breaks.enabled
+                    && config.config.math.wrap == crate::math_layout::MathWrap::Break
+                    && source.contains("substack")
+                    && let std::borrow::Cow::Owned(text) =
+                        super::breaks::break_substacks(source, kind, config, parsing)?
+                {
+                    return Ok(
+                        match crate::math_layout::format_math_with_context(
+                            &text, kind, config, parsing,
+                        )? {
+                            std::borrow::Cow::Borrowed(_) => StageText::owned(text),
+                            std::borrow::Cow::Owned(output) => StageText::owned(output),
+                        },
+                    );
+                }
                 crate::math_layout::format_math_with_context(source, kind, config, parsing)
             }
             Arguments => {
@@ -385,7 +388,7 @@ pub(super) fn format_tex_rules(
         if matches!(rule, WhitespaceAfter) && state.changed & CLEANUP_INPUTS == 0 {
             continue;
         }
-        let configured = state.configured(rule, kind, config, text);
+        let configured = state.configured(rule, kind, config);
         if trace.is_none() && (!configured || matches!(rule, TrailingComments) && combine_columns) {
             continue;
         }

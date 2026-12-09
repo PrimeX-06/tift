@@ -41,11 +41,12 @@ fn embedded_body(
     ))
 }
 
-pub fn format_embedded(
+pub fn format_embedded_filecontents(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     bom_bytes: usize,
+    filecontents: crate::config::EmbeddedFilecontents,
     diagnostics: &mut Vec<Diagnostic>,
     history: Option<&mut EditHistory>,
 ) -> Result<String, FormatError> {
@@ -105,6 +106,9 @@ pub fn format_embedded(
         let Some((filename, kind, body)) = embedded_body(region, name, header) else {
             continue;
         };
+        if filecontents == crate::config::EmbeddedFilecontents::Bibtex && kind != FileKind::Bibtex {
+            continue;
+        }
         if source.contains(r"\tdoc")
             && printed
                 .get_or_init(|| {

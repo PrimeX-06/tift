@@ -3,11 +3,12 @@
 use crate::syntax;
 use crate::trivia;
 
-pub fn ifstrequal_branches(
+pub fn etoolbox_branches(
     source: &str,
     block: &syntax::SharedBlock,
     config: &crate::CompiledConfig,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    protected: &[std::ops::Range<usize>],
 ) -> Option<std::ops::Range<usize>> {
     let name = block.name.as_str();
     if analysis.declared_commands().contains(name)
@@ -19,19 +20,60 @@ pub fn ifstrequal_branches(
     {
         return None;
     }
+    let toggle = name == "iftoggle";
+    let arity = if toggle { 3 } else { 4 };
     let args = crate::layout::signature_argument_ranges(
         source,
         block.begin.end..block.end.end,
-        b"mmmm".iter().copied(),
+        std::iter::repeat_n(b'm', arity),
     );
-    let [_, _, yes, no] = args.as_slice() else {
+    let [.., yes, no] = args.as_slice() else {
         return None;
     };
+    if args.len() != arity {
+        return None;
+    }
     for branch in [yes, no] {
         if source.as_bytes()[branch.start] != b'{'
             || !source[syntax::line_start(source, branch.start)..branch.start]
                 .trim_matches([' ', '\t'])
                 .is_empty()
+        {
+            return None;
+        }
+    }
+    if toggle {
+        let key = source[args[0].clone()]
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        let span = block.begin.start..syntax::line_end(source, no.end);
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'@'))
+            || config.config.protect.commands.iter().any(|cmd| cmd == name)
+            || config.config.arguments.rules.contains_key(name)
+            || config.config.breaks.rules.contains_key(name)
+            || analysis
+                .model()
+                .invocation_rule(block.begin.start)
+                .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin)
+            || syntax::overlaps(&span, protected)
+            || source[span.clone()].contains('%')
+            || !source[syntax::line_start(source, span.start)..span.start]
+                .trim()
+                .is_empty()
+            || !source[no.end..span.end].trim().is_empty()
+            || [args[0].end..yes.start, yes.end..no.start]
+                .iter()
+                .any(|gap| {
+                    let gap = &source[gap.clone()];
+                    gap.bytes().filter(|&b| b == b'\n').count() != 1 || !gap.trim().is_empty()
+                })
+            || [yes, no].iter().any(|branch| {
+                let body = &source[branch.start + 1..branch.end - 1];
+                body.contains(['\n', '\r', '{', '}', '\\', '#', '^']) || body.trim().is_empty()
+            })
         {
             return None;
         }

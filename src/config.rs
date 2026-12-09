@@ -93,6 +93,8 @@ pub struct Config {
     pub indent: IndentConfig,
     /// Column alignment and table layout rules.
     pub alignment: crate::alignment::AlignmentConfig,
+    /// Formatting of files embedded in literal `filecontents` environments.
+    pub embedded: EmbeddedConfig,
     /// Layout and cleanup of bibliography entries.
     pub bibtex: crate::bibtex::BibtexConfig,
     /// Specialized layout for embedded programming constructs.
@@ -130,6 +132,27 @@ pub struct Config {
     pub overrides: Vec<toml::Table>,
     /// Run configured substitutions while skipping regular layout stages.
     pub replacement_only: bool,
+}
+
+/// Formatting policy for supported files embedded in literal `filecontents` environments.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbeddedFilecontents {
+    /// Format only embedded BibTeX databases (`.bib`).
+    #[default]
+    Bibtex,
+    /// Format every supported embedded file type.
+    Supported,
+    /// Preserve embedded file contents.
+    Preserve,
+}
+
+/// Options for formatting files embedded in literal `filecontents` environments.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EmbeddedConfig {
+    /// Choose which supported embedded file types are formatted.
+    pub filecontents: EmbeddedFilecontents,
 }
 
 /// Entry points and source encodings shared by the project's files.
@@ -298,10 +321,7 @@ impl CompiledConfig {
     ///
     /// # Errors
     /// Returns an error for invalid settings, patterns, or syntax definitions.
-    pub fn try_new(mut config: Config) -> Result<Self, ConfigError> {
-        if config.wrap.description_mode != crate::wrap::LabelMode::Inline {
-            config.wrap.align_description = true;
-        }
+    pub fn try_new(config: Config) -> Result<Self, ConfigError> {
         if config.files.threads == Some(0) {
             return Err(ConfigError("files.threads must be positive".into()));
         }
@@ -518,6 +538,7 @@ impl Config {
             cache: self.cache.clone(),
             indent: self.indent.clone(),
             alignment: self.alignment.clone(),
+            embedded: self.embedded.clone(),
             bibtex: self.bibtex.clone(),
             code: self.code.clone(),
             math: self.math.clone(),
@@ -592,6 +613,7 @@ impl Config {
             ("math", "Mathematical layout"),
             ("trees", "Bracket tree layout"),
             ("code", "Package source and algorithm layout"),
+            ("embedded", "Embedded file formatting"),
             ("bibtex", "Bibliography layout and optional data cleanup"),
             ("syntax", "Source recognition and custom grammar"),
             ("protect", "Literal source and conservative parsing"),

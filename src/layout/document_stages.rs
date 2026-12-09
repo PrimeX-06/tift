@@ -67,7 +67,7 @@ pub(super) fn format_document_stages(
         details,
     };
     text.bind(&mut stages.parsing);
-    if let Cow::Owned(embedded) = stages.embedded_bibtex(&text)? {
+    if let Cow::Owned(embedded) = stages.format_embedded_filecontents(&text)? {
         if stages.has_errors() {
             return Ok(FormatOutput {
                 text: original_source.into(),
@@ -169,11 +169,14 @@ impl DocumentStages<'_, '_, '_> {
             .any(|d| d.severity == Severity::Error)
     }
 
-    fn embedded_bibtex<'s>(&mut self, source: &'s str) -> Result<Cow<'s, str>, FormatError> {
+    fn format_embedded_filecontents<'s>(
+        &mut self,
+        source: &'s str,
+    ) -> Result<Cow<'s, str>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         let detailed = self.details.is_some();
-        if config.config.bibtex.format_filecontents
+        if config.config.embedded.filecontents != crate::config::EmbeddedFilecontents::Preserve
             && !config.config.replacement_only
             && matches!(
                 kind,
@@ -187,7 +190,7 @@ impl DocumentStages<'_, '_, '_> {
             && source.contains("filecontents")
         {
             let embedded = super::stage_recording(
-                "embedded-bibtex",
+                "embedded-filecontents",
                 source,
                 &mut self.trace,
                 &mut self.details,
@@ -207,11 +210,12 @@ impl DocumentStages<'_, '_, '_> {
                     } else {
                         &mut self.parsing
                     };
-                    let text = crate::bibtex::format_embedded(
+                    let text = crate::bibtex::format_embedded_filecontents(
                         source,
                         config,
                         parsing,
                         usize::from(self.bom) * 3,
+                        config.config.embedded.filecontents,
                         &mut self.diagnostics,
                         (self.record_positions || detailed).then_some(&mut self.history),
                     )?;

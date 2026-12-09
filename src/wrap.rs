@@ -19,7 +19,10 @@ use unicode_segmentation::UnicodeSegmentation;
 mod balanced;
 mod cjk_newline;
 mod package_text;
+mod theorem_titles;
 mod typography;
+
+pub(crate) use package_text::plain_prose_body;
 
 /// Selects how eligible prose breakpoints are chosen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,13 +67,9 @@ pub enum LabelMode {
     reason = "Each switch controls an independently configurable prose behavior."
 )]
 pub struct WrapConfig {
-    /// Align the body text and its continuation lines in description lists.
-    pub align_description: bool,
     /// Layout mode for description labels. `auto` keeps short labels inline.
-    #[serde(alias = "description")]
     pub description_mode: LabelMode,
     /// Layout mode for paragraph and subparagraph titles.
-    #[serde(alias = "heading-mode")]
     pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
@@ -116,7 +115,6 @@ pub struct WrapConfig {
 impl Default for WrapConfig {
     fn default() -> Self {
         Self {
-            align_description: false,
             description_mode: LabelMode::Inline,
             paragraph_mode: LabelMode::Inline,
             mode: "preserve".into(),
@@ -136,16 +134,6 @@ impl Default for WrapConfig {
             follow_pattern: None,
             separator: String::new(),
             huge: "overflow".into(),
-        }
-    }
-}
-
-impl WrapConfig {
-    pub(crate) fn description_layout(&self) -> LabelMode {
-        if self.align_description && self.description_mode == LabelMode::Inline {
-            LabelMode::Auto
-        } else {
-            self.description_mode
         }
     }
 }
@@ -275,7 +263,7 @@ fn compile_wrap_commands(wrap: &WrapConfig) -> Result<(HashSet<String>, HashSet<
     });
     for entry in selected {
         let name = entry.strip_prefix('\\').unwrap_or(entry);
-        if text_argument_signature(name).is_none() {
+        if !package_text::command(name) && text_argument_signature(name).is_none() {
             return Err(format!(
                 "wrap.text-commands requires a supported ordinary-text command: {entry:?}"
             ));
@@ -728,7 +716,7 @@ fn format_text_with_arguments<'s>(
             config.config.wrap.mode.as_str(),
             "wrap" | "stable" | "rewrap"
         )
-        && !config.text.text_commands.is_empty()
+        && (!config.text.text_commands.is_empty() || output.contains(r"\newtheorem"))
     {
         let (formatted, unblocked) = format_text_arguments(&output, config, parsing, scratch)?;
         if let Cow::Owned(formatted) = formatted {
@@ -1450,6 +1438,10 @@ fn default_text_commands() -> &'static [String] {
             "textcolor",
             "href",
             "blockquote",
+            "foreignquote",
+            "added",
+            "todo",
+            "affil",
             "intertext",
             "shortintertext",
             "longnewglossaryentry",
@@ -1612,8 +1604,9 @@ fn can_wrap_text_arguments(source: &str, config: &CompiledConfig) -> bool {
         return false;
     }
     memchr::memchr_iter(b'\\', source.as_bytes()).any(|offset| {
-        crate::syntax::command_at(source, offset)
-            .is_some_and(|(name, _)| config.text.text_commands.contains(name))
+        crate::syntax::command_at(source, offset).is_some_and(|(name, _)| {
+            name.trim_end_matches('*') == "newtheorem" || config.text.text_commands.contains(name)
+        })
     })
 }
 
@@ -1639,6 +1632,9 @@ fn format_text_arguments<'s>(
         }
     }
     crate::ranges::merge_ranges(&mut protected);
+    if source.contains(r"\newtheorem") {
+        theorem_titles::collect(source, config, parsed, &protected, &mut arguments);
+    }
     collect_standard_text_arguments(source, config, &protected, &declared, &mut arguments);
     arguments.sort_unstable_by_key(|(_, body)| body.start);
     let mut layout = ArgumentEdits::default();
@@ -1993,16 +1989,50 @@ fn protect_short_prepositional_phrases(
     crate::ranges::merge_ranges(&mut canonical.opaque);
 }
 
-fn retain_argument_suffix(canonical: &mut Canonical, trailing: &str) -> usize {
-    // Measure the real trailing whitespace and closing brace with the final
-    // word, not with the header or every continuation line. Keeping this span
-    // atomic also prevents either emitter from putting the brace on its own.
+fn protect_package_phrases(
+    canonical: &mut Canonical,
+    name: &str,
+    continuation: &str,
+    config: &CompiledConfig,
+) {
+    if matches!(name, "href" | "blockquote") {
+        protect_short_prepositional_phrases(canonical, continuation, config);
+    } else if name == "affil" {
+        // A comma followed by a space separates affiliation components. Keep
+        // each component together, including the comma that terminates it.
+        let mut start = 0;
+        for (comma, _) in canonical.text.match_indices(", ") {
+            canonical.opaque.push(start..comma + 1);
+            start = comma + 1;
+            start += canonical.text[start..].len()
+                - canonical.text[start..]
+                    .trim_start_matches([' ', '\t'])
+                    .len();
+        }
+        if start < canonical.text.len() {
+            canonical.opaque.push(start..canonical.text.len());
+        }
+        crate::ranges::merge_ranges(&mut canonical.opaque);
+    }
+}
+
+fn argument_closer(name: &str) -> Option<char> {
+    if name == theorem_titles::NOTE {
+        Some(']')
+    } else {
+        package_text::prose_package(name).map(|_| '}')
+    }
+}
+
+fn retain_argument_suffix(canonical: &mut Canonical, trailing: &str, closer: char) -> usize {
+    // Measure trailing whitespace and the closing delimiter with the final
+    // word. Keeping this span atomic also prevents an isolated delimiter.
     let last_word = canonical
         .text
         .rfind([' ', '\t'])
         .map_or(0, |space| space + 1);
     canonical.text.push_str(trailing);
-    canonical.text.push('}');
+    canonical.text.push(closer);
     canonical.opaque.push(last_word..canonical.text.len());
     crate::ranges::merge_ranges(&mut canonical.opaque);
     trailing.len() + 1
@@ -2185,9 +2215,7 @@ fn wrap_argument_lines(
         let canonical = &mut scratch.canonical;
         canonicalize_into(canonical, original, &[region], atoms, false);
         protect_argument_words(canonical);
-        if matches!(name, "href" | "blockquote") {
-            protect_short_prepositional_phrases(canonical, continuation, config);
-        }
+        protect_package_phrases(canonical, name, continuation, config);
         let external = if index == 0 { header } else { "" };
         let indent =
             if index > 0 && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph") {
@@ -2196,11 +2224,11 @@ fn wrap_argument_lines(
                 &content[..leading]
             };
         let prefix = format!("{external}{indent}");
-        let retained_suffix = if matches!(name, "href" | "blockquote")
+        let retained_suffix = if let Some(closer) = argument_closer(name)
             && offset + line.len() == original.len()
             && ending.is_empty()
         {
-            retain_argument_suffix(canonical, &content[trailing..])
+            retain_argument_suffix(canonical, &content[trailing..], closer)
         } else {
             0
         };
@@ -2283,12 +2311,12 @@ fn rewrap_text_argument(
             config.config.wrap.collapse_spaces,
         );
         protect_argument_words(canonical);
-        let package_body = matches!(name, "href" | "blockquote");
-        if package_body {
-            protect_short_prepositional_phrases(canonical, continuation, config);
-        }
-        let retained_suffix = if package_body && offset == original.len() && ending.is_empty() {
-            retain_argument_suffix(canonical, trailing)
+        protect_package_phrases(canonical, name, continuation, config);
+        let retained_suffix = if let Some(closer) = argument_closer(name)
+            && offset == original.len()
+            && ending.is_empty()
+        {
+            retain_argument_suffix(canonical, trailing, closer)
         } else {
             0
         };

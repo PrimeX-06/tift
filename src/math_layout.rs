@@ -520,6 +520,54 @@ fn opaque_arguments(
     })
 }
 
+/// Text, data and unknown operands inside a display are outside stack layout.
+/// Use math control words here: the structural lexer may include a script marker.
+pub(crate) fn stack_exclusions(
+    source: &str,
+    tokens: &[syntax::LayoutToken],
+    displays: &[Range<usize>],
+    model: &SourceModel,
+    config: &CompiledConfig,
+) -> Vec<Range<usize>> {
+    let mut excluded = Vec::new();
+    for token in tokens {
+        let at = token.span.start;
+        if token.kind != syntax::TokenKind::Command || !syntax::is_protected(at, displays) {
+            continue;
+        }
+        let Some((name, end)) = command_at(source, at) else {
+            continue;
+        };
+        let name = name.trim_end_matches('*');
+        let overridden = config.config.syntax.commands.contains_key(name)
+            || model
+                .invocation_rule(at)
+                .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin);
+        if !overridden
+            && let Some(signature) =
+                crate::packages::context_math_signature(name, &model.invocation_context_at(at))
+                    .or_else(|| modes::command_signature(name))
+        {
+            if signature.domains.contains(['U', 'T']) {
+                excluded.extend(
+                    modes::argument_ranges(
+                        source,
+                        modes::invocation_cursor(source, end, signature),
+                        source.len(),
+                        signature,
+                    )
+                    .into_iter()
+                    .filter(|arg| matches!(arg.domain, b'U' | b'T'))
+                    .map(|arg| arg.range),
+                );
+            }
+        } else if overridden || !symbols::known_command(name) {
+            excluded.extend(opaque_arguments(source, end, source.len()));
+        }
+    }
+    code_layout::merged(excluded)
+}
+
 /// Replace documentation margins in a same-length scan buffer, then keep their
 /// original byte ranges protected when projecting whitespace edits.
 fn documentation_source(source: &str, literals: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
@@ -976,7 +1024,15 @@ impl<'document> Editor<'document> {
                 .iter()
             {
                 if matches!(argument.domain, b'M' | b'I') {
-                    if argument.range.start + 1 == argument.body.start
+                    // Structural stack layout owns the newlines beside its braces.
+                    // Still normalize the math within each row.
+                    let stack_rows = name == "substack"
+                        && self.source[argument.body.clone()]
+                            .trim_start_matches([' ', '\t'])
+                            .starts_with(['\r', '\n'])
+                        && self.source[argument.body.clone()].contains(r"\\");
+                    if !stack_rows
+                        && argument.range.start + 1 == argument.body.start
                         && argument.body.end + 1 == argument.range.end
                     {
                         self.group(argument.range.clone(), script);
