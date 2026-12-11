@@ -35,6 +35,7 @@ jobs:
               "performance/authored_works.py",
               "site/branding/tift-bibtex-formatting.png", "site/branding/tift-latex-formatting.png",
               "site/branding/tift-logo.svg", "site/branding/tift-logo.tex",
+              "site/branding/vscode.svg",
           }
           entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"]).decode().split("\0")
           for entry in filter(None, entries):

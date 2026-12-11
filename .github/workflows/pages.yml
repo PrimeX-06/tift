@@ -13,6 +13,7 @@ on:
       - "site/homepage.css"
       - "site/homepage.js"
       - "site/branding/tift-logo.svg"
+      - "site/branding/vscode.svg"
       - "site/branding/tift-latex-formatting.png"
   workflow_dispatch:
 
@@ -54,7 +55,7 @@ jobs:
           test ! -L site
           test ! -L site/branding
           for file in index.html homepage.css homepage.js \
-              branding/tift-logo.svg branding/tift-latex-formatting.png; do
+              branding/tift-logo.svg branding/vscode.svg branding/tift-latex-formatting.png; do
             test -f "site/$file"
             test ! -L "site/$file"
             install -D -m 0644 "site/$file" "$output/$file"

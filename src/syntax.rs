@@ -4944,6 +4944,10 @@ fn balanced_conditional_interval(
     balanced && groups.is_empty() && math.is_empty() && specials.is_empty()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the conditional environment state transitions in one scan"
+)]
 fn add_conditional_environment_protection_until(
     source: &str,
     config: &Config,

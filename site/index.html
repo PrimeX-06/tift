@@ -30,6 +30,7 @@
       <nav class="site-nav" id="site-nav" aria-label="Main navigation">
         <a href="#playground" data-nav="playground">Playground</a>
         <a href="#features" data-nav="features">Features</a>
+        <a href="#vscode" data-nav="vscode"><img class="vscode-icon" src="branding/vscode.svg" alt="">VS Code</a>
         <a href="#install" data-nav="install">Install</a>
         <a href="https://github.com/PrimeX-06/tift/wiki">Docs <span aria-hidden="true">&#8599;</span></a>
         <a class="nav-github" href="https://github.com/PrimeX-06/tift">GitHub <span aria-hidden="true">&#8599;</span></a>
@@ -60,6 +61,7 @@
           <div class="hero-actions">
             <a class="button button-primary" href="#playground">Open the Playground <span aria-hidden="true">&#8595;</span></a>
             <a class="button button-secondary" href="https://github.com/PrimeX-06/tift/releases/tag/v0.3.0">Download 0.3.0 <span aria-hidden="true">&#8600;</span></a>
+            <a class="button button-secondary vscode-button" href="https://marketplace.visualstudio.com/items?itemName=PrimeX-06.tift-vscode"><img class="vscode-icon" src="branding/vscode.svg" alt="">Install for VS Code <span aria-hidden="true">&#8599;</span></a>
           </div>
         </div>
 
@@ -196,8 +198,8 @@
             <span class="feature-icon" aria-hidden="true">&gt;_</span>
           </div>
           <h3>Editors and CI</h3>
-          <p>Share settings in <code>tift.toml</code> and check formatting in CI. Use <code>--changed-since</code> to limit formatting to lines edited since a commit or tag.</p>
-          <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/Editor-Integration">Editor and CI guide <span aria-hidden="true">&#8599;</span></a>
+          <p>Format documents and selections with the VS Code extension, share settings in <code>tift.toml</code>, and check formatting in CI.</p>
+          <a class="text-link" href="#vscode">Meet the VS Code extension <span aria-hidden="true">&#8595;</span></a>
         </article>
 
         <article class="feature-card reveal" data-glow>
@@ -208,6 +210,54 @@
           <p>Format a paper, a bibliography, or the whole project. A shared <code>tift.toml</code> keeps every collaborator on the same layout.</p>
           <a class="text-link" href="https://github.com/PrimeX-06/tift/wiki/CLI">Command-line guide <span aria-hidden="true">&#8599;</span></a>
         </article>
+      </div>
+    </section>
+
+    <section class="wrap section" id="vscode" aria-labelledby="vscode-title">
+      <div class="workflow-panel reveal" data-glow>
+        <div class="workflow-copy">
+          <h2 id="vscode-title">Your formatter, inside VS Code.</h2>
+          <p>Format LaTeX and BibTeX as you write. The extension includes a native tift runtime for Windows x64, Linux x64 (glibc) and macOS on Intel or Apple Silicon, and works alongside LaTeX Workshop.</p>
+          <ul class="editor-points">
+            <li>Format a document or selected lines, with your project’s <code>tift.toml</code>.</li>
+            <li>Preview formatting changes in a diff before applying them.</li>
+            <li>Check the current document or workspace, and inspect the effective configuration.</li>
+          </ul>
+          <div class="install-actions">
+            <a class="button button-primary vscode-button" href="https://marketplace.visualstudio.com/items?itemName=PrimeX-06.tift-vscode"><img class="vscode-icon" src="branding/vscode.svg" alt="">Install for VS Code <span aria-hidden="true">&#8599;</span></a>
+          </div>
+          <a class="text-link" href="https://github.com/PrimeX-06/tift-vscode">Extension guide and source <span aria-hidden="true">&#8599;</span></a>
+        </div>
+        <div class="install-terminal workflow-terminal editor-setup">
+          <div class="terminal-body">
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">01</span> Find tift in Extensions</p>
+              <div class="command">
+                <pre><code>@id:PrimeX-06.tift-vscode</code></pre>
+                <button type="button" class="copy" aria-label="Copy extension search" hidden>Copy</button>
+              </div>
+            </div>
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">02</span> Choose your default formatter</p>
+              <p class="editor-instruction">Open a <code>.tex</code> or <code>.bib</code> file. Run <strong>Format Document With… → Configure Default Formatter</strong> and select <strong>tift</strong>.</p>
+            </div>
+            <div class="workflow-step">
+              <p class="terminal-label"><span class="step-index">03</span> Enable formatting on save</p>
+              <div class="command">
+                <pre><code>"[latex]": {
+  "editor.defaultFormatter": "PrimeX-06.tift-vscode",
+  "editor.formatOnSave": true
+},
+"[bibtex]": {
+  "editor.defaultFormatter": "PrimeX-06.tift-vscode",
+  "editor.formatOnSave": true
+}</code></pre>
+                <button type="button" class="copy" aria-label="Copy format-on-save settings" hidden>Copy</button>
+              </div>
+              <p class="terminal-footnote">Add these entries to your VS Code <code>settings.json</code>. Requires VS Code 1.110+ and a trusted desktop workspace. <a href="https://github.com/PrimeX-06/tift-vscode/releases/latest">Offline VSIX downloads</a> are also available.</p>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -302,6 +352,7 @@
       <nav aria-label="Footer navigation">
         <a href="https://github.com/PrimeX-06/tift">Source</a>
         <a href="https://crates.io/crates/tift">crates.io</a>
+        <a href="https://marketplace.visualstudio.com/items?itemName=PrimeX-06.tift-vscode"><img class="vscode-icon" src="branding/vscode.svg" alt="">VS Code extension</a>
         <a href="https://github.com/PrimeX-06/tift/blob/main/LICENSE">MIT License</a>
       </nav>
     </div>

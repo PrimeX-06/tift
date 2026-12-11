@@ -2,8 +2,10 @@
 
 ## 0.3.0
 
-- Breaking Rust library API: replace the top-level `format` and `format_ranges` functions with `format_input` and `format_selection`. The new entry points take an explicit file kind and trace level and return a `FormatReport`.
-- Keep adjacent relation symbols together when choosing math line breaks, improve package-scoped command and environment recognition, and refine indentation for package continuations and algorithm code.
+- **Breaking Rust API:** replace `format` / `format_ranges` and their variants with `format_input` / `format_selection`, using `DocumentInput`, `TraceLevel` and a returned `FormatReport`. Read text from `report.output.text`; `ranges::try_format_ranges` becomes `ranges::format_local_selection`.
+- Extend alignment and line breaking for exam choices, acronyms, listing options, PDF lists, proof trees, bibliography filters, Beamer overlays and supported package records.
+- Wrap more revision, note, annotation and parallel-text commands. Improve PGFPlots legend indentation, grammar alternatives and algorithm comment alignment.
+- Fix math operator breaks, empty table-cell spacing and inline box spacing. Improve expl3 argument recognition and report mismatched environment endings inside conditional branches.
 
 ## 0.2.9
 
