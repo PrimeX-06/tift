@@ -261,6 +261,10 @@ impl<'replacement> EditPlan<'replacement> {
         self.edits.truncate(len);
     }
 
+    pub(crate) fn keep_insertions_only(&mut self) {
+        self.edits.retain(|edit| edit.range.is_empty());
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.edits.is_empty()
     }

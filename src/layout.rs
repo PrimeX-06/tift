@@ -408,11 +408,10 @@ pub(crate) fn apply_pangu_only(
     let input = DocumentInput::Borrowed(source);
     let end = document_prefix(source, &input, &pangu, 0).map_or(source.len(), |(end, _)| end);
     let mut parsing = ParseContext::new(&pangu);
-    let edits = crate::wrap::prose_spacing(&source[..end], &pangu, &mut parsing, true)?;
-    let mut text = edits
-        .edits
-        .resolve_first_wins()
-        .apply_ordered(&source[..end])?;
+    let mut edits =
+        crate::wrap::prose_spacing(&source[..end], &pangu, &mut parsing, true, true)?.edits;
+    edits.keep_insertions_only();
+    let mut text = edits.apply_first_wins(&source[..end])?;
     text.push_str(&source[end..]);
     Ok(FormatOutput {
         text,

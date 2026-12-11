@@ -1,6 +1,7 @@
 //! Optional typography edits over unprotected spans of a single prose line.
 use super::{EditPlan, Range, comment_start, contains_definition};
 use crate::config::WhitespaceConfig;
+use unicode_segmentation::UnicodeSegmentation;
 
 const fn han(ch: char) -> bool {
     matches!(ch, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ee5f}' | '\u{30000}'..='\u{3347f}')
@@ -14,14 +15,16 @@ fn mixed(left: char, right: char) -> bool {
 #[derive(Default)]
 pub(super) struct Wrappers {
     openings: std::collections::HashMap<usize, usize>,
+    commands: std::collections::HashMap<usize, usize>,
     closings: std::collections::HashSet<usize>,
-    edges: Vec<(usize, usize, Range<usize>, Range<usize>)>,
+    edges: Vec<(Range<usize>, Range<usize>, Range<usize>)>,
     inline_math: Vec<Range<usize>>,
 }
 
 impl Wrappers {
     pub(super) fn record(&mut self, command: usize, body: &Range<usize>) {
         self.openings.insert(command, body.start);
+        self.commands.insert(body.start, command);
         self.closings.insert(body.end);
     }
 
@@ -32,7 +35,7 @@ impl Wrappers {
         first: Range<usize>,
         last: Range<usize>,
     ) {
-        self.edges.push((command, end, first, last));
+        self.edges.push((command..end, first, last));
     }
 
     pub(super) fn record_math(&mut self, range: Range<usize>) {
@@ -101,24 +104,32 @@ fn plain_span(
     text: &str,
     offset: usize,
     settings: &WhitespaceConfig,
+    insertions_only: bool,
     edits: &mut EditPlan<'static>,
 ) {
-    let mut chars = text.char_indices().peekable();
+    let mut chars = text.grapheme_indices(true).peekable();
     let mut previous = None;
-    while let Some((at, ch)) = chars.next() {
+    while let Some((at, grapheme)) = chars.next() {
+        let ch = grapheme.chars().next().expect("nonempty grapheme");
         if matches!(ch, ' ' | '\t') {
             continue;
         }
-        let mut end = at + ch.len_utf8();
+        let mut end = at + grapheme.len();
         if matches!(ch, '-' | '—' | '`' | '\'') {
-            while chars.next_if(|(_, next)| *next == ch).is_some() {
-                end += ch.len_utf8();
+            while chars.next_if(|(_, next)| *next == grapheme).is_some() {
+                end += grapheme.len();
             }
         }
         if let Some((left, left_end)) = previous {
             let gap = offset + left_end..offset + at;
             if settings.pangu && mixed(left, ch) && &text[left_end..at] != " " {
-                edits.replace(gap, " ");
+                if insertions_only {
+                    if text[left_end..at].is_empty() {
+                        edits.replace(gap.start..gap.start, " ");
+                    }
+                } else {
+                    edits.replace(gap, " ");
+                }
             } else if settings.normalize_punctuation
                 && at > left_end
                 && (matches!(left, '“' | '‘' | '「' | '『')
@@ -151,15 +162,14 @@ fn plain_span(
     }
 }
 
-fn visible_edge(source: &str, range: &Range<usize>, first: bool) -> Option<(char, Range<usize>)> {
-    let mut chars = source[range.clone()].char_indices();
-    let (at, ch) = if first {
-        chars.find(|(_, ch)| !ch.is_whitespace())?
+fn visible_edge(source: &str, range: &Range<usize>, first: bool) -> Option<char> {
+    let mut chars = source[range.clone()].graphemes(true);
+    if first {
+        chars.find(|text| !text.trim().is_empty())
     } else {
-        chars.filter(|(_, ch)| !ch.is_whitespace()).last()?
-    };
-    let start = range.start + at;
-    Some((ch, start..start + ch.len_utf8()))
+        chars.rfind(|text| !text.trim().is_empty())
+    }
+    .and_then(|text| text.chars().next())
 }
 
 fn edge_spacing(
@@ -171,24 +181,23 @@ fn edge_spacing(
     if !settings.pangu {
         return;
     }
-    for (command, end, first, last) in &wrappers.edges {
-        if let Some((shown, _)) = visible_edge(source, first, true)
-            && let Some(left) = source[..*command].chars().next_back()
+    for (command, first, last) in &wrappers.edges {
+        if let Some(shown) = visible_edge(source, first, true)
+            && let Some(left) = source[..command.start].chars().next_back()
             && mixed(left, shown)
         {
-            edits.replace(*command..*command, " ");
+            edits.replace(command.start..command.start, " ");
         }
-        if let Some((shown, _)) = visible_edge(source, last, false)
-            && let Some(right) = source[*end..].chars().next()
+        if let Some(shown) = visible_edge(source, last, false)
+            && let Some(right) = source[command.end..].chars().next()
             && mixed(shown, right)
         {
-            edits.replace(*end..*end, " ");
+            edits.replace(command.end..command.end, " ");
         }
     }
     for math in &wrappers.inline_math {
         let mut before = math.start;
-        while let Some((&command, _)) = wrappers.openings.iter().find(|(_, body)| **body == before)
-        {
+        while let Some(&command) = wrappers.commands.get(&before) {
             before = command;
         }
         let mut left = before;
@@ -218,6 +227,7 @@ pub(super) fn spacing(
     opaque: &[Range<usize>],
     settings: &WhitespaceConfig,
     wrappers: &Wrappers,
+    insertions_only: bool,
 ) -> EditPlan<'static> {
     let mut edits = EditPlan::new();
     let mut start = body.start;
@@ -230,7 +240,13 @@ pub(super) fn spacing(
         let end = comment_start(source, line_start..start, opaque).unwrap_or(start);
         let mut previous = None;
         let mut visit = |range: Range<usize>| {
-            plain_span(&source[range.clone()], range.start, settings, &mut edits);
+            plain_span(
+                &source[range.clone()],
+                range.start,
+                settings,
+                insertions_only,
+                &mut edits,
+            );
             if !wrappers.openings.is_empty() {
                 wrappers.span(source, range, &mut previous, &mut edits);
             }

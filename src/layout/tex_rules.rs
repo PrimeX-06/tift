@@ -160,8 +160,8 @@ impl TexRule {
                 }
             }
             Self::Alignment => crate::alignment::indented_edits(source, config, parsing, joined),
-            Self::ProseSpaces => crate::wrap::prose_spacing(source, config, parsing, false),
-            Self::Typography => crate::wrap::prose_spacing(source, config, parsing, true),
+            Self::ProseSpaces => crate::wrap::prose_spacing(source, config, parsing, false, false),
+            Self::Typography => crate::wrap::prose_spacing(source, config, parsing, true, false),
             Self::Description => crate::description::list_edits(source, config, parsing),
             Self::FlushFields => super::flush_layout::collect(source, config, parsing),
             Self::IndexPages => super::structured_lines::index_pages(source, config, parsing),

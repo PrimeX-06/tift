@@ -457,6 +457,7 @@ pub(crate) fn prose_spacing(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     typography: bool,
+    insertions_only: bool,
 ) -> Result<RuleEdits, FormatError> {
     let grammar = &config.config.syntax;
     if grammar.command_pattern.is_some()
@@ -542,7 +543,14 @@ pub(crate) fn prose_spacing(
             wrappers.record_math(range);
         }
         return Ok(RuleEdits {
-            edits: typography::spacing(source, body, &opaque, &config.config.whitespace, &wrappers),
+            edits: typography::spacing(
+                source,
+                body,
+                &opaque,
+                &config.config.whitespace,
+                &wrappers,
+                insertions_only,
+            ),
             reads: std::iter::once(0..source.len()).collect(),
         });
     }
@@ -4031,27 +4039,6 @@ fn balanced_end(
     None
 }
 
-fn href_display_argument(source: &str, start: usize) -> Option<(Range<usize>, usize)> {
-    let ("href", mut cursor) = crate::syntax::command_at(source, start)? else {
-        return None;
-    };
-    cursor = crate::trivia::skip(source, cursor);
-    if source.as_bytes().get(cursor) == Some(&b'[') {
-        cursor = balanced_end(source, cursor, b'[', b']', &[])?;
-        cursor = crate::trivia::skip(source, cursor);
-    }
-    if source.as_bytes().get(cursor) != Some(&b'{') {
-        return None;
-    }
-    let target_end = balanced_end(source, cursor, b'{', b'}', &[])?;
-    let display_start = crate::trivia::skip(source, target_end);
-    if source.as_bytes().get(display_start) != Some(&b'{') {
-        return None;
-    }
-    let display_end = balanced_end(source, display_start, b'{', b'}', &[])?;
-    Some((display_start + 1..display_end - 1, display_end))
-}
-
 fn math_end(source: &str, start: usize, delimiter: &str, protected: &[Range<usize>]) -> usize {
     let mut position = start;
     while position < source.len() {
@@ -4205,7 +4192,7 @@ impl InlineCommands<'_> {
             && self.config.whitespace.pangu
             && builtin
             && name == "href"
-            && let Some((body, command_end)) = href_display_argument(source, start)
+            && let Some((body, command_end)) = package_text::inline_link_body(source, start)
         {
             ranges.push(start..body.start);
             ranges.push(body.end..command_end);

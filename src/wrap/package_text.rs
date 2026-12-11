@@ -36,6 +36,27 @@ pub(super) fn legacy_command(name: &str) -> bool {
     )
 }
 
+pub(super) fn inline_link_body(source: &str, start: usize) -> Option<(Range<usize>, usize)> {
+    let ("href", mut cursor) = crate::syntax::command_at(source, start)? else {
+        return None;
+    };
+    cursor = crate::trivia::skip(source, cursor);
+    if source.as_bytes().get(cursor) == Some(&b'[') {
+        cursor = super::balanced_end(source, cursor, b'[', b']', &[])?;
+        cursor = crate::trivia::skip(source, cursor);
+    }
+    if source.as_bytes().get(cursor) != Some(&b'{') {
+        return None;
+    }
+    let target_end = super::balanced_end(source, cursor, b'{', b'}', &[])?;
+    let display_start = crate::trivia::skip(source, target_end);
+    if source.as_bytes().get(display_start) != Some(&b'{') {
+        return None;
+    }
+    let display_end = super::balanced_end(source, display_start, b'{', b'}', &[])?;
+    Some((display_start + 1..display_end - 1, display_end))
+}
+
 pub(super) fn arguments<'s>(
     source: &'s str,
     config: &CompiledConfig,
