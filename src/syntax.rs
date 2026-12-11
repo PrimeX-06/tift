@@ -3695,6 +3695,7 @@ fn may_reference_raw_reader(source: &str, config: &Config) -> bool {
         let name = control.trim_end_matches('*');
         commands.contains(name)
             || environments.contains(name)
+            || matches!(name, "cprotect" | "icprotect")
             || name
                 .strip_prefix("end")
                 .is_some_and(|inner| environments.contains(inner))
@@ -7097,6 +7098,17 @@ fn protected_ranges_with_inferred_environments_inner(
                     pos = finish;
                     continue;
                 }
+                if matches!(name, "cprotect" | "icprotect")
+                    && package_context.at(pos).has_package("cprotect")
+                    && !config.syntax.commands.contains_key(name)
+                    && !package_commands_redefined.contains(name)
+                    && !xparse_bindings.contains(false, name)
+                    && let Some(finish) = crate::packages::code::cprotect_end(source, end)
+                {
+                    ranges.push(pos..finish);
+                    pos = finish;
+                    continue;
+                }
                 if name == "Ver"
                     && source[end..].starts_with('>')
                     && let Some(offset) = source[end + 1..].find("<Rev")
@@ -7397,6 +7409,21 @@ fn protected_ranges_with_inferred_environments_inner(
                         !config.syntax.environment_arguments.contains_key(name)
                             && !visual_overrides.contains(name),
                     );
+                }
+                // autobreak scans physical source lines inside align. Treat
+                // the collected formula as a literal reader, retaining all
+                // candidate break lines, including leading and trailing ones.
+                if begin
+                    && name == "autobreak"
+                    && package_context.at(pos).has_package("autobreak")
+                    && !config.syntax.environment_arguments.contains_key(name)
+                    && !xparse_bindings.contains(true, name)
+                {
+                    let end = inferred_environment_end(source, finish, name, config);
+                    ranges.push(pos..end);
+                    package_context.skip_environment(name, end);
+                    pos = end;
+                    continue;
                 }
                 if begin
                     && matches!(

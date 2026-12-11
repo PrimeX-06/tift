@@ -13,6 +13,8 @@ pub fn rule_end(source: &str, start: usize, limit: usize, environment: &str) -> 
         "tblr" | "longtblr" | "talltblr" | "booktabs" | "longtabs" | "talltabs" | "+array"
     );
     let signature = match name {
+        "FL" | "ML" | "LL" if environment == "ctable" => "o",
+        "NN" if environment == "ctable" => "",
         "cline"
         // The tabularray booktabs library has no parenthesized trim argument,
         // and provides its own extra-rule and row-space commands.

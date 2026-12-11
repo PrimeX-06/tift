@@ -141,6 +141,9 @@ pub fn context_command_signature(
     _: usize,
     context: &crate::packages::InvocationContext<'_>,
 ) -> Option<&'static str> {
+    if let Some(shape) = csv_signature(name, context) {
+        return Some(shape);
+    }
     if matches!(
         name,
         "label"
@@ -163,6 +166,62 @@ pub fn context_command_signature(
     }
     let (scopes, shape) = exam_item(name)?;
     scopes.contains(&context.environment()?).then_some(shape)
+}
+
+/// csvsimple-l3.sty and csvsimple-legacy.sty read keys, filenames,
+/// column bindings and delayed code. None is ordinary paragraph text.
+fn csv_signature(
+    name: &str,
+    context: &crate::packages::InvocationContext<'_>,
+) -> Option<&'static str> {
+    if !["csvsimple", "csvsimple-l3", "csvsimple-legacy"]
+        .iter()
+        .any(|package| context.has_package(package))
+    {
+        return None;
+    }
+    Some(match name.trim_end_matches('*') {
+        "csvreader" => "ommm",
+        "csvloop" | "csvset" | "csvheadset" => "m",
+        "csvstyle" | "csvnames" => "mm",
+        // The l3 API adds a star before the optional keys. Legacy has no
+        // star form; an input star is invalid there and remains opaque.
+        "csvautotabular" | "csvautolongtable" | "csvautobooktabular" | "csvautobooklongtable" => {
+            "som"
+        }
+        "csvautotabularray" | "csvautolongtabularray" => "somoo",
+        _ => return None,
+    })
+}
+
+pub fn is_csv_command(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('*'),
+        "csvreader"
+            | "csvloop"
+            | "csvset"
+            | "csvheadset"
+            | "csvstyle"
+            | "csvnames"
+            | "csvautotabular"
+            | "csvautolongtable"
+            | "csvautobooktabular"
+            | "csvautobooklongtable"
+            | "csvautotabularray"
+            | "csvautolongtabularray"
+    )
+}
+
+pub fn context_command_data_ranges(
+    source: &str,
+    name: &str,
+    cursor: usize,
+    context: &crate::packages::InvocationContext<'_>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let shape = csv_signature(name, context)?;
+    Some(
+        crate::syntax::arguments::domain_ranges(source, cursor, shape, "UUUUU").unwrap_or_default(),
+    )
 }
 
 /// File readers end with a filename. Earlier arguments (including graphics

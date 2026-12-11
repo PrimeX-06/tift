@@ -75,6 +75,10 @@ macro_rules! providers {
                 data: (0, documents::filename_ranges),
                 metadata: (0, documents::is_file_reader),
                 context_command: (1, documents::context_command_signature),
+                context_data: (1, documents::context_command_data_ranges),
+            }
+            Documents {
+                metadata: (0, documents::is_csv_command),
             }
             Documents {
                 scoped_environment: (3, authoring_environment),
@@ -158,6 +162,8 @@ macro_rules! providers {
             }
             Alignment {
                 headers: (1, tables::header_signature),
+                context_command: (1, tables::context_command_signature),
+                context_data: (1, tables::context_command_data_ranges),
             }
             Graphics {
                 scoped_environment: (6, visual_languages::environment_for_command),

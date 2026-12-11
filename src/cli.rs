@@ -229,6 +229,9 @@ struct Args {
     /// Apply configured replacements without other formatting.
     #[arg(long, help_heading = "Layout overrides")]
     replacement_only: bool,
+    /// Apply only Pangu whitespace to a single stdin document.
+    #[arg(long, help_heading = "Layout overrides")]
+    pangu_only: bool,
     /// Maximum parallel worker count.
     #[arg(
         long,
@@ -810,6 +813,25 @@ fn execute(args: &Args) -> Result<i32, String> {
         .iter()
         .filter(|path| path.as_os_str() == "-")
         .count();
+    if args.pangu_only
+        && (stdin_count != 1
+            || args.lines.is_some()
+            || args.changed_since.is_some()
+            || args.wrap
+            || args.rewrap
+            || args.stable_wrap
+            || args.no_wrap
+            || args.wrap_width.is_some()
+            || args.modify_line_breaks
+            || args.replacement_only
+            || args.indent_width.is_some()
+            || args.tabs)
+    {
+        return Err(
+            "--pangu-only requires one stdin input and cannot be combined with layout options"
+                .into(),
+        );
+    }
     if stdin_count > 0 && (stdin_count != 1 || args.paths.len() != 1) {
         return Err("stdin '-' must be the only input".into());
     }
@@ -1442,6 +1464,13 @@ fn format_stdin(
             Vec::new(),
             Vec::new(),
         )
+    } else if args.pangu_only {
+        if kind != FileKind::Tex {
+            return Err("--pangu-only supports TeX documents".into());
+        }
+        let output = crate::layout::apply_pangu_only(source, &effective.config)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        (output, Vec::new(), Vec::new())
     } else {
         let inputs = if args.stdin_filename.is_none()
             && effective

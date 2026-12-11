@@ -861,7 +861,7 @@ pub struct WhitespaceConfig {
     pub index_page_spacing: bool,
     /// Normalize spaces around prose dashes and inside directional quotes.
     pub normalize_punctuation: bool,
-    /// Separate Han characters from adjacent ASCII letters and digits in prose.
+    /// Separate Han characters from adjacent letters and digits in prose.
     pub pangu: bool,
     /// Remove whitespace at the ends of eligible lines.
     pub remove_trailing: bool,

@@ -4,6 +4,77 @@
 //! whitespace before a bracket option, `O` requires token adjacency, and `m`
 //! consumes one mandatory TeX argument. Environment names are exact.
 
+pub fn context_command_signature(
+    _: &str,
+    name: &str,
+    _: usize,
+    context: &crate::packages::InvocationContext<'_>,
+) -> Option<&'static str> {
+    if !context.has_package("ctable") {
+        return None;
+    }
+    match name {
+        "ctable" => Some("ommm"),
+        "setupctable" => Some("m"),
+        _ => None,
+    }
+}
+
+pub fn context_command_data_ranges(
+    source: &str,
+    name: &str,
+    cursor: usize,
+    context: &crate::packages::InvocationContext<'_>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let shape = context_command_signature(source, name, cursor, context)?;
+    Some(
+        crate::syntax::arguments::domain_ranges(
+            source,
+            cursor,
+            shape,
+            if name == "ctable" { "UUTT" } else { "U" },
+        )
+        .unwrap_or_default(),
+    )
+}
+
+/// ctable.sty:206 reads [settings]{preamble}{notes}{table body}.
+/// Only literal groups provide a table extent that can be laid out safely.
+pub fn ctable_arguments(source: &str, cursor: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    let arguments = crate::layout::signature_argument_ranges(
+        source,
+        cursor..source.len(),
+        b"ommm".iter().copied(),
+    );
+    let mandatory = arguments
+        .iter()
+        .filter(|range| source.as_bytes()[range.start] == b'{')
+        .count();
+    (mandatory == 3).then_some(arguments)
+}
+
+pub fn ctable_available(
+    at: usize,
+    config: &crate::Config,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> bool {
+    analysis
+        .model()
+        .invocation_context_at(at)
+        .has_package("ctable")
+        && ["ctable", "FL", "ML", "LL", "NN"].iter().all(|name| {
+            !analysis.declared_commands().contains(*name)
+                && !config.syntax.commands.contains_key(*name)
+                && !config.arguments.rules.contains_key(*name)
+                && !config.breaks.rules.contains_key(*name)
+                && !config
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|command| command == name)
+        })
+}
+
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &[
     "tabular",
     "spreadtab",

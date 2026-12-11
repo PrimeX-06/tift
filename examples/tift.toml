@@ -102,7 +102,7 @@ indent = ""
 
 [whitespace]
 index-page-spacing = false # Use one space after commas in theindex page lists.
-pangu = false # Separate Han characters from ASCII letters and digits, including across inline font commands.
+pangu = false # Separate Han characters from adjacent Unicode letters and digits in prose and inline math.
 normalize-punctuation = false # Close up prose dashes and directional quotes. Remove one-sided hyphen spacing.
 remove-trailing = true
 before-processing = false

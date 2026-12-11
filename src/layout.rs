@@ -396,6 +396,30 @@ pub fn format_input(
     })
 }
 
+pub(crate) fn apply_pangu_only(
+    source: &str,
+    config: &CompiledConfig,
+) -> Result<FormatOutput, FormatError> {
+    let mut settings = config.config.clone();
+    settings.whitespace.pangu = true;
+    settings.whitespace.normalize_punctuation = false;
+    let pangu =
+        CompiledConfig::new(settings).map_err(|error| FormatError::Syntax(error.to_string()))?;
+    let input = DocumentInput::Borrowed(source);
+    let end = document_prefix(source, &input, &pangu, 0).map_or(source.len(), |(end, _)| end);
+    let mut parsing = ParseContext::new(&pangu);
+    let edits = crate::wrap::prose_spacing(&source[..end], &pangu, &mut parsing, true)?;
+    let mut text = edits
+        .edits
+        .resolve_first_wins()
+        .apply_ordered(&source[..end])?;
+    text.push_str(&source[end..]);
+    Ok(FormatOutput {
+        text,
+        diagnostics: Vec::new(),
+    })
+}
+
 fn format_document_impl(
     input: DocumentInput<'_>,
     kind: FileKind,

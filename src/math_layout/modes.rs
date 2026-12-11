@@ -287,6 +287,16 @@ impl MathModes {
                             body.start = last.end;
                         }
                     }
+                    // An opening label belongs to the authored environment header,
+                    // whether it shares the begin line or occupies its own line.
+                    // Keep it outside formula joining and display wrapping.
+                    let start = crate::trivia::skip_until(source, body.start, body.end);
+                    if let Some(("label", after)) = syntax::command_at(source, start)
+                        && let Some(end) =
+                            syntax::arguments::signature_end(&source[..body.end], after, "m")
+                    {
+                        body.start = end;
+                    }
                 }
                 let display = match (block.kind, block.name.as_str()) {
                     (BlockKind::Environment, "equation") => Some("equation"),

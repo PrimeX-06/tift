@@ -1,4 +1,16 @@
-//! Equation helpers from amsmath and mathtools.
+//! Equation helpers from amsmath, mathtools and aligned-overset.
+
+use super::{CommandSpec, InvocationContext};
+
+pub(super) fn context_specification(
+    name: &str,
+    context: &InvocationContext<'_>,
+) -> Option<CommandSpec> {
+    // aligned-overset consumes an optional alignment token between its two
+    // operands. Keep both mathematical arguments owned by this invocation.
+    (matches!(name, "overset" | "underset") && context.has_package("aligned-overset"))
+        .then_some(CommandSpec::new("m t{&} m", "MUM", ""))
+}
 
 specifications! {
     // Delimiters, rule thickness and style precede the two operands.

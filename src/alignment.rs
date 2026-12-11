@@ -1031,11 +1031,13 @@ impl AlignmentSyntax {
                 && syntax::command_at(source, start).is_some_and(|(name, _)| name == "matrix")
         });
         let tikz_matrix = source.contains("\\node") && source.contains("matrix");
+        let ctable = source.contains(r"\ctable");
         let markup = source.contains("%*");
         // Ordinary documents without an alignment block need no extra token pass.
         if !advanced
             && !matrix_command
             && !tikz_matrix
+            && !ctable
             && !markup
             && config.config.syntax.environment_pattern.is_none()
             && config.config.syntax.environment_aliases.is_empty()
@@ -1057,8 +1059,12 @@ impl AlignmentSyntax {
             return None;
         }
         let has_code_after = source.contains(r"\CodeAfter");
-        let structure_needed =
-            advanced || matrix_command || tikz_matrix || source.contains('[') || has_code_after;
+        let structure_needed = advanced
+            || matrix_command
+            || tikz_matrix
+            || ctable
+            || source.contains('[')
+            || has_code_after;
         Some(Self {
             matrix_command,
             structure_needed,
@@ -1502,6 +1508,42 @@ impl AlignmentDocument<'_> {
             .map(|e| e.begin.start..e.end.end)
             .collect::<Vec<_>>();
         let mut blocks = self.environment_blocks(environments);
+        if source.contains(r"\ctable")
+            && config
+                .alignment
+                .rules
+                .get("tabular")
+                .is_some_and(|rule| rule.settings.enabled)
+        {
+            for token in parsed.tokens.as_deref().expect("parsed tokens") {
+                if token.kind != TokenKind::Command
+                    || &source[token.span.clone()] != r"\ctable"
+                    || syntax::is_protected(token.span.start, protected)
+                    || !packages::tables::ctable_available(
+                        token.span.start,
+                        &config.config,
+                        &self.analysis,
+                    )
+                {
+                    continue;
+                }
+                let Some(arguments) = packages::tables::ctable_arguments(source, token.span.end)
+                else {
+                    continue;
+                };
+                let body = arguments.last().expect("three required arguments");
+                all_environment_ranges.push(token.span.start..body.end);
+                blocks.push(Block {
+                    begin: token.span.start,
+                    body: body.start + 1..body.end - 1,
+                    end: body.end,
+                    name: "tabular".into(),
+                    children: Vec::new(),
+                    environment: false,
+                    markup_indent: None,
+                });
+            }
+        }
         if syntax.structure_needed {
             let structural = parsed.blocks.as_deref().expect("parsed structure");
             // A bracket argument belongs to its command. Parent alignments must
@@ -1958,6 +2000,16 @@ impl AlignmentDocument<'_> {
         }
         let declared_column_types = declared_column_types.at(block.begin);
         let rule = &config.alignment.rules[&block.name];
+        let ctable = !block.environment
+            && syntax::command_at(source, block.begin).is_some_and(|(name, _)| name == "ctable");
+        let ctable_rule = if ctable && rule.settings.row_break == DEFAULT_ROW_BREAK {
+            let mut settings = rule.settings.clone();
+            settings.row_break = r"\\\\\*?|\\tabularnewline\*?|\\(?:NN|ML|LL)\b".into();
+            Some(compile_rule(settings, "ctable").map_err(FormatError::Syntax)?)
+        } else {
+            None
+        };
+        let rule = ctable_rule.as_ref().unwrap_or(rule);
         let mut children = if rule.settings.format_children {
             children
         } else {
@@ -2010,7 +2062,7 @@ impl AlignmentDocument<'_> {
             content_start..data_end,
             rule,
             &opaque,
-            &block.name,
+            if ctable { "ctable" } else { &block.name },
             fold.is_some(),
             label_layout.is_some() || self.supports_intertext(block),
         )?;
