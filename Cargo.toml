@@ -1,6 +1,6 @@
 [package]
 name = "tift"
-version = "0.2.9"
+version = "0.3.0"
 autobenches = false
 autotests = false
 categories = ["command-line-utilities", "development-tools"]

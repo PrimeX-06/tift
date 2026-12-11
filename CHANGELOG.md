@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Breaking Rust library API: replace the top-level `format` and `format_ranges` functions with `format_input` and `format_selection`. The new entry points take an explicit file kind and trace level and return a `FormatReport`.
+- Keep adjacent relation symbols together when choosing math line breaks, improve package-scoped command and environment recognition, and refine indentation for package continuations and algorithm code.
+
 ## 0.2.9
 
 - Breaking configuration cleanup: replace `bibtex.format-filecontents` with `embedded.filecontents`, rename argument-rule `argument` to `mandatory-argument`, and use `wrap.description-mode` / `wrap.paragraph-mode` for label layout. Old keys and aliases are rejected.

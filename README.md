@@ -19,7 +19,7 @@ tift keeps the source of a shared paper easy to review. Equations and table colu
 
 ## Install
 
-[Download the tift 0.2.9 archive for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.2.9), extract the executable and add its directory to `PATH`.
+[Download the tift 0.3.0 archive for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.3.0), extract the executable and add its directory to `PATH`.
 
 With Rust 1.99.1 or later, you can also install tift using Cargo.
 
