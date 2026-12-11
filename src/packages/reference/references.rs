@@ -520,10 +520,6 @@ pub fn context_command_data_ranges(
     Some(domain_ranges(source, name, cursor, command, command.data).unwrap_or_default())
 }
 
-pub fn is_metadata_command(name: &str) -> bool {
-    fixed_command(name).is_some()
-}
-
 fn domain_ranges(
     source: &str,
     name: &str,
@@ -648,3 +644,5 @@ pub fn preprocessed_reference_end(source: &str, name: &str, end: usize) -> Optio
     }
     (source.as_bytes().get(cursor) == Some(&b'}')).then_some(cursor + 1)
 }
+
+metadata_from_lookup!(fixed_command);

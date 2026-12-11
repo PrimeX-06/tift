@@ -1,4 +1,4 @@
-use super::StageText;
+use super::DocumentInput;
 use super::StageTrace;
 use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
@@ -141,7 +141,23 @@ impl TexRule {
                 }
             }
             Self::TrailingComments => {
-                crate::wrap::comment_edits(source, config, parsing, RuleEdits::default())
+                let output =
+                    crate::packages::code_algorithms::align_comments(source, config, parsing)?;
+                let aligned = match output {
+                    std::borrow::Cow::Borrowed(_) => source.to_owned(),
+                    std::borrow::Cow::Owned(output) => output,
+                };
+                let comments =
+                    crate::wrap::comment_edits(&aligned, config, parsing, RuleEdits::default())?;
+                if comments.edits.is_empty() && aligned == source {
+                    Ok(comments)
+                } else {
+                    let mut edits = RuleEdits::default();
+                    let final_text = comments.edits.apply_ordered(&aligned)?;
+                    edits.edits.replace(0..source.len(), final_text);
+                    edits.reads.push(0..source.len());
+                    Ok(edits)
+                }
             }
             Self::Alignment => crate::alignment::indented_edits(source, config, parsing, joined),
             Self::ProseSpaces => crate::wrap::prose_spacing(source, config, parsing, false),
@@ -278,7 +294,7 @@ impl RuleState {
         kind: FileKind,
         config: &CompiledConfig,
         parsing: &mut ParseContext<'_>,
-    ) -> Result<StageText<'s>, FormatError> {
+    ) -> Result<DocumentInput<'s>, FormatError> {
         let result = match rule {
             Macros | MacrosFinal => {
                 syntax::format_macro_definitions_with_context(source, config, parsing)
@@ -294,8 +310,8 @@ impl RuleState {
                         match crate::math_layout::format_math_with_context(
                             &text, kind, config, parsing,
                         )? {
-                            std::borrow::Cow::Borrowed(_) => StageText::owned(text),
-                            std::borrow::Cow::Owned(output) => StageText::owned(output),
+                            std::borrow::Cow::Borrowed(_) => DocumentInput::owned(text),
+                            std::borrow::Cow::Owned(output) => DocumentInput::owned(output),
                         },
                     );
                 }
@@ -353,25 +369,25 @@ impl RuleState {
                 .resolve_first_wins()
                 .apply_borrowing(source),
         };
-        result.map(StageText::from)
+        result.map(DocumentInput::from)
     }
 }
 
 fn flush_batch(
     batch: &mut crate::edit_plan::LayoutBatch,
-    text: &mut StageText<'_>,
+    text: &mut DocumentInput<'_>,
     parsing: &mut ParseContext<'_>,
 ) -> Result<(), FormatError> {
     if let Some((output, change)) = batch.flush_with_change(text)? {
         let output = std::sync::Arc::new(output);
         parsing.bind_batch_change(text, &output, change);
-        *text = StageText::Shared(output);
+        *text = DocumentInput::Shared(output);
     }
     Ok(())
 }
 
 pub(super) fn format_tex_rules(
-    text: &mut StageText<'_>,
+    text: &mut DocumentInput<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
@@ -443,7 +459,7 @@ pub(super) fn format_tex_rules(
                 if let std::borrow::Cow::Owned(output) =
                     crate::alignment::recheck_joined_cells(text, kind, config, parsing)?
                 {
-                    *text = StageText::owned(output);
+                    *text = DocumentInput::owned(output);
                 }
             }
             continue;

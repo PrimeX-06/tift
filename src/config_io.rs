@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::config;
+use crate::{CompiledConfig, Config};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use tift::config;
-use tift::{CompiledConfig, Config};
 
 struct Document {
     value: toml::Value,
@@ -516,7 +516,7 @@ fn normalize_project(table: &mut toml::Table, root: &Path) -> Result<(), String>
     let Some(value) = table.get_mut("project") else {
         return Ok(());
     };
-    let mut project: tift::config::ProjectConfig = value
+    let mut project: crate::config::ProjectConfig = value
         .clone()
         .try_into()
         .map_err(|error| format!("project: {error}"))?;
@@ -525,7 +525,7 @@ fn normalize_project(table: &mut toml::Table, root: &Path) -> Result<(), String>
         for main in mains.iter_mut() {
             let file = fs::canonicalize(root.join(&main))
                 .map_err(|error| format!("project.mains: {}: {error}", main.display()))?;
-            if !file.is_file() || tift::FileKind::from_path(&file) != Some(tift::FileKind::Tex) {
+            if !file.is_file() || crate::FileKind::from_path(&file) != Some(crate::FileKind::Tex) {
                 return Err(format!(
                     "project.mains: expected a TeX document: {}",
                     main.display()

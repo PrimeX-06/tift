@@ -1,5 +1,6 @@
 //! Physical-line selections with complete-document formatting context.
 
+use crate::layout::{DocumentInput, FormatReport, TraceLevel};
 use std::fmt;
 use std::ops::{Index, Range};
 use std::str::FromStr;
@@ -202,65 +203,12 @@ fn includes(intervals: &[Interval], line: usize) -> bool {
         .is_some_and(|interval| line <= interval.end)
 }
 
-/// Format selected lines using syntax and layout from the entire document.
-///
-/// Unselected input lines retain every byte. A transformation that joins or
-/// redistributes text across the selection boundary is retained in its original
-/// form and reported as a warning. Selecting its complete paragraph or block
-/// permits that transformation.
-///
-/// # Errors
-/// Returns a formatting error if parsing or applying configured edits fails.
-pub fn format_ranges(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-    ranges: &LineRanges,
-) -> Result<FormatOutput, FormatError> {
-    format_ranges_with(source, kind, config, ranges, || {
-        crate::format(source, kind, config)
-    })
-}
-
-/// Format selected lines, sharing the complete snapshot when full layout is needed.
-///
-/// # Errors
-/// Returns a formatting error if parsing or applying configured edits fails.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn format_ranges_shared(
-    source: &std::sync::Arc<String>,
-    kind: FileKind,
-    config: &CompiledConfig,
-    ranges: &LineRanges,
-) -> Result<FormatOutput, FormatError> {
-    format_ranges_with(source, kind, config, ranges, || {
-        crate::layout::format_document_shared(source, kind, config)
-    })
-}
-
-fn format_ranges_with(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-    ranges: &LineRanges,
-    full: impl FnOnce() -> Result<FormatOutput, FormatError>,
-) -> Result<FormatOutput, FormatError> {
-    crate::format_error::recover(|| {
-        let selected = ranges.selected(source);
-        if let Some(output) = format_selected_lines(source, kind, config, &selected) {
-            return Ok(output);
-        }
-        let formatted = full()?;
-        Ok(restrict_formatted(source, formatted, ranges, kind, config))
-    })?
-}
-
 /// Try a local edit. A full selection or a selection requiring document layout
 /// returns `None`, so callers can reuse a complete-document formatting result.
 ///
 /// # Errors
 /// This fast path currently returns `Ok(None)` when a fragment cannot be formatted locally.
-pub fn try_format_ranges(
+pub fn format_local_selection(
     source: &str,
     kind: FileKind,
     config: &CompiledConfig,
@@ -271,52 +219,31 @@ pub fn try_format_ranges(
     })
 }
 
-/// As [`format_ranges`], with full-context stage timing and a final range
-/// filter.
+/// Format selected lines and collect the requested trace records.
+///
+/// Unselected input lines retain every byte. A transformation that joins or
+/// redistributes text across the selection boundary is retained in its original
+/// form and reported as a warning. Selecting its complete paragraph or block
+/// permits that transformation.
 ///
 /// # Errors
-/// Returns a formatting error if parsing or applying configured edits fails.
-pub fn format_ranges_traced(
-    source: &str,
+/// Returns an error when parsing or formatting fails.
+pub fn format_selection(
+    input: DocumentInput<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     ranges: &LineRanges,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    format_ranges_with_trace(source, kind, config, ranges, || {
-        crate::layout::format_document_traced(source, kind, config)
-    })
-}
-
-/// Trace a line selection over a complete shared snapshot.
-///
-/// # Errors
-/// Returns a formatting error if parsing or applying configured edits fails.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn format_ranges_shared_traced(
-    source: &std::sync::Arc<String>,
-    kind: FileKind,
-    config: &CompiledConfig,
-    ranges: &LineRanges,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    format_ranges_with_trace(source, kind, config, ranges, || {
-        crate::layout::format_document_shared_traced(source, kind, config)
-    })
-}
-
-fn format_ranges_with_trace(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-    ranges: &LineRanges,
-    full: impl FnOnce() -> Result<(FormatOutput, Vec<StageTrace>), FormatError>,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    crate::format_error::recover(|| {
+    level: TraceLevel,
+) -> Result<FormatReport, FormatError> {
+    let source_input = input.clone();
+    let source = source_input.as_ref();
+    let (output, stages) = crate::format_error::recover(|| {
         let selected = ranges.selected(source);
-        let started = Instant::now();
+        let started = (level != TraceLevel::Off).then(Instant::now);
         if let Some(output) = format_selected_lines(source, kind, config, &selected) {
-            if !selected.contains(&true) {
+            let Some(started) = started.filter(|_| selected.contains(&true)) else {
                 return Ok((output, Vec::new()));
-            }
+            };
             let changed = output.text != source;
             let output_bytes = output.text.len();
             return Ok((
@@ -330,8 +257,19 @@ fn format_ranges_with_trace(
                 }],
             ));
         }
-        let (mut formatted, mut trace) = full()?;
-        let started = Instant::now();
+        let report = crate::layout::format_input(
+            input,
+            kind,
+            config,
+            if level == TraceLevel::Off {
+                TraceLevel::Off
+            } else {
+                TraceLevel::Stages
+            },
+        )?;
+        let mut formatted = report.output;
+        let mut trace = report.stages;
+        let started = (level != TraceLevel::Off).then(Instant::now);
         let input_bytes = formatted.text.len();
         let realigned = refine_table_rows(source, &mut formatted, &selected, kind, config);
         let projected = project_selection(source, &mut formatted, ranges, &selected);
@@ -342,15 +280,27 @@ fn format_ranges_with_trace(
         if let Some(text) = projected {
             formatted.text = text;
         }
-        trace.push(StageTrace {
-            name: "line-ranges",
-            changed,
-            input_bytes,
-            output_bytes: formatted.text.len(),
-            elapsed: started.elapsed(),
-        });
-        Ok((formatted, trace))
-    })?
+        if let Some(started) = started {
+            trace.push(StageTrace {
+                name: "line-ranges",
+                changed,
+                input_bytes,
+                output_bytes: formatted.text.len(),
+                elapsed: started.elapsed(),
+            });
+        }
+        Ok::<_, FormatError>((formatted, trace))
+    })??;
+    let details = if level == TraceLevel::Detailed {
+        crate::trace::stage_changes("selection", source, &output.text, config)
+    } else {
+        Vec::new()
+    };
+    Ok(FormatReport {
+        output,
+        stages,
+        details,
+    })
 }
 
 /// Restrict an already-formatted document to a physical-line selection.
@@ -527,7 +477,14 @@ fn format_selected_lines(
     if !local_fragment(fragment, config) {
         return None;
     }
-    let mut formatted = crate::format(fragment, kind, config).ok()?;
+    let mut formatted = crate::format_input(
+        crate::DocumentInput::Borrowed(fragment),
+        kind,
+        config,
+        crate::TraceLevel::Off,
+    )
+    .ok()?
+    .output;
     refine_table_rows(
         fragment,
         &mut formatted,
@@ -656,7 +613,14 @@ fn format_article_selection(
     }
     let fragment = &body[window.clone()];
     let reduced = [&header, fragment, &footer].concat();
-    let mut formatted = crate::format(&reduced, FileKind::Tex, config).ok()?;
+    let mut formatted = crate::format_input(
+        crate::DocumentInput::Borrowed(&reduced),
+        FileKind::Tex,
+        config,
+        crate::TraceLevel::Off,
+    )
+    .ok()?
+    .output;
     if fragment.contains('&') {
         let mut reduced_selection = selected[..2].to_vec();
         reduced_selection

@@ -235,7 +235,7 @@ impl<'a> SourceAnalysis<'a> {
                 if !self.has_declaration_tokens() {
                     return HashMap::new();
                 }
-                crate::package_environments::source_box_argument_map(
+                crate::packages::environments::source_box_argument_map(
                     self.source,
                     self.config,
                     self.protected,

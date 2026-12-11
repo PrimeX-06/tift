@@ -384,8 +384,11 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
         let body = parameter_text_end(source, target)?;
         return balanced_end(source, body, b'{', b'}');
     }
-    if let Some(argument) = crate::source_model::expl3_stored_arguments(source, base, end) {
+    if let Some(argument) = crate::expl3_semantics::stored_arguments(source, base, end) {
         return Some(argument.end);
+    }
+    if let Some(finish) = crate::expl3_semantics::generation_data_end(source, base, end) {
+        return Some(finish);
     }
     if base == "use:c" {
         return constructed_factory_end(source, end);
@@ -418,7 +421,8 @@ pub(crate) fn primitive_data_end(source: &str, name: &str, end: usize) -> Option
     if base.starts_with("exp_args:N")
         && let Some(call) = crate::code_layout::expl3::parse_call(source, base, end)
         && let Some((target, _)) = command_at(source, call.arguments.first()?.range.start)
-        && expl3_definition_variant(target).is_some_and(|variant| variant.contains('p'))
+        && crate::expl3_semantics::definition_variant(target)
+            .is_some_and(|variant| variant.contains('p'))
     {
         // The expansion wrapper supplies the definition's input. Its target
         // need not have parameter text or a replacement group in the source.
@@ -727,15 +731,16 @@ pub(crate) fn delayed_data_end(source: &str, name: &str, end: usize) -> Option<u
         let body_end = balanced_end(source, body, b'{', b'}')?;
         return balanced_end(source, skip_trivia(source, body_end), b'{', b'}');
     }
-    if let Some(body) = expl3_definition_body(source, name, end) {
+    if let Some(body) = crate::expl3_semantics::definition_body(source, name, end) {
         return Some(body.end);
     }
     if latex_macro_definition(name)
         || matches!(name.trim_end_matches('*'), "def" | "gdef" | "edef" | "xdef")
     {
         macro_body(source, name, end).map(|range| range.end)
-    } else if crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&name.trim_end_matches('*'))
-        || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&name.trim_end_matches('*'))
+    } else if crate::packages::code::INLINE_CODE_COMMANDS.contains(&name.trim_end_matches('*'))
+        || crate::packages::code_environments::INLINE_VERBATIM_COMMANDS
+            .contains(&name.trim_end_matches('*'))
     {
         inline_end(source, name, end)
     } else {
@@ -925,7 +930,7 @@ fn definition_header_with_body(
     end: usize,
     body: impl FnOnce() -> Option<Range<usize>>,
 ) -> Option<usize> {
-    if let Some(body) = expl3_definition_body(source, name, end) {
+    if let Some(body) = crate::expl3_semantics::definition_body(source, name, end) {
         return Some(body.start);
     }
     (latex_macro_definition(name) || matches!(name, "def" | "gdef" | "edef" | "xdef"))
@@ -1324,11 +1329,12 @@ impl FormatDirectiveState {
 }
 
 pub(crate) fn inline_end(source: &str, name: &str, mut pos: usize) -> Option<usize> {
-    if crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&name.trim_end_matches('*')) {
-        return crate::code_package_syntax::inline_code_end(source, name, pos);
+    if crate::packages::code::INLINE_CODE_COMMANDS.contains(&name.trim_end_matches('*')) {
+        return crate::packages::code::inline_code_end(source, name, pos);
     }
     if name.trim_end_matches('*') == "verb"
-        || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&name.trim_end_matches('*'))
+        || crate::packages::code_environments::INLINE_VERBATIM_COMMANDS
+            .contains(&name.trim_end_matches('*'))
     {
         if name.trim_end_matches('*') == "verb" {
             // LaTeX's \@sverb skips blank tokens before selecting the delimiter.
@@ -1352,7 +1358,7 @@ pub(crate) fn inline_end(source: &str, name: &str, mut pos: usize) -> Option<usi
         pos = balanced_end(source, pos, b'{', b'}')?;
         pos = skip_space(source, pos);
         if source.as_bytes().get(pos) == Some(&b'{') {
-            return crate::code_package_syntax::raw_group_end(source, pos);
+            return crate::packages::code::raw_group_end(source, pos);
         }
     }
     if source.as_bytes().get(pos) == Some(&b'{') {
@@ -1454,7 +1460,7 @@ fn raw_command_body(source: &str, end: usize, count: Option<usize>) -> Option<Ra
 /// Lua chunks use TeX-balanced arguments, but their whitespace belongs to Lua.
 fn embedded_lua_end(source: &str, name: &str, end: usize) -> Option<usize> {
     let native = matches!(name, "directlua" | "latelua");
-    if !native && !crate::luadraw_syntax::LUA_CODE_COMMANDS.contains(&name) {
+    if !native && !crate::packages::lua::LUA_CODE_COMMANDS.contains(&name) {
         return None;
     }
     let mut start = skip_trivia(source, end);
@@ -1623,7 +1629,7 @@ pub(crate) fn loop_end(name: &str) -> Option<&'static str> {
 pub fn is_condition_command(name: &str, config: &Config) -> bool {
     primitive_condition(name)
         || conditions::package_condition(name)
-        || crate::code_package_syntax::is_condition(name)
+        || crate::packages::code::is_condition(name)
         || config
             .syntax
             .conditions
@@ -1634,7 +1640,7 @@ pub fn is_condition_command(name: &str, config: &Config) -> bool {
 fn math_environment(name: &str) -> bool {
     crate::packages::math::is_math_environment(name)
         || crate::packages::visual_languages::is_display_math(name)
-        || crate::package_environments::is_math(name)
+        || crate::packages::environments::is_math(name)
         || matches!(
             name,
             "xalignat" | "xalignat*" | "xxalignat" | "algomathdisplay" | "tikzcd"
@@ -1750,7 +1756,7 @@ pub(crate) fn math_optional_argument_end(source: &str, start: usize) -> Option<u
 
 pub(crate) fn column_specification(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
     if matches!(name, "tabu" | "longtabu") {
-        return crate::package_tables::tabu_column_spec(source, end..source.len());
+        return crate::packages::tables::tabu_column_spec(source, end..source.len());
     }
     let signature = crate::packages::header_signature(name)?;
     let target = crate::packages::column_spec_slot(name)?;
@@ -2221,7 +2227,9 @@ pub(crate) fn source_command_declaration(
     command: &str,
     end: usize,
 ) -> Option<crate::source_model::Declaration> {
-    if let Some(declaration) = expl3_command_declaration(source, start, command, end) {
+    if let Some(declaration) =
+        crate::expl3_semantics::command_declaration(source, start, command, end)
+    {
         return Some(declaration);
     }
     let (body, first_end) = macro_body_parts(source, command, end)?;
@@ -2236,132 +2244,6 @@ pub(crate) fn source_command_declaration(
         body: body.start + 1..first_end - 1,
         signature: parsed.arguments,
     })
-}
-
-/// The `n` definition variants derive their arity from the defined control
-/// sequence. The `p` variants spell a TeX parameter text explicitly. Reading
-/// the body here lets the semantic index prove data forwarding without
-/// interpreting any replacement code.
-pub(crate) fn expl3_command_declaration(
-    source: &str,
-    start: usize,
-    command: &str,
-    end: usize,
-) -> Option<crate::source_model::Declaration> {
-    let variant = expl3_definition_variant(command)?;
-    let mut cursor = skip_trivia(source, end);
-    let name = if variant.starts_with('N') {
-        let (name, finish) = command_at(source, cursor)?;
-        cursor = finish;
-        name.to_owned()
-    } else {
-        let finish = balanced_end(source, cursor, b'{', b'}')?;
-        let name = source[cursor + 1..finish - 1].trim();
-        if name.is_empty() || name.contains(['\\', '#', '{', '}', '%']) {
-            return None;
-        }
-        cursor = finish;
-        name.to_owned()
-    };
-    let body = expl3_definition_body(source, command, end)?;
-    let count = if variant.contains('p') {
-        let finish = parameter_text_end(source, cursor)?;
-        let mut text = String::new();
-        let mut position = cursor;
-        while position < finish {
-            position = skip_trivia(source, position);
-            if position >= finish {
-                break;
-            }
-            let character = source[position..].chars().next()?;
-            text.push(character);
-            position += character.len_utf8();
-        }
-        let shape = arguments::parameter_signature(&text)?;
-        shape
-            .bytes()
-            .all(|slot| slot == b'm')
-            .then_some(shape.len())?
-    } else {
-        let suffix = name.rsplit_once(':')?.1;
-        (suffix.len() <= 9 && suffix.bytes().all(|byte| b"nNcCoVvxef".contains(&byte)))
-            .then_some(suffix.len())?
-    };
-    Some(crate::source_model::Declaration {
-        name,
-        span: start..body.end,
-        body: body.start + 1..body.end - 1,
-        signature: Some(crate::config::EnvironmentArguments {
-            arguments: count,
-            signature: Some("m".repeat(count)),
-            ..Default::default()
-        }),
-    })
-}
-
-pub(crate) fn expl3_definition_variant(command: &str) -> Option<&str> {
-    if !command.starts_with("cs_") && !command.starts_with("prg_") {
-        return None;
-    }
-    let (family, variant) = command.split_once(':')?;
-    if matches!(
-        family,
-        "prg_new_conditional"
-            | "prg_new_protected_conditional"
-            | "prg_set_conditional"
-            | "prg_set_protected_conditional"
-            | "prg_gset_conditional"
-            | "prg_gset_protected_conditional"
-    ) {
-        return matches!(variant, "Npnn" | "Nnn").then_some(variant);
-    }
-    if !matches!(
-        family,
-        "cs_new"
-            | "cs_new_protected"
-            | "cs_new_nopar"
-            | "cs_new_protected_nopar"
-            | "cs_set"
-            | "cs_set_protected"
-            | "cs_set_nopar"
-            | "cs_set_protected_nopar"
-            | "cs_gset"
-            | "cs_gset_protected"
-            | "cs_gset_nopar"
-            | "cs_gset_protected_nopar"
-    ) || !matches!(variant, "Nn" | "Npn" | "cn" | "cpn")
-    {
-        return None;
-    }
-    Some(variant)
-}
-
-pub(crate) fn expl3_definition_body(
-    source: &str,
-    command: &str,
-    end: usize,
-) -> Option<Range<usize>> {
-    let cursor = expl3_body_start(source, command, end)?;
-    Some(cursor..balanced_end(source, cursor, b'{', b'}')?)
-}
-
-fn expl3_body_start(source: &str, command: &str, end: usize) -> Option<usize> {
-    let variant = expl3_definition_variant(command)?;
-    let mut cursor = skip_trivia(source, end);
-    cursor = if variant.starts_with('N') {
-        command_at(source, cursor)?.1
-    } else {
-        balanced_end(source, cursor, b'{', b'}')?
-    };
-    cursor = skip_trivia(source, cursor);
-    if variant.contains('p') {
-        cursor = parameter_text_end(source, cursor)?;
-    }
-    if matches!(variant, "Npnn" | "Nnn") {
-        // Both conditional declaration forms take the variant list before the body.
-        cursor = skip_trivia(source, balanced_end(source, cursor, b'{', b'}')?);
-    }
-    Some(cursor)
 }
 
 /// Environment factories share one grammar across source snapshots, project
@@ -2590,14 +2472,14 @@ fn context_factory_range(source: &str, range: &Range<usize>) -> bool {
         let Some((command, end)) = command_at(source, cursor) else {
             return false;
         };
-        let finish = crate::package_environments::literal_box_declaration(source, command, end)
+        let finish = crate::packages::environments::literal_box_declaration(source, command, end)
             .map(|declaration| declaration.end)
             .or_else(|| {
-                crate::package_environments::verbatim_declaration(source, command, end)
+                crate::packages::environments::verbatim_declaration(source, command, end)
                     .map(|declaration| declaration.end)
             })
             .or_else(|| {
-                crate::code_package_syntax::source_inline_declaration(source, command, end)
+                crate::packages::code::source_inline_declaration(source, command, end)
                     .map(|(_, end)| end)
             });
         let Some(finish) = finish.filter(|finish| *finish <= range.end) else {
@@ -2630,7 +2512,7 @@ fn context_box_declaration(
     end: usize,
 ) -> Option<ContextDeclaration> {
     if let Some(declaration) =
-        crate::package_environments::literal_box_declaration(source, command, end)
+        crate::packages::environments::literal_box_declaration(source, command, end)
     {
         return Some(ContextDeclaration {
             name: declaration.name,
@@ -2706,7 +2588,7 @@ pub(crate) fn context_builtin_command(name: &str) -> bool {
     latex_macro_definition(name)
         || crate::packages::scoped_environment_for_command(name).is_some()
         || primitive_condition(name)
-        || crate::package_commands::builtin_command_rule(name).is_some()
+        || crate::packages::commands::builtin_command_rule(name).is_some()
         || crate::packages::math::command(name).is_some()
         || matches!(
             name,
@@ -2810,7 +2692,7 @@ fn declaration_protection_validation_needed(source: &str, config: &Config) -> bo
 fn context_declaration_command(command: &str) -> bool {
     let command = command.trim_end_matches('*');
     latex_macro_definition(command)
-        || crate::code_package_syntax::is_inline_factory(command)
+        || crate::packages::code::is_inline_factory(command)
         || matches!(
             command,
             "def"
@@ -2936,8 +2818,8 @@ pub(crate) fn project_export_boundary(source: &str) -> bool {
         {
             return command_copy(source, name, end).is_some();
         }
-        if expl3_definition_variant(name).is_some() {
-            return expl3_definition_body(source, name, end).is_some();
+        if crate::expl3_semantics::definition_variant(name).is_some() {
+            return crate::expl3_semantics::definition_body(source, name, end).is_some();
         }
         if matches!(name, "newif" | "ltx@newif" | "newife") {
             return command_at(source, skip_trivia(source, end)).is_some();
@@ -3205,7 +3087,7 @@ impl ListEnvironmentDependencies {
                     let name = command.trim_end_matches('*');
                     rules.items.iter().any(|item| item == name)
                         || environments.iter().any(|env| {
-                            crate::package_environments::is_package_item(name, env)
+                            crate::packages::environments::is_package_item(name, env)
                                 || crate::packages::is_package_item(name, env)
                         })
                 })
@@ -3507,8 +3389,11 @@ fn macro_opaque_lines(
                 let name = name.trim_end_matches('*');
                 let delayed = if name == "let" {
                     let_declaration_end(synthetic, name, end)
-                } else if token.span.start != 0 && expl3_definition_variant(name).is_some() {
-                    expl3_definition_body(synthetic, name, end).map(|body| body.end)
+                } else if token.span.start != 0
+                    && crate::expl3_semantics::definition_variant(name).is_some()
+                {
+                    crate::expl3_semantics::definition_body(synthetic, name, end)
+                        .map(|body| body.end)
                 } else if token.span.start != 0
                     && (latex_macro_definition(name)
                         || matches!(name, "def" | "gdef" | "edef" | "xdef" | "newcolumntype"))
@@ -4627,7 +4512,7 @@ fn unclosed_leading_body(source: &str, config: &Config) -> Option<usize> {
     let body = if latex_macro_definition(command) {
         macro_body_start(source, command, end)?
     } else {
-        expl3_body_start(source, command, end)?
+        crate::expl3_semantics::definition_body(source, command, end)?.start
     };
     (source.as_bytes().get(body) == Some(&b'{')
         && balanced_end(source, body, b'{', b'}').is_none()
@@ -4963,41 +4848,6 @@ pub(crate) fn opens_final_condition(body: &str) -> bool {
     (final_open || constructed_open) && depth == 1
 }
 
-fn case_test_data(source: &str, name: &str, end: usize) -> Option<Vec<Range<usize>>> {
-    if !matches!(name.as_bytes().first(), Some(b's' | b't' | b'i' | b'd')) {
-        return None;
-    }
-    let (family, _) = name.split_once(':')?;
-    if !matches!(
-        family,
-        "str_case" | "str_case_e" | "tl_case" | "int_case" | "dim_case"
-    ) {
-        return None;
-    }
-    let call = crate::code_layout::expl3::parse_call(source, name, end)?;
-    let test = call.arguments.first()?.range.clone();
-    let list = call.arguments.get(1)?.range.clone();
-    if source.as_bytes().get(list.start) != Some(&b'{') {
-        return None;
-    }
-    let mut ranges = vec![test];
-    let mut cursor = list.start + 1;
-    while cursor < list.end - 1 {
-        let start = skip_trivia(source, cursor);
-        if start >= list.end - 1 {
-            break;
-        }
-        let finish = balanced_end(source, start, b'{', b'}')?;
-        ranges.push(start..finish);
-        let branch = skip_trivia(source, finish);
-        cursor = balanced_end(source, branch, b'{', b'}')?;
-        if cursor > list.end - 1 {
-            return None;
-        }
-    }
-    Some(ranges)
-}
-
 fn conditional_environment_spellings() -> &'static regex::Regex {
     static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\\(?:csname|else|or)").expect("conditional environment spellings")
@@ -5128,6 +4978,12 @@ fn add_conditional_environment_protection_until(
             TokenKind::EndEnvironment => {
                 let (name, _, _) = token.environment_at(source).expect("environment token");
                 if !protection_branch::close_environment(&mut states, name, !branches.is_empty()) {
+                    if !branches.is_empty() {
+                        return Err(FormatError::Syntax(format!(
+                            "unexpected \\end{{{name}}} in conditional branch at byte {}",
+                            token.span.start
+                        )));
+                    }
                     break;
                 }
             }
@@ -5488,7 +5344,9 @@ fn catcode_data_end(source: &str, command: &str, finish: usize) -> Option<usize>
     primitive_data_end(source, command, finish)
         .or_else(|| let_declaration_end(source, command, finish))
         .or_else(|| primitive_literal_argument_end(source, command, finish))
-        .or_else(|| expl3_definition_body(source, command, finish).map(|body| body.end))
+        .or_else(|| {
+            crate::expl3_semantics::definition_body(source, command, finish).map(|body| body.end)
+        })
         .or_else(|| {
             inline_end(source, command, finish).filter(|_| matches!(command, "verb" | "verb*"))
         })
@@ -6425,8 +6283,8 @@ fn translation_is_in_literal(
         if let Some((name, end)) = command_at(source, command_start) {
             let base = name.trim_end_matches('*');
             if (base == "verb"
-                || crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&base)
-                || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base))
+                || crate::packages::code::INLINE_CODE_COMMANDS.contains(&base)
+                || crate::packages::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base))
                 && inline_end(source, name, end).is_some_and(|finish| position < finish)
             {
                 return true;
@@ -6554,15 +6412,15 @@ fn inline_reader_end(
         {
             return None;
         }
-        return crate::code_package_syntax::generated_inline_end(source, kind, position);
+        return crate::packages::code::generated_inline_end(source, kind, position);
     }
-    if crate::code_package_syntax::is_pythontex_inline(base)
+    if crate::packages::code::is_pythontex_inline(base)
         && !bindings.contains(false, base)
         && package_context.at(pos).has_package("pythontex")
     {
         // The lexer includes a trailing * in the name. Here * can
         // itself be the PythonTeX literal delimiter.
-        crate::code_package_syntax::pythontex_inline_end(
+        crate::packages::code::pythontex_inline_end(
             source,
             base,
             end - usize::from(name.ends_with('*') && !base.is_empty()),
@@ -6571,7 +6429,7 @@ fn inline_reader_end(
         && !bindings.contains(false, base)
         && package_context.at(pos).has_package("verbatimcopy")
     {
-        crate::code_package_syntax::verbatim_copy_end(
+        crate::packages::code::verbatim_copy_end(
             source,
             base,
             end - usize::from(name.ends_with('*')),
@@ -6606,10 +6464,10 @@ fn verbatim_environment_end(
     name: &str,
     opening: Range<usize>,
     listing_header: Option<&str>,
-    terminator_kind: Option<crate::package_environments::VerbatimTerminator>,
+    terminator_kind: Option<crate::packages::environments::VerbatimTerminator>,
     context: &crate::packages::context::InvocationContext<'_>,
 ) -> Result<usize, FormatError> {
-    use crate::package_environments::VerbatimTerminator;
+    use crate::packages::environments::VerbatimTerminator;
     let pos = opening.start;
     let finish = opening.end;
     let finish = listing_header
@@ -6637,16 +6495,16 @@ fn verbatim_environment_end(
         strict_comment || terminator_kind == Some(VerbatimTerminator::UnindentedLine);
     let indented_line_delimited = listing_header.is_some()
         && crate::packages::listing_wrappers::is_terminal_listing(name)
-        || crate::luadraw_syntax::is_line_delimited_environment(name)
-        || crate::code_environments::is_line_delimited_environment(name)
-        || crate::code_package_syntax::is_line_delimited_environment(name)
+        || crate::packages::lua::is_line_delimited_environment(name)
+        || crate::packages::code_environments::is_line_delimited_environment(name)
+        || crate::packages::code::is_line_delimited_environment(name)
         || terminator_kind == Some(VerbatimTerminator::IndentedLine);
     let end = if name == "ebnf" && listing_header.is_some()
         || name == "xy" && context.has_package("xy")
     {
         // Both DSLs read TeX tokens, including comments and balanced groups.
         tokenized_environment_end(source, finish, name, true)
-    } else if crate::code_package_syntax::obeys_tex_command_boundaries(name) {
+    } else if crate::packages::code::obeys_tex_command_boundaries(name) {
         tokenized_environment_end(source, finish, name, false)
     } else if crate::packages::visual_languages::has_exact_line_end(name) {
         crate::packages::visual_languages::exact_line_end(source, finish, name)
@@ -6682,7 +6540,7 @@ fn verbatim_environment_end(
             "unclosed verbatim environment {name:?} at byte {pos}"
         ))
     })?;
-    let end = if crate::code_environments::ignores_end_line_tail(name)
+    let end = if crate::packages::code_environments::ignores_end_line_tail(name)
         || crate::packages::visual_languages::ignores_end_line_tail(name)
     {
         line_end(source, end)
@@ -6785,7 +6643,7 @@ fn protected_ranges_with_inferred_environments_inner(
     mut diagnostics: Option<&mut Vec<crate::Diagnostic>>,
     mut scan: ReaderScan<'_, '_>,
 ) -> Result<Vec<Range<usize>>, FormatError> {
-    use crate::package_environments::VerbatimTerminator;
+    use crate::packages::environments::VerbatimTerminator;
 
     let protect_expl3_bodies = scan.expl3;
     if let Some(windows) = &mut scan.windows {
@@ -7621,7 +7479,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         || package_verbatim.contains_key(name)
                         || listing_header.is_some()
                         || crate::packages::code::context_verbatim(name, &package_context.at(pos))
-                        || crate::package_environments::is_source_verbatim_environment_outside(
+                        || crate::packages::environments::is_source_verbatim_environment_outside(
                             &source[..pos],
                             name,
                             &ranges,
@@ -7632,13 +7490,14 @@ fn protected_ranges_with_inferred_environments_inner(
                             && !visual_overrides.contains(name))
                 {
                     if name == "scontents" || name == "codestore" && listing_header.is_some() {
-                        let end =
-                            crate::code_environments::nested_environment_end(source, finish, name)
-                                .ok_or_else(|| {
-                                    FormatError::Syntax(format!(
-                                        "unclosed verbatim environment {name:?} at byte {pos}"
-                                    ))
-                                })?;
+                        let end = crate::packages::code_environments::nested_environment_end(
+                            source, finish, name,
+                        )
+                        .ok_or_else(|| {
+                            FormatError::Syntax(format!(
+                                "unclosed verbatim environment {name:?} at byte {pos}"
+                            ))
+                        })?;
                         ranges.push(pos..end);
                         package_context.skip_environment(name, end);
                         pos = end;
@@ -7895,10 +7754,10 @@ fn protected_ranges_with_inferred_environments_inner(
                             .contains(declaration.environment, &declaration.name)
                             || !declaration.environment
                                 && (context_builtin_command(&declaration.name)
-                                    || crate::code_package_syntax::is_pythontex_inline(
+                                    || crate::packages::code::is_pythontex_inline(
                                         &declaration.name,
                                     ) && package_context.at(pos).has_package("pythontex")
-                                    || crate::code_package_syntax::INLINE_CODE_COMMANDS
+                                    || crate::packages::code::INLINE_CODE_COMMANDS
                                         .contains(&declaration.name.as_str()));
                         let signature = declaration
                             .arguments
@@ -8127,7 +7986,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     // shadow this reader after its own declaration/import.
                     let start = skip_space(source, pos + 1 + base.len());
                     let finish = if source.as_bytes().get(start) == Some(&b'{') {
-                        crate::code_package_syntax::raw_group_end(source, start)
+                        crate::packages::code::raw_group_end(source, start)
                     } else {
                         source[start..]
                             .chars()
@@ -8163,20 +8022,20 @@ fn protected_ranges_with_inferred_environments_inner(
                         && !xparse_bindings.contains(false, base)
                         && !package_commands_redefined.contains(base)
                         && let Some((declarations, finish)) =
-                            crate::code_package_syntax::source_inline_declaration(source, base, end)
+                            crate::packages::code::source_inline_declaration(source, base, end)
                     {
                         for (target, kind) in declarations {
                             if base != "provideverbcommand"
                                 || !(xparse_bindings.contains(false, &target)
                                     || context_builtin_command(&target)
-                                    || crate::code_package_syntax::INLINE_CODE_COMMANDS
+                                    || crate::packages::code::INLINE_CODE_COMMANDS
                                         .contains(&target.as_str()))
                             {
                                 xparse_bindings.assign_inline_code(&target, kind, global_catcode);
                             }
                         }
                         if let Some(declaration) =
-                            crate::code_package_syntax::source_declaration(source, base, end)
+                            crate::packages::code::source_declaration(source, base, end)
                         {
                             for name in declaration.names {
                                 package_verbatim.insert(name, declaration.terminator);
@@ -8294,7 +8153,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     pos = finish;
                     continue;
                 }
-                if let Some(data) = case_test_data(source, name, end) {
+                if let Some(data) = crate::expl3_semantics::case_test_data(source, name, end) {
                     delayed_key_ranges
                         .extend(data.into_iter().map(|range| (range.start, range.end)));
                 }
@@ -8373,7 +8232,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 if !config.syntax.commands.contains_key(base)
                     && !package_commands_redefined.contains(base)
                     && let Some(declaration) =
-                        crate::package_environments::verbatim_declaration(source, base, end)
+                        crate::packages::environments::verbatim_declaration(source, base, end)
                 {
                     for name in declaration.names {
                         package_verbatim.insert(name, declaration.terminator);
@@ -8403,8 +8262,9 @@ fn protected_ranges_with_inferred_environments_inner(
                         };
                         inline_tikz_start = body;
                     }
-                    if crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&base)
-                        || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base)
+                    if crate::packages::code::INLINE_CODE_COMMANDS.contains(&base)
+                        || crate::packages::code_environments::INLINE_VERBATIM_COMMANDS
+                            .contains(&base)
                     {
                         let finish = inline_end(source, name, end).ok_or_else(|| {
                             FormatError::Syntax(format!(
@@ -8421,7 +8281,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         continue;
                     }
                     if let Some(declaration) =
-                        crate::package_environments::literal_box_declaration(source, base, end)
+                        crate::packages::environments::literal_box_declaration(source, base, end)
                     {
                         let mut cursor = pos;
                         while cursor < declaration.end {
@@ -8457,7 +8317,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         continue;
                     }
                     if let Some(finish) =
-                        crate::package_commands::physics_matrix_end(source, name, end)
+                        crate::packages::commands::physics_matrix_end(source, name, end)
                     {
                         ranges.push(pos..finish);
                         pos = finish;
@@ -8839,7 +8699,7 @@ fn protected_ranges_with_inferred_environments_inner(
                                     cursor = declaration.span.end;
                                 } else if !package_commands_redefined.contains(command)
                                     && let Some(declaration) =
-                                        crate::package_environments::verbatim_declaration(
+                                        crate::packages::environments::verbatim_declaration(
                                             source, command, after,
                                         )
                                     && declaration.end <= finish
@@ -8908,7 +8768,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 }
                 if config.protect.macro_bodies
                     && (config.protect.expl3 || protect_expl3_bodies)
-                    && let Some(body) = expl3_definition_body(source, name, end)
+                    && let Some(body) = crate::expl3_semantics::definition_body(source, name, end)
                 {
                     macro_ranges.push(body);
                 } else if config.protect.macro_bodies
@@ -10730,7 +10590,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                             .commands
                             .get(blocks[i].name.trim_end_matches('*'))
                             .or_else(|| {
-                                crate::package_commands::builtin_command_rule(&blocks[i].name)
+                                crate::packages::commands::builtin_command_rule(&blocks[i].name)
                                     .filter(|_| {
                                         !analysis
                                             .declared_commands()
@@ -10799,7 +10659,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                                 .commands
                                 .get(blocks[i].name.trim_end_matches('*'))
                                 .or_else(|| {
-                                    crate::package_commands::builtin_command_rule(&blocks[i].name)
+                                    crate::packages::commands::builtin_command_rule(&blocks[i].name)
                                         .filter(|_| {
                                             !analysis
                                                 .declared_commands()
@@ -11177,7 +11037,7 @@ fn parse_blocks_from_tokens<S: NameStore>(
                         .map(|&i| blocks[i].name.as_str());
                     let package_item = !explicit_item
                         && environment.is_some_and(|environment| {
-                            crate::package_environments::is_package_item(base, environment)
+                            crate::packages::environments::is_package_item(base, environment)
                                 || crate::packages::is_package_item(base, environment)
                         })
                         && !config.config.syntax.commands.contains_key(base)
@@ -11650,11 +11510,11 @@ fn declaration_operand_end(
         context_box_declaration(source, cursor, base, end)
             .map(|declaration| declaration.span.end)
             .or_else(|| {
-                crate::package_environments::verbatim_declaration(source, base, end)
+                crate::packages::environments::verbatim_declaration(source, base, end)
                     .map(|declaration| declaration.end)
             })
             .or_else(|| {
-                crate::code_package_syntax::source_inline_declaration(source, base, end)
+                crate::packages::code::source_inline_declaration(source, base, end)
                     .map(|(_, end)| end)
             })
     } else {

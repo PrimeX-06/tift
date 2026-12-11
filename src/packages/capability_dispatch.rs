@@ -77,6 +77,8 @@ macro_rules! providers {
                 context_command: (1, documents::context_command_signature),
             }
             Documents {
+                scoped_environment: (3, authoring_environment),
+                scoped_headers: (4, authoring::header_signature),
                 headers: (17, authoring::header_signature),
                 commands: (13, authoring::command_signature),
                 data_ends: (9, authoring::command_header_end),
@@ -85,6 +87,8 @@ macro_rules! providers {
                 data: (1, document_data),
             }
             Languages {
+                scoped_environment: (0, multilingual::environment_for_command),
+                scoped_headers: (3, multilingual::header_signature),
                 headers: (17, multilingual::header_signature),
                 commands: (13, multilingual::command_signature),
                 data_ends: (9, multilingual::command_header_end),
@@ -94,6 +98,8 @@ macro_rules! providers {
                 branches: (1, multilingual::command_branch_ranges),
             }
             Languages {
+                scoped_environment: (4, cjk::environment_for_command),
+                scoped_headers: (2, cjk::header_signature),
                 headers: (14, cjk::header_signature),
                 commands: (8, cjk::command_signature),
                 data_ends: (5, cjk::command_header_end),
@@ -121,6 +127,8 @@ macro_rules! providers {
                 adders: (8, page_styles::add_command_rules),
             }
             Layout {
+                scoped_environment: (5, typography::environment_for_command),
+                scoped_headers: (1, typography::header_signature),
                 headers: (13, typography::header_signature),
                 commands: (7, typography::command_signature),
                 data_ends: (4, typography::command_header_end),
@@ -128,6 +136,8 @@ macro_rules! providers {
                 adders: (9, typography::add_command_rules),
             }
             References {
+                scoped_environment: (1, references::environment_for_command),
+                scoped_headers: (5, references::header_signature),
                 headers: (16, references::header_signature),
                 commands: (12, references::command_signature),
                 data_ends: (8, references::command_header_end),
@@ -150,6 +160,7 @@ macro_rules! providers {
                 headers: (1, tables::header_signature),
             }
             Graphics {
+                scoped_environment: (6, visual_languages::environment_for_command),
                 headers: (9, visual_languages::header_signature),
                 commands: (4, visual_languages::command_signature),
                 data_ends: (2, visual_languages::command_header_end),
@@ -164,6 +175,8 @@ macro_rules! providers {
                 adders: (5, circuits_timing::add_command_rules),
             }
             Graphics {
+                scoped_environment: (7, tikz_environment),
+                scoped_headers: (0, tikz_diagrams::header_signature),
                 headers: (15, tikz_diagrams::header_signature),
                 adders: (13, tikz_diagrams::add_command_rules),
             }
@@ -195,6 +208,8 @@ macro_rules! providers {
                 commands: (0, math_command),
             }
             Scientific {
+                scoped_environment: (2, scientific::environment_for_command),
+                scoped_headers: (6, scientific::header_signature),
                 data_ends: (10, scientific::command_header_end),
                 metadata: (10, scientific::is_metadata_command),
                 adders: (16, scientific::add_command_rules),
@@ -211,6 +226,12 @@ macro_rules! providers {
 }
 
 macro_rules! validate_field {
+    (scoped_headers) => {
+        1u16 << 14
+    };
+    (scoped_environment) => {
+        1u16 << 15
+    };
     (commands) => {
         1u16 << 0
     };
@@ -292,6 +313,14 @@ macro_rules! invoke {
 }
 
 macro_rules! select_capability {
+    (scoped_headers, $mode:ident, $arguments:tt, $rank:literal;
+        scoped_headers: $value:tt, $($rest:tt)*) => {
+        invoke!($mode, $rank, $arguments, $value);
+    };
+    (scoped_environment, $mode:ident, $arguments:tt, $rank:literal;
+        scoped_environment: $value:tt, $($rest:tt)*) => {
+        invoke!($mode, $rank, $arguments, $value);
+    };
     (commands, $mode:ident, $arguments:tt, $rank:literal;
         commands: $value:tt, $($rest:tt)*) => {
         invoke!($mode, $rank, $arguments, $value);
@@ -461,4 +490,42 @@ pub fn is_package_item(name: &str, environment: &str) -> bool {
 pub fn command_branch_ranges(source: &str, name: &str, cursor: usize) -> Option<Vec<Range<usize>>> {
     providers!(dispatch, branches, first, (source, name, cursor));
     None
+}
+
+pub fn scoped_header_signature(name: &str) -> Option<&'static str> {
+    visual_languages::header_signature(name).or_else(|| shared_header_signature(name))
+}
+
+fn shared_header_signature(name: &str) -> Option<&'static str> {
+    providers!(dispatch, scoped_headers, first, (name));
+    None
+}
+
+pub fn scoped_invocation_signature(
+    source: &str,
+    cursor: usize,
+    name: &str,
+) -> Option<&'static str> {
+    matches!(name, "function" | "variable" | "codedescribe")
+        .then_some("om")
+        .or_else(|| visual_languages::invocation_signature(source, cursor, name))
+        .or_else(|| shared_header_signature(name))
+}
+
+pub fn scoped_environment_for_command(name: &str) -> Option<&str> {
+    providers!(dispatch, scoped_environment, first, (name));
+    None
+}
+
+fn header_environment(name: &str, header: fn(&str) -> Option<&'static str>) -> Option<&str> {
+    [Some(name), name.strip_prefix("end")]
+        .into_iter()
+        .flatten()
+        .find(|name| header(name).is_some())
+}
+fn authoring_environment(name: &str) -> Option<&str> {
+    header_environment(name, authoring::header_signature)
+}
+fn tikz_environment(name: &str) -> Option<&str> {
+    header_environment(name, tikz_diagrams::header_signature)
 }

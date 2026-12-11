@@ -8,9 +8,7 @@ use crate::math_layout::MathWrap;
 use crate::parse_context::{ParseContext, ParsedText};
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{BlockKind, Environment, LayoutToken as Token, SharedBlock, TokenKind};
-use crate::{
-    CompiledConfig, FileKind, FormatError, layout, package_tables, packages, syntax, trivia, wrap,
-};
+use crate::{CompiledConfig, FileKind, FormatError, layout, packages, syntax, trivia, wrap};
 use regex::Regex;
 use row_scanner::{AlignmentRows, Row};
 use serde::{Deserialize, Serialize};
@@ -266,8 +264,8 @@ impl AlignmentConfig {
     fn allows_table_overflow(&self, name: &str) -> bool {
         self.allow_full_span_overflow
             && (self.multicolumn || self.justification == Justification::Columns)
-            && package_tables::is_table(name)
-            && !package_tables::is_tabularray(name)
+            && packages::tables::is_table(name)
+            && !packages::tables::is_tabularray(name)
     }
 }
 
@@ -838,7 +836,7 @@ fn command_matrices(
                         .invocation_context_at(at)
                         .has_package("physics") =>
             {
-                crate::package_commands::single_physics_matrix(source, end, token.span.end)
+                crate::packages::commands::single_physics_matrix(source, end, token.span.end)
             }
             matrix_name
                 if packages::math::tabstack_matrix(matrix_name)
@@ -1194,7 +1192,7 @@ fn data_ends(
     if has_code_after {
         let structure = parsed.blocks.as_deref().expect("parsed structure");
         for (marker, parent) in
-            package_tables::code_after_markers(structure, &config.config, analysis)
+            packages::tables::code_after_markers(structure, &config.config, analysis)
         {
             let pos = structure[marker].begin.start;
             let line = source[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -1242,7 +1240,7 @@ impl<'document> AlignmentDocument<'document> {
         });
         let declared_ray_commands = if environments
             .iter()
-            .any(|environment| package_tables::is_tabularray(&environment.name))
+            .any(|environment| packages::tables::is_tabularray(&environment.name))
         {
             analysis
                 .declared_commands()
@@ -1798,7 +1796,7 @@ impl AlignmentDocument<'_> {
                 .any(|n| config.config.syntax.commands.contains_key(*n));
         let nested_table = block.environment
             && rule.settings.format_children
-            && package_tables::is_table(&block.name)
+            && packages::tables::is_table(&block.name)
             && block
                 .children
                 .iter()
@@ -1816,9 +1814,9 @@ impl AlignmentDocument<'_> {
             .filter(|_| {
                 block.environment
                     && !self.declared_default(&block.name)
-                    && (package_tables::is_table(&block.name)
+                    && (packages::tables::is_table(&block.name)
                         || (block.name.contains("NiceArray")
-                            && crate::package_environments::column_spec_slot(&block.name)
+                            && crate::packages::environments::column_spec_slot(&block.name)
                                 .is_some())
                         || block.name == "spreadtab"
                         || config.config.alignment.wrap_rows
@@ -1895,7 +1893,7 @@ impl AlignmentDocument<'_> {
                 .syntax
                 .environment_arguments
                 .contains_key(&block.name)
-            && (!package_tables::is_tabularray(&block.name) || !*declared_ray_commands)
+            && (!packages::tables::is_tabularray(&block.name) || !*declared_ray_commands)
         {
             column_spec::for_environment(
                 &block.name,
@@ -1953,7 +1951,8 @@ impl AlignmentDocument<'_> {
         } = self;
         let blocks = tree.blocks;
         let block = &blocks[index];
-        if tree.selected.is_some() && !(block.environment && package_tables::is_table(&block.name))
+        if tree.selected.is_some()
+            && !(block.environment && packages::tables::is_table(&block.name))
         {
             return Ok(children);
         }
@@ -3303,7 +3302,7 @@ impl RowOutput {
 fn section_boundary(source: &str, range: Range<usize>, opaque: &[Range<usize>], env: &str) -> bool {
     let mut at = trivia::skip_until(source, range.start, range.end);
     while at < range.end && !syntax::is_protected(at, opaque) {
-        let Some(end) = crate::table_rules::rule_end(source, at, range.end, env) else {
+        let Some(end) = crate::packages::table_rules::rule_end(source, at, range.end, env) else {
             break;
         };
         if syntax::command_at(source, at).is_some_and(|(name, _)| {
@@ -3961,7 +3960,14 @@ impl<'source> SectionWriter<'source, '_> {
                     widths[row.columns..].iter().sum::<usize>() + gap * (columns - row.columns);
                 output.extend(std::iter::repeat_n(' ', missing_width));
             }
-            output.extend(std::iter::repeat_n(' ', settings.spaces_before_row_break));
+            let before = if preserve_empty_prefix {
+                settings
+                    .spaces_before_row_break
+                    .saturating_sub(trailing_indent_width(&row.prefix, tab_width))
+            } else {
+                settings.spaces_before_row_break
+            };
+            output.extend(std::iter::repeat_n(' ', before));
         }
     }
 

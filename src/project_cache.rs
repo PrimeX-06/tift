@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::Config;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tift::Config;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SLOTS: usize = 1024;

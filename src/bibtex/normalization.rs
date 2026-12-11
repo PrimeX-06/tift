@@ -376,8 +376,8 @@ fn literal_code_and_comments(literal: &str) -> Vec<Range<usize>> {
         let word = name.split(['_', ':', '@']).next().unwrap_or(name);
         let base = word.trim_end_matches('*');
         if matches!(base, "verb" | "lstinline" | "mintinline")
-            || crate::code_package_syntax::INLINE_CODE_COMMANDS.contains(&base)
-            || crate::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base)
+            || crate::packages::code::INLINE_CODE_COMMANDS.contains(&base)
+            || crate::packages::code_environments::INLINE_VERBATIM_COMMANDS.contains(&base)
         {
             let after = start + 1 + word.len();
             cursor = crate::syntax::inline_end(literal, word, after).unwrap_or_else(|| {

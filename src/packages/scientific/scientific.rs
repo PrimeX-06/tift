@@ -65,31 +65,23 @@ macro_rules! specifications {
     };
 }
 
-#[path = "equation_arrow_grammar.rs"]
-mod equation_arrow_grammar;
-use equation_arrow_grammar as arrows;
+#[path = "arrows.rs"]
+mod arrows;
 pub use proofs::{BUSSPROOFS_ABBREVIATIONS, proof_statement_break};
-#[path = "calculus_command_grammar.rs"]
-mod calculus_command_grammar;
-use calculus_command_grammar as calculus;
-#[path = "chemical_formula_grammar.rs"]
-mod chemical_formula_grammar;
-use chemical_formula_grammar as chemistry;
-#[path = "equation_command_grammar.rs"]
-mod equation_command_grammar;
-use equation_command_grammar as equations;
-#[path = "math_font_command_grammar.rs"]
-mod math_font_command_grammar;
-use math_font_command_grammar as fonts;
-#[path = "physics_command_grammar.rs"]
-mod physics_command_grammar;
-use physics_command_grammar as physics;
-#[path = "proof_command_grammar.rs"]
-mod proof_command_grammar;
-use proof_command_grammar as proofs;
-#[path = "unit_command_grammar.rs"]
-mod unit_command_grammar;
-use unit_command_grammar as units;
+#[path = "calculus.rs"]
+mod calculus;
+#[path = "chemistry.rs"]
+mod chemistry;
+#[path = "equations.rs"]
+mod equations;
+#[path = "fonts.rs"]
+mod fonts;
+#[path = "physics.rs"]
+mod physics;
+#[path = "proofs.rs"]
+mod proofs;
+#[path = "units.rs"]
+mod units;
 
 macro_rules! domains {
     ($($module:ident),+ $(,)?) => {

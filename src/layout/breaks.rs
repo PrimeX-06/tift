@@ -400,10 +400,11 @@ impl BreakLayout<'_, '_> {
                 }) {
                     continue;
                 }
-                if history
-                    .previous_record
-                    .is_some_and(|(prior, last)| prior == family && command.spaced_before(last))
-                {
+                if history.previous_record.is_some_and(|(prior, last)| {
+                    prior == family
+                        && (command.spaced_before(last)
+                            || family == "algorithm inputs" && at == last)
+                }) {
                     plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
                 }
                 history.previous_record = Some((family, finish));
@@ -582,7 +583,7 @@ impl<'s> Declaration<'s, '_> {
                     if matches!(name, "newtoggle" | "newbool") {
                         *previous = Some((key, finish));
                     } else if previous.is_some_and(|(prev, last)| {
-                        prev == key && (self.spaced_before(last) || boolean && at == last)
+                        prev == key && (self.spaced_before(last) || at == last)
                     }) {
                         plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
                     }
@@ -709,6 +710,9 @@ impl<'s> Declaration<'s, '_> {
                             .map(|finish| ("package header", finish))
                     }
                 })
+            }
+            "SetKwInput" if self.context.has_package("algorithm2e") => {
+                braced_record_end(source, end, 2).map(|finish| ("algorithm inputs", finish))
             }
             "DeclareMathSizes" => {
                 braced_record_end(source, end, 4).map(|finish| ("math sizes", finish))
@@ -905,7 +909,7 @@ impl<'s> Declaration<'s, '_> {
                 Some("r()m")
             }
             "DeclareMathOperator" | "newtheorem" => {
-                crate::package_commands::declaration_signature(source, name, end)
+                crate::packages::commands::declaration_signature(source, name, end)
             }
             _ if self.preamble => preamble_signature(name).or_else(|| preamble_signature(base)),
             _ => None,
@@ -1146,7 +1150,7 @@ impl BreakLayout<'_, '_> {
                             block.begin.end,
                         )
                         .is_none()
-                            || crate::package_environments::preserves_tight_whitespace(
+                            || crate::packages::environments::preserves_tight_whitespace(
                                 &block.name,
                             )
                             || declared_environments.contains(block.name.as_str())));
@@ -1265,12 +1269,7 @@ impl BreakLayout<'_, '_> {
             if policy.origin.priority() == 0
                 && rule.body == BreakMode::Line
                 && (super::environment_signature(name).is_none()
-                    || name == "frame"
-                    || crate::class_environments::preserves_tight_whitespace(name)
-                        && matches!(
-                            crate::class_environments::header_signature(name),
-                            Some("" | "o")
-                        ))
+                    || crate::packages::classes::preserves_opening_line(name))
             {
                 let syntax = &config.config.syntax;
                 let configured = syntax.environment_arguments.contains_key(name)

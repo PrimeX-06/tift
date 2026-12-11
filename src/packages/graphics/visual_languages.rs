@@ -26,7 +26,7 @@ pub fn psfrag_ranges(
     if source.as_bytes().get(start) != Some(&b'{') {
         return None;
     }
-    let Some(end) = crate::code_package_syntax::raw_group_end(source, start) else {
+    let Some(end) = crate::packages::code::raw_group_end(source, start) else {
         return Some(Err(start..source.len()));
     };
     slots.push(ArgumentSlot {

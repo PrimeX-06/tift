@@ -4,35 +4,8 @@
 //! Their common optional forms keep following document groups outside commands.
 //! Longer mandatory variants remain available through source/user declarations.
 
-use crate::config::CommandRule;
-use std::collections::BTreeMap;
-
-macro_rules! command_signatures {
-    ($( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
-        fn fixed_signature(name: &str) -> Option<&'static str> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => $signature, )+
-                _ => return None,
-            })
-        }
-
-        pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
-            $(
-                let arguments = $signature.bytes().filter(|&slot| slot == b'm').count();
-                let optional_arguments = $signature.contains('o');
-                for name in [$($name),+] {
-                    commands.insert(name.into(), CommandRule {
-                        arguments: Some(arguments),
-                        optional_arguments,
-                        ..Default::default()
-                    });
-                }
-            )+
-        }
-    };
-}
-
 command_signatures! {
+    fixed_signature;
     // makeidx:48; imakeidx:72,264; indextools:91,295; index:253--261;
     // splitidx:204--246. Plain makeidx printing consumes no brace argument.
     "makeindex" => "o",
@@ -96,10 +69,6 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
         }
         _ => Some(fixed),
     }
-}
-
-pub fn is_metadata_command(name: &str) -> bool {
-    fixed_signature(name).is_some()
 }
 
 /// @sanitize changes backslash and percent to ordinary characters while braces
@@ -281,3 +250,5 @@ pub fn configuration_layout(
         .filter(|block| block.kind == crate::syntax::BlockKind::Command && block.name == name)?;
     Some(blocks)
 }
+
+metadata_from_lookup!(fixed_signature);

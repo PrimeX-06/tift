@@ -57,7 +57,7 @@ project_metrics! {
 impl ProjectMetrics {
     pub(super) const fn record_export_index(
         &mut self,
-        index: &tift::source_model::ProjectExportIndex,
+        index: &crate::source_model::ProjectExportIndex,
     ) {
         self.export_lexed_bytes += index.last_lexed_bytes();
         self.export_resumed_prefix_bytes += index.last_semantic_start();

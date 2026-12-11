@@ -17,18 +17,15 @@ macro_rules! commands {
 #[path = "ifdraft_branch.rs"]
 mod ifdraft_branch;
 pub use ifdraft_branch::Ifdraft;
-#[path = "review_annotation_grammar.rs"]
-mod review_annotation_grammar;
+#[path = "review.rs"]
+mod review;
 pub use review::{
     disabled_missingfigure_end, explicitly_disables_todonotes, missingfigure_binding_uncertain,
 };
-use review_annotation_grammar as review;
-#[path = "theorem_environment_grammar.rs"]
-mod theorem_environment_grammar;
-use theorem_environment_grammar as theorems;
-#[path = "document_writing_grammar.rs"]
-mod document_writing_grammar;
-use document_writing_grammar as writing;
+#[path = "theorems.rs"]
+mod theorems;
+#[path = "writing.rs"]
+mod writing;
 
 pub fn header_signature(name: &str) -> Option<&'static str> {
     theorems::header_signature(name).or_else(|| review::header_signature(name))

@@ -158,10 +158,6 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
     ))
 }
 
-pub fn is_metadata_command(name: &str) -> bool {
-    specification(name).is_some()
-}
-
 pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let command = specification(name)?;
     let shape = invocation_shape(source, name, cursor, command.signature);
@@ -178,3 +174,5 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
     )
     .filter(|&end| end > cursor)
 }
+
+metadata_from_lookup!(specification);

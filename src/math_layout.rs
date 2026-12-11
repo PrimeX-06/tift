@@ -379,7 +379,7 @@ fn math_protection(
             break;
         };
         let hidden = if definitions && (name.starts_with("cs_") || name.starts_with("prg_")) {
-            syntax::expl3_definition_body(source, name, end)
+            crate::expl3_semantics::definition_body(source, name, end)
         } else if metadata {
             file_metadata_argument(source, name, end)
         } else {
@@ -1165,25 +1165,6 @@ impl<'document> Editor<'document> {
             if text_cases && &self.source[current.range.clone()] == "&" {
                 text_column = true;
             }
-            if let Some(previous) = atoms.last_mut() {
-                let left = &self.source[previous.range.clone()];
-                let right = &self.source[current.range.clone()];
-                if previous.range.end == current.range.start
-                    && !previous.command
-                    && !current.command
-                    && ((previous.class == MathClass::Rel && current.class == MathClass::Rel)
-                        || left.chars().all(|character| character == ':')
-                            && matches!(right, ":" | "=")
-                        || left == "!" && right == "=")
-                {
-                    previous.range.end = current.range.end;
-                    if current.class == MathClass::Rel {
-                        previous.class = MathClass::Rel;
-                        previous.delimiter = None;
-                    }
-                    continue;
-                }
-            }
             atoms.push(current);
         }
         self.merge_negated_relations(&mut atoms);
@@ -1759,16 +1740,29 @@ fn break_candidates(
     let mut relations = 0;
     let mut depth = 0usize;
     let mut conditional = false;
+    let mut previous = None;
     for atom in atoms {
         let text = &source[atom.range.clone()];
+        let adjacent_operator_spelling = previous.is_some_and(|left: &Atom| {
+            left.range.end == atom.range.start
+                && !left.command
+                && !atom.command
+                && (left.class == MathClass::Rel && atom.class == MathClass::Rel
+                    || left.class == MathClass::Punct
+                        && &source[left.range.clone()] == ":"
+                        && atom.class == MathClass::Rel
+                    || &source[left.range.clone()] == "!" && atom.class == MathClass::Rel)
+        });
         let candidate = !atom.barrier
             && depth == 0
             && (atom.class == MathClass::Bin && !atom.unary
                 || atom.class == MathClass::Rel && !conditional)
+            && !adjacent_operator_spelling
             && text != "\\mid"
             && (text != "\\cdot" || priority.contains(&MathBreakKind::Multiplicative));
         candidates.push(candidate);
         relations += usize::from(candidate && atom.class == MathClass::Rel);
+        previous = Some(atom);
         if text == "\\mid" && depth == 0 {
             conditional = true;
         }

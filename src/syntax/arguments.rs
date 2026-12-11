@@ -100,7 +100,7 @@ struct SignatureScope {
 struct ScopedSignature {
     depth: usize,
     binding: Option<BoundSignature>,
-    inline_code: Option<crate::code_package_syntax::GeneratedInlineKind>,
+    inline_code: Option<crate::packages::code::GeneratedInlineKind>,
     delimited: Option<DelimitedReader>,
     restart: Option<Box<crate::source_model::Replacement>>,
 }
@@ -383,14 +383,14 @@ impl SignatureBindings {
     pub(super) fn inline_code(
         &self,
         name: &str,
-    ) -> Option<crate::code_package_syntax::GeneratedInlineKind> {
+    ) -> Option<crate::packages::code::GeneratedInlineKind> {
         self.lookup(false, name)?.inline_code
     }
 
     pub(super) fn assign_inline_code(
         &mut self,
         name: &str,
-        kind: crate::code_package_syntax::GeneratedInlineKind,
+        kind: crate::packages::code::GeneratedInlineKind,
         global: bool,
     ) {
         self.assign(false, name.to_owned(), None, None, global);

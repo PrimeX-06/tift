@@ -190,7 +190,7 @@ impl ConditionalBindings {
             self.global = false;
             return;
         }
-        if let Some(declaration) = super::expl3_command_declaration(source, 0, name, end) {
+        if let Some(declaration) = super::source_command_declaration(source, 0, name, end) {
             self.assign(
                 &declaration.name,
                 if super::opens_final_condition(&source[declaration.body]) {

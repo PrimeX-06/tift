@@ -21,13 +21,16 @@ mod structured_lines;
 mod table_breaks;
 mod tex_rules;
 
+/// Borrowed or shared-owned representation of an input document.
 #[derive(Clone)]
-enum StageText<'s> {
+pub enum DocumentInput<'s> {
+    /// Borrows text directly from the caller.
     Borrowed(&'s str),
+    /// Shared ownership of document text, suitable for retaining input across stages.
     Shared(Arc<String>),
 }
 
-impl<'s> From<Cow<'s, str>> for StageText<'s> {
+impl<'s> From<Cow<'s, str>> for DocumentInput<'s> {
     fn from(text: Cow<'s, str>) -> Self {
         match text {
             Cow::Borrowed(text) => Self::Borrowed(text),
@@ -36,13 +39,13 @@ impl<'s> From<Cow<'s, str>> for StageText<'s> {
     }
 }
 
-impl AsRef<str> for StageText<'_> {
+impl AsRef<str> for DocumentInput<'_> {
     fn as_ref(&self) -> &str {
         self
     }
 }
 
-impl std::ops::Deref for StageText<'_> {
+impl std::ops::Deref for DocumentInput<'_> {
     type Target = str;
 
     fn deref(&self) -> &str {
@@ -53,7 +56,7 @@ impl std::ops::Deref for StageText<'_> {
     }
 }
 
-impl StageText<'_> {
+impl DocumentInput<'_> {
     fn analyze(&self, source: &str, config: &CompiledConfig) -> crate::source_model::SourceModel {
         use crate::source_document::SourceDocument;
         let document = match self {
@@ -84,7 +87,7 @@ impl StageText<'_> {
     }
 }
 
-impl<'s> StageText<'s> {
+impl<'s> DocumentInput<'s> {
     fn after_whitespace(
         before: &str,
         output: Cow<'s, str>,
@@ -157,14 +160,14 @@ fn stage_recording<T: AsRef<str>>(
 
 fn planned_stage(
     name: &'static str,
-    text: &mut StageText<'_>,
+    text: &mut DocumentInput<'_>,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
     operation: impl for<'s> FnOnce(
         &'s str,
         Option<&mut EditHistory>,
-    ) -> Result<StageText<'s>, FormatError>,
+    ) -> Result<DocumentInput<'s>, FormatError>,
 ) -> Result<(), FormatError> {
     let detailed = details.is_some();
     let output = stage_recording(name, text, trace, details, config, || {
@@ -172,20 +175,20 @@ fn planned_stage(
         let output = operation(text, history.as_mut())?;
         Ok((output, history))
     })?;
-    if let StageText::Shared(output) = output {
-        *text = StageText::Shared(output);
+    if let DocumentInput::Shared(output) = output {
+        *text = DocumentInput::Shared(output);
     }
     Ok(())
 }
 
 fn optional_stage(
     name: &'static str,
-    text: &mut StageText<'_>,
+    text: &mut DocumentInput<'_>,
     trace: &mut Option<&mut Vec<StageTrace>>,
     details: &mut Option<&mut crate::trace::DetailJournal>,
     config: &CompiledConfig,
     enabled: bool,
-    operation: impl for<'s> FnOnce(&'s str) -> Result<StageText<'s>, FormatError>,
+    operation: impl for<'s> FnOnce(&'s str) -> Result<DocumentInput<'s>, FormatError>,
 ) -> Result<bool, FormatError> {
     if !enabled {
         if let Some(trace) = trace.as_deref_mut() {
@@ -200,128 +203,13 @@ fn optional_stage(
         return Ok(false);
     }
     let processed = stage(name, text, trace, details, config, || operation(text))?;
-    if let StageText::Shared(processed) = processed
+    if let DocumentInput::Shared(processed) = processed
         && processed.as_str() != text.as_ref()
     {
-        *text = StageText::Shared(processed);
+        *text = DocumentInput::Shared(processed);
         return Ok(true);
     }
     Ok(false)
-}
-
-/// Format a complete document using the configured pipeline for its file kind.
-///
-/// # Errors
-///
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<FormatOutput, FormatError> {
-    format_document_inner(StageText::Borrowed(source), kind, config, None, None)
-}
-
-/// Format a complete shared UTF-8 snapshot using the ordinary pipeline.
-///
-/// # Errors
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document_shared(
-    source: &Arc<String>,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<FormatOutput, FormatError> {
-    format_document_inner(
-        StageText::Shared(Arc::clone(source)),
-        kind,
-        config,
-        None,
-        None,
-    )
-}
-
-/// Format a document and collect per-stage trace records.
-///
-/// # Errors
-///
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document_traced(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    traced_input(StageText::Borrowed(source), kind, config)
-}
-
-/// Collect the usual stage trace for a complete shared snapshot.
-///
-/// # Errors
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document_shared_traced(
-    source: &Arc<String>,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    traced_input(StageText::Shared(Arc::clone(source)), kind, config)
-}
-
-fn traced_input(
-    source: StageText<'_>,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<(FormatOutput, Vec<StageTrace>), FormatError> {
-    let mut trace = Vec::new();
-    let output = format_document_inner(source, kind, config, Some(&mut trace), None)?;
-    Ok((output, trace))
-}
-
-/// Return stage timings and detailed records of the edits made by each stage.
-///
-/// # Errors
-///
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document_detailed(
-    source: &str,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<
-    (
-        FormatOutput,
-        Vec<StageTrace>,
-        Vec<crate::trace::DetailTrace>,
-    ),
-    FormatError,
-> {
-    detailed_input(StageText::Borrowed(source), kind, config)
-}
-
-type DetailedOutput = (
-    FormatOutput,
-    Vec<StageTrace>,
-    Vec<crate::trace::DetailTrace>,
-);
-
-/// Collect stage timings and edit records for a complete shared snapshot.
-///
-/// # Errors
-/// Returns an error when parsing or a formatting stage fails.
-pub fn format_document_shared_detailed(
-    source: &Arc<String>,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<DetailedOutput, FormatError> {
-    detailed_input(StageText::Shared(Arc::clone(source)), kind, config)
-}
-
-fn detailed_input(
-    source: StageText<'_>,
-    kind: FileKind,
-    config: &CompiledConfig,
-) -> Result<DetailedOutput, FormatError> {
-    let mut trace = Vec::new();
-    let mut details = crate::trace::DetailJournal::default();
-    let output = format_document_inner(source, kind, config, Some(&mut trace), Some(&mut details))?;
-    Ok((output, trace, details.records))
 }
 
 fn root_document(model: &crate::source_model::SourceModel) -> Option<&syntax::SharedBlock> {
@@ -375,7 +263,7 @@ pub(crate) fn project_document_close_in(
     start: usize,
     config: &CompiledConfig,
 ) -> Option<usize> {
-    let (_, model) = document_prefix(source, &StageText::Borrowed(source), config, start)?;
+    let (_, model) = document_prefix(source, &DocumentInput::Borrowed(source), config, start)?;
     let block = root_document(&model)?;
     (block.begin.start == opener && !block.end.is_empty()).then_some(block.end.end)
 }
@@ -384,7 +272,7 @@ pub(crate) fn project_document_close_in(
 /// close the root environment. Validate the candidate with the normal parser.
 fn document_prefix(
     source: &str,
-    input: &StageText<'_>,
+    input: &DocumentInput<'_>,
     config: &CompiledConfig,
     start: usize,
 ) -> Option<(usize, crate::source_model::SourceModel)> {
@@ -459,18 +347,57 @@ fn document_prefix(
     (limit == source.len()).then_some((limit, model))
 }
 
-fn format_document_inner(
-    source: StageText<'_>,
+/// Detail level for formatting trace information.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TraceLevel {
+    /// Collects no stage trace information.
+    Off,
+    /// Collects stage-level trace information.
+    Stages,
+    /// Collects stage- and detail-level trace information.
+    Detailed,
+}
+
+/// Formatting result with optional trace information.
+pub struct FormatReport {
+    /// Formatted document output.
+    pub output: FormatOutput,
+    /// Trace records for each formatting stage.
+    pub stages: Vec<StageTrace>,
+    /// Fine-grained formatting trace records.
+    pub details: Vec<crate::trace::DetailTrace>,
+}
+
+/// Format borrowed or shared input with the requested trace level.
+///
+/// # Errors
+/// Returns an error when parsing or formatting fails.
+pub fn format_input(
+    input: DocumentInput<'_>,
     kind: FileKind,
     config: &CompiledConfig,
-    trace: Option<&mut Vec<StageTrace>>,
-    details: Option<&mut crate::trace::DetailJournal>,
-) -> Result<FormatOutput, FormatError> {
-    crate::format_error::recover(|| format_document_impl(source, kind, config, trace, details))?
+    level: TraceLevel,
+) -> Result<FormatReport, FormatError> {
+    let mut stages = Vec::new();
+    let mut details = crate::trace::DetailJournal::default();
+    let output = crate::format_error::recover(|| {
+        format_document_impl(
+            input,
+            kind,
+            config,
+            (level != TraceLevel::Off).then_some(&mut stages),
+            (level == TraceLevel::Detailed).then_some(&mut details),
+        )
+    })??;
+    Ok(FormatReport {
+        output,
+        stages,
+        details: details.records,
+    })
 }
 
 fn format_document_impl(
-    input: StageText<'_>,
+    input: DocumentInput<'_>,
     kind: FileKind,
     config: &CompiledConfig,
     mut trace: Option<&mut Vec<StageTrace>>,
@@ -580,12 +507,12 @@ fn clean_whitespace<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<StageText<'s>, FormatError> {
+) -> Result<DocumentInput<'s>, FormatError> {
     // Most layout stages leave trailing whitespace and blank-line runs clean.
     // Check the bytes before rebuilding semantic protection for a new snapshot.
     // Protected text can trigger this conservative check, but cannot hide work.
     if !whitespace_cleanup_needed(source, config) {
-        return Ok(StageText::Borrowed(source));
+        return Ok(DocumentInput::Borrowed(source));
     }
     clean_whitespace_parsed(source, config, parsing, history)
 }
@@ -644,7 +571,7 @@ fn clean_whitespace_parsed<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<StageText<'s>, FormatError> {
+) -> Result<DocumentInput<'s>, FormatError> {
     let protected = &parsing.snapshot(source, false, false)?.protected;
     let mut edits = crate::edit_plan::EditPlan::new();
     let mut offset = 0usize;
@@ -680,7 +607,7 @@ fn clean_whitespace_parsed<'s>(
         offset += line.len();
     }
     let (output, mappings) = edits.apply_borrowing_mapped(source)?;
-    let output = StageText::after_whitespace(source, output, parsing, &mappings);
+    let output = DocumentInput::after_whitespace(source, output, parsing, &mappings);
     if let Some(history) = history {
         history.record(mappings);
     }
@@ -873,7 +800,7 @@ pub(crate) fn indent_after_arguments(
     arguments: &[Range<usize>],
 ) -> Result<String, FormatError> {
     indentation::indent_with_argument_ranges(source, kind, config, parsing, arguments, None)
-        .map(StageText::into_owned)
+        .map(DocumentInput::into_owned)
 }
 
 fn has_filecontents_ancestor(block: &Block, blocks: &[Block], config: &CompiledConfig) -> bool {
@@ -959,7 +886,7 @@ fn source_environment_signature(
 }
 
 fn inline_math_environment(name: &str) -> bool {
-    crate::package_environments::is_math(name)
+    crate::packages::environments::is_math(name)
         || crate::config::matrix_environment(name)
         || matches!(
             name,
@@ -978,12 +905,6 @@ fn inline_math_environment(name: &str) -> bool {
                 | "drcases"
                 | "drcases*"
         )
-}
-
-fn box_environment(name: &str) -> bool {
-    crate::package_tables::is_box(name)
-        || crate::package_environments::is_box(name)
-        || matches!(name, "minipage" | "picture" | "tikzpicture")
 }
 
 fn environment_can_split_outer_boundaries(
@@ -1020,7 +941,7 @@ fn environment_can_split_outer_boundaries(
             )
             || ancestor.kind == BlockKind::Environment
                 && (inline_math_environment(&ancestor.name)
-                    || crate::package_tables::is_table(&ancestor.name)
+                    || crate::packages::tables::is_table(&ancestor.name)
                     || matches!(
                         ancestor.name.as_str(),
                         "align"
@@ -1044,7 +965,7 @@ fn environment_can_split_outer_boundaries(
             return false;
         }
         if ancestor.kind == BlockKind::Environment
-            && (crate::package_environments::is_block(&ancestor.name)
+            && (crate::packages::environments::is_block(&ancestor.name)
                 || analysis
                     .box_arguments_at(&ancestor.name, ancestor.body.start)
                     .is_some()
@@ -1069,7 +990,7 @@ fn environment_can_split_outer_boundaries(
         }
         parent = ancestor.parent;
     }
-    !box_environment(&block.name) || container
+    !crate::packages::environments::is_box(&block.name) || container
 }
 
 fn automatic_environment_begin(
@@ -1320,12 +1241,12 @@ pub(crate) fn environment_header_end(
                         )
                     })
                     .or_else(|| {
-                        crate::class_environments::invocation_signature(source, body.clone(), name)
+                        crate::packages::classes::invocation_signature(source, body.clone(), name)
                     })
                     .or(Some(signature))
             });
         if signature.is_some() && matches!(name, "tabu" | "longtabu") {
-            return crate::package_tables::tabu_column_spec(source, body.clone())
+            return crate::packages::tables::tabu_column_spec(source, body.clone())
                 .map_or(body.start, |range| range.end);
         }
         for slot in signature.unwrap_or("o").bytes() {
@@ -1579,16 +1500,11 @@ fn row_boundaries(
                     stack.pop();
                 }
             }
-            TokenKind::OpenBrace => depth += 1,
-            TokenKind::CloseBrace => depth = depth.saturating_sub(1),
-            TokenKind::OpenBracket | TokenKind::CloseBracket => {
-                if let Some(open) = brackets.get(&token.span.start) {
-                    if *open {
-                        depth += 1;
-                    } else {
-                        depth = depth.saturating_sub(1);
-                    }
-                }
+            TokenKind::OpenBrace
+            | TokenKind::CloseBrace
+            | TokenKind::OpenBracket
+            | TokenKind::CloseBracket => {
+                update_delimiter_depth(&mut depth, token, brackets);
             }
             TokenKind::Command
                 if matches!(
@@ -1690,4 +1606,22 @@ pub(crate) fn comment_position(line: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn update_delimiter_depth(
+    depth: &mut usize,
+    token: &syntax::LayoutToken,
+    brackets: &BTreeMap<usize, bool>,
+) {
+    use syntax::TokenKind;
+    match token.kind {
+        TokenKind::OpenBrace => *depth += 1,
+        TokenKind::CloseBrace => *depth = depth.saturating_sub(1),
+        TokenKind::OpenBracket | TokenKind::CloseBracket => match brackets.get(&token.span.start) {
+            Some(true) => *depth += 1,
+            Some(false) => *depth = depth.saturating_sub(1),
+            None => (),
+        },
+        _ => (),
+    }
 }

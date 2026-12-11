@@ -168,3 +168,9 @@ pub fn preserves_tight_whitespace(name: &str) -> bool {
             "custom" | "solution" | "assumption" | "conclusion" | "property" | "column" | "column*"
         )
 }
+
+/// Class environments whose opening line can include optional arguments.
+pub fn preserves_opening_line(name: &str) -> bool {
+    name == "frame"
+        || preserves_tight_whitespace(name) && matches!(header_signature(name), Some("" | "o"))
+}

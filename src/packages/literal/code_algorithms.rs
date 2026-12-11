@@ -1,7 +1,9 @@
 //! Raw pseudocode bodies from the `algorithms` and `algorithmicx` packages.
 
+use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
-use crate::{CompiledConfig, syntax};
+use crate::{CompiledConfig, FormatError, syntax};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -15,6 +17,139 @@ pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     // paths; algorithm2e formatting remains in code_layout.rs.
     "algorithmic",
 ];
+
+pub fn align_comments<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Cow<'s, str>, FormatError> {
+    if !config.config.comments.align_trailing || !source.contains(r"\begin{algorithmic}") {
+        return Ok(Cow::Borrowed(source));
+    }
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(&config.config);
+    if config
+        .config
+        .syntax
+        .environment_arguments
+        .contains_key("algorithmic")
+        || analysis.declared_environments().contains("algorithmic")
+    {
+        return Ok(Cow::Borrowed(source));
+    }
+    let mut groups = Vec::new();
+    for block in syntax::verbatim_blocks_with_ranges(source, &parsed.protected) {
+        if block.name != "algorithmic" {
+            continue;
+        }
+        let context = analysis.model().invocation_context_at(block.begin.start);
+        if !context.has_package("algpseudocode")
+            || context.possibly_has_package("algorithmic")
+            || context.possibly_has_package("algpascal")
+            || context.possibly_has_package("algc")
+        {
+            continue;
+        }
+        let start =
+            crate::layout::signature_argument_ranges(source, block.body.clone(), "o".bytes())
+                .last()
+                .map_or(block.body.start, |arg| arg.end);
+        let body = &source[start..block.body.end];
+        let protected = protected_body_ranges(body, config).unwrap_or_default();
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            let end = offset + line.len();
+            let first = offset + line.len() - line.trim_start_matches([' ', '\t']).len();
+            let line_content = &body[first..end];
+            let Some((statement, cursor)) = syntax::command_at(line_content, 0) else {
+                offset = end;
+                continue;
+            };
+            if !matches!(statement, "State" | "Statex") || syntax::is_protected(first, &protected) {
+                offset = end;
+                continue;
+            }
+            let comment = trailing_comment(line_content, cursor, first, &protected);
+            if let Some(comment) = comment {
+                let comment_start = first + comment;
+                let code = body[first..comment_start].trim_end_matches([' ', '\t']);
+                let gap_start = first + code.len();
+                if !code.is_empty() {
+                    let indent = &code[..code.len() - code.trim_start_matches([' ', '\t']).len()];
+                    let width = crate::wrap::display_width(code, 0, config.config.indent.width);
+                    groups.push((
+                        start + first,
+                        start + end,
+                        indent,
+                        start + gap_start..start + comment_start,
+                        width,
+                    ));
+                }
+            }
+            offset = end;
+        }
+    }
+    if groups.is_empty() {
+        return Ok(Cow::Borrowed(source));
+    }
+    let aligned = crate::wrap::align_comment_groups(source, &groups)?;
+    Ok(Cow::Owned(aligned))
+}
+
+fn trailing_comment(
+    line_content: &str,
+    mut cursor: usize,
+    first: usize,
+    protected: &[Range<usize>],
+) -> Option<usize> {
+    let mut brace_depth = 0usize;
+    let mut comment = None;
+    while cursor < line_content.len() {
+        if syntax::is_protected(first + cursor, protected) {
+            cursor = protected
+                .iter()
+                .find(|range| range.start <= first + cursor && first + cursor < range.end)
+                .map_or(cursor + 1, |range| range.end - first);
+            continue;
+        }
+        match line_content.as_bytes()[cursor] {
+            b'{' => brace_depth += 1,
+            b'}' => {
+                let Some(depth) = brace_depth.checked_sub(1) else {
+                    break;
+                };
+                brace_depth = depth;
+            }
+            b'\\' if brace_depth == 0 => {
+                let Some((name, after)) = syntax::command_at(line_content, cursor) else {
+                    break;
+                };
+                if name == "Comment" {
+                    let arg_start = crate::trivia::skip(line_content, after);
+                    let Some(arg_end) = syntax::balanced_end(line_content, arg_start, b'{', b'}')
+                    else {
+                        break;
+                    };
+                    if line_content[arg_start..arg_end].starts_with('{')
+                        && line_content[arg_end..].trim().is_empty()
+                    {
+                        comment = Some(cursor);
+                    }
+                    break;
+                }
+                cursor = after;
+                continue;
+            }
+            _ => (),
+        }
+        cursor += line_content[cursor..]
+            .chars()
+            .next()
+            .expect("valid position")
+            .len_utf8();
+    }
+    comment
+}
 
 pub fn indent_lines(
     source: &str,

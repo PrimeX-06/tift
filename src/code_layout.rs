@@ -524,7 +524,9 @@ fn protected_ranges_inner(
                     cursor = source[after..]
                         .find(&terminator)
                         .map_or(source.len(), |offset| after + offset + terminator.len());
-                } else if let Some(body) = syntax::expl3_definition_body(source, name, end) {
+                } else if let Some(body) =
+                    crate::expl3_semantics::definition_body(source, name, end)
+                {
                     cursor = body.end;
                     bodies.push(body);
                 } else {
@@ -712,7 +714,7 @@ fn extend_expl3_protection(
     if config.config.protect.macro_bodies && !config.config.protect.format_macro_bodies {
         protected.extend(model.declarations().iter().filter_map(|declaration| {
             syntax::command_at(source, declaration.span.start)
-                .filter(|(name, _)| syntax::expl3_definition_variant(name).is_some())
+                .filter(|(name, _)| crate::expl3_semantics::definition_variant(name).is_some())
                 .map(|_| declaration.span.clone())
         }));
     }
@@ -885,7 +887,7 @@ fn nested_expl3_data(
             if fragment.start + start < end_of_data {
                 continue;
             }
-            if let Some(argument) = crate::source_model::expl3_stored_arguments(data, name, end) {
+            if let Some(argument) = crate::expl3_semantics::stored_arguments(data, name, end) {
                 let literal_call = expl3::parse_call(data, name, end).filter(|call| {
                     !call.arguments.iter().enumerate().any(|(slot, _)| {
                         expl3::is_code_argument(call, slot, call.signature.as_bytes()[slot])

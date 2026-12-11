@@ -195,10 +195,6 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
     }
 }
 
-pub fn is_metadata_command(name: &str) -> bool {
-    fixed_signature(name).is_some()
-}
-
 /// Settings and delayed page-style/title code are data. Printing commands keep
 /// their final content argument available for ordinary nested formatting.
 pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
@@ -235,3 +231,5 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
     }
     (end > cursor).then_some(end)
 }
+
+metadata_from_lookup!(fixed_signature);

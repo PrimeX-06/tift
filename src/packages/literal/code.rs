@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::config::CommandRule;
-use crate::package_environments::{VerbatimDeclaration, VerbatimTerminator};
+use crate::packages::environments::{VerbatimDeclaration, VerbatimTerminator};
 
 pub fn punctuation_code_end(source: &str, start: usize) -> Option<usize> {
     let mut cursor = start;
@@ -174,7 +174,7 @@ pub fn context_command_data_ranges(
     }
     if matches!(name, "filename" | "dirname") && context.has_package("tex-live") {
         let start = crate::trivia::skip(source, end);
-        let finish = crate::code_package_syntax::raw_group_end(source, start)?;
+        let finish = crate::packages::code::raw_group_end(source, start)?;
         return Some(std::iter::once(start..finish).collect());
     }
     None

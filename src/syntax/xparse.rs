@@ -791,7 +791,7 @@ fn verbatim_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     }
     let begin = start + delimiter.len_utf8();
     let end = if delimiter == '{' {
-        crate::code_package_syntax::raw_group_end(&source[..limit], start)?
+        crate::packages::code::raw_group_end(&source[..limit], start)?
     } else {
         begin + source[begin..limit].find(delimiter)? + delimiter.len_utf8()
     };

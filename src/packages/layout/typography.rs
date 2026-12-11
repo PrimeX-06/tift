@@ -178,10 +178,6 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
     Some(shape)
 }
 
-pub fn is_metadata_command(name: &str) -> bool {
-    specification(name).is_some()
-}
-
 pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
     let (_, data) = specification(name)?;
     let data = if separated_star(source, name, cursor) {
@@ -197,3 +193,5 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
     };
     arguments::signature_end(source, cursor, data).filter(|&end| end > cursor)
 }
+
+metadata_from_lookup!(specification);

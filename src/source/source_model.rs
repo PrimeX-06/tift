@@ -548,7 +548,7 @@ struct ExportReaderPositions {
 fn opaque_verbatim_declarations(
     source: &str,
     token: &SourceToken,
-) -> Option<Vec<crate::package_environments::VerbatimDeclaration>> {
+) -> Option<Vec<crate::packages::environments::VerbatimDeclaration>> {
     if token.kind != SourceTokenKind::Opaque {
         return None;
     }
@@ -556,7 +556,8 @@ fn opaque_verbatim_declarations(
     let mut declarations = Vec::new();
     while cursor < token.span.end {
         let (command, end) = syntax::command_at(source, cursor)?;
-        let declaration = crate::package_environments::verbatim_declaration(source, command, end)?;
+        let declaration =
+            crate::packages::environments::verbatim_declaration(source, command, end)?;
         if declaration.end > token.span.end {
             return None;
         }
@@ -578,7 +579,7 @@ impl ExportReaderPositions {
         let name = name.trim_end_matches('*');
         if syntax::project_export_reader(name)
             || name.starts_with("csname")
-            || syntax::expl3_definition_variant(name).is_some()
+            || crate::expl3_semantics::definition_variant(name).is_some()
         {
             self.readers.push(index);
         }
@@ -2401,11 +2402,11 @@ impl SemanticReader<'_> {
                 return None;
             }
             let arguments = if let Some(signature) =
-                crate::package_commands::declaration_signature(self.source, control, span.end)
+                crate::packages::commands::declaration_signature(self.source, control, span.end)
             {
                 MeaningRef::Arguments(0, false, Some(signature))
             } else {
-                let rule = crate::package_commands::builtin_command_rule(name)?;
+                let rule = crate::packages::commands::builtin_command_rule(name)?;
                 MeaningRef::Arguments(
                     rule.arguments?,
                     rule.optional_arguments,
@@ -3828,7 +3829,7 @@ impl SemanticReader<'_> {
                 }
             } else if record_invocations
                 && seen_builtins.insert(name)
-                && let Some(rule) = crate::package_commands::builtin_command_rule(name)
+                && let Some(rule) = crate::packages::commands::builtin_command_rule(name)
             {
                 self.semantic.builtin_first.insert(name.to_owned(), start);
                 self.semantic.rules.push(SyntaxRule {
@@ -4236,7 +4237,10 @@ fn parameter_usage(
                         .flatten()
                 }
             })
-            .or_else(|| expl3_stored_data_end(body, name, end));
+            .or_else(|| {
+                crate::expl3_semantics::stored_arguments(body, name, end)
+                    .map(|argument| argument.end)
+            });
             if let Some(finish) = finish {
                 stored |= parameter_bits(body, end..finish);
                 cursor = finish;
@@ -4246,40 +4250,6 @@ fn parameter_usage(
         }
     }
     (stored, used)
-}
-
-/// These kernel operations store their token-list operand. Their declaration
-/// spellings describe the preceding variable/name operand; other expl3 `n`
-/// arguments remain executable unless a source definition proves otherwise.
-pub(crate) fn expl3_stored_arguments(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
-    let (family, variant) = name.split_once(':')?;
-    if !matches!(
-        family,
-        "tl_set"
-            | "tl_gset"
-            | "tl_const"
-            | "tl_put_left"
-            | "tl_put_right"
-            | "tl_gput_left"
-            | "tl_gput_right"
-            | "seq_put_left"
-            | "seq_put_right"
-            | "seq_gput_left"
-            | "seq_gput_right"
-            | "regex_const"
-            | "regex_set"
-            | "regex_gset"
-    ) || !matches!(variant, "Nn" | "cn")
-    {
-        return None;
-    }
-    let arguments =
-        crate::layout::signature_argument_ranges(source, end..source.len(), b"mm".iter().copied());
-    (arguments.len() == 2).then(|| arguments[1].clone())
-}
-
-fn expl3_stored_data_end(source: &str, name: &str, end: usize) -> Option<usize> {
-    expl3_stored_arguments(source, name, end).map(|argument| argument.end)
 }
 
 fn register(registry: &mut HashMap<String, SyntaxRule>, rule: SyntaxRule) {
@@ -5494,9 +5464,12 @@ fn definition(
     let primitive = matches!(command, "def" | "gdef" | "edef" | "xdef");
     let classic = syntax::classic_command_definition(command);
     let fixed = syntax::fixed_command_factory_signature(command);
-    if let Some(declaration) =
-        syntax::expl3_command_declaration(source, tokens[at].span.start, command, command_end)
-    {
+    if let Some(declaration) = crate::expl3_semantics::command_declaration(
+        source,
+        tokens[at].span.start,
+        command,
+        command_end,
+    ) {
         let finish = token_after_read(tokens, at, declaration.span.end);
         return Some((declaration, finish, command.starts_with("cs_gset"), false));
     }

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::{CompiledRule, DEFAULT_ROW_BREAK, equation_labels};
-use crate::{FormatError, layout, package_tables, packages, syntax, trivia};
+use crate::{FormatError, layout, packages, syntax, trivia};
 
 pub(super) struct Row<'a> {
     pub(super) cells: &'a [Range<usize>],
@@ -247,7 +247,7 @@ impl RowScanner {
                 })
             && (source[self.row_start..self.cursor].trim().is_empty()
                 || (rule.settings.align_by_section
-                    || package_tables::is_table(environment)
+                    || packages::tables::is_table(environment)
                         && source[self.cursor..].starts_with(r"\cmidrule"))
                     && trivia::skip_until(source, self.row_start, self.cursor) == self.cursor)
         {
@@ -518,14 +518,14 @@ fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str
             return Some(row_suffix_end(source, after, end).1);
         }
     }
-    let mut cursor = crate::table_rules::rule_end(source, start, end, environment)?;
+    let mut cursor = crate::packages::table_rules::rule_end(source, start, end, environment)?;
     while cursor < end {
         match source.as_bytes()[cursor] {
             b' ' | b'\t' | b'\r' => cursor += 1,
             b'\n' => return Some(cursor + 1),
             b'%' => return Some(super::line_end(source, cursor, end)),
             b'\\' => {
-                cursor = crate::table_rules::rule_end(source, cursor, end, environment)?;
+                cursor = crate::packages::table_rules::rule_end(source, cursor, end, environment)?;
             }
             _ => return None,
         }

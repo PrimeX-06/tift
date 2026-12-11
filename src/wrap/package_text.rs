@@ -19,7 +19,12 @@ pub(super) fn prose_package(name: &str) -> Option<&'static str> {
         "blockquote" | "foreignquote" => "csquotes",
         "todo" => "todonotes",
         "affil" => "authblk",
-        "added" => "changes",
+        "added" | "deleted" | "highlight" | "replaced" => "changes",
+        "endnote" | "endnotetext" => "endnotes",
+        "pdfcomment" => "pdfcomment",
+        "ParallelLText" | "ParallelRText" => "parallel",
+        "colchunk" => "parcolumns",
+        "pagenote" => "pagenote",
         _ => return None,
     })
 }
@@ -57,20 +62,28 @@ pub(super) fn arguments<'s>(
         {
             continue;
         }
-        let body = if package_owned {
-            standalone_prose_body(source, end, block, blocks, config, parsed, &analysis)
-        } else if name == "longnewglossaryentry" {
+        if package_owned {
+            if let Some(bodies) = prose_bodies(source, end, block, blocks, config, &analysis) {
+                arguments.extend(
+                    bodies
+                        .into_iter()
+                        .filter(|body| {
+                            !intersects(body.clone(), &parsed.protected)
+                                && plain_prose_body(&source[body.clone()])
+                        })
+                        .map(|body| (name, body)),
+                );
+            }
+            continue;
+        }
+        let body = if name == "longnewglossaryentry" {
             glossary_body(source, end, block, blocks, config, parsed, &analysis)
         } else {
             intertext_body(source, end, block, blocks, config, parsed, &analysis)
         };
         if let Some(body) = body
             && !intersects(body.clone(), &parsed.protected)
-            && (if package_owned {
-                plain_prose_body(&source[body.clone()])
-            } else {
-                safe_text_body(source, body.clone(), declared, config)
-            })
+            && safe_text_body(source, body.clone(), declared, config)
         {
             arguments.push((name, body));
         }
@@ -78,15 +91,14 @@ pub(super) fn arguments<'s>(
     arguments
 }
 
-fn standalone_prose_body(
+fn prose_bodies(
     source: &str,
     end: usize,
     block: &SharedBlock,
     blocks: &[SharedBlock],
     config: &CompiledConfig,
-    parsed: &ParsedText,
     analysis: &SourceAnalysis<'_>,
-) -> Option<Range<usize>> {
+) -> Option<Vec<Range<usize>>> {
     let name = block.name.as_str();
     let model = analysis.model();
     if end < block.begin.end || end > source.len() {
@@ -108,39 +120,19 @@ fn standalone_prose_body(
         return None;
     }
 
+    let mut inline_todo = false;
     let (body, call_end) = if name == "href" {
-        let argument_start = trivia::skip(source, end);
-        let groups = layout::signature_argument_ranges(
-            source,
-            argument_start..source.len(),
-            b"omm".iter().copied(),
-        );
-        let (url, visible) = match groups.as_slice() {
-            [url, visible]
-                if source.as_bytes().get(url.start) == Some(&b'{')
-                    && source.as_bytes().get(visible.start) == Some(&b'{') =>
-            {
-                (url, visible)
-            }
-            [option, url, visible]
-                if source.as_bytes().get(option.start) == Some(&b'[')
-                    && source.as_bytes().get(url.start) == Some(&b'{')
-                    && source.as_bytes().get(visible.start) == Some(&b'{') =>
-            {
-                (url, visible)
-            }
-            _ => return None,
-        };
-        if intersects(url.start + 1..url.end - 1, model.stored_argument_ranges())
-            || intersects(url.start + 1..url.end - 1, model.opaque_ranges())
-        {
-            return None;
-        }
-        (visible.start + 1..visible.end - 1, visible.end)
+        href_body(source, end, analysis)?
     } else {
         let mut cursor = trivia::skip(source, end);
-        if matches!(name, "todo" | "affil") && source.as_bytes().get(cursor) == Some(&b'[') {
-            cursor = trivia::skip(source, syntax::balanced_end(source, cursor, b'[', b']')?);
+        if matches!(
+            package,
+            "changes" | "endnotes" | "pdfcomment" | "parcolumns" | "todonotes" | "authblk"
+        ) && source.as_bytes().get(cursor) == Some(&b'[')
+        {
+            let option_end = syntax::balanced_end(source, cursor, b'[', b']')?;
+            inline_todo = name == "todo" && source[cursor + 1..option_end - 1].trim() == "inline";
+            cursor = trivia::skip(source, option_end);
         }
         if name == "foreignquote" {
             let language_end = syntax::literal_group_end(source, cursor)?;
@@ -160,8 +152,17 @@ fn standalone_prose_body(
         let group = syntax::balanced_end(source, cursor, b'{', b'}')?;
         (cursor + 1..group - 1, group)
     };
+    let mut bodies = vec![body];
+    let call_end = if name == "replaced" {
+        let start = trivia::skip(source, call_end);
+        let end = syntax::balanced_end(source, start, b'{', b'}')?;
+        bodies.push(start + 1..end - 1);
+        end
+    } else {
+        call_end
+    };
     let call = block.begin.start..call_end;
-    if matches!(name, "todo" | "affil" | "added" | "foreignquote") {
+    if !matches!(name, "href" | "blockquote") {
         let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
         if source[call.clone()].contains('\n')
             || !source[call.end..line.end].trim().is_empty()
@@ -170,21 +171,61 @@ fn standalone_prose_body(
                 0,
                 config.config.indent.width,
             ) <= config.config.wrap.columns
-            || (name == "affil" && !source[body.clone()].contains(", "))
+            || (name == "affil" && !source[bodies[0].clone()].contains(", "))
         {
             return None;
         }
     }
-    if !standalone_call(source, call.clone())
-        || (!matches!(name, "todo" | "affil") && !standalone_predecessor(source, call.clone()))
-        || intersects(body.clone(), parsed.protected.as_slice())
-        || intersects(body.clone(), model.lexical_protection())
+    let prefix = &source[syntax::line_start(source, call.start)..call.start];
+    if !(standalone_call(source, call.clone()) || inline_todo && plain_prose_body(prefix))
+        || (matches!(name, "href" | "blockquote" | "foreignquote" | "added")
+            && !standalone_predecessor(source, call.clone()))
+        || bodies
+            .iter()
+            .any(|body| intersects(body.clone(), model.lexical_protection()))
         || intersects(call.clone(), model.stored_argument_ranges())
         || intersects(call, model.opaque_ranges())
     {
         return None;
     }
-    Some(body)
+    Some(bodies)
+}
+
+fn href_body(
+    source: &str,
+    end: usize,
+    analysis: &SourceAnalysis<'_>,
+) -> Option<(Range<usize>, usize)> {
+    let argument_start = trivia::skip(source, end);
+    let groups = layout::signature_argument_ranges(
+        source,
+        argument_start..source.len(),
+        b"omm".iter().copied(),
+    );
+    let (url, visible) = match groups.as_slice() {
+        [url, visible]
+            if source.as_bytes().get(url.start) == Some(&b'{')
+                && source.as_bytes().get(visible.start) == Some(&b'{') =>
+        {
+            (url, visible)
+        }
+        [option, url, visible]
+            if source.as_bytes().get(option.start) == Some(&b'[')
+                && source.as_bytes().get(url.start) == Some(&b'{')
+                && source.as_bytes().get(visible.start) == Some(&b'{') =>
+        {
+            (url, visible)
+        }
+        _ => return None,
+    };
+    if intersects(
+        url.start + 1..url.end - 1,
+        analysis.model().stored_argument_ranges(),
+    ) || intersects(url.start + 1..url.end - 1, analysis.model().opaque_ranges())
+    {
+        return None;
+    }
+    Some((visible.start + 1..visible.end - 1, visible.end))
 }
 
 fn standalone_call(source: &str, call: Range<usize>) -> bool {
@@ -221,7 +262,7 @@ pub fn plain_prose_body(body: &str) -> bool {
         })
 }
 
-fn is_configured_text_command(name: &str, config: &CompiledConfig) -> bool {
+pub(super) fn is_configured_text_command(name: &str, config: &CompiledConfig) -> bool {
     config.text.text_commands.contains(name)
         && !config
             .config

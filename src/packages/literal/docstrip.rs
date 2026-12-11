@@ -64,7 +64,14 @@ pub fn format_docstrip(
             .map_err(|error| FormatError::Syntax(error.to_string()))?;
         format_dtx_structure(input, documentation.as_ref().unwrap_or(&structural), &code)?
     } else {
-        crate::format(input, FileKind::Style, &structural)?.text
+        crate::format_input(
+            crate::DocumentInput::Borrowed(input),
+            FileKind::Style,
+            &structural,
+            crate::TraceLevel::Off,
+        )?
+        .output
+        .text
     };
     let restored = opaque.restore(&formatted).ok_or_else(|| {
         FormatError::Syntax("docstrip layout could not retain an opaque source region".into())
@@ -394,7 +401,14 @@ fn format_dtx_structure(
         if code.is_empty() {
             return Ok(());
         }
-        match crate::format(code, FileKind::Style, code_config) {
+        match crate::format_input(
+            crate::DocumentInput::Borrowed(code),
+            FileKind::Style,
+            code_config,
+            crate::TraceLevel::Off,
+        )
+        .map(|report| report.output)
+        {
             Ok(formatted) => output.push_str(&formatted.text),
             Err(FormatError::Syntax(_)) => output.push_str(code),
             Err(error) => return Err(error),
@@ -414,7 +428,14 @@ fn format_dtx_structure(
                     body.strip_prefix(' ').unwrap_or(body)
                 })
                 .collect();
-            match crate::format(&stripped, FileKind::Tex, documentation_config) {
+            match crate::format_input(
+                crate::DocumentInput::Borrowed(&stripped),
+                FileKind::Tex,
+                documentation_config,
+                crate::TraceLevel::Off,
+            )
+            .map(|report| report.output)
+            {
                 Ok(formatted)
                     if !formatted
                         .diagnostics

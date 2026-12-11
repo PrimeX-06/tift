@@ -1,4 +1,4 @@
-use super::{StageText, StageTrace, breaks, indentation, tex_rules};
+use super::{DocumentInput, StageTrace, breaks, indentation, tex_rules};
 use crate::config::{FinalNewline, LineEnding};
 use crate::edit_plan::EditHistory;
 use crate::parse_context::ParseContext;
@@ -48,7 +48,7 @@ pub(super) fn format_document_stages(
             .matches(source)
             .then(|| document.shared_text().clone())
     });
-    let mut text = initial_text.map_or(StageText::Borrowed(source), StageText::Shared);
+    let mut text = initial_text.map_or(DocumentInput::Borrowed(source), DocumentInput::Shared);
     let parsing = ParseContext::with_model(config, model);
     let record_positions = !config.config.replacement_only
         && matches!(
@@ -74,10 +74,10 @@ pub(super) fn format_document_stages(
                 diagnostics: stages.diagnostics,
             });
         }
-        text = StageText::owned(embedded);
+        text = DocumentInput::owned(embedded);
     }
     if let Cow::Owned(replaced) = stages.replacements_before(&text)? {
-        text = StageText::owned(replaced);
+        text = DocumentInput::owned(replaced);
     }
     // Completing a trailing CR creates a CRLF. Let layout see that physical
     // line ending on its first pass so blank-line limits and trimming apply.
@@ -89,12 +89,12 @@ pub(super) fn format_document_stages(
         if !syntax::is_protected(text.len() - 1, &stages.boundary_protection(&text)?) {
             let mut completed = text.to_string();
             completed.push('\n');
-            text = StageText::owned(completed);
+            text = DocumentInput::owned(completed);
         }
     }
     if !config.config.replacement_only {
         if let Some((name, formatter)) = independent_formatter(kind) {
-            text = StageText::owned(stages.independent_style(&text, name, formatter)?);
+            text = DocumentInput::owned(stages.independent_style(&text, name, formatter)?);
             if stages.has_errors() {
                 return Ok(FormatOutput {
                     text: original_source.into(),
@@ -108,7 +108,7 @@ pub(super) fn format_document_stages(
                     diagnostics: stages.diagnostics,
                 });
             };
-            text = StageText::owned(formatted);
+            text = DocumentInput::owned(formatted);
         } else {
             text = stages.tex(text)?;
         }
@@ -333,7 +333,7 @@ impl DocumentStages<'_, '_, '_> {
         if syntax_error {
             return Ok(None);
         }
-        let mut text = StageText::from(formatted);
+        let mut text = DocumentInput::from(formatted);
         text.bind(&mut self.parsing);
         let math_active = crate::math_layout::is_active(&text, config);
         super::optional_stage(
@@ -345,7 +345,7 @@ impl DocumentStages<'_, '_, '_> {
             math_active,
             |text| {
                 crate::math_layout::format_math_with_context(text, kind, config, &mut self.parsing)
-                    .map(StageText::from)
+                    .map(DocumentInput::from)
             },
         )?;
         super::optional_stage(
@@ -355,12 +355,12 @@ impl DocumentStages<'_, '_, '_> {
             &mut self.details,
             config,
             kind == FileKind::Dtx && crate::docstrip::documentation_is_active(config),
-            |text| crate::docstrip::format_documentation(text, config).map(StageText::owned),
+            |text| crate::docstrip::format_documentation(text, config).map(DocumentInput::owned),
         )?;
         Ok(Some(text.into_owned()))
     }
 
-    fn tex<'s>(&mut self, mut text: StageText<'s>) -> Result<StageText<'s>, FormatError> {
+    fn tex<'s>(&mut self, mut text: DocumentInput<'s>) -> Result<DocumentInput<'s>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         if config.config.whitespace.before_processing {
@@ -386,7 +386,7 @@ impl DocumentStages<'_, '_, '_> {
                 config,
                 |source, history| {
                     breaks::apply_breaks(source, kind, config, &mut self.parsing, history)
-                        .map(StageText::from)
+                        .map(DocumentInput::from)
                 },
             )?;
         }
@@ -421,8 +421,8 @@ impl DocumentStages<'_, '_, '_> {
 
     fn replacements_after<'s>(
         &mut self,
-        mut text: StageText<'s>,
-    ) -> Result<StageText<'s>, FormatError> {
+        mut text: DocumentInput<'s>,
+    ) -> Result<DocumentInput<'s>, FormatError> {
         let kind = self.kind;
         let config = self.config;
         if crate::replacements::is_active(config, crate::replacements::When::After) {
@@ -441,7 +441,7 @@ impl DocumentStages<'_, '_, '_> {
                         crate::replacements::When::After,
                         history,
                     )
-                    .map(StageText::from)
+                    .map(DocumentInput::from)
                 },
             )?;
         } else if let Some(trace) = self.trace.as_deref_mut() {
@@ -474,7 +474,7 @@ impl DocumentStages<'_, '_, '_> {
 
     fn file_boundaries(
         &mut self,
-        mut text: StageText<'_>,
+        mut text: DocumentInput<'_>,
         source: &str,
         final_newline: FinalNewline,
     ) -> Result<String, FormatError> {
@@ -505,7 +505,7 @@ impl DocumentStages<'_, '_, '_> {
         let changed = !edits.is_empty();
         let mut boundaries = crate::edit_plan::EditHistory::default();
         if changed {
-            text = StageText::owned(
+            text = DocumentInput::owned(
                 edits.apply_recording(&text, detailed.then_some(&mut boundaries))?,
             );
         }

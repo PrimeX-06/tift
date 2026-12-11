@@ -216,7 +216,7 @@ fn simple_preamble<'a>(source: &'a str, header: usize, name: &str) -> Option<(&'
     let args = crate::layout::signature_argument_ranges(
         source,
         header..source.len(),
-        crate::package_tables::header_signature(name)?.bytes(),
+        crate::packages::tables::header_signature(name)?.bytes(),
     );
     if args
         .iter()

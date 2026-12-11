@@ -103,7 +103,7 @@ pub const ADDITIONAL_LIST_ENVIRONMENTS: &[&str] = &[
 pub fn is_package_item(name: &str, environment: &str) -> bool {
     name.trim_end_matches('*') == "task" && environment == "tasks"
         || name == "qitem" && environment == "epigraphs"
-        || crate::document_environments::is_item(name, environment)
+        || crate::packages::documents::is_item(name, environment)
 }
 
 fn additional_header_signature(name: &str) -> Option<&'static str> {
@@ -337,9 +337,9 @@ pub fn is_block(name: &str) -> bool {
         || crate::packages::page_styles::is_block(name)
         || crate::packages::typography::is_block(name)
         || (has_additional_signature(name) && !is_box(name))
-        || crate::class_environments::header_signature(name).is_some()
-        || crate::document_environments::header_signature(name).is_some()
-        || crate::additional_package_syntax::is_block(name)
+        || crate::packages::classes::header_signature(name).is_some()
+        || crate::packages::documents::header_signature(name).is_some()
+        || crate::packages::equation_floats::is_block(name)
         || matches!(
             name,
             "xalignat"
@@ -380,13 +380,17 @@ pub fn is_block(name: &str) -> bool {
 }
 
 pub fn is_box(name: &str) -> bool {
-    crate::packages::visual_languages::is_box(name)
+    crate::packages::tables::is_box(name)
+        || crate::packages::visual_languages::is_box(name)
         || crate::packages::circuits_timing::is_box(name)
         || crate::packages::tikz_diagrams::is_box(name)
-        || crate::additional_package_syntax::is_box(name)
+        || crate::packages::equation_floats::is_box(name)
         || matches!(
             name,
-            "forest"
+            "minipage"
+                | "picture"
+                | "tikzpicture"
+                | "forest"
                 | "tikzcd"
                 | "subfigure"
                 | "subtable"
@@ -412,7 +416,7 @@ pub fn preserves_tight_whitespace(name: &str) -> bool {
         || crate::packages::circuits_timing::preserves_tight_whitespace(name)
         || crate::packages::tikz_diagrams::preserves_tight_whitespace(name)
         || crate::packages::page_styles::preserves_tight_whitespace(name)
-        || crate::class_environments::preserves_tight_whitespace(name)
+        || crate::packages::classes::preserves_tight_whitespace(name)
         || matches!(name, "frame" | "block" | "alertblock" | "exampleblock")
         || matches!(
             name,
@@ -889,7 +893,7 @@ pub fn verbatim_declaration(
             }
             terminator = VerbatimTerminator::UnindentedLine;
         }
-        _ => return crate::code_package_syntax::source_declaration(source, command, end),
+        _ => return crate::packages::code::source_declaration(source, command, end),
     }
     Some(VerbatimDeclaration {
         names,

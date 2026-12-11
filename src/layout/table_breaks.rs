@@ -417,8 +417,8 @@ impl TableCommand<'_, '_> {
         let declared_commands = self.declared_commands;
         let declared_environments = self.declared_environments;
         let config = self.index.config;
-        if !(crate::package_tables::is_table(&block.name)
-            || crate::package_environments::column_spec_slot(&block.name).is_some())
+        if !(crate::packages::tables::is_table(&block.name)
+            || crate::packages::environments::column_spec_slot(&block.name).is_some())
         {
             return None;
         }
@@ -437,11 +437,15 @@ impl TableCommand<'_, '_> {
         {
             return None;
         }
-        let mut end =
-            crate::table_rules::rule_end(source, token.span.start, block.body.end, &block.name)?;
+        let mut end = crate::packages::table_rules::rule_end(
+            source,
+            token.span.start,
+            block.body.end,
+            &block.name,
+        )?;
         // When ranges share a physical line, give the group a single
         // pair of boundaries. A named break rule takes precedence.
-        let tabularray = crate::package_tables::is_tabularray(&block.name);
+        let tabularray = crate::packages::tables::is_tabularray(&block.name);
         let merge_cmidrules = named.is_none()
             && !config.config.breaks.split_cmidrules
             && if tabularray {
@@ -464,9 +468,12 @@ impl TableCommand<'_, '_> {
                 if !is_cmidrule {
                     break;
                 }
-                let Some(close) =
-                    crate::table_rules::rule_end(source, next, block.body.end, &block.name)
-                else {
+                let Some(close) = crate::packages::table_rules::rule_end(
+                    source,
+                    next,
+                    block.body.end,
+                    &block.name,
+                ) else {
                     break;
                 };
                 end = close;
@@ -531,16 +538,11 @@ pub(super) fn table_rule_boundaries(
                     stack.pop();
                 }
             }
-            TokenKind::OpenBrace => depth += 1,
-            TokenKind::CloseBrace => depth = depth.saturating_sub(1),
-            TokenKind::OpenBracket | TokenKind::CloseBracket => {
-                if let Some(open) = brackets.get(&token.span.start) {
-                    if *open {
-                        depth += 1;
-                    } else {
-                        depth = depth.saturating_sub(1);
-                    }
-                }
+            TokenKind::OpenBrace
+            | TokenKind::CloseBrace
+            | TokenKind::OpenBracket
+            | TokenKind::CloseBracket => {
+                super::update_delimiter_depth(&mut depth, token, brackets);
             }
             TokenKind::Command => {
                 let Some(&(owner, baseline)) = stack.last() else {

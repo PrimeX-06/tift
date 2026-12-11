@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::{syntax, trivia};
+use crate::{expl3_semantics, syntax, trivia};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArgumentKind {
@@ -29,19 +29,7 @@ pub struct Call<'a> {
 }
 
 pub(super) fn is_expl3_name(name: &str) -> bool {
-    signature_parts(name).is_some()
-}
-
-fn signature_parts(name: &str) -> Option<(&str, &str)> {
-    let (base, signature) = name.rsplit_once(':')?;
-    (!base.is_empty()
-        && base
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@'))
-        && signature
-            .bytes()
-            .all(|byte| b"NncVvofxeTFpwD".contains(&byte)))
-    .then_some((base, signature))
+    expl3_semantics::is_function_name(name)
 }
 
 fn tex_argument_end(source: &str, start: usize) -> Option<usize> {
@@ -63,7 +51,7 @@ fn tex_argument_end(source: &str, start: usize) -> Option<usize> {
 }
 
 pub fn parse_call<'a>(source: &str, name: &'a str, command_end: usize) -> Option<Call<'a>> {
-    let (base, signature) = signature_parts(name)?;
+    let (base, signature) = expl3_semantics::split_name(name)?;
     if signature.bytes().any(|kind| matches!(kind, b'w' | b'D')) {
         return None;
     }
@@ -103,41 +91,6 @@ pub fn parse_call<'a>(source: &str, name: &'a str, command_end: usize) -> Option
     })
 }
 
-pub fn is_code_argument(call: &Call, slot: usize, kind: u8) -> bool {
-    if slot == 1
-        && matches!(
-            call.base,
-            "str_case" | "str_case_e" | "tl_case" | "int_case" | "dim_case"
-        )
-    {
-        return true;
-    }
-    if call.base == "exp_args" && slot == 0 && kind == b'N' {
-        return true;
-    }
-    if call.base == "reverse_if" && slot == 0 && kind == b'N' {
-        return true;
-    }
-    if slot + 1 == call.arguments.len()
-        && matches!(
-            (call.base, call.signature),
-            ("hook_gput_code", "nnn") | ("hook_gput_next_code", "nn" | "ne")
-        )
-    {
-        return true;
-    }
-    if matches!(kind, b'T' | b'F') {
-        return true;
-    }
-    if syntax::expl3_definition_variant(call.name).is_some() {
-        return slot + 1 == call.arguments.len();
-    }
-
-    let name = call.base;
-    let last = slot + 1 == call.arguments.len();
-    let inline_callback = name.split('_').any(|part| part == "inline")
-        || ["_do_while", "_while_do", "_do_until", "_until_do"]
-            .iter()
-            .any(|pattern| name.contains(pattern));
-    last && matches!(kind, b'm' | b'n') && inline_callback
+pub fn is_code_argument(call: &Call, slot: usize, _kind: u8) -> bool {
+    expl3_semantics::is_code_argument(call.base, call.signature, slot, call.arguments.len())
 }

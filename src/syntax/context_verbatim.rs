@@ -48,7 +48,7 @@ pub(super) fn literal_reader_end(source: &str, name: &str, end: usize) -> Option
             let delimiter = source[start..].chars().next()?;
             let body = start + delimiter.len_utf8();
             let close = match delimiter {
-                '{' => return crate::code_package_syntax::raw_group_end(source, start),
+                '{' => return crate::packages::code::raw_group_end(source, start),
                 '<' if source[body..].starts_with('<') => '>',
                 '<' => return None,
                 c if c.is_alphanumeric() || c.is_whitespace() => return None,

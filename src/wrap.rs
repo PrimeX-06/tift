@@ -502,7 +502,7 @@ pub(crate) fn prose_spacing(
                 body = environment.body.clone();
             }
             if is_non_prose_environment(&environment.name, config)
-                || crate::package_tables::is_table(&environment.name)
+                || crate::packages::tables::is_table(&environment.name)
                 || declared_environments.contains(&environment.name)
                 || grammar
                     .inferred_environment_arguments
@@ -1440,6 +1440,16 @@ fn default_text_commands() -> &'static [String] {
             "blockquote",
             "foreignquote",
             "added",
+            "deleted",
+            "highlight",
+            "replaced",
+            "endnote",
+            "endnotetext",
+            "pdfcomment",
+            "ParallelLText",
+            "ParallelRText",
+            "colchunk",
+            "pagenote",
             "todo",
             "affil",
             "intertext",
@@ -1703,8 +1713,17 @@ fn collect_standard_text_arguments<'s>(
                 let Some(bodies) = standard_arguments(source, cursor, name, protected) else {
                     continue;
                 };
+                let numbered_note = name == "footnotetext"
+                    && source.as_bytes().get(crate::trivia::skip(source, end)) == Some(&b'[');
                 for body in bodies {
                     cursor = body.end + 1;
+                    if numbered_note
+                        && (!package_text::is_configured_text_command(name, config)
+                            || source[end..cursor].contains('\n')
+                            || !plain_prose_body(&source[body.clone()]))
+                    {
+                        continue;
+                    }
                     if intersects(body.clone(), protected)
                         || !safe_text_body(source, body.clone(), declared, config)
                     {
@@ -4140,7 +4159,7 @@ impl InlineCommands<'_> {
                 .commands
                 .get(base)
                 .or_else(|| {
-                    crate::package_commands::builtin_command_rule(name)
+                    crate::packages::commands::builtin_command_rule(name)
                         .filter(|_| !self.declared_commands.contains(base))
                 })
                 .is_none_or(|rule| rule.optional_arguments);

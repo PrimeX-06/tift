@@ -84,7 +84,7 @@ impl Layout {
     }
 }
 
-// 格式命令及其参数作为一个词，只在命令外已有的空格处折行。
+// Treat formatting commands and their arguments as one word; wrap only at existing spaces outside commands.
 fn word_end(body: &str, start: usize) -> Option<usize> {
     let mut at = start;
     while at < body.len() && body.as_bytes()[at] != b' ' {

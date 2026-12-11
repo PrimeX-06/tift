@@ -204,39 +204,20 @@ pub fn filename_ranges(
 
 // One declaration generates both the fast signature match and command registry.
 // New command names therefore cannot be omitted from the argument-rule table.
-macro_rules! command_signatures {
-    ($( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
-        /// Exact leading grammar, including overlays and optional key lists.
-        pub fn command_signature(name: &str) -> Option<&'static str> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => $signature, )+
-                _ => return None,
-            })
-        }
-
-        pub fn command_rule(name: &str) -> Option<&'static CommandRule> {
-            static COMMANDS: std::sync::OnceLock<std::collections::BTreeMap<String, CommandRule>> =
-                std::sync::OnceLock::new();
-            COMMANDS.get_or_init(|| {
-                let mut commands = std::collections::BTreeMap::new();
-                $(
-                    let arguments = $signature.bytes().filter(|&slot| slot == b'm').count();
-                    let optional_arguments = $signature.contains('o');
-                    for name in [$($name),+] {
-                        commands.insert(name.into(), CommandRule {
-                            arguments: Some(arguments),
-                            optional_arguments,
-                            ..Default::default()
-                        });
-                    }
-                )+
-                commands
-            }).get(name.trim_end_matches('*'))
-        }
-    };
+pub fn command_rule(name: &str) -> Option<&'static CommandRule> {
+    static COMMANDS: std::sync::OnceLock<std::collections::BTreeMap<String, CommandRule>> =
+        std::sync::OnceLock::new();
+    COMMANDS
+        .get_or_init(|| {
+            let mut commands = std::collections::BTreeMap::new();
+            add_command_rules(&mut commands);
+            commands
+        })
+        .get(name.trim_end_matches('*'))
 }
 
 command_signatures! {
+    pub command_signature;
     // exam-zh public configuration, printable answers and text utilities.
     "examsetup" | "questionsetup" | "fillinsetup" | "setchoices" => "m",
     "AddChoicesCounter"

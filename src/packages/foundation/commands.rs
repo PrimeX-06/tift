@@ -193,7 +193,7 @@ pub fn builtin_command_rule(name: &str) -> Option<&'static crate::config::Comman
     COMMANDS
         .get_or_init(default_package_commands)
         .get(name.trim_end_matches('*'))
-        .or_else(|| crate::document_environments::command_rule(name))
+        .or_else(|| crate::packages::documents::command_rule(name))
 }
 
 fn separated_star(source: &str, name: &str, end: usize) -> bool {

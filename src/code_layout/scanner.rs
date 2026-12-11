@@ -115,8 +115,7 @@ pub(super) fn expl3_regions(source: &str, protected: &[Range<usize>]) -> Vec<Ran
             continue;
         }
         if let Some(finish) = syntax::delayed_data_end(source, name, end).or_else(|| {
-            crate::source_model::expl3_stored_arguments(source, name, end)
-                .map(|argument| argument.end)
+            crate::expl3_semantics::stored_arguments(source, name, end).map(|argument| argument.end)
         }) {
             delayed_end = finish;
             continue;

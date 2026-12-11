@@ -125,7 +125,13 @@ pub fn format_embedded_filecontents(
             continue;
         }
         let body = span.start + body.start..span.start + body.end;
-        let result = crate::format(&source[body.clone()], kind, payload_config)?;
+        let result = crate::format_input(
+            crate::DocumentInput::Borrowed(&source[body.clone()]),
+            kind,
+            payload_config,
+            crate::TraceLevel::Off,
+        )?
+        .output;
         for mut diagnostic in result.diagnostics {
             diagnostic.span.start += body.start + bom_bytes;
             diagnostic.span.end += body.start + bom_bytes;

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use super::config_io;
 use super::source_encoding::SourceFile;
-use tift::LineRanges;
+use crate::LineRanges;
 
 /// Paths selected by a Git tree comparison and their pre-change blobs, if any.
 pub struct Changes {

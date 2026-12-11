@@ -6,8 +6,8 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 use serde::{Deserialize, Serialize, Serializer};
-use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
 pub use super::cache_retention::default_directory;
 
@@ -170,7 +170,7 @@ impl PersistentCache {
         );
         *options.fingerprint.get_or_init(|| {
             let mut options = config.config.clone();
-            options.cache = tift::config::CacheConfig::default();
+            options.cache = crate::config::CacheConfig::default();
             let mut fingerprint = blake3::Hasher::new();
             serde_json::to_writer(&mut fingerprint, &options).ok()?;
             // Imported bindings affect formatting while remaining absent from
@@ -257,7 +257,7 @@ impl PersistentCache {
 }
 
 impl Request {
-    pub fn selection(&self, ranges: &tift::LineRanges) -> Self {
+    pub fn selection(&self, ranges: &crate::LineRanges) -> Self {
         let mut hash = blake3::Hasher::new();
         field(&mut hash, self.key.as_bytes());
         field(&mut hash, ranges.to_string().as_bytes());

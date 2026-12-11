@@ -15,10 +15,14 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) mod consecutive;
 mod declaration_lists;
 mod declaration_records;
+mod environment_columns;
 mod institute_epigraph;
+mod listing_header;
 mod literal_list;
 pub(crate) mod namespace;
+mod package_calls;
 mod package_key_lists;
+mod package_records;
 mod repeated;
 
 /// Controls which command arguments may be split and how their entries are aligned.
@@ -370,7 +374,7 @@ fn optional_group(
         .strip_prefix("begin{")
         .and_then(|name| name.strip_suffix('}'))
     {
-        let signature = crate::package_environments::header_signature(environment)?;
+        let signature = crate::packages::environments::header_signature(environment)?;
         if !signature.starts_with('o') {
             return None;
         }
@@ -396,7 +400,7 @@ fn optional_group(
         }
     } else if let Some(signature) = packages::command_signature(source, name, cursor) {
         return signature_bracket(source, cursor, signature, protected, index);
-    } else if !crate::package_commands::builtin_command_rule(base)
+    } else if !crate::packages::commands::builtin_command_rule(base)
         .is_some_and(|rule| rule.optional_arguments && !rule.verbatim && !rule.preserve_body)
     {
         // An explicit layout selection does not imply an unknown macro reads
@@ -417,7 +421,7 @@ fn optional_group(
                 .syntax
                 .commands
                 .get(base)
-                .or_else(|| crate::package_commands::builtin_command_rule(base));
+                .or_else(|| crate::packages::commands::builtin_command_rule(base));
             let mut finish = end;
             // Explicit generic syntax describes leading optional arguments
             // followed by a fixed number of mandatory argument tokens.
@@ -513,7 +517,7 @@ pub(crate) fn literal_argument_ranges(
             | "bibliography" => "m",
             "href" => "omm",
             "hyperimage" => "mm",
-            "includegraphics" => crate::document_environments::command_signature(base)
+            "includegraphics" => crate::packages::documents::command_signature(base)
                 .expect("includegraphics signature"),
             "addbibresource" | "addglobalbib" => "om",
             _ => continue,
@@ -1314,6 +1318,10 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         || load_arguments_present(source, config)
         || declaration_lists::is_active(source, config)
         || institute_epigraph::is_active(source, config)
+        || environment_columns::active(source, config)
+        || listing_header::active(source, config)
+        || package_calls::active(source, config)
+        || package_records::active(source, config)
         || package_key_lists::is_active(source, config)
         || repeated::is_active(source, config)
         || bibliographic_list_candidates(source, config)
@@ -1489,6 +1497,15 @@ pub(crate) fn format_arguments_with_context<'s>(
     kind: FileKind,
     parsing: &mut ParseContext<'_>,
 ) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    let text = format_special_arguments(source, config, parsing)?;
+    format_width_arguments(text, config, kind, parsing)
+}
+
+fn format_special_arguments<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     use std::borrow::Cow;
 
     let mut text = if load_arguments_present(source, config) {
@@ -1512,8 +1529,28 @@ pub(crate) fn format_arguments_with_context<'s>(
     {
         text = Cow::Owned(updated);
     }
+    if package_calls::active(&text, config)
+        && let Cow::Owned(updated) = package_calls::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if environment_columns::active(&text, config)
+        && let Cow::Owned(updated) = environment_columns::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if listing_header::active(&text, config)
+        && let Cow::Owned(updated) = listing_header::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
     if package_key_lists::is_active(&text, config)
         && let Cow::Owned(updated) = package_key_lists::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if package_records::active(&text, config)
+        && let Cow::Owned(updated) = package_records::format(&text, config, parsing)?
     {
         text = Cow::Owned(updated);
     }
@@ -1522,6 +1559,17 @@ pub(crate) fn format_arguments_with_context<'s>(
     {
         text = Cow::Owned(updated);
     }
+    Ok(text)
+}
+
+fn format_width_arguments<'s>(
+    text: std::borrow::Cow<'s, str>,
+    config: &CompiledConfig,
+    kind: FileKind,
+    parsing: &mut ParseContext<'_>,
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    use std::borrow::Cow;
+
     if !width_layout_is_active(config) {
         return Ok(text);
     }
@@ -1638,7 +1686,7 @@ fn selected_argument(
         return None;
     }
     let syntax_rule = config.config.syntax.commands.get(base).or_else(|| {
-        crate::package_commands::builtin_command_rule(base).filter(|_| !declared.contains(base))
+        crate::packages::commands::builtin_command_rule(base).filter(|_| !declared.contains(base))
     });
     if settings.optional_argument.is_none()
         && syntax_rule

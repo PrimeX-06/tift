@@ -589,7 +589,7 @@ fn changes_catcodes(name: &str) -> bool {
     )
 }
 
-fn definition_command(name: &str) -> bool {
+pub(crate) fn definition_command(name: &str) -> bool {
     matches!(
         name,
         "def"
@@ -876,7 +876,7 @@ fn argument_end(source: &str, pos: usize) -> Option<usize> {
 }
 
 fn builtin_name(name: &str, config: &Config) -> bool {
-    crate::package_commands::builtin_command_rule(name).is_some()
+    crate::packages::commands::builtin_command_rule(name).is_some()
         || syntax::is_condition_command(name, config)
         || definition_command(name)
         || matches!(

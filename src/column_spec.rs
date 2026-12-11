@@ -4,7 +4,7 @@ use super::Justification;
 use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
 use crate::syntax::{LayoutToken as Token, TokenKind};
-use crate::{CompiledConfig, FormatError, package_tables, packages, syntax};
+use crate::{CompiledConfig, FormatError, packages, syntax};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -69,7 +69,7 @@ pub fn preamble_edits(
             continue;
         };
         let outer = selected.start + env.body.start - 1..selected.end + env.body.start + 1;
-        let dialect = if package_tables::is_tabularray(&env.name) {
+        let dialect = if packages::tables::is_tabularray(&env.name) {
             PreambleDialect::Tabularray
         } else {
             PreambleDialect::Array
@@ -207,7 +207,7 @@ struct ParsedHeader {
 /// A recognized header can omit its optional column argument.
 fn header_columns(name: &str, header: &str) -> Option<ParsedHeader> {
     if matches!(name, "tabu" | "longtabu") {
-        let group = package_tables::tabu_column_spec(header, 0..header.len())?;
+        let group = packages::tables::tabu_column_spec(header, 0..header.len())?;
         return Some(ParsedHeader {
             columns: Some(group.start + 1..group.end - 1),
         });
@@ -637,7 +637,7 @@ pub(super) fn for_environment(
     let selected = header_columns(name, header)?
         .columns
         .map(|body| &header[body]);
-    if package_tables::is_tabularray(name) {
+    if packages::tables::is_tabularray(name) {
         if declared.tabularray_defaults {
             return None;
         }

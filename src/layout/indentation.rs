@@ -1,4 +1,4 @@
-use super::{Event, IndentMarker, StageText};
+use super::{DocumentInput, Event, IndentMarker};
 use crate::edit_plan::EditPlan;
 use crate::parse_context::{ParseContext, ParsedText};
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 mod numbered;
+mod package_continuations;
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn indent_with_argument_ranges<'s>(
@@ -16,7 +17,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
     parsing: &mut ParseContext<'_>,
     arguments: &[Range<usize>],
     history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<StageText<'s>, FormatError> {
+) -> Result<DocumentInput<'s>, FormatError> {
     let parsed = parsing.snapshot(source, true, true)?;
     let protected = &parsed.protected;
     let argument_literals = if arguments.is_empty() {
@@ -98,6 +99,17 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let algorithm_unit = indent.unit_with_spaces("environment", "algorithmic", &spaces);
     let environment_depths = structured_depths(source, config, parsed, blocks, &spaces);
     let namespace_ranges = namespace_ranges(source, config, parsed);
+    let mut package_splits = Vec::new();
+    let mut package_relative = BTreeMap::new();
+    let package_prefixes = package_continuations::line_prefixes(
+        source,
+        config,
+        parsed,
+        blocks,
+        &spaces,
+        &mut package_splits,
+        &mut package_relative,
+    );
     let layout = IndentLayout {
         source,
         config,
@@ -122,11 +134,14 @@ pub(super) fn indent_with_argument_ranges<'s>(
         algorithm_unit,
         environment_depths: &environment_depths,
         namespace_ranges: &namespace_ranges,
+        package_prefixes: &package_prefixes,
+        package_splits: &package_splits,
+        package_relative: &package_relative,
         branches: &branches,
     };
     let edits = layout.line_edits(parsed, &scope, &events);
     let (output, mappings) = edits.apply_borrowing_mapped(source)?;
-    let output = StageText::after_whitespace(source, output, parsing, &mappings);
+    let output = DocumentInput::after_whitespace(source, output, parsing, &mappings);
     if let Some(history) = history {
         history.record(mappings);
     }
@@ -278,6 +293,69 @@ struct IndentLayout<'a> {
     spaces: &'a str,
 }
 
+struct LineContent<'a> {
+    offset: usize,
+    line: &'a str,
+    body: &'a str,
+    content_end: usize,
+}
+
+impl<'a> LineContent<'a> {
+    fn new(
+        config: &CompiledConfig,
+        protected: &[Range<usize>],
+        offset: usize,
+        line: &'a str,
+    ) -> Self {
+        let ending = if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = &line[..line.len() - ending.len()];
+        let trimmed = super::trailing_content_end(body);
+        let content_end = if config.config.whitespace.remove_trailing
+            && !syntax::overlaps(&(offset + trimmed..offset + body.len()), protected)
+        {
+            trimmed
+        } else {
+            body.len()
+        };
+        Self {
+            offset,
+            line,
+            body,
+            content_end,
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.body.trim_matches([' ', '\t']).is_empty()
+    }
+
+    fn edit_blank(&self, edits: &mut EditPlan<'static>, blanks: usize, maximum: Option<usize>) {
+        if maximum.is_some_and(|maximum| blanks > maximum) {
+            edits.replace(self.offset..self.offset + self.line.len(), "");
+        } else if self.content_end < self.body.len() {
+            edits.replace(
+                self.offset + self.content_end..self.offset + self.body.len(),
+                "",
+            );
+        }
+    }
+
+    fn edit_trailing(&self, edits: &mut EditPlan<'static>) {
+        if self.content_end < self.body.len() {
+            edits.replace(
+                self.offset + self.content_end..self.offset + self.body.len(),
+                "",
+            );
+        }
+    }
+}
+
 struct LineScope<'a> {
     arguments: &'a [Range<usize>],
     argument_literals: &'a [Range<usize>],
@@ -287,6 +365,9 @@ struct LineScope<'a> {
     algorithm_unit: &'a str,
     environment_depths: &'a BTreeMap<usize, (&'a str, usize)>,
     namespace_ranges: &'a [Range<usize>],
+    package_prefixes: &'a BTreeMap<usize, String>,
+    package_splits: &'a [(Range<usize>, String)],
+    package_relative: &'a BTreeMap<usize, (usize, usize)>,
     branches: &'a BTreeMap<usize, usize>,
 }
 
@@ -444,7 +525,7 @@ impl<'a> IndentLayout<'a> {
         if source.contains(r"\CodeAfter") {
             let analysis = parsed.analysis(&config.config);
             for (marker, parent) in
-                crate::package_tables::code_after_markers(blocks, &config.config, &analysis)
+                crate::packages::tables::code_after_markers(blocks, &config.config, &analysis)
             {
                 let block = &blocks[marker];
                 let environment = &blocks[parent];
@@ -609,8 +690,12 @@ impl<'a> IndentLayout<'a> {
         let filecontents = scope.filecontents;
         let algorithm_lines = scope.algorithm_lines;
         let mut edits = crate::edit_plan::EditPlan::new();
+        for (range, replacement) in scope.package_splits {
+            edits.replace(range.clone(), replacement.clone());
+        }
         let mut cursor = IndentCursor::default();
         let mut blanks = 0usize;
+        let mut resolved_package_columns = BTreeMap::new();
         for (offset, line) in parsed.document.lines() {
             let start = line.len() - line.trim_start_matches([' ', '\t']).len();
             let first = offset + start;
@@ -652,54 +737,73 @@ impl<'a> IndentLayout<'a> {
                 blanks = 0;
                 continue;
             }
-            let ending = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            let body = &line[..line.len() - ending.len()];
-            let trimmed = super::trailing_content_end(body);
-            let content_end = if config.config.whitespace.remove_trailing
-                && !syntax::overlaps(&(offset + trimmed..offset + body.len()), protected)
-            {
-                trimmed
-            } else {
-                body.len()
-            };
-            if body.trim_matches([' ', '\t']).is_empty() {
+            let content = LineContent::new(config, protected, offset, line);
+            if content.is_blank() {
                 blanks += 1;
-                let maximum = config.config.whitespace.blank_lines.limit();
-                if maximum.is_some_and(|maximum| blanks > maximum) {
-                    edits.replace(offset..offset + line.len(), "");
-                } else if content_end < body.len() {
-                    edits.replace(offset + content_end..offset + body.len(), "");
-                }
+                content.edit_blank(
+                    &mut edits,
+                    blanks,
+                    config.config.whitespace.blank_lines.limit(),
+                );
                 continue;
             }
             blanks = 0;
             if in_preamble && preamble_argument.is_none() {
-                if content_end < body.len() {
-                    edits.replace(offset + content_end..offset + body.len(), "");
-                }
+                content.edit_trailing(&mut edits);
                 continue;
             }
-            let prefix = self.prefix(
+            let normal_prefix = self.prefix(
                 &mut cursor,
                 scope,
                 preamble_argument,
                 first,
                 algorithm_depth,
             );
+            let prefix = self.package_line_prefix(
+                scope,
+                offset,
+                normal_prefix,
+                &mut resolved_package_columns,
+            );
             if prefix.as_ref() != &line[..start] {
                 edits.replace(offset..offset + start, prefix.into_owned());
             }
-            if content_end < body.len() {
-                edits.replace(offset + content_end..offset + body.len(), "");
-            }
+            content.edit_trailing(&mut edits);
         }
         edits
+    }
+
+    fn package_line_prefix<'p>(
+        &self,
+        scope: &'p LineScope<'p>,
+        offset: usize,
+        normal_prefix: std::borrow::Cow<'p, str>,
+        resolved_columns: &mut BTreeMap<usize, usize>,
+    ) -> std::borrow::Cow<'p, str> {
+        let maximum = self.config.config.indent.maximum.unwrap_or(usize::MAX);
+        let normal_column =
+            crate::wrap::display_width(normal_prefix.as_ref(), 0, self.config.config.indent.width);
+        if scope
+            .package_relative
+            .values()
+            .any(|(plot_line, _)| *plot_line == offset)
+        {
+            resolved_columns.insert(offset, normal_column);
+        }
+        scope.package_prefixes.get(&offset).map_or_else(
+            || {
+                if let Some((plot_line, unit)) = scope.package_relative.get(&offset) {
+                    let plot_column = resolved_columns
+                        .get(plot_line)
+                        .copied()
+                        .unwrap_or(normal_column);
+                    std::borrow::Cow::Owned(" ".repeat((plot_column + unit).min(maximum)))
+                } else {
+                    normal_prefix
+                }
+            },
+            |prefix| std::borrow::Cow::Borrowed(prefix.as_str()),
+        )
     }
 
     fn prefix<'p>(

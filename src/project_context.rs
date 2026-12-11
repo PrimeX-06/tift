@@ -7,15 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::config::{ProjectConfig, ProjectDocumentEnd, ProtectConfig, SyntaxConfig};
+use crate::syntax::{self, TokenKind};
+use crate::{CompiledConfig, Config, FileKind};
 use ignore::WalkBuilder;
-use tift::config::{ProjectConfig, ProjectDocumentEnd, ProtectConfig, SyntaxConfig};
-use tift::syntax::{self, TokenKind};
-use tift::{CompiledConfig, Config, FileKind};
 
 use super::config_io::absolute;
 use super::project_cache::ProjectCache;
 use super::source_encoding::{Codec, EncodingProbe, OriginalBytes, SourceFile};
-#[path = "project_telemetry.rs"]
 mod telemetry;
 use telemetry::{ProjectMetrics, ProjectReports, ProjectTrace};
 
@@ -266,7 +265,7 @@ struct ImportSource {
 impl ImportSource {
     fn loader_at(&self, start: usize) -> Option<&(String, usize)> {
         self.loaders
-            .get_or_init(|| tift::source_model::SourceModel::loader_occurrences(&self.text))
+            .get_or_init(|| crate::source_model::SourceModel::loader_occurrences(&self.text))
             .get(&start)
     }
 }
@@ -1328,10 +1327,10 @@ struct InputGraph {
     source: SourceTape,
     inference: InferenceBuffer,
     declaration_index: syntax::DeclarationIndex,
-    alias_index: tift::source_model::ProjectAliasIndex,
+    alias_index: crate::source_model::ProjectAliasIndex,
     protection_run: Option<Arc<ProtectionRun>>,
     forecast: Option<Arc<OnceLock<Option<Arc<ProtectionRun>>>>>,
-    export_index: tift::source_model::ProjectExportIndex,
+    export_index: crate::source_model::ProjectExportIndex,
     exact_exports: Option<(usize, Arc<DeclarationSnapshot>)>,
     versions: DeclarationVersions,
     version_snapshot: Arc<DeclarationSnapshot>,
@@ -1426,7 +1425,7 @@ impl FileImports {
             if !delta.5.is_empty() {
                 syntax
                     .column_import_events
-                    .push(tift::config::ColumnImportEvent {
+                    .push(crate::config::ColumnImportEvent {
                         at,
                         loader: loader.clone(),
                         columns: delta.5,
@@ -1435,7 +1434,7 @@ impl FileImports {
             if !delta.4.is_empty() {
                 syntax
                     .verbatim_environment_events
-                    .push(tift::config::VerbatimEnvironmentEvent {
+                    .push(crate::config::VerbatimEnvironmentEvent {
                         at,
                         loader: loader.clone(),
                         environments: delta.4,
@@ -1443,28 +1442,28 @@ impl FileImports {
             }
             syntax
                 .environment_alias_events
-                .push(tift::config::EnvironmentAliasEvent {
+                .push(crate::config::EnvironmentAliasEvent {
                     at,
                     loader: loader.clone(),
                     aliases: delta.0,
                 });
             syntax
                 .environment_argument_events
-                .push(tift::config::EnvironmentArgumentEvent {
+                .push(crate::config::EnvironmentArgumentEvent {
                     at,
                     loader: loader.clone(),
                     arguments: delta.1,
                 });
             syntax
                 .package_load_events
-                .push(tift::config::PackageLoadEvent {
+                .push(crate::config::PackageLoadEvent {
                     at,
                     loader: loader.clone(),
                     packages: delta.2,
                 });
             syntax
                 .command_import_events
-                .push(tift::config::CommandImportEvent {
+                .push(crate::config::CommandImportEvent {
                     at,
                     loader,
                     commands: delta.3,
@@ -1499,8 +1498,8 @@ impl PrefixHash {
 struct InferredSyntax {
     syntax: SyntaxConfig,
     protect: ProtectConfig,
-    aliases: std::collections::BTreeMap<String, tift::config::EnvironmentAlias>,
-    arguments: std::collections::BTreeMap<String, tift::config::EnvironmentArguments>,
+    aliases: std::collections::BTreeMap<String, crate::config::EnvironmentAlias>,
+    arguments: std::collections::BTreeMap<String, crate::config::EnvironmentArguments>,
 }
 
 impl InferredSyntax {
@@ -1570,7 +1569,7 @@ impl DeclarationBoundary {
 struct LiteralInputState {
     end: usize,
     options: Arc<Config>,
-    index: tift::literal_expansion::LiteralExpansionIndex,
+    index: crate::literal_expansion::LiteralExpansionIndex,
 }
 
 impl DeclarationMemo {
@@ -1847,7 +1846,7 @@ impl ProjectInputs {
     }
 }
 
-type DeclarationSnapshot = tift::source_model::ProjectExports;
+type DeclarationSnapshot = crate::source_model::ProjectExports;
 mod declaration_versions;
 use declaration_versions::DeclarationVersions;
 
@@ -2106,7 +2105,7 @@ impl InputGraph {
                         candidate,
                         disabled,
                     )?;
-                    tift::literal_expansion::LiteralExpansionIndex::build(
+                    crate::literal_expansion::LiteralExpansionIndex::build(
                         &self.source,
                         base,
                         &ranges,
@@ -2120,7 +2119,7 @@ impl InputGraph {
                     candidate,
                     disabled,
                 )?;
-                tift::literal_expansion::LiteralExpansionIndex::build(&self.source, base, &ranges)
+                crate::literal_expansion::LiteralExpansionIndex::build(&self.source, base, &ranges)
             };
             let expanded = index.expand(expression, end);
             self.literal_inputs_index = Some(LiteralInputState {
@@ -2213,23 +2212,11 @@ impl InputGraph {
             };
             let name = name.trim_end_matches('*');
             if !scalar_binding_command(name)
+                && !crate::literal_expansion::definition_command(name)
                 && !matches!(
                     name,
-                    "def"
-                        | "gdef"
-                        | "edef"
-                        | "xdef"
-                        | "let"
+                    "let"
                         | "futurelet"
-                        | "newcommand"
-                        | "renewcommand"
-                        | "providecommand"
-                        | "NewDocumentCommand"
-                        | "RenewDocumentCommand"
-                        | "ProvideDocumentCommand"
-                        | "DeclareDocumentCommand"
-                        | "DeclareRobustCommand"
-                        | "DeclareMathOperator"
                         | "newenvironment"
                         | "renewenvironment"
                         | "NewDocumentEnvironment"
@@ -2510,7 +2497,7 @@ impl InputGraph {
         &mut self,
         config: &Config,
         location: DeclarationBoundary,
-    ) -> Result<(Arc<Config>, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+    ) -> Result<(Arc<Config>, bool, syntax::DeclarationReuseBoundary), crate::FormatError> {
         self.restore_index(config);
         let started = self.metrics.as_ref().map(|_| Instant::now());
         let mut reader_elapsed = None;
@@ -2598,7 +2585,7 @@ impl InputGraph {
         config: &Config,
         started: Option<Instant>,
         reader_elapsed: &mut Option<Duration>,
-    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), crate::FormatError> {
         let end = self.source.len();
         self.source.full.push('\n');
         let inferred_source = self.inference.prefix(&self.source, end);
@@ -2646,7 +2633,7 @@ impl InputGraph {
     fn scan_with_current_exports(
         &mut self,
         config: &Config,
-    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), tift::FormatError> {
+    ) -> Result<(Config, bool, syntax::DeclarationReuseBoundary), crate::FormatError> {
         if !self.source.has_compactions()
             && let Some((end, exports)) = &self.exact_exports
             && *end == self.source.len()
@@ -3465,14 +3452,14 @@ impl InputFrame {
         let Some(segment) = self.file.text.get(self.cursor..limit) else {
             return;
         };
-        if !tift::layout::has_document_end(segment) {
+        if !crate::layout::has_document_end(segment) {
             return;
         }
         let mut expanded = graph.source.to_string();
         let offset = expanded.len();
         expanded.push_str(segment);
         if let Some(close) =
-            tift::layout::project_document_close_in(&expanded, opener, offset, config)
+            crate::layout::project_document_close_in(&expanded, opener, offset, config)
             && close > offset
         {
             let local_end = self.cursor + close - offset;
@@ -3881,7 +3868,7 @@ fn wrapper_chapter_call(graph: &PreparedGraph, path: &Path, config: &Config) -> 
     let body = graph.preamble_end?;
     let config = macro_protected_config(config);
     let protected = syntax::protected_ranges(source, &config).ok()?;
-    let model = tift::source_model::SourceModel::with_ranges(source, &config, &protected);
+    let model = crate::source_model::SourceModel::with_ranges(source, &config, &protected);
     let declarations = model.declarations();
     let mut group_depth = 0usize;
     for token in model
@@ -3889,7 +3876,7 @@ fn wrapper_chapter_call(graph: &PreparedGraph, path: &Path, config: &Config) -> 
         .iter()
         .filter(|token| token.span.start >= body)
     {
-        use tift::source_model::SourceTokenKind;
+        use crate::source_model::SourceTokenKind;
         match token.kind {
             SourceTokenKind::OpenGroup => group_depth += 1,
             SourceTokenKind::CloseGroup => group_depth = group_depth.saturating_sub(1),

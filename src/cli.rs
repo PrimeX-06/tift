@@ -4,19 +4,18 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::layout::StageTrace;
+use crate::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 use clap::Parser;
 use ignore::WalkBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use similar::TextDiff;
-use tift::layout::StageTrace;
-use tift::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 
 use crate::{
     cache_retention, config_io, git_changes, persistent_cache, project_context, source_encoding,
 };
 
-#[path = "project_init.rs"]
-mod project_init;
+mod init;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -91,7 +90,7 @@ struct Args {
         value_name = "RANGES",
         help_heading = "Input and output"
     )]
-    lines: Option<tift::LineRanges>,
+    lines: Option<crate::LineRanges>,
     /// Format added or modified worktree lines since a Git revision, including new
     /// non-ignored files.
     #[arg(
@@ -367,7 +366,7 @@ impl Args {
 
 struct Job {
     path: PathBuf,
-    ranges: Option<tift::LineRanges>,
+    ranges: Option<crate::LineRanges>,
     input: Arc<source_encoding::SourceFile>,
     kind: FileKind,
     config: Arc<CompiledConfig>,
@@ -456,7 +455,7 @@ struct Work {
     encoded: Option<Vec<u8>>,
     differs: bool,
     trace: Vec<StageTrace>,
-    details: Vec<tift::trace::DetailTrace>,
+    details: Vec<crate::trace::DetailTrace>,
     cache_status: persistent_cache::Status,
 }
 
@@ -483,7 +482,7 @@ struct DeferredResult {
 }
 
 enum ReportDetails {
-    Direct(Vec<tift::trace::DetailTrace>),
+    Direct(Vec<crate::trace::DetailTrace>),
     Spooled(SpoolSpan),
 }
 
@@ -771,14 +770,14 @@ fn execute(args: &Args) -> Result<i32, String> {
     use clap::CommandFactory;
 
     if let Some(ProjectCommand::Init { path, no_cache }) = &args.command {
-        return project_init::run(path, *no_cache).map(|()| 0);
+        return init::run(path, *no_cache).map(|()| 0);
     }
     if let Some(root) = &args.maintain_cache {
         cache_retention::scheduled(root).map_err(|error| format!("{}: {error}", root.display()))?;
         return Ok(0);
     }
     if args.dump_config {
-        let config = tift::Config::default_toml().map_err(|error| error.to_string())?;
+        let config = crate::Config::default_toml().map_err(|error| error.to_string())?;
         let stdout = io::stdout();
         let mut output = stdout.lock();
         output
@@ -1117,7 +1116,7 @@ fn prepare_work(
     file: ProjectFile,
     config: FileConfig<'_>,
     args: &Args,
-    ranges: Option<tift::LineRanges>,
+    ranges: Option<crate::LineRanges>,
     cache: &persistent_cache::PersistentCache,
 ) -> Result<PreparedWork, String> {
     let input = file.input.expect("loaded input");
@@ -1635,7 +1634,7 @@ fn format_job(
 type CachedFormat = (
     FormatOutput,
     Vec<StageTrace>,
-    Vec<tift::trace::DetailTrace>,
+    Vec<crate::trace::DetailTrace>,
     persistent_cache::Status,
 );
 
@@ -1644,9 +1643,9 @@ fn format_cached_source(
     kind: FileKind,
     config: &CompiledConfig,
     args: &Args,
-    ranges: Option<&tift::LineRanges>,
+    ranges: Option<&crate::LineRanges>,
     cache: Option<&persistent_cache::Request>,
-) -> Result<CachedFormat, tift::FormatError> {
+) -> Result<CachedFormat, crate::FormatError> {
     let Some(cache) = cache else {
         let (output, trace, details) = format_source(source, kind, config, args, ranges)?;
         return Ok((output, trace, details, persistent_cache::Status::Bypassed));
@@ -1678,7 +1677,8 @@ fn format_cached_source(
     }
     if let Some((request, ranges)) = selected_request.as_ref().zip(ranges) {
         let bare = source.strip_prefix('\u{feff}').unwrap_or(source);
-        if let Some(mut output) = tift::ranges::try_format_ranges(bare, kind, config, ranges)? {
+        if let Some(mut output) = crate::ranges::format_local_selection(bare, kind, config, ranges)?
+        {
             if bare.len() != source.len() {
                 restore_bom(&mut output);
             }
@@ -1704,7 +1704,7 @@ fn format_cached_source(
 fn project_range_output(
     source: &str,
     mut full: FormatOutput,
-    ranges: &tift::LineRanges,
+    ranges: &crate::LineRanges,
     kind: FileKind,
     config: &CompiledConfig,
 ) -> FormatOutput {
@@ -1716,11 +1716,11 @@ fn project_range_output(
             diagnostic.span.start = diagnostic.span.start.saturating_sub(3);
             diagnostic.span.end = diagnostic.span.end.saturating_sub(3);
         }
-        let mut output = tift::ranges::restrict_formatted(bare, full, ranges, kind, config);
+        let mut output = crate::ranges::restrict_formatted(bare, full, ranges, kind, config);
         restore_bom(&mut output);
         return output;
     }
-    tift::ranges::restrict_formatted(source, full, ranges, kind, config)
+    crate::ranges::restrict_formatted(source, full, ranges, kind, config)
 }
 
 fn restore_bom(output: &mut FormatOutput) {
@@ -1736,51 +1736,32 @@ fn format_source(
     kind: FileKind,
     config: &CompiledConfig,
     args: &Args,
-    ranges: Option<&tift::LineRanges>,
-) -> Result<(FormatOutput, Vec<StageTrace>, Vec<tift::trace::DetailTrace>), tift::FormatError> {
-    let format = |text: &str, shared: Option<&Arc<String>>| {
-        if let Some(ranges) = ranges {
-            let (output, stages) = if args.trace || args.trace_detail {
-                match shared {
-                    Some(input) => {
-                        tift::ranges::format_ranges_shared_traced(input, kind, config, ranges)?
-                    }
-                    None => tift::ranges::format_ranges_traced(text, kind, config, ranges)?,
-                }
-            } else {
-                let output = match shared {
-                    Some(input) => tift::ranges::format_ranges_shared(input, kind, config, ranges)?,
-                    None => tift::format_ranges(text, kind, config, ranges)?,
-                };
-                (output, Vec::new())
-            };
-            let details = if args.trace_detail {
-                tift::trace::stage_changes("selection", text, &output.text, config)
-            } else {
-                Vec::new()
-            };
-            Ok((output, stages, details))
-        } else if args.trace_detail {
-            shared.map_or_else(
-                || tift::layout::format_document_detailed(text, kind, config),
-                |input| tift::layout::format_document_shared_detailed(input, kind, config),
-            )
-        } else if args.trace {
-            let (output, stages) = match shared {
-                Some(input) => tift::layout::format_document_shared_traced(input, kind, config)?,
-                None => tift::layout::format_document_traced(text, kind, config)?,
-            };
-            Ok((output, stages, Vec::new()))
-        } else {
-            let output = match shared {
-                Some(input) => tift::layout::format_document_shared(input, kind, config)?,
-                None => tift::format(text, kind, config)?,
-            };
-            Ok((output, Vec::new(), Vec::new()))
-        }
+    ranges: Option<&crate::LineRanges>,
+) -> Result<
+    (
+        FormatOutput,
+        Vec<StageTrace>,
+        Vec<crate::trace::DetailTrace>,
+    ),
+    crate::FormatError,
+> {
+    use crate::layout::{DocumentInput, TraceLevel};
+    let level = if args.trace_detail {
+        TraceLevel::Detailed
+    } else if args.trace {
+        TraceLevel::Stages
+    } else {
+        TraceLevel::Off
+    };
+    let format = |input: DocumentInput<'_>| {
+        let report = match ranges {
+            Some(ranges) => crate::ranges::format_selection(input, kind, config, ranges, level)?,
+            None => crate::layout::format_input(input, kind, config, level)?,
+        };
+        Ok((report.output, report.stages, report.details))
     };
     if let Some(bare) = source.strip_prefix('\u{feff}') {
-        let (mut formatted, mut trace, mut details) = format(bare, None)?;
+        let (mut formatted, mut trace, mut details) = format(DocumentInput::Borrowed(bare))?;
         restore_bom(&mut formatted);
         for stage in &mut trace {
             stage.input_bytes += 3;
@@ -1796,7 +1777,7 @@ fn format_source(
         }
         Ok((formatted, trace, details))
     } else {
-        format(source, Some(source))
+        format(DocumentInput::Shared(Arc::clone(source)))
     }
 }
 
@@ -1896,7 +1877,7 @@ fn print_trace(path: &Path, trace: &[StageTrace]) {
     }
 }
 
-fn print_detail_trace(path: &Path, details: &[tift::trace::DetailTrace]) {
+fn print_detail_trace(path: &Path, details: &[crate::trace::DetailTrace]) {
     if !details.is_empty() {
         let _ = write_detail_trace(&mut io::stderr().lock(), path, details);
     }
@@ -1905,7 +1886,7 @@ fn print_detail_trace(path: &Path, details: &[tift::trace::DetailTrace]) {
 fn write_detail_trace(
     output: &mut impl Write,
     path: &Path,
-    details: &[tift::trace::DetailTrace],
+    details: &[crate::trace::DetailTrace],
 ) -> io::Result<()> {
     for event in details {
         writeln!(
@@ -1961,7 +1942,7 @@ fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
 fn map_report_spans(
     input: &source_encoding::SourceFile,
     diagnostics: &mut [Diagnostic],
-    details: &mut [tift::trace::DetailTrace],
+    details: &mut [crate::trace::DetailTrace],
 ) {
     input.original_spans(
         diagnostics

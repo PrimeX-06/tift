@@ -830,11 +830,11 @@ impl DeclarationCommand<'_> {
                 finish = declaration.span.end;
                 declarations.push(declaration);
             } else if let Some(declaration) =
-                crate::package_environments::verbatim_declaration(source, base, end)
+                crate::packages::environments::verbatim_declaration(source, base, end)
             {
                 finish = declaration.end;
                 if declaration.terminator
-                    == crate::package_environments::VerbatimTerminator::AnyPosition
+                    == crate::packages::environments::VerbatimTerminator::AnyPosition
                 {
                     for name in declaration.names {
                         declarations.push(ContextDeclaration {
@@ -877,7 +877,7 @@ impl DeclarationCommand<'_> {
             (0..3).all(|_| syntax::context_argument(source, &mut after, b'{', b'}').is_some())
         } else {
             syntax::context_box_declaration(source, cursor, base, end).is_some()
-                || crate::package_environments::verbatim_declaration(source, base, end).is_some()
+                || crate::packages::environments::verbatim_declaration(source, base, end).is_some()
         }
     }
 }
@@ -1504,7 +1504,7 @@ fn declaration_context_reader_complete(
         (0..3).all(|_| syntax::context_argument(source, &mut after, b'{', b'}').is_some())
     } else {
         syntax::context_box_declaration(source, cursor, base, end).is_some()
-            || crate::package_environments::verbatim_declaration(source, base, end).is_some()
+            || crate::packages::environments::verbatim_declaration(source, base, end).is_some()
     }
 }
 

@@ -65,7 +65,7 @@ pub enum OriginalBytes {
 }
 
 impl OriginalBytes {
-    pub(super) fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Text(text) => text.as_bytes(),
             Self::Encoded(bytes) => bytes,
@@ -97,7 +97,7 @@ pub struct EncodingProbe {
 }
 
 impl EncodingProbe {
-    pub(super) fn new(path: &Path, bytes: &[u8], inspect_header: bool) -> Self {
+    pub(crate) fn new(path: &Path, bytes: &[u8], inspect_header: bool) -> Self {
         let bom = if bytes.starts_with(&[0xff, 0xfe]) {
             Some(Codec::Utf16Le)
         } else if bytes.starts_with(&[0xfe, 0xff]) {
@@ -122,7 +122,7 @@ impl EncodingProbe {
         }
     }
 
-    pub(super) fn inherited(&self, bytes: &[u8], label: &str) -> Result<Option<Codec>, String> {
+    pub(crate) fn inherited(&self, bytes: &[u8], label: &str) -> Result<Option<Codec>, String> {
         if self.binary_pgf || !matches!(self.declared, Ok(None)) {
             return Ok(None);
         }
@@ -145,7 +145,7 @@ impl EncodingProbe {
 }
 
 impl SourceFile {
-    pub(super) fn pgf_image(path: &Path, bytes: &[u8]) -> bool {
+    pub(crate) fn pgf_image(path: &Path, bytes: &[u8]) -> bool {
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pgf"))
             && bytes.starts_with(b"PGF")
@@ -155,7 +155,7 @@ impl SourceFile {
                 .take(13)
                 .any(|byte| byte.is_ascii_control() && !byte.is_ascii_whitespace())
     }
-    pub(super) fn buffer(
+    pub(crate) fn buffer(
         path: &Path,
         bytes: Vec<u8>,
         project_label: Option<&str>,
@@ -187,7 +187,7 @@ impl SourceFile {
         }
         Self::decode_snapshot(path, bytes, None, None).map_err(|(error, _)| error)
     }
-    pub(super) fn validate_label(label: &str) -> Result<(), String> {
+    pub(crate) fn validate_label(label: &str) -> Result<(), String> {
         Codec::for_label(label, Some(Codec::Utf16Le)).map(|_| ())
     }
 
@@ -205,7 +205,7 @@ impl SourceFile {
         Self::decode_probed(path, bytes, input_default, explicit, &probe)
     }
 
-    pub(super) fn decode_probed(
+    pub(crate) fn decode_probed(
         path: &Path,
         bytes: Vec<u8>,
         input_default: Option<&str>,
@@ -239,7 +239,7 @@ impl SourceFile {
         })
     }
 
-    pub(super) fn decode_inherited(
+    pub(crate) fn decode_inherited(
         original: OriginalBytes,
         codec: Codec,
         primary: Option<&Arc<Self>>,
@@ -314,12 +314,12 @@ impl SourceFile {
             let codec = Codec::Legacy(encoding_rs::ISO_2022_JP);
             (codec, EncodingFallback::Default(codec))
         } else if bootstrap.is_none() && std::str::from_utf8(bytes).is_err() {
-            if tift::FileKind::from_path(path) == Some(tift::FileKind::Ist)
+            if crate::FileKind::from_path(path) == Some(crate::FileKind::Ist)
                 && !bytes.starts_with(b"\xef\xbb\xbf")
                 && !bytes.contains(&0)
             {
                 (Codec::Latin1, EncodingFallback::Default(Codec::Latin1))
-            } else if tift::FileKind::from_path(path) == Some(tift::FileKind::Dtx) {
+            } else if crate::FileKind::from_path(path) == Some(crate::FileKind::Dtx) {
                 (
                     docstrip_codec(&String::from_utf8_lossy(bytes)).unwrap_or(Codec::Utf8),
                     EncodingFallback::DocstripDeclaration,
@@ -337,11 +337,11 @@ impl SourceFile {
         Ok((codec, fallback))
     }
 
-    pub(super) const fn codec(&self) -> Codec {
+    pub(crate) const fn codec(&self) -> Codec {
         self.codec
     }
 
-    pub(super) fn shared_bytes(&self) -> OriginalBytes {
+    pub(crate) fn shared_bytes(&self) -> OriginalBytes {
         self.original
             .clone()
             .unwrap_or_else(|| OriginalBytes::Text(Arc::clone(&self.text)))
@@ -394,7 +394,7 @@ impl SourceFile {
     }
 
     /// Translate a whole batch of diagnostic and trace ranges, including any BOM.
-    pub(super) fn original_spans<'a>(
+    pub(crate) fn original_spans<'a>(
         &self,
         mut ranges: impl Iterator<Item = &'a mut Range<usize>>,
     ) {
@@ -740,16 +740,16 @@ fn cjk_document_codec(source: &str) -> Option<Codec> {
         regex::Regex::new(r"\A\s*(?:\[[a-zA-Z0-9-]+\]\s*)?\{([a-zA-Z0-9_-]+)\}")
             .expect("CJK encoding argument")
     });
-    let config = tift::Config::default();
-    let syntax = tift::syntax::compile(&config.syntax).ok()?;
+    let config = crate::Config::default();
+    let syntax = crate::syntax::compile(&config.syntax).ok()?;
     let mut selected = None;
     let mut active = None;
     let mut outside = 0;
-    let ranges = tift::syntax::protected_ranges_with_syntax(source, &config, &syntax).ok()?;
-    for token in tift::syntax::lex_layout_ranges(source, &config, &syntax, &ranges).ok()? {
+    let ranges = crate::syntax::protected_ranges_with_syntax(source, &config, &syntax).ok()?;
+    for token in crate::syntax::lex_layout_ranges(source, &config, &syntax, &ranges).ok()? {
         if !matches!(
             token.kind,
-            tift::syntax::TokenKind::BeginEnvironment | tift::syntax::TokenKind::EndEnvironment
+            crate::syntax::TokenKind::BeginEnvironment | crate::syntax::TokenKind::EndEnvironment
         ) {
             continue;
         }

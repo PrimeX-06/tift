@@ -67,7 +67,14 @@ pub fn format_snippet(
                 )
             }
         };
-        crate::format(source, kind, config).map_err(|error| JsError::new(&error.to_string()))
+        crate::format_input(
+            crate::DocumentInput::Borrowed(source),
+            kind,
+            config,
+            crate::TraceLevel::Off,
+        )
+        .map(|report| report.output)
+        .map_err(|error| JsError::new(&error.to_string()))
     })?;
     let error = output
         .diagnostics

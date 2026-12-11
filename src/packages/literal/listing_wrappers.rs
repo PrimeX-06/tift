@@ -251,14 +251,14 @@ pub fn inline_end(
             crate::layout::signature_argument_ranges(source, cursor..source.len(), "om".bytes())
                 .last()?
                 .end;
-        return crate::code_package_syntax::inline_code_end(source, "Verb", cursor);
+        return crate::packages::code::inline_code_end(source, "Verb", cursor);
     }
     if name == "PDInline" && context.has_package("packdoc")
         || name == "tdoclatexin" && context.has_package("tutodoc")
     {
-        return crate::code_package_syntax::generated_inline_end(
+        return crate::packages::code::generated_inline_end(
             source,
-            crate::code_package_syntax::GeneratedInlineKind::Minted,
+            crate::packages::code::GeneratedInlineKind::Minted,
             cursor,
         );
     }

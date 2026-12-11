@@ -1,8 +1,8 @@
 use super::DeclarationSnapshot;
+use crate::config::{EnvironmentAlias, EnvironmentArguments, ImportedCommand, VerbatimTerminator};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tift::config::{EnvironmentAlias, EnvironmentArguments, ImportedCommand, VerbatimTerminator};
 
 type History<T> = BTreeMap<String, Vec<(usize, BindingEdit<T>)>>;
 

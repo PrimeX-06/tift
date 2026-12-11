@@ -95,10 +95,6 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     }
 }
 
-pub fn is_metadata_command(name: &str) -> bool {
-    command_signature(name).is_some()
-}
-
 fn arguments(source: &str, end: usize, shape: &str) -> Option<Vec<Range<usize>>> {
     let ranges = crate::layout::signature_argument_ranges(source, end..source.len(), shape.bytes());
     (ranges
@@ -267,3 +263,5 @@ pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>>
     }
     ranges
 }
+
+metadata_from_lookup!(command_signature);

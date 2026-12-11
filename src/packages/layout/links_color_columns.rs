@@ -4,8 +4,6 @@
 //! Interleaved options and conditional arity are resolved at each invocation.
 //! The caller applies explicit configuration and source declarations first.
 
-use crate::config::CommandRule;
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Indent only complete, parameterless definitions inside the bookmark hook.
@@ -77,32 +75,8 @@ pub fn invocation_signature(source: &str, cursor: usize, name: &str) -> Option<&
     Some("omo")
 }
 
-macro_rules! command_signatures {
-    ($( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
-        fn fixed_command_signature(name: &str) -> Option<&'static str> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => $signature, )+
-                _ => return None,
-            })
-        }
-
-        pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
-            $(
-                let arguments = $signature.bytes().filter(|&slot| slot == b'm').count();
-                let optional_arguments = $signature.contains('o');
-                for name in [$($name),+] {
-                    commands.insert(name.into(), CommandRule {
-                        arguments: Some(arguments),
-                        optional_arguments,
-                        ..Default::default()
-                    });
-                }
-            )+
-        }
-    };
-}
-
 command_signatures! {
+    fixed_command_signature;
     // paracol.sty:2127--2138,2484--2487,2520--2528,2660--2668.
     "columnratio" | "setcolumnwidth" | "marginparthreshold" => "mo",
     "definecolumnpreamble" => "mm",

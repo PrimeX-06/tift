@@ -269,7 +269,7 @@ impl MathModes {
             if special || environment {
                 let mut body = block.body.clone();
                 if environment {
-                    let signature = crate::additional_package_syntax::header_signature(&block.name)
+                    let signature = crate::packages::equation_floats::header_signature(&block.name)
                         .or_else(|| math::header_signature(&block.name))
                         .or_else(|| match block.name.trim_end_matches('*') {
                             "array" | "subarray" | "alignedat" => Some("om"),

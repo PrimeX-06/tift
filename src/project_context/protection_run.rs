@@ -365,7 +365,7 @@ impl ProtectionRun {
             self.read_state(
                 cut,
                 &mut syntax::DeclarationIndex::default(),
-                &mut tift::source_model::ProjectExportIndex::default(),
+                &mut crate::source_model::ProjectExportIndex::default(),
             )
         })?
     }
@@ -374,7 +374,7 @@ impl ProtectionRun {
         &self,
         source: &str,
         reader: &syntax::DeclarationIndex,
-        exports: &mut tift::source_model::ProjectExportIndex,
+        exports: &mut crate::source_model::ProjectExportIndex,
     ) -> Option<Arc<PredictionState>> {
         let cut = self.cut_at(source)?;
         if !cut.infer || !cut.prefetch {
@@ -416,7 +416,7 @@ impl ProtectionRun {
         &self,
         cut: &Cut,
         reader: &mut syntax::DeclarationIndex,
-        exports: &mut tift::source_model::ProjectExportIndex,
+        exports: &mut crate::source_model::ProjectExportIndex,
     ) -> Option<Arc<PredictionState>> {
         let ranges = self.ranges(cut)?;
         let source = self.tape.prefix(cut.end)?;
@@ -438,7 +438,7 @@ impl ProtectionRun {
         &self,
         source: &str,
         reader: &syntax::DeclarationIndex,
-        exports: &mut tift::source_model::ProjectExportIndex,
+        exports: &mut crate::source_model::ProjectExportIndex,
     ) -> Option<Arc<super::DeclarationSnapshot>> {
         let cut = self.cut_at(source)?;
         if cut.infer && cut.prefetch {
@@ -504,7 +504,7 @@ impl ProtectionRun {
 
     fn fill_chunk<'cut>(&self, cuts: impl Iterator<Item = &'cut Cut>) {
         let mut reader = syntax::DeclarationIndex::default();
-        let mut exports = tift::source_model::ProjectExportIndex::default();
+        let mut exports = crate::source_model::ProjectExportIndex::default();
         let mut prior_options = None;
         for cut in cuts {
             if self.cancelled.load(Ordering::Relaxed) {
