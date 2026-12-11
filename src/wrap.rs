@@ -476,12 +476,16 @@ pub(crate) fn prose_spacing(
     let declared_commands = analysis.declared_commands();
     let declared_environments = analysis.declared_environments();
     let mut opaque = parsed.protected.clone();
+    let mut inline_math = Vec::new();
     let mut body = 0..source.len();
     if needs_environments {
         let Ok(environments) = parsed.environment_ranges(&config.config) else {
             return Ok(RuleEdits::default());
         };
         for environment in environments {
+            if typography && environment.name == "math" {
+                inline_math.push(environment.begin.start..environment.end.end);
+            }
             if environment.name == "exe" && source[environment.body.clone()].contains(r"\gll") {
                 let mut start = environment.body.start;
                 let mut remaining = 0;
@@ -498,10 +502,20 @@ pub(crate) fn prose_spacing(
                     start += line.len();
                 }
             }
-            if environment.name == "document" {
+            if environment.name == "document" && !typography {
                 body = environment.body.clone();
             }
-            if is_non_prose_environment(&environment.name, config)
+            if typography && crate::packages::tables::is_box(&environment.name) {
+                let header = crate::layout::environment_header_end(
+                    source,
+                    environment.body.clone(),
+                    &environment.name,
+                    &config.config,
+                    &analysis,
+                );
+                opaque.push(environment.begin.start..header);
+                opaque.push(environment.end.clone());
+            } else if is_non_prose_environment(&environment.name, config)
                 || crate::packages::tables::is_table(&environment.name)
                 || declared_environments.contains(&environment.name)
                 || grammar
@@ -517,13 +531,16 @@ pub(crate) fn prose_spacing(
         if has_deferred_space_setter(source, &parsed.protected) {
             return Ok(RuleEdits::default());
         }
-        let wrappers = add_inline_atoms_to_merged(
+        let mut wrappers = add_inline_atoms_to_merged(
             source,
             &mut opaque,
             &config.config,
             declared_commands,
             true,
         );
+        for range in inline_math {
+            wrappers.record_math(range);
+        }
         return Ok(RuleEdits {
             edits: typography::spacing(source, body, &opaque, &config.config.whitespace, &wrappers),
             reads: std::iter::once(0..source.len()).collect(),
@@ -1463,14 +1480,47 @@ fn default_text_commands() -> &'static [String] {
 
 fn standard_arguments(
     source: &str,
-    mut cursor: usize,
+    cursor: usize,
     name: &str,
     protected: &[Range<usize>],
 ) -> Option<Vec<Range<usize>>> {
     if package_text::command(name) {
         return None;
     }
-    let mut segments = text_argument_signature(name)?;
+    text_arguments(
+        source,
+        cursor,
+        text_argument_signature(name)?,
+        protected,
+        false,
+    )
+}
+
+fn typography_arguments(
+    source: &str,
+    cursor: usize,
+    name: &str,
+    protected: &[Range<usize>],
+) -> Option<Vec<Range<usize>>> {
+    let segments: &[&str] = match name.trim_end_matches('*') {
+        "caption" | "title" | "subtitle" | "institute" | "date" | "section" | "subsection"
+        | "subsubsection" | "chapter" | "part" | "paragraph" | "subparagraph" | "frametitle" => {
+            &["om"]
+        }
+        "texttt" | "textmd" | "framesubtitle" | "ensuremath" => &["m"],
+        "addcontentsline" => &["mmm"],
+        _ => return standard_arguments(source, cursor, name, protected),
+    };
+    text_arguments(source, cursor, segments, protected, true)
+}
+
+fn text_arguments(
+    source: &str,
+    mut cursor: usize,
+    mut segments: &[&str],
+    protected: &[Range<usize>],
+    printed_options: bool,
+) -> Option<Vec<Range<usize>>> {
     if matches!(segments, ["om", "om"]) {
         let star = crate::trivia::skip(source, cursor);
         if source.as_bytes().get(star) == Some(&b'*') {
@@ -1496,6 +1546,9 @@ fn standard_arguments(
                 return None;
             }
             cursor = balanced_end(source, start, open, close, protected)?;
+            if slot == b'o' && printed_options {
+                bodies.push(start + 1..cursor - 1);
+            }
         }
         bodies.push(start + 1..cursor - 1);
     }
@@ -3978,6 +4031,27 @@ fn balanced_end(
     None
 }
 
+fn href_display_argument(source: &str, start: usize) -> Option<(Range<usize>, usize)> {
+    let ("href", mut cursor) = crate::syntax::command_at(source, start)? else {
+        return None;
+    };
+    cursor = crate::trivia::skip(source, cursor);
+    if source.as_bytes().get(cursor) == Some(&b'[') {
+        cursor = balanced_end(source, cursor, b'[', b']', &[])?;
+        cursor = crate::trivia::skip(source, cursor);
+    }
+    if source.as_bytes().get(cursor) != Some(&b'{') {
+        return None;
+    }
+    let target_end = balanced_end(source, cursor, b'{', b'}', &[])?;
+    let display_start = crate::trivia::skip(source, target_end);
+    if source.as_bytes().get(display_start) != Some(&b'{') {
+        return None;
+    }
+    let display_end = balanced_end(source, display_start, b'{', b'}', &[])?;
+    Some((display_start + 1..display_end - 1, display_end))
+}
+
 fn math_end(source: &str, start: usize, delimiter: &str, protected: &[Range<usize>]) -> usize {
     let mut position = start;
     while position < source.len() {
@@ -4042,6 +4116,9 @@ fn add_inline_atoms_to_merged(
                     "\\]"
                 };
                 position = math_end(source, position + 2, close, protected);
+                if close == "\\)" && source[start + 2..position].ends_with(close) {
+                    commands.wrappers.record_math(start..position);
+                }
                 ranges.push(start..position);
                 optional_argument = false;
             }
@@ -4076,6 +4153,9 @@ fn add_inline_atoms_to_merged(
                     "$"
                 };
                 position = math_end(source, position + delimiter.len(), delimiter, protected);
+                if delimiter == "$" && source[start + 1..position].ends_with(delimiter) {
+                    commands.wrappers.record_math(start..position);
+                }
                 ranges.push(start..position);
                 optional_argument = false;
             }
@@ -4119,24 +4199,53 @@ impl InlineCommands<'_> {
             return (start + 1, false);
         };
         let base = name.trim_end_matches('*');
+        let builtin = !self.declared_commands.contains(base)
+            && !self.config.syntax.commands.contains_key(base);
+        if self.expose_text_arguments
+            && self.config.whitespace.pangu
+            && builtin
+            && name == "href"
+            && let Some((body, command_end)) = href_display_argument(source, start)
+        {
+            ranges.push(start..body.start);
+            ranges.push(body.end..command_end);
+            self.wrappers.record(start, &body);
+            self.wrappers
+                .record_edges(start, command_end, body.clone(), body.clone());
+            return (body.start, false);
+        }
+        if self.expose_text_arguments
+            && name == "ensuremath"
+            && builtin
+            && let Some(body) = typography_arguments(source, end, name, &ranges[..protected_count])
+                .and_then(|bodies| bodies.first().cloned())
+        {
+            let command_end = body.end + 1;
+            ranges.push(start..command_end);
+            self.wrappers.record_math(start..command_end);
+            return (command_end, false);
+        }
         if self.expose_text_arguments
             && !self.declared_commands.contains(base)
             && !self.config.syntax.commands.contains_key(base)
-            && let Some(bodies) = standard_arguments(
-                source,
-                end,
-                if self.config.whitespace.pangu && matches!(name, "texttt" | "textmd") {
-                    "textrm"
-                } else {
-                    name
-                },
-                &ranges[..protected_count],
-            )
+            && let Some(bodies) = (if self.config.whitespace.pangu {
+                typography_arguments
+            } else {
+                standard_arguments
+            })(source, end, name, &ranges[..protected_count])
         {
             if self.config.whitespace.pangu
                 && (crate::source_model::printed_command(base) || base == "underline")
             {
                 self.wrappers.record(start, &bodies[0]);
+            }
+            if self.config.whitespace.pangu
+                && (crate::source_model::printed_command(base)
+                    || matches!(base, "underline" | "textcolor"))
+                && let (Some(first), Some(last)) = (bodies.first(), bodies.last())
+            {
+                self.wrappers
+                    .record_edges(start, last.end + 1, first.clone(), last.clone());
             }
             let mut prefix = start;
             for body in &bodies {

@@ -239,12 +239,18 @@ impl RowScanner {
         if self.depth == 0
             && self.rows.at_row_start()
             && bytes[self.cursor] == b'\\'
-            && let Some(end) = standalone_rule_end(source, self.cursor, range.end, environment)
-                .or_else(|| {
-                    intertext
-                        .then(|| equation_labels::intertext_end(source, self.cursor, range.end))
-                        .flatten()
-                })
+            && let Some(end) = standalone_rule_end(
+                source,
+                self.cursor,
+                range.end,
+                environment,
+                self.row_start == range.start,
+            )
+            .or_else(|| {
+                intertext
+                    .then(|| equation_labels::intertext_end(source, self.cursor, range.end))
+                    .flatten()
+            })
             && (source[self.row_start..self.cursor].trim().is_empty()
                 || (rule.settings.align_by_section
                     || packages::tables::is_table(environment)
@@ -484,8 +490,14 @@ fn trailing_diagram_arrows(
 /// Standalone table rules sit between logical rows. Their source stays outside
 /// the following first cell, including rule parameters and any trailing
 /// comment.
-fn standalone_rule_end(source: &str, start: usize, end: usize, environment: &str) -> Option<usize> {
-    if equation_labels::environment(environment)
+fn standalone_rule_end(
+    source: &str,
+    start: usize,
+    end: usize,
+    environment: &str,
+    leading: bool,
+) -> Option<usize> {
+    if (leading || equation_labels::environment(environment))
         && let Some(("label", after)) = syntax::command_at(source, start)
     {
         let group = trivia::skip_until(source, after, end);

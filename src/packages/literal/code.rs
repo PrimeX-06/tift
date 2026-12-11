@@ -372,6 +372,69 @@ pub fn raw_group_end(source: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// cprotect.sty reads its target normally, then makes every input character
+/// ordinary while collecting each delimited argument. In particular a percent
+/// does not start a comment and a backslash does not escape a closing brace.
+pub fn cprotect_end(source: &str, cursor: usize) -> Option<usize> {
+    let mut cursor = crate::trivia::skip(source, cursor);
+    let mut shape = "om";
+    if source.as_bytes().get(cursor) == Some(&b'[') {
+        let end = crate::syntax::balanced_end(source, cursor, b'[', b']')?;
+        shape = &source[cursor + 1..end - 1];
+        cursor = crate::trivia::skip(source, end);
+    }
+    cursor = if source.as_bytes().get(cursor) == Some(&b'{') {
+        crate::syntax::balanced_end(source, cursor, b'{', b'}')?
+    } else {
+        crate::syntax::command_at(source, cursor)?.1
+    };
+    let mut slots = shape.chars();
+    while let Some(slot) = slots.next() {
+        cursor = crate::trivia::skip(source, cursor);
+        let (open, close, required, grouped) = match slot {
+            'm' => ('{', '}', true, true),
+            'o' => ('[', ']', false, false),
+            'd' => (slots.next()?, slots.next()?, false, false),
+            _ => return None,
+        };
+        if !source[cursor..].starts_with(open) {
+            if required {
+                // CPT@read@mone immediately invokes the target with this token.
+                return crate::syntax::command_at(source, cursor)
+                    .map(|(_, end)| end)
+                    .or_else(|| {
+                        source[cursor..]
+                            .chars()
+                            .next()
+                            .map(|c| cursor + c.len_utf8())
+                    });
+            }
+            continue;
+        }
+        cursor += open.len_utf8();
+        if grouped {
+            let mut depth = 1usize;
+            let mut finish = None;
+            for (offset, ch) in source[cursor..].char_indices() {
+                if ch == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        finish = Some(cursor + offset + ch.len_utf8());
+                        break;
+                    }
+                } else if ch == open {
+                    depth += 1;
+                }
+            }
+            cursor = finish?;
+        } else {
+            let offset = source[cursor..].find(close)?;
+            cursor += offset + close.len_utf8();
+        }
+    }
+    Some(cursor)
+}
+
 /// The caller handles explicit syntax rules and source redefinitions first.
 /// `FancyVerb`'s star and key list precede a delimiter; `SaveVerb` adds a name.
 pub fn inline_code_end(source: &str, name: &str, position: usize) -> Option<usize> {

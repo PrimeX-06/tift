@@ -1,7 +1,54 @@
-//! Fixed public command interfaces for tkz-tab and the tikzmark library.
+//! Fixed public command interfaces for tkz utilities and the tikzmark library.
 
 use crate::config::CommandRule;
 use std::collections::BTreeMap;
+
+/// Complete drawing statements in tkz-euclide 5.15c. These signatures are
+/// consumed only by package-aware placed-object layout, after declaration and
+/// configuration guards. `c` is a TeX parenthesis-delimited argument (including
+/// lists and polar coordinates), not a numeric picture coordinate.
+pub fn tkz_euclide_signature(name: &str) -> Option<&'static str> {
+    Some(match name {
+        // tkz-obj-eu-points.tex:71--110; tkz-draw-eu-points.tex:61--67.
+        "tkzDefPoint" | "tkzLabelPoint" => "ocm",
+        "tkzDefPoints" => "om",
+        "tkzGetPoint" | "tkzGetFirstPoint" | "tkzGetSecondPoint" | "tkzGetThirdPoint" => "m",
+        "tkzGetPoints" => "mm",
+        "tkzRenamePoint" | "tkzGetPointCoord" => "cm",
+        // tkz-obj-eu-points-spc.tex:31; tkz-tools-eu-intersections.tex:11.
+        "tkzDefMidPoint" => "c",
+        "tkzInterLL" => "cc",
+        // tkz-obj-eu-points-{by,with}.tex and tkz-obj-eu-circles.tex.
+        "tkzDefPointBy" | "tkzDefPointWith" | "tkzDefCircle" => "oc",
+        "tkzDefPointsBy" => "ocm",
+        // tkz-draw-eu-{points,lines,circles,polygons,angles}.tex.
+        "tkzDrawPoint" | "tkzDrawPoints" | "tkzLabelPoints" | "tkzAutoLabelPoints"
+        | "tkzDrawLine" | "tkzDrawLines" | "tkzDrawSegment" | "tkzDrawSegments"
+        | "tkzMarkSegment" | "tkzMarkSegments" | "tkzDrawCircle" | "tkzDrawCircles"
+        | "tkzDrawSemiCircle" | "tkzDrawSemiCircles" | "tkzFillCircle" | "tkzFillCircles"
+        | "tkzClipCircle" | "tkzDrawPolygon" | "tkzDrawPolygons" | "tkzFillPolygon"
+        | "tkzClipPolygon" | "tkzMarkAngle" | "tkzMarkAngles" | "tkzMarkRightAngle"
+        | "tkzMarkRightAngles" | "tkzFillAngle" | "tkzFillAngles" | "tkzPicAngle"
+        | "tkzPicRightAngle" => "oc",
+        "tkzLabelLine" | "tkzLabelSegment" | "tkzLabelSegments" | "tkzLabelAngle"
+        | "tkzLabelAngles" | "tkzLabelArc" | "tkzLabelRegPolygon" => "ocm",
+        // tkz-draw-eu-arcs.tex:63--160, circles.tex:163--166,
+        // tkz-tools-eu-intersections.tex:143,403.
+        "tkzDrawArc"
+        | "tkzDrawArcTowards"
+        | "tkzDrawArcRotate"
+        | "tkzDrawArcAngles"
+        | "tkzDrawArcR"
+        | "tkzDrawArcRAngles"
+        | "tkzDrawArcRwithNodes"
+        | "tkzInterLC"
+        | "tkzInterCC" => "occ",
+        "tkzLabelCircle" => "occm",
+        // tkz-tools-eu-base.tex:33 and drawing setup commands.
+        "tkzInit" | "tkzSetUpPoint" | "tkzSetUpLabel" | "tkzSetUpLine" | "tkzSetUpCircle" => "o",
+        _ => return None,
+    })
+}
 
 pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     super::extend_commands(

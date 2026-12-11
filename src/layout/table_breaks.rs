@@ -186,7 +186,7 @@ impl TableCommand<'_, '_> {
     ) -> Option<usize> {
         let token = self.token;
         let name = self.name();
-        if matches!(
+        if (matches!(
             name,
             "ganttnewline"
                 | "gantttitle"
@@ -214,7 +214,8 @@ impl TableCommand<'_, '_> {
                 | "groupedge"
                 | "put"
                 | "multiput"
-        ) && token.span.end <= self.block.body.end
+        ) || crate::packages::tikz_utilities::tkz_euclide_signature(name).is_some())
+            && token.span.end <= self.block.body.end
             && self.automatic_row()
         {
             return self.record_object(previous_object, output);

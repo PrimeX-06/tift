@@ -112,6 +112,7 @@ fn contextual_specification(name: &str, context: &InvocationContext<'_>) -> Opti
         .or_else(|| physics::context_specification(name, context))
         .or_else(|| proofs::context_specification(name, context))
         .or_else(|| arrows::context_specification(name, context))
+        .or_else(|| equations::context_specification(name, context))
 }
 
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = arrows::ALIGNMENT_ENVIRONMENTS;
@@ -184,7 +185,18 @@ pub fn context_invocation_ranges(
     cursor: usize,
     context: &InvocationContext<'_>,
 ) -> Option<Result<Vec<ArgumentSlot>, Range<usize>>> {
-    arrows::invocation_ranges(source, name, cursor, context)
+    arrows::invocation_ranges(source, name, cursor, context).or_else(|| {
+        let specification = equations::context_specification(name, context)?;
+        let signature = crate::syntax::xparse::Signature::parse(specification.shape)?;
+        Some(
+            signature
+                .slot_ranges(source, cursor..source.len())
+                .ok_or_else(|| {
+                    let start = crate::trivia::skip(source, cursor);
+                    start..source.len()
+                }),
+        )
+    })
 }
 
 pub fn context_math_signature(

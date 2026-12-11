@@ -6,20 +6,37 @@ const fn han(ch: char) -> bool {
     matches!(ch, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ee5f}' | '\u{30000}'..='\u{3347f}')
 }
 
-const fn mixed(left: char, right: char) -> bool {
-    han(left) && right.is_ascii_alphanumeric() || left.is_ascii_alphanumeric() && han(right)
+fn mixed(left: char, right: char) -> bool {
+    han(left) && right.is_alphanumeric() && !han(right)
+        || left.is_alphanumeric() && !han(left) && han(right)
 }
 
 #[derive(Default)]
 pub(super) struct Wrappers {
     openings: std::collections::HashMap<usize, usize>,
     closings: std::collections::HashSet<usize>,
+    edges: Vec<(usize, usize, Range<usize>, Range<usize>)>,
+    inline_math: Vec<Range<usize>>,
 }
 
 impl Wrappers {
     pub(super) fn record(&mut self, command: usize, body: &Range<usize>) {
         self.openings.insert(command, body.start);
         self.closings.insert(body.end);
+    }
+
+    pub(super) fn record_edges(
+        &mut self,
+        command: usize,
+        end: usize,
+        first: Range<usize>,
+        last: Range<usize>,
+    ) {
+        self.edges.push((command, end, first, last));
+    }
+
+    pub(super) fn record_math(&mut self, range: Range<usize>) {
+        self.inline_math.push(range);
     }
 
     // The gap between two visible runs must consist entirely of known closing
@@ -134,6 +151,67 @@ fn plain_span(
     }
 }
 
+fn visible_edge(source: &str, range: &Range<usize>, first: bool) -> Option<(char, Range<usize>)> {
+    let mut chars = source[range.clone()].char_indices();
+    let (at, ch) = if first {
+        chars.find(|(_, ch)| !ch.is_whitespace())?
+    } else {
+        chars.filter(|(_, ch)| !ch.is_whitespace()).last()?
+    };
+    let start = range.start + at;
+    Some((ch, start..start + ch.len_utf8()))
+}
+
+fn edge_spacing(
+    source: &str,
+    wrappers: &Wrappers,
+    settings: &WhitespaceConfig,
+    edits: &mut EditPlan<'static>,
+) {
+    if !settings.pangu {
+        return;
+    }
+    for (command, end, first, last) in &wrappers.edges {
+        if let Some((shown, _)) = visible_edge(source, first, true)
+            && let Some(left) = source[..*command].chars().next_back()
+            && mixed(left, shown)
+        {
+            edits.replace(*command..*command, " ");
+        }
+        if let Some((shown, _)) = visible_edge(source, last, false)
+            && let Some(right) = source[*end..].chars().next()
+            && mixed(shown, right)
+        {
+            edits.replace(*end..*end, " ");
+        }
+    }
+    for math in &wrappers.inline_math {
+        let mut before = math.start;
+        while let Some((&command, _)) = wrappers.openings.iter().find(|(_, body)| **body == before)
+        {
+            before = command;
+        }
+        let mut left = before;
+        while left > 0 && wrappers.closings.contains(&(left - 1)) {
+            left -= 1;
+        }
+        if source[..left].chars().next_back().is_some_and(han) {
+            edits.replace(before..before, " ");
+        }
+        let mut after = math.end;
+        while wrappers.closings.contains(&after) {
+            after += 1;
+        }
+        let mut right = after;
+        while let Some(&body) = wrappers.openings.get(&right) {
+            right = body;
+        }
+        if source[right..].chars().next().is_some_and(han) {
+            edits.replace(after..after, " ");
+        }
+    }
+}
+
 pub(super) fn spacing(
     source: &str,
     body: Range<usize>,
@@ -182,5 +260,6 @@ pub(super) fn spacing(
             index += 1;
         }
     }
+    edge_spacing(source, wrappers, settings, &mut edits);
     edits
 }

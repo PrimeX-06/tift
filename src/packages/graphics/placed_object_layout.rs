@@ -2,10 +2,17 @@ use crate::packages::context::InvocationContext;
 use crate::{syntax, trivia};
 
 fn option_end(source: &str, start: usize) -> Option<usize> {
+    delimited_end(source, start, b']')
+}
+
+// TeX delimited parameters stop at the first closing delimiter outside brace
+// groups. Parentheses within a braced expression and delimiters in comments or
+// control symbols belong to the argument and must not end the statement.
+fn delimited_end(source: &str, start: usize, close: u8) -> Option<usize> {
     let mut cursor = start + 1;
     while let Some(&byte) = source.as_bytes().get(cursor) {
         match byte {
-            b']' => return Some(cursor + 1),
+            byte if byte == close => return Some(cursor + 1),
             b'}' => return None,
             b'{' => cursor = syntax::balanced_end(source, cursor, b'{', b'}')?,
             b'\\' => cursor = syntax::command_at(source, cursor)?.1,
@@ -43,6 +50,11 @@ pub fn sibling_end(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<usize> {
+    if matches!(env, "tikzpicture" | "scope") && context.has_package("tkz-euclide") {
+        if let Some(signature) = super::tikz_utilities::tkz_euclide_signature(name) {
+            return object_end(source, end, signature);
+        }
+    }
     if env == "picture" {
         return object_end(
             source,
@@ -85,6 +97,9 @@ fn object_end(source: &str, end: usize, signature: &str) -> Option<usize> {
         match slot {
             b'o' if source.as_bytes().get(start) == Some(&b'[') => option_end(source, start),
             b'o' => Some(cursor),
+            b'c' if source.as_bytes().get(start) == Some(&b'(') => {
+                delimited_end(source, start, b')')
+            }
             b'p' => coordinate_end(source, start),
             b'm' => syntax::balanced_end(source, start, b'{', b'}'),
             b'n' => {
