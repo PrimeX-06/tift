@@ -2,22 +2,13 @@
 
 macro_rules! argument_commands {
     ($( $($name:literal)|+ => ($shape:literal, $data:literal) ),+ $(,)?) => {
-        pub(super) fn specification(name: &str) -> Option<(&'static str, &'static str)> {
-            Some(match crate::syntax::unstarred(name) {
-                $( $($name)|+ => ($shape, $data), )+
-                _ => return None,
-            })
+        crate::packages::command_specs! {
+            fixed_command_spec, BTreeMap<String, CommandRule>, Signature;
+            $( $($name)|+ => ($shape, $data), )+
         }
 
-        pub(super) fn add_command_rules(
-            commands: &mut BTreeMap<String, CommandRule>,
-        ) {
-            $( for name in [$($name),+] {
-                commands.insert(name.into(), CommandRule {
-                    signature: Some($shape.into()),
-                    ..Default::default()
-                });
-            } )+
+        pub(super) fn specification(name: &str) -> Option<(&'static str, &'static str)> {
+            fixed_command_spec(name).map(|spec| (spec.signature, spec.data_prefix))
         }
     };
 }

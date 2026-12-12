@@ -1,7 +1,7 @@
 //! Optional bibliography data edits over the shared BibTeX value parser.
 
+use super::layout;
 use super::normalization::{self, EntryBody, Field};
-use super::{BibtexConfig, layout};
 use crate::{Diagnostic, FormatError, Severity};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -82,18 +82,11 @@ pub(super) struct Entry<'source> {
 }
 
 impl Entry<'_> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn format(
         self,
         output: &mut String,
         source: &str,
-        opening: &str,
-        closing: &str,
-        base: &str,
-        indent: &str,
-        newline: &str,
-        config: &BibtexConfig,
-        columns: usize,
+        layout: &layout::EntryLayout<'_>,
         sort: Option<&mut normalization::SortIndex>,
     ) {
         let original_body = (!self.changed).then_some(self.body);
@@ -107,13 +100,7 @@ impl Entry<'_> {
             source,
             &mut fields,
             original_body,
-            opening,
-            closing,
-            base,
-            indent,
-            newline,
-            config,
-            columns,
+            layout,
             sort,
         );
     }

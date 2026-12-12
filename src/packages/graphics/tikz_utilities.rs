@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 /// consumed only by package-aware placed-object layout, after declaration and
 /// configuration guards. `c` is a TeX parenthesis-delimited argument (including
 /// lists and polar coordinates), not a numeric picture coordinate.
+#[expect(
+    clippy::match_same_arms,
+    reason = "Keep tkz-euclide commands grouped by their defining package file and signature family."
+)]
 pub fn tkz_euclide_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // tkz-obj-eu-points.tex:71--110; tkz-draw-eu-points.tex:61--67.

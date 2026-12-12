@@ -3,6 +3,54 @@
 //! Source declarations and explicit configuration are applied by the callers.
 //! Provider order here preserves precedence between overlapping definitions.
 
+/// Statically declared syntax and literal data prefixes; they may differ and cannot be inferred from each other.
+#[derive(Clone, Copy)]
+pub struct CommandSpec {
+    pub signature: &'static str,
+    pub data_prefix: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub enum RegistrySemantics {
+    /// Configuration records only the argument count and whether an optional argument exists.
+    Counts,
+    /// Configuration stores the complete argument signature.
+    Signature,
+    /// Register the argument count only when no earlier provider has registered it.
+    CountsIfAbsent,
+}
+
+fn command_rule(spec: CommandSpec, semantics: RegistrySemantics) -> CommandRule {
+    match semantics {
+        RegistrySemantics::Signature => CommandRule {
+            signature: Some(spec.signature.into()),
+            ..Default::default()
+        },
+        RegistrySemantics::Counts | RegistrySemantics::CountsIfAbsent => CommandRule {
+            arguments: Some(spec.signature.bytes().filter(|&slot| slot == b'm').count()),
+            optional_arguments: spec.signature.contains('o'),
+            ..Default::default()
+        },
+    }
+}
+
+fn register_command(
+    commands: &mut BTreeMap<String, CommandRule>,
+    name: &str,
+    spec: CommandSpec,
+    semantics: RegistrySemantics,
+) {
+    let rule = command_rule(spec, semantics);
+    match semantics {
+        RegistrySemantics::CountsIfAbsent => {
+            commands.entry(name.into()).or_insert(rule);
+        }
+        RegistrySemantics::Counts | RegistrySemantics::Signature => {
+            commands.insert(name.into(), rule);
+        }
+    }
+}
+
 macro_rules! metadata_from_lookup {
     ($lookup:ident) => {
         pub(super) fn is_metadata_command(name: &str) -> bool {
@@ -11,27 +59,50 @@ macro_rules! metadata_from_lookup {
     };
 }
 
-macro_rules! command_signatures {
-    ($vis:vis $lookup:ident; $( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
-        $vis fn $lookup(name: &str) -> Option<&'static str> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => $signature, )+
+// Keep compiled string matches on the hot path and generate registration from the same declarations to avoid scanning the rule table at runtime.
+macro_rules! command_specs {
+    ($vis:vis $lookup:ident, $rules:ty, $semantics:ident;
+        $( $($name:literal)|+ => ($signature:literal, $data:literal) ),+ $(,)?) => {
+        $vis fn $lookup(name: &str) -> Option<crate::packages::CommandSpec> {
+            Some(match crate::syntax::unstarred(name) {
+                $( $($name)|+ => crate::packages::CommandSpec {
+                    signature: $signature,
+                    data_prefix: $data,
+                }, )+
                 _ => return None,
             })
         }
 
-        pub(super) fn add_command_rules(commands: &mut std::collections::BTreeMap<String, crate::config::CommandRule>) {
+        pub(super) fn add_command_rules(commands: &mut $rules) {
             $(
-                let arguments = $signature.bytes().filter(|&slot| slot == b'm').count();
-                let optional_arguments = $signature.contains('o');
                 for name in [$($name),+] {
-                    commands.insert(name.into(), crate::config::CommandRule {
-                        arguments: Some(arguments),
-                        optional_arguments,
-                        ..Default::default()
-                    });
+                    crate::packages::register_command(
+                        commands,
+                        name,
+                        crate::packages::CommandSpec {
+                            signature: $signature,
+                            data_prefix: $data,
+                        },
+                        crate::packages::RegistrySemantics::$semantics,
+                    );
                 }
             )+
+        }
+    };
+}
+
+pub(crate) use command_specs;
+
+macro_rules! command_signatures {
+    ($vis:vis $lookup:ident; $( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
+        command_specs! {
+            fixed_command_spec,
+            std::collections::BTreeMap<String, crate::config::CommandRule>, Counts;
+            $( $($name)|+ => ($signature, ""), )+
+        }
+
+        $vis fn $lookup(name: &str) -> Option<&'static str> {
+            fixed_command_spec(name).map(|spec| spec.signature)
         }
     };
 }
@@ -62,6 +133,10 @@ pub mod documents;
 pub mod environments;
 #[path = "layout/equation_floats.rs"]
 pub mod equation_floats;
+#[path = "foundation/etoolbox.rs"]
+pub mod etoolbox;
+#[path = "language/expex.rs"]
+pub mod expex;
 #[path = "language/gb4e.rs"]
 pub mod gb4e;
 #[path = "reference/indexing.rs"]
@@ -210,6 +285,8 @@ pub mod tikz;
 #[path = "graphics/tikz_scan.rs"]
 pub mod tikz_scan;
 
+#[path = "graphics/pgfplots_options.rs"]
+pub mod pgfplots_options;
 #[path = "graphics/pgfplots_table.rs"]
 pub mod pgfplots_table;
 

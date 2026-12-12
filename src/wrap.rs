@@ -452,6 +452,10 @@ pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The prose spacing pass shares token, protection, and wrapper state across its ordered edits."
+)]
 pub(crate) fn prose_spacing(
     source: &str,
     config: &CompiledConfig,
@@ -1709,13 +1713,18 @@ fn format_text_arguments<'s>(
     collect_standard_text_arguments(source, config, &protected, &declared, &mut arguments);
     arguments.sort_unstable_by_key(|(_, body)| body.start);
     let mut layout = ArgumentEdits::default();
+    let context = ArgumentSource {
+        source,
+        config,
+        declared: &declared,
+    };
     let mut consumed = 0;
     for (name, body) in arguments {
         if body.start < consumed {
             continue;
         }
         consumed = body.end;
-        layout.wrap_body(source, body, name, blocks, config, &declared, scratch);
+        layout.wrap_body(&context, body, name, blocks, scratch);
     }
     Ok((layout.edits.apply_borrowing(source)?, layout.unblocked))
 }
@@ -1831,18 +1840,23 @@ struct ArgumentEdits {
     unblocked: bool,
 }
 
+/// Source text, configuration, and command declarations shared by argument-body wrapping.
+struct ArgumentSource<'a> {
+    source: &'a str,
+    config: &'a CompiledConfig,
+    declared: &'a HashSet<String>,
+}
+
 impl ArgumentEdits {
-    #[allow(clippy::too_many_arguments)]
     fn wrap_body(
         &mut self,
-        source: &str,
+        context: &ArgumentSource<'_>,
         body: Range<usize>,
         name: &str,
         blocks: &[SharedBlock],
-        config: &CompiledConfig,
-        declared: &HashSet<String>,
         scratch: &mut ProseScratch,
     ) {
+        let ArgumentSource { source, config, .. } = *context;
         let original = &source[body.clone()];
         let pending = &source[self.copied..body.start];
         let header = pending.rfind('\n').map_or_else(
@@ -1850,16 +1864,8 @@ impl ArgumentEdits {
             |newline| Cow::Borrowed(&pending[newline + 1..]),
         );
         let continuation = argument_continuation(source, body.start, blocks, config);
-        let replacement = wrap_text_argument(
-            source,
-            body.clone(),
-            &header,
-            &continuation,
-            name,
-            config,
-            declared,
-            scratch,
-        );
+        let replacement =
+            wrap_text_argument(context, body.clone(), &header, &continuation, name, scratch);
         if replacement != original {
             self.unblocked |= original.contains('\n') && !replacement.contains('\n');
             self.previous_line = if let Some((_, line)) = replacement.rsplit_once('\n') {
@@ -1946,13 +1952,15 @@ fn format_heading_arguments(
         }
         let continuation = " ".repeat(header_width);
         let replacement = wrap_text_argument(
-            source,
+            &ArgumentSource {
+                source,
+                config,
+                declared,
+            },
             body.clone(),
             header,
             &continuation,
             name,
-            config,
-            declared,
             scratch,
         );
         if replacement != source[body.clone()] {
@@ -2118,17 +2126,19 @@ fn retain_argument_suffix(canonical: &mut Canonical, trailing: &str, closer: cha
     trailing.len() + 1
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wrap_text_argument(
-    source: &str,
+    context: &ArgumentSource<'_>,
     body: Range<usize>,
     header: &str,
     continuation: &str,
     name: &str,
-    config: &CompiledConfig,
-    declared: &HashSet<String>,
     scratch: &mut ProseScratch,
 ) -> String {
+    let ArgumentSource {
+        source,
+        config,
+        declared,
+    } = *context;
     let original = &source[body.clone()];
     let mut atoms = Vec::new();
     add_inline_atoms_to_merged(original, &mut atoms, &config.config, declared, false);
@@ -2143,28 +2153,19 @@ fn wrap_text_argument(
     } else {
         "\n"
     };
+    let layout = ArgumentLayout {
+        lines: LineLayout {
+            prefix: header,
+            continuation,
+            newline: fallback_newline,
+        },
+        name,
+        config,
+    };
     let output = if config.config.wrap.mode == "rewrap" {
-        rewrap_text_argument(
-            original,
-            &atoms,
-            header,
-            continuation,
-            fallback_newline,
-            name,
-            config,
-            scratch,
-        )
+        rewrap_text_argument(original, &atoms, &layout, scratch)
     } else {
-        wrap_argument_lines(
-            original,
-            &atoms,
-            header,
-            continuation,
-            name,
-            fallback_newline,
-            config,
-            scratch,
-        )
+        wrap_argument_lines(original, &atoms, &layout, scratch)
     };
     if matches!(name, "author" | "thanks") && original.contains(r"\and") {
         let mut protected = Vec::new();
@@ -2186,16 +2187,14 @@ fn wrap_text_argument(
         // Moving the opener to its own line frees its columns on the first
         // body line. Measure reflowable text with the final block indent.
         let output = if config.config.wrap.mode == "rewrap" {
-            rewrap_text_argument(
-                original,
-                &atoms,
-                continuation,
-                continuation,
-                fallback_newline,
-                name,
-                config,
-                scratch,
-            )
+            let block_layout = ArgumentLayout {
+                lines: LineLayout {
+                    prefix: continuation,
+                    ..layout.lines
+                },
+                ..layout
+            };
+            rewrap_text_argument(original, &atoms, &block_layout, scratch)
         } else {
             output
         };
@@ -2264,17 +2263,45 @@ fn hanging_authors(
     output
 }
 
-#[allow(clippy::too_many_arguments)]
+/// First-line prefix, continuation prefix, and newline shared by streaming and balanced wrapping.
+#[derive(Clone, Copy)]
+struct LineLayout<'a> {
+    prefix: &'a str,
+    continuation: &'a str,
+    newline: &'a str,
+}
+
+struct ArgumentLayout<'a> {
+    lines: LineLayout<'a>,
+    name: &'a str,
+    config: &'a CompiledConfig,
+}
+
+/// Wrapping policy shared by physical lines of the same sentence, borrowing existing data.
+struct ProseLayout<'a> {
+    lines: LineLayout<'a>,
+    sentence_boundaries: Option<&'a [Range<usize>]>,
+    wrap: bool,
+    comment: bool,
+    config: &'a CompiledConfig,
+}
+
 fn wrap_argument_lines(
     original: &str,
     atoms: &[Range<usize>],
-    header: &str,
-    continuation: &str,
-    name: &str,
-    fallback_newline: &str,
-    config: &CompiledConfig,
+    layout: &ArgumentLayout<'_>,
     scratch: &mut ProseScratch,
 ) -> String {
+    let ArgumentLayout {
+        lines:
+            LineLayout {
+                prefix: header,
+                continuation,
+                newline: fallback_newline,
+            },
+        name,
+        config,
+    } = *layout;
     let mut output = String::with_capacity(original.len());
     let mut offset = 0;
     for (index, line) in original.split_inclusive('\n').enumerate() {
@@ -2316,12 +2343,14 @@ fn wrap_argument_lines(
         // The specialized emitter ignores no-space and huge-word break modes.
         emit_argument_layout(
             canonical,
-            &prefix,
-            continuation,
-            if ending.is_empty() {
-                fallback_newline
-            } else {
-                ending
+            &LineLayout {
+                prefix: &prefix,
+                continuation,
+                newline: if ending.is_empty() {
+                    fallback_newline
+                } else {
+                    ending
+                },
             },
             config,
             &mut formatted,
@@ -2337,17 +2366,22 @@ fn wrap_argument_lines(
     output
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rewrap_text_argument(
     original: &str,
     atoms: &[Range<usize>],
-    header: &str,
-    continuation: &str,
-    newline: &str,
-    name: &str,
-    config: &CompiledConfig,
+    layout: &ArgumentLayout<'_>,
     scratch: &mut ProseScratch,
 ) -> String {
+    let ArgumentLayout {
+        lines:
+            LineLayout {
+                prefix: header,
+                continuation,
+                newline,
+            },
+        name,
+        config,
+    } = *layout;
     let mut output = String::with_capacity(original.len());
     let mut lines = original.split_inclusive('\n').peekable();
     let mut offset = 0;
@@ -2403,9 +2437,11 @@ fn rewrap_text_argument(
         let mut formatted = String::new();
         emit_argument_layout(
             canonical,
-            &prefix,
-            continuation,
-            newline,
+            &LineLayout {
+                prefix: &prefix,
+                continuation,
+                newline,
+            },
             config,
             &mut formatted,
             &mut scratch.balanced,
@@ -2421,21 +2457,22 @@ fn rewrap_text_argument(
 
 fn emit_argument_layout(
     text: &Canonical,
-    prefix: &str,
-    continuation: &str,
-    newline: &str,
+    lines: &LineLayout<'_>,
     config: &CompiledConfig,
     output: &mut String,
     balanced: &mut balanced::Scratch,
 ) {
+    let LineLayout {
+        prefix,
+        continuation,
+        newline,
+    } = *lines;
     output.push_str(prefix);
     if config.config.wrap.strategy == WrapStrategy::Balanced
         && let Ok(Some(_)) = balanced::emit(
             text,
             0..text.text.len(),
-            prefix,
-            continuation,
-            newline,
+            lines,
             balanced::Domain::Argument,
             config,
             output,
@@ -2591,24 +2628,28 @@ impl ParagraphPass<'_, '_> {
             emit_lines(
                 canonical,
                 sentence.clone(),
-                prefer_endings.then_some(detected.as_slice()),
-                prefix,
-                continuation,
-                if config.config.wrap.separator.is_empty() {
-                    paragraph.newline
-                } else if paragraph.comment {
-                    config.config.wrap.separator.trim_start_matches('%')
-                } else {
-                    &config.config.wrap.separator
+                &ProseLayout {
+                    lines: LineLayout {
+                        prefix,
+                        continuation,
+                        newline: if config.config.wrap.separator.is_empty() {
+                            paragraph.newline
+                        } else if paragraph.comment {
+                            config.config.wrap.separator.trim_start_matches('%')
+                        } else {
+                            &config.config.wrap.separator
+                        },
+                    },
+                    sentence_boundaries: prefer_endings.then_some(detected.as_slice()),
+                    wrap: wrap_active
+                        && matches!(
+                            config.config.wrap.mode.as_str(),
+                            "wrap" | "stable" | "rewrap"
+                        ),
+                    comment: paragraph.comment,
+                    config,
                 },
-                wrap_active
-                    && matches!(
-                        config.config.wrap.mode.as_str(),
-                        "wrap" | "stable" | "rewrap"
-                    ),
                 preserve_lines,
-                paragraph.comment,
-                config,
                 &mut output,
                 balanced,
             )?;
@@ -3022,15 +3063,18 @@ fn visit_word_graphemes(
     if value.chars().any(|c| {
         unicode_linebreak::break_property(c as u32) == unicode_linebreak::BreakClass::ComplexContext
     }) {
-        let segmenter = icu_segmenter::LineSegmenter::new_dictionary(
-            icu_segmenter::options::LineBreakOptions::default(),
-        );
+        static SEGMENTER: LazyLock<icu_segmenter::LineSegmenterBorrowed<'static>> =
+            LazyLock::new(|| {
+                icu_segmenter::LineSegmenter::new_dictionary(
+                    icu_segmenter::options::LineBreakOptions::default(),
+                )
+            });
         visit_breaks(
             text,
             word,
             previous_end,
             break_chars,
-            segmenter.segment_str(value),
+            SEGMENTER.segment_str(value),
             visit,
         );
     } else {
@@ -3150,21 +3194,25 @@ fn visit_quantity_atoms(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_lines(
     text: &Canonical,
     sentence: Range<usize>,
-    sentence_boundaries: Option<&[Range<usize>]>,
-    prefix: &str,
-    continuation: &str,
-    newline: &str,
-    wrap: bool,
+    layout: &ProseLayout<'_>,
     preserve_lines: bool,
-    comment: bool,
-    config: &CompiledConfig,
     output: &mut String,
     balanced: &mut balanced::Scratch,
 ) -> Result<(), FormatError> {
+    let ProseLayout {
+        lines,
+        wrap,
+        config,
+        ..
+    } = *layout;
+    let LineLayout {
+        prefix,
+        continuation,
+        ..
+    } = lines;
     let mut start = sentence.start;
     let mut current_prefix = prefix;
     if preserve_lines {
@@ -3178,13 +3226,13 @@ fn emit_lines(
             let carry = emit_layout(
                 text,
                 start..boundary.before,
-                sentence_boundaries,
-                current_prefix,
-                continuation,
-                newline,
-                wrap,
-                comment,
-                config,
+                &ProseLayout {
+                    lines: LineLayout {
+                        prefix: current_prefix,
+                        ..lines
+                    },
+                    ..*layout
+                },
                 output,
                 balanced,
             )?;
@@ -3216,13 +3264,13 @@ fn emit_lines(
     emit_layout(
         text,
         start..sentence.end,
-        sentence_boundaries,
-        current_prefix,
-        continuation,
-        newline,
-        wrap,
-        comment,
-        config,
+        &ProseLayout {
+            lines: LineLayout {
+                prefix: current_prefix,
+                ..lines
+            },
+            ..*layout
+        },
         output,
         balanced,
     )
@@ -3314,20 +3362,25 @@ impl WrapMargin<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_layout(
     text: &Canonical,
     sentence: Range<usize>,
-    sentence_boundaries: Option<&[Range<usize>]>,
-    prefix: &str,
-    continuation: &str,
-    newline: &str,
-    wrap: bool,
-    comment: bool,
-    config: &CompiledConfig,
+    layout: &ProseLayout<'_>,
     output: &mut String,
     balanced: &mut balanced::Scratch,
 ) -> Result<Option<(usize, usize)>, FormatError> {
+    let ProseLayout {
+        lines,
+        sentence_boundaries,
+        wrap,
+        comment,
+        config,
+    } = *layout;
+    let LineLayout {
+        prefix,
+        continuation,
+        newline,
+    } = lines;
     output.push_str(prefix);
     if !wrap {
         output.push_str(&text.text[sentence]);
@@ -3337,9 +3390,7 @@ fn emit_layout(
         && let Some(carry) = balanced::emit(
             text,
             sentence.clone(),
-            prefix,
-            continuation,
-            newline,
+            &lines,
             balanced::Domain::Prose {
                 comment,
                 sentence_boundaries,

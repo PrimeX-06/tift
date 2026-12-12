@@ -4769,7 +4769,7 @@ fn normalize_equivalent_branches(body: &str) -> Option<String> {
 /// dynamic names prevent that proof and delayed declarations remain data.
 #[expect(
     clippy::too_many_lines,
-    reason = "The environment effect follows a single ordered walk over the body"
+    reason = "The environment effect follows a single ordered walk over the body."
 )]
 fn body_has_environment_effect(
     body: &str,
@@ -4944,7 +4944,7 @@ fn literal_option_list(value: &str, bindings: &HashMap<String, Binding>) -> bool
 
 #[expect(
     clippy::too_many_lines,
-    reason = "The opening and closing wrapper checks share the same local binding state"
+    reason = "The opening and closing wrapper checks share the same local binding state."
 )]
 fn neutral_constructed_wrapper(
     body: &str,

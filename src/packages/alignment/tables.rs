@@ -279,6 +279,23 @@ fn tabu_dimension_end(source: &str, start: usize, limit: usize) -> Option<usize>
     }
 }
 
+/// A built-in nicematrix environment is eligible only when its name and
+/// arguments have not been replaced or shadowed by document/config rules.
+fn builtin_nicematrix_environment(
+    env: &crate::syntax::SharedBlock,
+    declared: &std::collections::HashSet<String>,
+    config: &crate::Config,
+) -> bool {
+    env.kind == crate::syntax::BlockKind::Environment
+        && env.name.contains("Nice")
+        && crate::packages::is_alignment_environment(&env.name)
+        && !declared.contains(env.name.as_str())
+        && !config
+            .syntax
+            .environment_arguments
+            .contains_key(env.name.as_str())
+}
+
 /// Direct children only: a marker in a grouped cell or a nested environment
 /// belongs to that scope. Both alignment and indentation use the same boundary.
 pub fn code_after_markers(
@@ -301,15 +318,76 @@ pub fn code_after_markers(
             let env = &blocks[parent];
             (block.kind == BlockKind::Command
                 && block.name == "CodeAfter"
-                && env.kind == BlockKind::Environment
-                && env.name.contains("Nice")
-                && crate::packages::is_alignment_environment(&env.name)
-                && !declared.contains(env.name.as_str())
-                && !config
-                    .syntax
-                    .environment_arguments
-                    .contains_key(env.name.as_str()))
+                && builtin_nicematrix_environment(env, declared, config))
             .then_some((i, parent))
+        })
+        .collect()
+}
+
+/// `nicematrix` starts its aligned cell data after `\Body` when `\CodeBefore`
+/// is present. Return only direct, unshadowed markers inside built-in matrix
+/// environments so code in nested groups keeps its ordinary meaning.
+pub fn code_before_body_markers(
+    source: &str,
+    blocks: &[crate::syntax::SharedBlock],
+    config: &crate::Config,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> Vec<(usize, usize)> {
+    use crate::syntax::BlockKind;
+    if ["CodeBefore", "Body"].iter().any(|name| {
+        config.syntax.commands.contains_key(*name) || analysis.declared_commands().contains(*name)
+    }) {
+        return Vec::new();
+    }
+    let declared = analysis.declared_environments();
+    let mut code_before_start = std::collections::HashMap::new();
+    for block in blocks {
+        let Some(parent) = block.parent else {
+            continue;
+        };
+        let env = &blocks[parent];
+        if block.kind == BlockKind::Command
+            && block.name == "CodeBefore"
+            && builtin_nicematrix_environment(env, declared, config)
+        {
+            code_before_start
+                .entry(parent)
+                .and_modify(|start: &mut usize| *start = (*start).min(block.begin.start))
+                .or_insert(block.begin.start);
+        }
+    }
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, block)| {
+            let parent = block.parent?;
+            let env = &blocks[parent];
+            (block.kind == BlockKind::Command
+                && block.name == "Body"
+                && builtin_nicematrix_environment(env, declared, config)
+                && code_before_start
+                    .get(&parent)
+                    .is_some_and(|start| *start < block.begin.start))
+            .then(|| {
+                let marker_end = block.begin.end;
+                let line_start = source[..block.begin.start]
+                    .rfind('\n')
+                    .map_or(0, |at| at + 1);
+                let line_end = crate::syntax::line_end(source, block.begin.start);
+                let data_start = if source[line_start..block.begin.start]
+                    .trim_matches([' ', '\t'])
+                    .is_empty()
+                    && source[marker_end..line_end]
+                        .trim_matches([' ', '\t', '\r', '\n'])
+                        .is_empty()
+                {
+                    line_end
+                } else {
+                    marker_end
+                };
+                (i, parent, data_start)
+            })
+            .map(|(_, parent, start)| (parent, start))
         })
         .collect()
 }

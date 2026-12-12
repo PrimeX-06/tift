@@ -74,6 +74,19 @@ fn whitespace_keeps_reader_boundaries(
         if line_ends(before).min(2) != line_ends(after).min(2) {
             return false;
         }
+        // A comment consumes its line ending. Adding or removing horizontal
+        // space after that ending can create or drop a reader window.
+        if before
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map(|i| i + 1 == before.len())
+            != after
+                .iter()
+                .rposition(|&b| b == b'\n' || b == b'\r')
+                .map(|i| i + 1 == after.len())
+        {
+            return false;
+        }
         // Space directly after a backslash spells a control space.
         if syntax::is_escaped(old, from.start) {
             return false;

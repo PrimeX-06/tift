@@ -1,6 +1,6 @@
 //! Paragraph-wide source wrapping with a bounded dynamic program.
 use super::{
-    Atom, Canonical, CompiledConfig, FormatError, allows_atom_break, display_width,
+    Atom, Canonical, CompiledConfig, FormatError, LineLayout, allows_atom_break, display_width,
     push_wrap_break, sentence_ranges, visit_atoms, visit_prose_atoms,
 };
 use std::{collections::HashSet, ops::Range};
@@ -48,18 +48,20 @@ type Carry = Option<(usize, usize)>;
 
 /// The caller has emitted the first prefix. Return None to use streaming layout;
 /// all fallbacks occur before appending anything to the output.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     text: &Canonical,
     range: Range<usize>,
-    prefix: &str,
-    continuation: &str,
-    newline: &str,
+    lines: &LineLayout<'_>,
     domain: Domain<'_>,
     config: &CompiledConfig,
     output: &mut String,
     scratch: &mut Scratch,
 ) -> Result<Option<Carry>, FormatError> {
+    let LineLayout {
+        prefix,
+        continuation,
+        newline,
+    } = *lines;
     let wrap = &config.config.wrap;
     let tab = config.config.indent.width;
     let first_width = display_width(prefix, 0, tab);

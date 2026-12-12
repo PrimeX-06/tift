@@ -50,10 +50,11 @@ pub fn sibling_end(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<usize> {
-    if matches!(env, "tikzpicture" | "scope") && context.has_package("tkz-euclide") {
-        if let Some(signature) = super::tikz_utilities::tkz_euclide_signature(name) {
-            return object_end(source, end, signature);
-        }
+    if matches!(env, "tikzpicture" | "scope")
+        && context.has_package("tkz-euclide")
+        && let Some(signature) = super::tikz_utilities::tkz_euclide_signature(name)
+    {
+        return object_end(source, end, signature);
     }
     if env == "picture" {
         return object_end(

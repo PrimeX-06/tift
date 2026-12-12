@@ -188,7 +188,7 @@ impl MathModes {
     }
     #[expect(
         clippy::too_many_lines,
-        reason = "The grammar of math and text transitions shares one block stack"
+        reason = "Collect related math blocks from one ordered structural scan to preserve source precedence."
     )]
     fn collect_blocks(
         &mut self,

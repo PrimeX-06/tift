@@ -90,10 +90,10 @@ impl FormatError {
 }
 
 #[cfg_attr(
-    not(panic = "unwind"),
+    all(target_arch = "wasm32", target_os = "unknown"),
     expect(
         clippy::unnecessary_wraps,
-        reason = "The same caller handles fallible unwinding targets and aborting targets."
+        reason = "Native targets map panics to FormatError; no-unwind targets retain the shared fallible API."
     )
 )]
 pub fn recover<T>(run: impl FnOnce() -> T) -> Result<T, FormatError> {

@@ -57,7 +57,7 @@ pub fn context_verbatim(name: &str, context: &super::InvocationContext<'_>) -> b
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Keep package command signatures and literal argument ranges together"
+    reason = "Keep package command signatures and literal argument ranges together."
 )]
 pub fn context_command_data_ranges(
     source: &str,

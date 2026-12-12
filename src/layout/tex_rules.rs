@@ -28,8 +28,11 @@ enum TexRule {
     Bytefield,
     Tabbing,
     Glosses,
+    ExPex,
     Trees,
     PlotTables,
+    PlotOptions,
+    EtoolboxExpressions,
     Foreach,
     Consecutive,
     Easylist,
@@ -58,8 +61,11 @@ impl TexRule {
         Self::Bytefield,
         Self::Tabbing,
         Self::Glosses,
+        Self::ExPex,
         Self::Trees,
         Self::PlotTables,
+        Self::PlotOptions,
+        Self::EtoolboxExpressions,
         Self::Foreach,
         Self::Consecutive,
         Self::Easylist,
@@ -87,9 +93,12 @@ impl TexRule {
             Self::Bytefield => "bytefield",
             Self::Tabbing => "tabbing",
             Self::Glosses => "gb4e-glosses",
+            Self::ExPex => "expex-gloss-layers",
             Self::ColumnSpecs => "column-specs",
             Self::Trees => "trees",
             Self::PlotTables => "pgfplots-tables",
+            Self::PlotOptions => "pgfplots-error-bar-options",
+            Self::EtoolboxExpressions => "etoolbox-boolean-expressions",
             Self::Foreach => "foreach-lists",
             Self::Consecutive => "consecutive-arguments",
             Self::Easylist => "easylist-lists",
@@ -110,9 +119,12 @@ impl TexRule {
             | Self::Bytefield
             | Self::Tabbing
             | Self::Glosses
+            | Self::ExPex
             | Self::ColumnSpecs
             | Self::Trees
             | Self::PlotTables
+            | Self::PlotOptions
+            | Self::EtoolboxExpressions
             | Self::Foreach
             | Self::Consecutive
             | Self::Easylist
@@ -168,9 +180,16 @@ impl TexRule {
             Self::Bytefield => super::structured_lines::bytefield(source, config, parsing),
             Self::Tabbing => super::structured_lines::tabbing(source, config, parsing),
             Self::Glosses => crate::packages::gb4e::align(source, config, parsing),
+            Self::ExPex => crate::packages::expex::format(source, config, parsing),
             Self::ColumnSpecs => crate::alignment::preamble_edits(source, config, parsing),
             Self::Trees => crate::tree_layout::tree_edits(source, config, parsing),
             Self::PlotTables => crate::pgfplots_table::table_edits(source, config, parsing),
+            Self::PlotOptions => {
+                crate::packages::pgfplots_options::error_bar_option_edits(source, config, parsing)
+            }
+            Self::EtoolboxExpressions => {
+                crate::packages::etoolbox::expression_edits(source, config, parsing)
+            }
             Self::Foreach => crate::foreach::list_edits(source, config, parsing),
             Self::Easylist => crate::easylist::collect_edits(source, config, parsing),
             _ => unreachable!("nonlocal rule cannot submit to the local layout batch"),
@@ -179,9 +198,9 @@ impl TexRule {
 }
 
 use TexRule::{
-    Alignment, Arguments, Code, ColumnSpecs, Consecutive, Description, Easylist, Foreach, Macros,
-    MacrosFinal, Math, MathFinal, PlotTables, ProseSpaces, TextAfter, TextBefore, TrailingComments,
-    Trees, WhitespaceAfter, WhitespaceFinal,
+    Alignment, Arguments, Code, ColumnSpecs, Consecutive, Description, Easylist,
+    EtoolboxExpressions, Foreach, Macros, MacrosFinal, Math, MathFinal, PlotOptions, PlotTables,
+    ProseSpaces, TextAfter, TextBefore, TrailingComments, Trees, WhitespaceAfter, WhitespaceFinal,
 };
 const CLEANUP_INPUTS: u32 =
     Math.bit() | Arguments.bit() | TextBefore.bit() | Alignment.bit() | TextAfter.bit();
@@ -213,7 +232,8 @@ impl RuleState {
             | TexRule::FlushFields
             | TexRule::Bytefield
             | TexRule::Tabbing
-            | TexRule::Glosses => settings.alignment.enabled,
+            | TexRule::Glosses
+            | TexRule::ExPex => settings.alignment.enabled,
             TextAfter => crate::wrap::is_active(config, crate::wrap::Stage::After),
             MathFinal => self.changed & Code.bit() != 0 && self.math_recheck,
             MacrosFinal => self.changed & (Code.bit() | CLEANUP_INPUTS) != 0,
@@ -260,6 +280,7 @@ impl RuleState {
             TexRule::Bytefield => text.contains("{bytefield}") && text.contains(r"\bitbox"),
             TexRule::Tabbing => text.contains("{tabbing}"),
             TexRule::Glosses => text.contains(r"\gll") && text.contains("{exe}"),
+            TexRule::ExPex => text.contains(r"\begingl") && text.contains(r"\gla"),
             ProseSpaces => text.contains("  "),
             Description => {
                 ["description", "compactdesc", "asparadesc"]
@@ -283,6 +304,8 @@ impl RuleState {
                 settings.breaks.pgfplots_tables && text.contains(r"\addplot")
                     || settings.breaks.pgfplots_named_tables && text.contains(r"\pgfplotstableread")
             }
+            EtoolboxExpressions => text.contains(r"\ifboolexpr"),
+            PlotOptions => text.contains(r"\addplot") && text.contains("error bars/"),
             _ => true,
         }
     }
@@ -355,11 +378,14 @@ impl RuleState {
             | TexRule::Bytefield
             | TexRule::Tabbing
             | TexRule::Glosses
+            | TexRule::ExPex
             | ProseSpaces
             | Description
             | ColumnSpecs
             | Trees
             | PlotTables
+            | PlotOptions
+            | EtoolboxExpressions
             | Foreach
             | Consecutive
             | Easylist

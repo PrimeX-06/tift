@@ -3180,7 +3180,7 @@ impl ProjectContext {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "A traversal step advances the declaration, input, and source cursors together"
+        reason = "A traversal step advances the declaration, input, and source cursors together."
     )]
     fn next_loader(
         &mut self,
@@ -3651,7 +3651,7 @@ impl ProjectContext {
             // TeX also tries section.one.tex for \input{section.one}.
             #[expect(
                 clippy::case_sensitive_file_extension_comparisons,
-                reason = "TeX adds the literal .tex suffix; an explicit .TEX name can coexist on disk"
+                reason = "TeX adds the literal .tex suffix; an explicit .TEX name can coexist on disk."
             )]
             let tex_candidate = (tex_input && !name.ends_with(".tex"))
                 .then(|| candidate.with_added_extension("tex"));

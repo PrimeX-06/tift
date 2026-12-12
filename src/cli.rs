@@ -769,6 +769,10 @@ fn single_input_pool(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatch applies each independent CLI override before selecting project or stdin processing."
+)]
 fn execute(args: &Args) -> Result<i32, String> {
     use clap::CommandFactory;
 
@@ -1440,6 +1444,10 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     format_stdin(args, path, kind, effective, &input, target.as_ref())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The stdin path resolves its file identity, validates selections, and preserves the requested output mode in one flow."
+)]
 fn format_stdin(
     args: &Args,
     path: &Path,

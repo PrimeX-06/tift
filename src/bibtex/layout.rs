@@ -84,6 +84,7 @@ pub fn format_embedded_filecontents(
     let payload_config = local_config.as_ref().unwrap_or(config);
     let mut edits = EditPlan::new();
     let printed = std::cell::OnceCell::new();
+    let has_tudoc = std::cell::OnceCell::new();
     for span in &parsed.protected {
         let region = &source[span.clone()];
         let Some(("begin", command_end)) = syntax::command_at(region, 0) else {
@@ -109,7 +110,7 @@ pub fn format_embedded_filecontents(
         if filecontents == crate::config::EmbeddedFilecontents::Bibtex && kind != FileKind::Bibtex {
             continue;
         }
-        if source.contains(r"\tdoc")
+        if *has_tudoc.get_or_init(|| source.contains(r"\tdoc"))
             && printed
                 .get_or_init(|| {
                     crate::packages::listing_wrappers::tutodoc_printed_files(
@@ -393,6 +394,15 @@ impl PrintedBibliography {
             char::from(source.as_bytes()[entry.open])
         );
         let closing = &source[close..=close];
+        let layout = EntryLayout {
+            opening: &opening,
+            closing,
+            base: &base,
+            indent: &indent,
+            newline,
+            config: &config.config.bibtex,
+            columns: config.config.wrap.columns,
+        };
         let output = &mut self.output;
         let printed_start = output.len();
         let first_field = self
@@ -402,45 +412,17 @@ impl PrintedBibliography {
         let string_definition = kind.eq_ignore_ascii_case("string");
         let preamble = kind.eq_ignore_ascii_case("preamble");
         if let Some(entry) = prepared_entry {
-            entry.format(
-                output,
-                source,
-                &opening,
-                closing,
-                &base,
-                &indent,
-                newline,
-                &config.config.bibtex,
-                config.config.wrap.columns,
-                self.sort.as_mut(),
-            );
+            entry.format(output, source, &layout, self.sort.as_mut());
         } else if preamble {
-            output.push_str(&format_preamble(
-                source,
-                body_start,
-                close,
-                &opening,
-                closing,
-                &base,
-                &indent,
-                newline,
-                config.config.bibtex.wrap_values,
-                config.config.wrap.columns,
-            )?);
+            output.push_str(&format_preamble(source, body_start, close, &layout)?);
         } else {
             format_fields(
                 output,
                 source,
                 body_start,
                 close,
-                &opening,
-                closing,
-                &base,
-                &indent,
-                newline,
+                &layout,
                 string_definition,
-                &config.config.bibtex,
-                config.config.wrap.columns,
                 self.sort.as_mut(),
             )?;
         }
@@ -552,6 +534,17 @@ fn write_outside_protected(
         maximum_blank_lines,
         blanks,
     );
+}
+
+/// Entry layout context shared by cleanup results, fields, and prefix expressions.
+pub(super) struct EntryLayout<'a> {
+    pub(super) opening: &'a str,
+    pub(super) closing: &'a str,
+    pub(super) base: &'a str,
+    pub(super) indent: &'a str,
+    pub(super) newline: &'a str,
+    pub(super) config: &'a BibtexConfig,
+    pub(super) columns: usize,
 }
 
 pub(super) fn physical_line_start(source: &str, cursor: usize) -> usize {
@@ -956,22 +949,24 @@ pub(super) fn next_field<'source>(
     Ok(Some(FieldLocation { name, value, comma }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_fields(
     output: &mut String,
     source: &str,
     start: usize,
     end: usize,
-    opening: &str,
-    closing: &str,
-    base: &str,
-    indent: &str,
-    newline: &str,
+    layout: &EntryLayout<'_>,
     string_definition: bool,
-    config: &BibtexConfig,
-    columns: usize,
     mut sort: Option<&mut normalization::SortIndex>,
 ) -> Result<(), FormatError> {
+    let EntryLayout {
+        opening,
+        closing,
+        base,
+        indent,
+        newline,
+        config,
+        columns,
+    } = *layout;
     if !string_definition
         && (config.normalize
             || config.wrap_name_lists
@@ -981,10 +976,7 @@ fn format_fields(
             || !config.field_order.is_empty()
             || config.value_delimiters != "preserve")
     {
-        return normalization::format_fields(
-            output, source, start, end, opening, closing, base, indent, newline, config, columns,
-            sort,
-        );
+        return normalization::format_fields(output, source, start, end, layout, sort);
     }
     output.push_str(opening);
     let mut cursor = start;
@@ -1075,19 +1067,21 @@ pub(super) fn write_comments(output: &mut String, comments: &[&str], indent: &st
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_preamble(
     source: &str,
     start: usize,
     end: usize,
-    opening: &str,
-    closing: &str,
-    base: &str,
-    indent: &str,
-    newline: &str,
-    wrap_values: bool,
-    columns: usize,
+    layout: &EntryLayout<'_>,
 ) -> Result<String, FormatError> {
+    let EntryLayout {
+        opening,
+        closing,
+        base,
+        indent,
+        newline,
+        config,
+        columns,
+    } = *layout;
     let (cursor, comments) = skip_trivia(source, start, end);
     let (value, next) = read_expression(source, cursor, end)?;
     let (cursor, trailing_comments) = skip_trivia(source, next, end);
@@ -1106,7 +1100,7 @@ fn format_preamble(
     output.push_str(indent);
     let printed_start = output.len();
     output.push_str(&source[value]);
-    if wrap_values {
+    if config.wrap_values {
         normalization::wrap_concat(&mut output, printed_start, indent, newline, columns, comma);
     }
     if comma {

@@ -690,27 +690,28 @@ pub(super) fn wrap_concat(
     output.push_str(&value[copied..]);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn format_fields(
     output: &mut String,
     source: &str,
     start: usize,
     end: usize,
-    opening: &str,
-    closing: &str,
-    base: &str,
-    indent: &str,
-    newline: &str,
-    config: &BibtexConfig,
-    columns: usize,
+    layout: &layout::EntryLayout<'_>,
     sort: Option<&mut SortIndex>,
 ) -> Result<(), FormatError> {
     let mut entry = parse_fields(source, start, end)?;
-    format_parsed_fields(
-        output,
-        source,
-        &mut entry,
-        Some(start..end),
+    format_parsed_fields(output, source, &mut entry, Some(start..end), layout, sort);
+    Ok(())
+}
+
+pub(super) fn format_parsed_fields(
+    output: &mut String,
+    source: &str,
+    entry: &mut EntryBody<'_>,
+    original_body: Option<Range<usize>>,
+    layout: &layout::EntryLayout<'_>,
+    mut sort: Option<&mut SortIndex>,
+) {
+    let layout::EntryLayout {
         opening,
         closing,
         base,
@@ -718,26 +719,7 @@ pub(super) fn format_fields(
         newline,
         config,
         columns,
-        sort,
-    );
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn format_parsed_fields(
-    output: &mut String,
-    source: &str,
-    entry: &mut EntryBody<'_>,
-    original_body: Option<Range<usize>>,
-    opening: &str,
-    closing: &str,
-    base: &str,
-    indent: &str,
-    newline: &str,
-    config: &BibtexConfig,
-    columns: usize,
-    mut sort: Option<&mut SortIndex>,
-) {
+    } = *layout;
     field_order(&mut entry.fields, &config.field_order);
     output.push_str(opening);
     let key_start = output.len();

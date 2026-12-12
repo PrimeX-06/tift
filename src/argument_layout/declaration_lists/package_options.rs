@@ -3,27 +3,54 @@
 use crate::{CompiledConfig, packages, source_analysis::SourceAnalysis, syntax};
 use std::ops::Range;
 
+use super::super::command_rules::{PackageRule, package_rules};
+
+struct OptionList {
+    delimiters: &'static [u8],
+    target: usize,
+    trailing_optional: bool,
+}
+
+package_rules! {
+    rule, has_option_list, OptionList;
+    "lstdefinestyle" => ("listings", "omom", OptionList { delimiters: b"{{", target: 1, trailing_optional: false }),
+    "sisetup" => ("siunitx", "g", OptionList { delimiters: b"{", target: 0, trailing_optional: false }),
+    "declaretheorem" => ("thmtools", "ogo", OptionList { delimiters: b"[{", target: 0, trailing_optional: true }),
+    "declaretheoremstyle" => ("thmtools", "om", OptionList { delimiters: b"[{", target: 0, trailing_optional: false }),
+    "newacronym" => ("glossaries", "oggg", OptionList { delimiters: b"[{{{", target: 0, trailing_optional: false }),
+}
+
 pub(super) fn package(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "lstdefinestyle" => "listings",
-        "sisetup" => "siunitx",
-        "declaretheorem" => "thmtools",
-        "newacronym" => "glossaries",
-        _ => return None,
-    })
+    rule(name).map(|rule| rule.package)
+}
+
+pub(super) fn signature(name: &str) -> Option<&'static [u8]> {
+    rule(name).map(|rule| rule.signature.as_bytes())
 }
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     config.config.arguments.split_commas
         && (config.config.arguments.mode == "expand" || config.config.wrap.mode != "preserve")
-        && [
-            r"\lstdefinestyle",
-            r"\sisetup",
-            r"\declaretheorem",
-            r"\newacronym",
-        ]
-        .iter()
-        .any(|key| source.contains(key))
+        && has_option_list(source)
+}
+
+fn selected_group<'a>(
+    source: &str,
+    rule: &PackageRule<OptionList>,
+    groups: &'a [Range<usize>],
+) -> Option<&'a Range<usize>> {
+    let options = &rule.kind;
+    if groups.len() != options.delimiters.len()
+        || groups
+            .iter()
+            .zip(options.delimiters)
+            .any(|(group, &open)| source.as_bytes()[group.start] != open)
+        || options.trailing_optional
+            && source[crate::trivia::skip(source, groups.last()?.end)..].starts_with('[')
+    {
+        return None;
+    }
+    groups.get(options.target)
 }
 
 pub(super) fn format(
@@ -36,6 +63,7 @@ pub(super) fn format(
 ) -> Option<(Range<usize>, String)> {
     let at = token.span.start;
     let name = &source[at + 1..token.span.end];
+    let rule = rule(name)?;
     let settings = &config.config;
     let last = groups.last()?;
     let line_start = syntax::line_start(source, at);
@@ -51,7 +79,7 @@ pub(super) fn format(
             source,
             at,
             name,
-            package(name)?,
+            rule.package,
             config,
             analysis,
             protected,
@@ -62,33 +90,8 @@ pub(super) fn format(
     {
         return None;
     }
-    let brace = |group: &Range<usize>| source.as_bytes()[group.start] == b'{';
-    let target = match (name, groups) {
-        ("lstdefinestyle", [id, keys]) if brace(id) && brace(keys) => keys,
-        ("sisetup", [keys]) if brace(keys) => keys,
-        ("declaretheorem", [keys, id]) if !brace(keys) && brace(id) => {
-            if source[crate::trivia::skip(source, id.end)..].starts_with('[') {
-                return None;
-            }
-            keys
-        }
-        ("newacronym", [keys, id, short, long])
-            if !brace(keys) && brace(id) && brace(short) && brace(long) =>
-        {
-            keys
-        }
-        _ => return None,
-    };
-    let first = protected.partition_point(|span| span.end <= at);
-    if !protected[first..]
-        .iter()
-        .take_while(|span| span.start < last.end)
-        .all(|span| {
-            // The protection index merges adjacent package-owned argument spans.
-            groups.iter().any(|group| group.start == span.start)
-                && groups.iter().any(|group| group.end == span.end)
-        })
-    {
+    let target = selected_group(source, rule, groups)?;
+    if !super::super::command_rules::operand_protection(protected, groups, at..last.end) {
         return None;
     }
     let tail = source[last.end..syntax::line_end(source, last.end)].trim();
@@ -97,7 +100,7 @@ pub(super) fn format(
     }
     let prefix = &source[line_start..at];
     let newline = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-    let kind = if brace(target) {
+    let kind = if source.as_bytes()[target.start] == b'{' {
         "mandatory-argument"
     } else {
         "optional-argument"
@@ -107,15 +110,24 @@ pub(super) fn format(
             "{prefix}{}",
             settings.indent.unit(kind, "argument")
         )) > max
-    }) || !literal_entries(name, &source[target.start + 1..target.end - 1])
-    {
+    }) || !literal_entries(
+        name,
+        &source[target.start + 1..target.end - 1],
+        analysis,
+        config,
+    ) {
         return None;
     }
     let text = super::super::format_key_entries(source, target.clone(), config, newline)?;
     Some((target.clone(), text))
 }
 
-fn literal_entries(name: &str, body: &str) -> bool {
+fn literal_entries(
+    name: &str,
+    body: &str,
+    analysis: &SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> bool {
     let entries = packages::keys::definition_entries(body);
     entries.len() >= 2
         && entries.into_iter().all(|range| {
@@ -126,25 +138,112 @@ fn literal_entries(name: &str, body: &str) -> bool {
             };
             let key = key.trim_end_matches([' ', '\t']);
             let value = value.trim_matches([' ', '\t']);
-            if !super::super::declaration_records::literal_glossary_key(key)
-                || value.is_empty()
-                || name == "lstdefinestyle" && !super::simple_listing_option(key)
-            {
+            if value.is_empty() || !literal_key(name, key) {
                 return false;
             }
             // listings font selectors are common literal style values. Other control
             // sequences may invoke a custom reader or introduce an active delimiter.
-            if name == "lstdefinestyle"
-                && key.ends_with("style")
-                && matches!(
-                    value,
-                    r"\ttfamily" | r"\bfseries" | r"\itshape" | r"\sffamily"
-                )
+            if matches!(name, "lstdefinestyle" | "declaretheoremstyle")
+                && font_key(name, key)
+                && font_selector_chain(value, analysis, config)
             {
                 return true;
             }
-            value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" \t{},.-+:*/".contains(&b))
+            safe_literal_value(value)
         })
+}
+
+fn literal_key(name: &str, key: &str) -> bool {
+    match name {
+        "lstdefinestyle" => {
+            super::super::declaration_records::literal_glossary_key(key)
+                && super::simple_listing_option(key)
+        }
+        "declaretheoremstyle" => matches!(
+            key,
+            "spaceabove"
+                | "spacebelow"
+                | "headfont"
+                | "bodyfont"
+                | "notefont"
+                | "headpunct"
+                | "postheadspace"
+                | "headindent"
+        ),
+        _ => super::super::declaration_records::literal_glossary_key(key),
+    }
+}
+
+fn font_key(name: &str, key: &str) -> bool {
+    match name {
+        "lstdefinestyle" => key.ends_with("style"),
+        "declaretheoremstyle" => matches!(key, "headfont" | "bodyfont" | "notefont"),
+        _ => false,
+    }
+}
+
+fn font_selector_chain(
+    value: &str,
+    analysis: &SourceAnalysis<'_>,
+    config: &CompiledConfig,
+) -> bool {
+    const SELECTORS: &[&str] = &[
+        "ttfamily",
+        "sffamily",
+        "rmfamily",
+        "normalfont",
+        "bfseries",
+        "mdseries",
+        "itshape",
+        "slshape",
+        "scshape",
+        "upshape",
+        "tiny",
+        "scriptsize",
+        "footnotesize",
+        "small",
+        "normalsize",
+        "large",
+        "Large",
+        "LARGE",
+        "huge",
+        "Huge",
+    ];
+    let mut cursor = 0;
+    let mut any = false;
+    while cursor < value.len() {
+        let rest = value[cursor..].trim_start_matches([' ', '\t']);
+        cursor = value.len() - rest.len();
+        if cursor == value.len() {
+            break;
+        }
+        if !rest.starts_with('\\') {
+            return false;
+        }
+        let Some((command, end)) = syntax::command_at(value, cursor) else {
+            return false;
+        };
+        if !SELECTORS.contains(&command)
+            || analysis.declared_commands().contains(command)
+            || config.config.syntax.commands.contains_key(command)
+            || config.config.arguments.rules.contains_key(command)
+            || config
+                .config
+                .protect
+                .commands
+                .iter()
+                .any(|name| name == command)
+        {
+            return false;
+        }
+        cursor = end;
+        any = true;
+    }
+    any
+}
+
+fn safe_literal_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" \t{},.-+:*/".contains(&b))
 }

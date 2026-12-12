@@ -180,9 +180,15 @@ impl ProjectConfig {
         if self.encodings.is_empty() {
             return loader.or(self.encoding.as_deref());
         }
-        let key = path.to_string_lossy().replace('\\', "/");
+        let normalized;
+        let key = if let Some(path) = path.to_str().filter(|path| !path.contains('\\')) {
+            path
+        } else {
+            normalized = path.to_string_lossy().replace('\\', "/");
+            &normalized
+        };
         self.encodings
-            .get(&key)
+            .get(key)
             .map(String::as_str)
             .or(loader)
             .or_else(|| {

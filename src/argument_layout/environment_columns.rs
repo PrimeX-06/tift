@@ -106,7 +106,7 @@ pub(super) fn format<'s>(
 
     align_acronym_runs(source, &acronym_rows, config, &mut edits);
     align_choice_continuations(source, &mut choice_rows, model, config, &mut edits);
-    // 缩略词间距、选项间距和续行缩进分批收集，合并后需先按源码位置排序。
+    // Acronym spacing, option spacing, and continuation indents are collected separately, then sorted by source position before merging.
     edits.apply_borrowing_recorded(source, None)
 }
 

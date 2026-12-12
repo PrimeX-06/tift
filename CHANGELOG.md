@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Expand safe option and content layouts for tcolorbox, minted, newfloat, caption, todonotes, array, csvsimple, ExPex and nicematrix; split static etoolbox boolean expressions and PGFPlots error-bar options.
+- Enable separate lines for multiple outgoing tikz-cd arrows by default; set `alignment.tikzcd-arrows = false` to preserve attached arrows.
+- Add package-aware layout for ctable bodies, tkz-euclide drawing statements and aligned-overset expressions. Preserve CSV bindings and delayed row code.
+- Improve CJK wrapping and Pangu spacing around text commands and inline math. Handle Unicode grapheme clusters and add `--pangu-only` for spacing a single stdin TeX document while preserving its layout.
+- Share command metadata and package-call checks across formatting rules, and reduce repeated allocation in configuration and bibliography processing.
+
 ## 0.3.0
 
 - **Breaking Rust API:** replace `format` / `format_ranges` and their variants with `format_input` / `format_selection`, using `DocumentInput`, `TraceLevel` and a returned `FormatReport`. Read text from `report.output.text`; `ranges::try_format_ranges` becomes `ranges::format_local_selection`.

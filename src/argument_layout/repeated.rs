@@ -1,10 +1,10 @@
 //! Package-proven repeated citation groups and literal siunitx number lists.
 
-use super::{Settings, column, protected_at, trim_region};
+use super::command_rules::PackageCalls;
+use super::{Settings, column, trim_region};
 use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
-use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax, trivia};
 use std::ops::Range;
 
@@ -119,27 +119,13 @@ pub(super) fn known_call(
     analysis: &SourceAnalysis<'_>,
     protected: &[Range<usize>],
 ) -> bool {
-    source[syntax::line_start(source, at)..at]
-        .trim_matches([' ', '\t'])
-        .is_empty()
-        && protected_at(at, protected).is_none()
-        && !source.contains("^^")
-        && !analysis.declared_commands().contains(name)
-        && !config.config.syntax.commands.contains_key(name)
-        && !config.config.protect.commands.iter().any(|key| key == name)
-        && analysis
-            .model()
-            .invocation_rule(at)
-            .is_none_or(|rule| rule.origin == RuleOrigin::Builtin)
-        && analysis
-            .model()
-            .invocation_context_at(at)
-            .has_package(package)
-        && !analysis
-            .model()
-            .conditionals()
-            .iter()
-            .any(|branch| branch.span.contains(&at))
+    PackageCalls {
+        source,
+        config,
+        analysis,
+        protected,
+    }
+    .standalone(at, name, package)
 }
 
 fn spaced_start(source: &str, at: usize) -> Option<usize> {

@@ -261,6 +261,7 @@ impl<'replacement> EditPlan<'replacement> {
         self.edits.truncate(len);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn keep_insertions_only(&mut self) {
         self.edits.retain(|edit| edit.range.is_empty());
     }

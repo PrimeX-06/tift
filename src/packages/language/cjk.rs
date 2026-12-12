@@ -23,37 +23,10 @@ pub fn environment_for_command(name: &str) -> Option<&str> {
     }
 }
 
-struct CommandShape {
-    signature: &'static str,
-    data_prefix: &'static str,
-}
-
-macro_rules! commands {
-    ($( $($name:literal)|+ => ($shape:literal, $data:literal) ),+ $(,)?) => {
-        fn specification(name: &str) -> Option<CommandShape> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => CommandShape { signature: $shape, data_prefix: $data }, )+
-                _ => return None,
-            })
-        }
-
-        pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
-            $(
-                for name in [$($name),+] {
-                    commands.insert(name.into(), CommandRule {
-                        arguments: Some($shape.bytes().filter(|&slot| slot == b'm').count()),
-                        optional_arguments: $shape.contains('o'),
-                        ..Default::default()
-                    });
-                }
-            )+
-        }
-    };
-}
-
 // Data prefixes include settings, font names, pronunciation data and deferred
 // code. The final text arguments of decoration commands remain formatable.
-commands! {
+command_specs! {
+    specification, BTreeMap<String, CommandRule>, Counts;
     "ctexset" | "zihao" | "ziju" => ("m", "m"),
     "CTEXsetup" => ("om", "om"),
     "CTEXoptions" => ("o", "o"),

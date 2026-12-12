@@ -1,8 +1,8 @@
 //! Width-sensitive breaks in standalone calls whose package is known at the call site.
+use super::command_rules::{PackageCalls, PackageRule, package_rules};
 use super::{SourceTokenKind, column};
 use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
-use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax};
 use std::{borrow::Cow, ops::Range};
 
@@ -14,9 +14,7 @@ pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
             "wrap" | "stable" | "rewrap"
         )
         && !source.contains("^^")
-        && [r"\includepdfmerge", r"\infer", r"\defbibfilter", r"\alt"]
-            .iter()
-            .any(|name| source.contains(name))
+        && has_package_call(source)
 }
 
 fn pdf_gaps(body: &str) -> Option<Vec<Range<usize>>> {
@@ -115,49 +113,56 @@ pub(super) fn format<'s>(
     format_package_calls(source, config, parsing)
 }
 
-fn package_signature(name: &str) -> Option<(&'static str, &'static str)> {
-    match name {
-        "includepdfmerge" => Some(("pdfpages", "g")),
-        "infer" => Some(("proof", "gg")),
-        "defbibfilter" => Some(("biblatex", "gg")),
-        "alt" => Some(("beamer", "dgg")),
-        _ => None,
-    }
+#[derive(Clone, Copy)]
+enum GapKind {
+    PdfFiles,
+    ProofAlignment,
+    BooleanFilter,
+    Overlay,
+}
+
+package_rules! {
+    package_rule, has_package_call, GapKind;
+    "includepdfmerge" => ("pdfpages", "g", GapKind::PdfFiles),
+    "infer" => ("proof", "gg", GapKind::ProofAlignment),
+    "defbibfilter" => ("biblatex", "gg", GapKind::BooleanFilter),
+    "alt" => ("beamer", "dgg", GapKind::Overlay),
 }
 
 fn is_candidate(
-    name: &str,
-    package: &str,
+    rule: &PackageRule<GapKind>,
     at: usize,
     depth: usize,
-    config: &CompiledConfig,
-    analysis: &crate::source_analysis::SourceAnalysis<'_>,
-    model: &crate::source_model::SourceModel,
+    calls: &PackageCalls<'_, '_>,
 ) -> bool {
-    let context = model.invocation_context_at(at);
-    !(depth != 0
-        || !context.has_package(package)
-        || name == "infer" && context.possibly_has_package("ebproof")
-        || analysis.declared_commands().contains(name)
-        || config.config.syntax.commands.contains_key(name)
-        || config.config.arguments.rules.contains_key(name)
-        || config.config.breaks.rules.contains_key(name)
-        || config.config.protect.commands.iter().any(|key| key == name)
-        || model
+    let name = rule.command;
+    depth == 0
+        && calls.builtin(at, name, rule.package)
+        && !(name == "infer"
+            && calls
+                .analysis
+                .model()
+                .invocation_context_at(at)
+                .possibly_has_package("ebproof"))
+        && !calls.config.config.arguments.rules.contains_key(name)
+        && !calls.config.config.breaks.rules.contains_key(name)
+        && calls
+            .analysis
+            .model()
             .invocation_rule(at)
-            .is_some_and(|r| r.origin != RuleOrigin::Builtin || r.name != name))
-        && (name != "includepdfmerge" || config.config.arguments.split_commas)
+            .is_none_or(|r| r.name == name)
+        && (name != "includepdfmerge" || calls.config.config.arguments.split_commas)
 }
 
 fn parameter_gaps(
     source: &str,
-    name: &str,
+    rule: &PackageRule<GapKind>,
     groups: &[Range<usize>],
     last: &Range<usize>,
 ) -> Option<Vec<Range<usize>>> {
     let offset = last.start + 1;
     let body = &source[offset..last.end - 1];
-    if name == "alt" {
+    if matches!(rule.kind, GapKind::Overlay) {
         if !source[groups[0].start + 1..groups[0].end - 1]
             .bytes()
             .all(|b| b.is_ascii_digit() || b",-".contains(&b))
@@ -171,10 +176,11 @@ fn parameter_gaps(
                 .collect(),
         );
     }
-    let local = match name {
-        "includepdfmerge" => pdf_gaps(body),
-        "infer" => proof_gaps(body),
-        _ => filter_gaps(body),
+    let local = match rule.kind {
+        GapKind::PdfFiles => pdf_gaps(body),
+        GapKind::ProofAlignment => proof_gaps(body),
+        GapKind::BooleanFilter => filter_gaps(body),
+        GapKind::Overlay => return None,
     }?;
     Some(
         local
@@ -222,6 +228,12 @@ fn format_package_calls<'s>(
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
+    let calls = PackageCalls {
+        source,
+        config,
+        analysis: &analysis,
+        protected: &parsed.protected,
+    };
     let mut edits = EditPlan::new();
     let mut depth = 0usize;
     let indent = &config.config.indent;
@@ -234,11 +246,11 @@ fn format_package_calls<'s>(
         let Some((name, end)) = token.control(source) else {
             continue;
         };
-        let Some((package, signature)) = package_signature(name) else {
+        let Some(rule) = package_rule(name) else {
             continue;
         };
         let at = token.span.start;
-        if !is_candidate(name, package, at, depth, config, &analysis, model) {
+        if !is_candidate(rule, at, depth, &calls) {
             continue;
         }
         let base = &source[syntax::line_start(source, at)..at];
@@ -253,18 +265,18 @@ fn format_package_calls<'s>(
             || line.contains('%')
             || column(&source[at - base.len()..at + line.len()], indent.width)
                 <= config.config.wrap.columns
-            || model.conditionals().iter().any(|c| c.span.contains(&at))
+            || calls.conditional(at)
         {
             continue;
         }
         let groups = crate::layout::signature_argument_ranges(
             source,
             end..at + line.len(),
-            signature.bytes(),
+            rule.signature.bytes(),
         );
         let Some(last) = groups
             .last()
-            .filter(|g| groups.len() == signature.len() && g.end == at + line.len())
+            .filter(|g| groups.len() == rule.signature.len() && g.end == at + line.len())
         else {
             continue;
         };
@@ -273,7 +285,7 @@ fn format_package_calls<'s>(
             .iter()
             .skip_while(|s| s.end <= at)
             .take_while(|s| s.start < last.end)
-            .any(|s| name != "defbibfilter" || *s != (groups[0].start..last.end))
+            .any(|s| rule.command != "defbibfilter" || *s != (groups[0].start..last.end))
         {
             continue;
         }
@@ -289,7 +301,7 @@ fn format_package_calls<'s>(
         {
             continue;
         }
-        let Some(gaps) = parameter_gaps(source, name, &groups, last) else {
+        let Some(gaps) = parameter_gaps(source, rule, &groups, last) else {
             continue;
         };
         edit_parameter_separators(source, name, base, indent, gaps, &mut edits);

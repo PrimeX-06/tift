@@ -8,6 +8,8 @@ use crate::{CompiledConfig, FormatError, packages, syntax};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+#[path = "column_spec/declarations.rs"]
+mod declarations;
 #[path = "column_spec/tabularray.rs"]
 mod tabularray;
 
@@ -21,8 +23,9 @@ pub fn preamble_edits(
 ) -> Result<RuleEdits, FormatError> {
     use super::ColumnSpecLayout;
     use unicode_width::UnicodeWidthStr;
+    let mut plan = declarations::collect(source, config, parsing)?;
     if !source.contains("\\begin") {
-        return Ok(RuleEdits::default());
+        return Ok(plan);
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let tokens = parsed
@@ -32,7 +35,6 @@ pub fn preamble_edits(
     let analysis = parsed.analysis(&config.config);
     let environments = parsed.environment_ranges(&config.config)?;
     let mut declared = None;
-    let mut plan = RuleEdits::default();
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {

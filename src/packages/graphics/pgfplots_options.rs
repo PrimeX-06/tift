@@ -1,0 +1,356 @@
+//! Layout for statically recognized pgfplots error-bar option lists.
+
+use crate::edit_plan::RuleEdits;
+use crate::parse_context::ParseContext;
+use crate::source_model::RuleOrigin;
+use crate::{CompiledConfig, FormatError, syntax, trivia};
+use unicode_width::UnicodeWidthStr;
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Error-bar option groups are validated together so nested values and protected plot data remain untouched."
+)]
+pub fn error_bar_option_edits(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<RuleEdits, FormatError> {
+    let mut edits = RuleEdits::default();
+    let settings = &config.config;
+    if !settings.breaks.enabled
+        || !settings.arguments.split_commas
+        || settings.arguments.mode == "preserve"
+        || settings
+            .protect
+            .commands
+            .iter()
+            .any(|name| name == "addplot")
+        || !settings.syntax.entry_short_verbs.is_empty()
+        || settings.syntax.special.iter().any(|rule| rule.verbatim)
+        || source.contains("^^")
+    {
+        return Ok(edits);
+    }
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(settings);
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    for token in parsed.tokens.as_deref().expect("pgfplots tokens") {
+        if token.kind != syntax::TokenKind::Command {
+            continue;
+        }
+        let at = token.span.start;
+        let Some((name, command_end)) = syntax::command_at(source, at) else {
+            continue;
+        };
+        if name != "addplot"
+            || syntax::is_protected(at, &parsed.protected)
+            || analysis.declared_commands().contains(name)
+            || settings.syntax.commands.contains_key(name)
+            || settings
+                .protect
+                .commands
+                .iter()
+                .any(|command| command == name)
+            || settings.arguments.rules.contains_key(name)
+            || settings.breaks.rules.contains_key(name)
+            || !analysis
+                .model()
+                .invocation_context_at(at)
+                .has_package("pgfplots")
+            || !analysis
+                .model()
+                .invocation_context_at(at)
+                .environment()
+                .is_some_and(plot_environment)
+            || analysis
+                .model()
+                .invocation_rule(at)
+                .is_some_and(|rule| rule.origin != RuleOrigin::Builtin)
+            || overridden_reader(source, at)
+        {
+            continue;
+        }
+        let line_start = syntax::line_start(source, at);
+        let base = &source[line_start..at];
+        if !base.trim_matches([' ', '\t']).is_empty() {
+            continue;
+        }
+        let mut cursor = trivia::skip(source, command_end);
+        for suffix in b"3+" {
+            if source.as_bytes().get(cursor) == Some(suffix) {
+                cursor = trivia::skip(source, cursor + 1);
+            }
+        }
+        if source.as_bytes().get(cursor) != Some(&b'[') {
+            continue;
+        }
+        let Some(end) = syntax::balanced_end(source, cursor, b'[', b']') else {
+            continue;
+        };
+        let options = cursor + 1..end - 1;
+        // The options and all reader/data ranges remain disjoint. Only known
+        // static keys qualify; a protected option group belongs to its reader.
+        if syntax::overlaps(&options, &parsed.protected)
+            || source[command_end..cursor].contains('%')
+            || [
+                "/.code",
+                "/.style",
+                "/.append",
+                "/.prepend",
+                "/.unknown",
+                "/.search",
+            ]
+            .iter()
+            .any(|handler| source[..at].contains(handler))
+        {
+            continue;
+        }
+        let body = &source[options.clone()];
+        edits.reads.push(line_start..syntax::line_end(source, end));
+        if settings.arguments.mode != "expand"
+            && !body.contains(['\r', '\n'])
+            && display_width(
+                source[line_start..syntax::line_end(source, end)].trim_end(),
+                settings.indent.width,
+            ) <= settings.wrap.columns
+        {
+            continue;
+        }
+        let unit = settings.indent.unit("optional-argument", "argument");
+        if settings.indent.maximum.is_some_and(|maximum| {
+            display_width(&format!("{base}{unit}"), settings.indent.width) > maximum
+        }) {
+            continue;
+        }
+        if let Some(rendered) =
+            render_options(body, base, &unit, newline, settings.arguments.align_equals)
+            && rendered != body
+        {
+            edits.edits.replace(options, rendered);
+        }
+    }
+    Ok(edits)
+}
+
+fn overridden_reader(source: &str, at: usize) -> bool {
+    let prefix = &source[..at];
+    ["pgfkeys", "pgfplotsset", "tikzset"].iter().any(|reader| {
+        [
+            format!(r"\let\{reader}"),
+            format!(r"\def\{reader}"),
+            format!(r"\gdef\{reader}"),
+            format!(r"\edef\{reader}"),
+            format!(r"\xdef\{reader}"),
+            format!(r"\newcommand{{\{reader}}}"),
+            format!(r"\renewcommand{{\{reader}}}"),
+            format!(r"\providecommand{{\{reader}}}"),
+            format!(r"\DeclareRobustCommand{{\{reader}}}"),
+        ]
+        .iter()
+        .any(|declaration| prefix.contains(declaration))
+    })
+}
+
+fn plot_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "axis"
+            | "semilogxaxis"
+            | "semilogyaxis"
+            | "loglogaxis"
+            | "polaraxis"
+            | "ternaryaxis"
+            | "smithchartaxis"
+            | "smithchart"
+            | "groupplot"
+    )
+}
+
+fn render_options(
+    body: &str,
+    base: &str,
+    unit: &str,
+    newline: &str,
+    align: bool,
+) -> Option<String> {
+    if body.contains(['%', '\\', '#', '^', '~', '$', '&']) {
+        return None;
+    }
+    let parts = top_level_parts(body)?;
+    let trailing_comma = body.trim_end().ends_with(',');
+    let mut entries = Vec::new();
+    let mut saw_error = false;
+    let mut in_errors = false;
+    let mut width = 0;
+    for (index, part) in parts.iter().enumerate() {
+        // All parser offsets are relative to the option body.
+        let field = body[part.clone()].trim();
+        if field.is_empty() && trailing_comma && index + 1 == parts.len() {
+            continue;
+        }
+        let (key, value) = field.split_once('=').map_or((field, None), |(key, value)| {
+            (key.trim_end(), Some(value.trim()))
+        });
+        if key == "error bars/.cd" || key == "/pgfplots/error bars/.cd" {
+            if value.is_some() {
+                return None;
+            }
+            in_errors = true;
+            saw_error = true;
+        } else if key == "/pgfplots/.cd" {
+            if value.is_some() {
+                return None;
+            }
+            in_errors = false;
+        } else if let Some(error) = key
+            .strip_prefix("error bars/")
+            .or_else(|| key.strip_prefix("/pgfplots/error bars/"))
+        {
+            if !error_key(error, value) {
+                return None;
+            }
+            saw_error = true;
+        } else if in_errors && !key.starts_with('/') {
+            if !error_key(key, value) {
+                return None;
+            }
+            saw_error = true;
+        } else if !plot_key(key.strip_prefix("/pgfplots/").unwrap_or(key), value) {
+            return None;
+        }
+        if value.is_some_and(|value| value.is_empty() || !static_value(value)) {
+            return None;
+        }
+        if value.is_some() {
+            width = width.max(UnicodeWidthStr::width(key));
+        }
+        entries.push((key, value));
+    }
+    if !saw_error || entries.len() < 2 {
+        return None;
+    }
+    let mut output = String::new();
+    for (index, (key, value)) in entries.iter().enumerate() {
+        output.push_str(newline);
+        output.push_str(base);
+        output.push_str(unit);
+        output.push_str(key);
+        if let Some(value) = value {
+            if align {
+                output.extend(std::iter::repeat_n(
+                    ' ',
+                    width - UnicodeWidthStr::width(*key) + 1,
+                ));
+                output.push_str("= ");
+            } else {
+                output.push('=');
+            }
+            output.push_str(value);
+        }
+        if index + 1 < entries.len() || trailing_comma {
+            output.push(',');
+        }
+    }
+    output.push_str(newline);
+    output.push_str(base);
+    Some(output)
+}
+
+fn error_key(key: &str, value: Option<&str>) -> bool {
+    if matches!(
+        key,
+        "error bar style" | "error mark options" | "error mark" | "allow name path"
+    ) {
+        return value.is_some();
+    }
+    let Some((axis, kind)) = key.split_once(' ') else {
+        return false;
+    };
+    if !matches!(axis, "x" | "y" | "z") {
+        return false;
+    }
+    match kind {
+        "dir" => value.is_some_and(|value| matches!(value, "plus" | "minus" | "both" | "none")),
+        "explicit" | "explicit relative" => value.is_none(),
+        "fixed" | "fixed relative" => value.is_some(),
+        _ => false,
+    }
+}
+
+fn plot_key(key: &str, value: Option<&str>) -> bool {
+    match key {
+        "color"
+        | "draw"
+        | "fill"
+        | "mark"
+        | "mark options"
+        | "mark size"
+        | "line width"
+        | "opacity"
+        | "draw opacity"
+        | "fill opacity"
+        | "smooth"
+        | "samples"
+        | "domain"
+        | "restrict x to domain"
+        | "restrict y to domain" => value.is_some(),
+        "only marks" | "no marks" | "thin" | "thick" | "very thick" | "ultra thick" | "solid"
+        | "dashed" | "dotted" => value.is_none(),
+        _ => false,
+    }
+}
+
+fn static_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b" \t\r\n{},.:-+*/=()!_".contains(&byte))
+}
+
+fn top_level_parts(source: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut cursor = 0;
+    let mut parens = 0usize;
+    while cursor < source.len() {
+        match source.as_bytes()[cursor] {
+            b'%' | b'\\' | b'}' | b'[' | b']' => return None,
+            b'{' => cursor = syntax::balanced_end(source, cursor, b'{', b'}')?,
+            b'(' => {
+                parens += 1;
+                cursor += 1;
+            }
+            b')' => {
+                parens = parens.checked_sub(1)?;
+                cursor += 1;
+            }
+            b',' if parens == 0 => {
+                parts.push(start..cursor);
+                start = cursor + 1;
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    if parens != 0 {
+        return None;
+    }
+    parts.push(start..source.len());
+    Some(parts)
+}
+
+fn display_width(line: &str, tab_width: usize) -> usize {
+    line.split('\t')
+        .enumerate()
+        .fold(0, |column, (index, part)| {
+            let column = if index == 0 {
+                column
+            } else {
+                column + tab_width - column % tab_width
+            };
+            column + UnicodeWidthStr::width(part)
+        })
+}

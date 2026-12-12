@@ -396,6 +396,7 @@ pub fn format_input(
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn apply_pangu_only(
     source: &str,
     config: &CompiledConfig,

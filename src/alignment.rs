@@ -302,7 +302,7 @@ impl Default for AlignmentConfig {
             align_equation_labels: true,
             align_by_section: false,
             nested_environment_indent: NestedEnvironmentIndent::Structural,
-            tikzcd_arrows: false,
+            tikzcd_arrows: true,
             wrap_rows: false,
             column_spec: ColumnSpecLayout::Preserve,
             short_rows: ShortRows::Align,
@@ -910,7 +910,8 @@ fn hanging_nested_alignment_indentation<'s>(
             .get(&environment.name)
             .is_some_and(|rule| rule.settings.enabled)
     };
-    let mut line_shifts = BTreeMap::<usize, usize>::new();
+    let mut lines = None;
+    let mut shift_events = None;
     for child in environments.iter().filter(|environment| {
         config
             .alignment
@@ -940,26 +941,33 @@ fn hanging_nested_alignment_indentation<'s>(
             continue;
         }
         let end_line = syntax::line_start(source, child.end.start);
-        for (line_start, _) in parsed
-            .document
-            .lines()
-            .filter(|(line_start, _)| *line_start > begin_line && *line_start <= end_line)
-        {
-            line_shifts
-                .entry(line_start)
-                .and_modify(|total| *total = total.saturating_add(shift))
-                .or_insert(shift);
+        let lines = lines.get_or_insert_with(|| parsed.document.lines().collect::<Vec<_>>());
+        let shift_events =
+            shift_events.get_or_insert_with(|| vec![(0usize, 0usize); lines.len() + 1]);
+        let first = lines.partition_point(|(line_start, _)| *line_start <= begin_line);
+        let last = lines.partition_point(|(line_start, _)| *line_start <= end_line);
+        if first < last {
+            shift_events[first].0 = shift_events[first].0.saturating_add(shift);
+            shift_events[last].1 = shift_events[last].1.saturating_add(shift);
         }
     }
-    if line_shifts.is_empty() {
+    let (Some(lines), Some(shift_events)) = (lines, shift_events) else {
+        return Ok(source.into());
+    };
+    if shift_events.iter().all(|&(starts, _)| starts == 0) {
         return Ok(source.into());
     }
     let mut output = String::with_capacity(source.len());
-    for (line_start, line) in parsed.document.lines() {
-        let Some(shift) = line_shifts.get(&line_start) else {
+    let mut active_shift = 0usize;
+    for (index, &(_, line)) in lines.iter().enumerate() {
+        active_shift = active_shift
+            .saturating_sub(shift_events[index].1)
+            .saturating_add(shift_events[index].0);
+        if active_shift == 0 {
             output.push_str(line);
             continue;
-        };
+        }
+        let shift = active_shift;
         let ending = if line.ends_with("\r\n") {
             "\r\n"
         } else if line.ends_with('\n') {
@@ -974,10 +982,7 @@ fn hanging_nested_alignment_indentation<'s>(
         } else {
             let indent_width =
                 wrap::display_width(&body[..indent_end], 0, config.config.indent.width);
-            output.extend(std::iter::repeat_n(
-                ' ',
-                indent_width.saturating_add(*shift),
-            ));
+            output.extend(std::iter::repeat_n(' ', indent_width.saturating_add(shift)));
             output.push_str(&body[indent_end..]);
         }
         output.push_str(ending);
@@ -1215,6 +1220,21 @@ fn data_ends(
     data_ends
 }
 
+fn data_starts(
+    source: &str,
+    parsed: &ParsedText,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis,
+) -> HashMap<usize, usize> {
+    let Some(structure) = parsed.blocks.as_deref() else {
+        return HashMap::new();
+    };
+    packages::tables::code_before_body_markers(source, structure, &config.config, analysis)
+        .into_iter()
+        .map(|(parent, start)| (structure[parent].begin.start, start))
+        .collect()
+}
+
 impl<'document> AlignmentDocument<'document> {
     fn from_parsed(
         source: &'document str,
@@ -1259,6 +1279,7 @@ impl<'document> AlignmentDocument<'document> {
             false
         };
         let data_ends = data_ends(source, parsed, config, &analysis, has_code_after);
+        let data_starts = data_starts(source, parsed, config, &analysis);
         Self {
             source,
             config,
@@ -1268,6 +1289,7 @@ impl<'document> AlignmentDocument<'document> {
             declared_ray_commands,
             declared_column_types,
             data_ends,
+            data_starts,
             fold_newline: OnceCell::new(),
         }
     }
@@ -1282,6 +1304,7 @@ struct AlignmentDocument<'document> {
     declared_ray_commands: bool,
     declared_column_types: column_spec::TypeHistory,
     data_ends: HashMap<usize, usize>,
+    data_starts: HashMap<usize, usize>,
     fold_newline: OnceCell<&'static str>,
 }
 impl AlignmentDocument<'_> {
@@ -1989,6 +2012,7 @@ impl AlignmentDocument<'_> {
             protected,
             declared_column_types,
             data_ends,
+            data_starts,
             ..
         } = self;
         let blocks = tree.blocks;
@@ -2057,16 +2081,21 @@ impl AlignmentDocument<'_> {
             .copied()
             .unwrap_or(block.body.end)
             .clamp(content_start, block.body.end);
+        let data_start = data_starts
+            .get(&block.begin)
+            .copied()
+            .unwrap_or(content_start)
+            .clamp(content_start, data_end);
         let rows = row_scanner::split_rows(
             source,
-            content_start..data_end,
+            data_start..data_end,
             rule,
             &opaque,
             if ctable { "ctable" } else { &block.name },
             fold.is_some(),
             label_layout.is_some() || self.supports_intertext(block),
         )?;
-        children.retain(|(range, _)| range.start >= content_start);
+        children.retain(|(range, _)| range.start >= data_start);
         let formatted = format_rows(
             source,
             rows,

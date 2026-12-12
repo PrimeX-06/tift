@@ -1,8 +1,5 @@
 //! Public argument grammar for page styles, headings, spacing and typography.
 
-use crate::config::CommandRule;
-use std::collections::BTreeMap;
-
 pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // setspace.sty:489--546. Body text follows the optional spacing factor.
@@ -21,31 +18,8 @@ pub fn preserves_tight_whitespace(name: &str) -> bool {
     matches!(name, "onehalfspace" | "doublespace")
 }
 
-macro_rules! commands {
-    ($( $($name:literal)|+ => $signature:literal ),+ $(,)?) => {
-        fn fixed_signature(name: &str) -> Option<&'static str> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => $signature, )+
-                _ => return None,
-            })
-        }
-
-        pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
-            $(
-                let arguments = $signature.bytes().filter(|&slot| slot == b'm').count();
-                let optional_arguments = $signature.contains('o');
-                for name in [$($name),+] {
-                    commands.insert(name.into(), CommandRule {
-                        arguments: Some(arguments), optional_arguments,
-                        ..Default::default()
-                    });
-                }
-            )+
-        }
-    };
-}
-
-commands! {
+command_signatures! {
+    fixed_signature;
     // memoir.cls page geometry and margin-note layout controls.
     "settypeblocksize" | "setlrmarginsandblock" | "setulmarginsandblock" => "mmm",
     "setlrmargins" | "setulmargins" => "mmm",
@@ -149,14 +123,14 @@ fn next_token(source: &str, cursor: usize) -> Option<u8> {
 pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
     let base = name.trim_end_matches('*');
     let fixed = match base {
-        "captionof" => "mom",
+        "captionof" | "DeclareCaptionStyle" => "mom",
         "DeclareCaptionFormat"
         | "DeclareCaptionLabelFormat"
         | "DeclareCaptionTextFormat"
         | "DeclareCaptionLabelSeparator"
         | "DeclareCaptionFont"
-        | "DeclareCaptionJustification"
-        | "DeclareCaptionStyle" => "mm",
+        | "DeclareCaptionJustification" => "mm",
+        // caption3.sty allows a single-line option after the declaration name, followed by settings.
         // caption.sty: keep caption metadata in the argument parser without
         // registering it as a caller-defined text command.
         "captionsetup" | "captionlistentry" | "DeclareCaptionSubType" => "om",

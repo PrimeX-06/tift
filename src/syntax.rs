@@ -3047,9 +3047,10 @@ impl ListEnvironmentDependencies {
         {
             return true;
         }
-        if !source.contains(r"\begin") {
+        let mut begins = source.match_indices(r"\begin");
+        let Some(first_begin) = begins.next() else {
             return false;
-        }
+        };
         if rules.item_pattern.is_some()
             || rules.command_pattern.is_some()
             || !rules.environment_aliases.is_empty()
@@ -3060,7 +3061,7 @@ impl ListEnvironmentDependencies {
             return true;
         }
         let mut environments = Vec::new();
-        for (pos, _) in source.match_indices(r"\begin") {
+        for (pos, _) in std::iter::once(first_begin).chain(begins) {
             let tail = source[pos + r"\begin".len()..].trim_start_matches([' ', '\t', '\r', '\n']);
             let Some(group) = tail.strip_prefix('{') else {
                 return true;
@@ -4947,7 +4948,7 @@ fn balanced_conditional_interval(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Keep the conditional environment state transitions in one scan"
+    reason = "Keep the conditional environment state transitions in one scan."
 )]
 fn add_conditional_environment_protection_until(
     source: &str,

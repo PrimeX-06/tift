@@ -185,7 +185,12 @@ fn prose_bodies(
     let call = block.begin.start..call_end;
     if !matches!(name, "href" | "blockquote") {
         let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
-        if source[call.clone()].contains('\n')
+        let multiline = if name == "todo" {
+            source[bodies[0].clone()].contains('\n')
+        } else {
+            source[call.clone()].contains('\n')
+        };
+        if multiline
             || !source[call.end..line.end].trim().is_empty()
             || super::display_width(
                 source[line].trim_end_matches(['\r', '\n']),

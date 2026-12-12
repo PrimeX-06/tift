@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
+mod command_rules;
 pub(crate) mod consecutive;
+mod csvsimple_reader;
 mod declaration_lists;
 mod declaration_records;
 mod environment_columns;
@@ -20,10 +22,12 @@ mod institute_epigraph;
 mod listing_header;
 mod literal_list;
 pub(crate) mod namespace;
+mod nicematrix;
 mod package_calls;
 mod package_key_lists;
 mod package_records;
 mod repeated;
+mod tcolorbox_factory;
 
 /// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1321,8 +1325,11 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         || environment_columns::active(source, config)
         || listing_header::active(source, config)
         || package_calls::active(source, config)
+        || csvsimple_reader::active(source, config)
         || package_records::active(source, config)
+        || nicematrix::active(source, config)
         || package_key_lists::is_active(source, config)
+        || tcolorbox_factory::is_active(source, config)
         || repeated::is_active(source, config)
         || bibliographic_list_candidates(source, config)
 }
@@ -1534,6 +1541,16 @@ fn format_special_arguments<'s>(
     {
         text = Cow::Owned(updated);
     }
+    if csvsimple_reader::active(&text, config)
+        && let Cow::Owned(updated) = csvsimple_reader::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if nicematrix::active(&text, config)
+        && let Cow::Owned(updated) = nicematrix::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
     if environment_columns::active(&text, config)
         && let Cow::Owned(updated) = environment_columns::format(&text, config, parsing)?
     {
@@ -1546,6 +1563,11 @@ fn format_special_arguments<'s>(
     }
     if package_key_lists::is_active(&text, config)
         && let Cow::Owned(updated) = package_key_lists::format(&text, config, parsing)?
+    {
+        text = Cow::Owned(updated);
+    }
+    if tcolorbox_factory::is_active(&text, config)
+        && let Cow::Owned(updated) = tcolorbox_factory::format(&text, config, parsing)?
     {
         text = Cow::Owned(updated);
     }

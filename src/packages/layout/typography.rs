@@ -39,32 +39,10 @@ pub fn is_block(name: &str) -> bool {
     header_signature(name).is_some() && !matches!(name, "Sbox" | "mcellbox")
 }
 
-macro_rules! commands {
-    ($( $($name:literal)|+ => ($shape:literal, $data:literal) ),+ $(,)?) => {
-        fn specification(name: &str) -> Option<(&'static str, &'static str)> {
-            Some(match name.trim_end_matches('*') {
-                $( $($name)|+ => ($shape, $data), )+
-                _ => return None,
-            })
-        }
-
-        pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
-            $(
-                for name in [$($name),+] {
-                    commands.insert(name.into(), CommandRule {
-                        arguments: Some($shape.bytes().filter(|&slot| slot == b'm').count()),
-                        optional_arguments: $shape.contains('o'),
-                        ..Default::default()
-                    });
-                }
-            )+
-        }
-    };
-}
-
 // The second shape protects only leading settings or delayed code. Printable
 // content remains available for nested formatting.
-commands! {
+command_specs! {
+    specification, BTreeMap<String, CommandRule>, Counts;
     // enumitem.sty: list defaults take optional list/level selectors before
     // the mandatory key list. List declarations always have three names/data.
     "setlist" => ("oom", "oo"),
@@ -158,7 +136,7 @@ fn separated_star(source: &str, name: &str, cursor: usize) -> bool {
 }
 
 pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'static str> {
-    let (shape, _) = specification(name)?;
+    let shape = specification(name)?.signature;
     let base = name.trim_end_matches('*');
     if separated_star(source, name, cursor) {
         match base {
@@ -179,7 +157,7 @@ pub fn command_signature(source: &str, name: &str, cursor: usize) -> Option<&'st
 }
 
 pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usize> {
-    let (_, data) = specification(name)?;
+    let data = specification(name)?.data_prefix;
     let data = if separated_star(source, name, cursor) {
         match name {
             "makecell" | "thead" => "mo",

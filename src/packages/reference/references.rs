@@ -38,11 +38,11 @@ macro_rules! commands {
         pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
             $(
                 for name in [$($name),+] {
-                    commands.entry(name.into()).or_insert(CommandRule {
-                        arguments: Some($shape.bytes().filter(|&slot| slot == b'm').count()),
-                        optional_arguments: $shape.contains('o'),
-                        ..Default::default()
-                    });
+                    crate::packages::register_command(
+                        commands, name,
+                        crate::packages::CommandSpec { signature: $shape, data_prefix: "" },
+                        crate::packages::RegistrySemantics::CountsIfAbsent,
+                    );
                 }
             )+
         }

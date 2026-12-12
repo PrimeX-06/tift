@@ -1,5 +1,6 @@
 //! Locate standalone declarations and reflow their literal list arguments.
 
+mod bibliography_driver;
 mod package_options;
 mod sourcemap;
 
@@ -26,6 +27,7 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
             || source.contains(r"\address") && source.contains(r"\\")
             || source.contains(r"\DeclareCiteCommand")
             || source.contains(r"\DeclareSourcemap")
+            || source.contains(r"\DeclareBibliographyDriver")
             || arguments.graphics_paths != ForeachListMode::Preserve
                 && source.contains(r"\graphicspath")
             || arguments.listings_literate
@@ -86,6 +88,20 @@ pub(super) fn format<'s>(
             argument_start..source.len(),
             signature.iter().copied(),
         );
+        if name == "DeclareBibliographyDriver" {
+            if let Some((target, text)) = bibliography_driver::format(
+                source,
+                token,
+                &groups,
+                &parsed.protected,
+                &analysis,
+                config,
+            ) {
+                consumed = target.end;
+                edits.replace(target, text);
+            }
+            continue;
+        }
         if package_options::package(name).is_some()
             && let Some((target, text)) = package_options::format(
                 source,
@@ -100,7 +116,10 @@ pub(super) fn format<'s>(
             edits.replace(target, text);
             continue;
         }
-        if matches!(name, "declaretheorem" | "newacronym" | "sisetup") {
+        if matches!(
+            name,
+            "declaretheorem" | "declaretheoremstyle" | "newacronym" | "sisetup"
+        ) {
             continue;
         }
         let Some(group) =
@@ -393,7 +412,7 @@ fn declaration_signature(
         "newgeometry" if options.split_commas && options.commands.iter().any(|c| c == name) => b"m",
         "captionsetup" if options.split_commas => b"og",
         "pdfstringdefDisableCommands" | "hyphenation" | "DeclareSourcemap" | "address" => b"m",
-        "newglossaryentry" | "provideglossaryentry" => b"mm",
+        "newglossaryentry" | "provideglossaryentry" | "DeclareBibliographyDriver" => b"mm",
         "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
         "lstdefinelanguage" => b"omomm",
         "chemfig" => b"om",
@@ -403,9 +422,7 @@ fn declaration_signature(
         "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
         "lstset" if options.listings_literate || options.split_commas => b"m",
         "lstdefinestyle" if options.listings_literate || options.split_commas => b"omom",
-        "declaretheorem" if options.split_commas => b"ogo",
-        "newacronym" if options.split_commas => b"oggg",
-        "sisetup" if options.split_commas => b"g",
+        _ if options.split_commas => return package_options::signature(name),
         _ => return None,
     })
 }

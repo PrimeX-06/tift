@@ -1,5 +1,8 @@
 //! Package commands and environment headers with literal option lists.
 
+mod minted;
+mod selected_options;
+
 use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FormatError, packages, syntax};
@@ -10,13 +13,18 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     arguments.mode != "preserve"
         && arguments.split_commas
         && (arguments.mode == "expand" || config.config.wrap.mode != "preserve")
-        && (source.contains(r"\setmainfont")
+        && (minted::is_active(source)
+            || selected_options::is_active(source)
+            || source.contains(r"\setmainfont")
             || source.contains(r"\DeclareAcronym")
             || source.contains(r"\begin{mdframed}")
             || source.contains(r"\printbibliography"))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Package option handlers share one ordered parser and submit non-overlapping edits from a single source snapshot."
+)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,
@@ -103,17 +111,7 @@ pub(super) fn format<'s>(
         {
             continue;
         }
-        let first = parsed.protected.partition_point(|range| range.end <= at);
-        if !parsed.protected[first..]
-            .iter()
-            .take_while(|range| range.start < group.end)
-            .all(|range| {
-                groups
-                    .iter()
-                    .any(|candidate| candidate.start == range.start)
-                    && groups.iter().any(|candidate| candidate.end == range.end)
-            })
-        {
+        if !super::command_rules::operand_protection(&parsed.protected, &groups, at..group.end) {
             continue;
         }
         let start = syntax::line_start(source, at);
@@ -133,6 +131,12 @@ pub(super) fn format<'s>(
         ) {
             edits.replace(group.start + 1..group.end - 1, text);
         }
+    }
+    for (range, replacement) in minted::edits(source, config, parsing)?
+        .into_iter()
+        .chain(selected_options::edits(source, config, parsing)?)
+    {
+        edits.replace(range, replacement);
     }
     edits.apply_borrowing(source)
 }
