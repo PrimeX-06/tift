@@ -133,7 +133,136 @@ pub fn error_bar_option_edits(
             edits.edits.replace(options, rendered);
         }
     }
+    if settings.arguments.mode != "preserve" {
+        let mut cursor = 0;
+        while let Some(relative) = source[cursor..].find(r"\begin") {
+            let at = cursor + relative;
+            cursor = at + r"\begin".len();
+            let Some((environment, true, environment_end)) = syntax::env_at(source, at) else {
+                continue;
+            };
+            if !plot_environment(environment)
+                || syntax::is_protected(at, &parsed.protected)
+                || !analysis
+                    .model()
+                    .invocation_context_at(at)
+                    .has_package("pgfplots")
+                || analysis.declared_environments().contains(environment)
+                || settings
+                    .syntax
+                    .environment_arguments
+                    .contains_key(environment)
+                || settings.arguments.rules.contains_key(environment)
+            {
+                continue;
+            }
+            let option_start = trivia::skip(source, environment_end);
+            if source.as_bytes().get(option_start) != Some(&b'[') {
+                continue;
+            }
+            let Some(option_end) = syntax::balanced_end(source, option_start, b'[', b']') else {
+                continue;
+            };
+            let option = option_start..option_end;
+            if syntax::overlaps(&option, &parsed.protected)
+                || source[environment_end..option.start].contains('%')
+            {
+                continue;
+            }
+            let line_start = syntax::line_start(source, at);
+            let base = &source[line_start..at];
+            if !base.trim_matches([' ', '\t']).is_empty() {
+                continue;
+            }
+            let original_line_end = syntax::line_end(source, option.end);
+            let original_line = source[line_start..original_line_end].trim_end();
+            let body = &source[option.start + 1..option.end - 1];
+            if settings.arguments.mode != "expand"
+                && !body.contains(['\r', '\n'])
+                && display_width(original_line, settings.indent.width) <= settings.wrap.columns
+            {
+                continue;
+            }
+            let Some(rendered) = render_axis_options(
+                body,
+                base,
+                &settings.indent.unit("optional-argument", "argument"),
+                newline,
+                settings.arguments.align_equals,
+            ) else {
+                continue;
+            };
+            if rendered != body {
+                edits.reads.push(line_start..original_line_end);
+                edits
+                    .edits
+                    .replace(option.start + 1..option.end - 1, rendered);
+            }
+        }
+    }
     Ok(edits)
+}
+
+fn render_axis_options(
+    body: &str,
+    base: &str,
+    unit: &str,
+    newline: &str,
+    align: bool,
+) -> Option<String> {
+    let parts = top_level_parts(body)?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let entries = parts
+        .iter()
+        .map(|part| {
+            let field = body[part.clone()].trim();
+            if field.is_empty() {
+                return None;
+            }
+            let (key, value) = field.split_once('=').map_or((field, None), |(key, value)| {
+                (key.trim_end(), Some(value.trim()))
+            });
+            (key.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" /_:*.-".contains(&byte))
+                && value.is_none_or(|value| {
+                    !value.is_empty() && !value.contains(['%', '#', '^', '~', '$', '&'])
+                }))
+            .then_some((key, value))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let width = entries
+        .iter()
+        .filter_map(|(key, value)| value.map(|_| UnicodeWidthStr::width(*key)))
+        .max()
+        .unwrap_or(0);
+    let trailing_comma = body.trim_end().ends_with(',');
+    let mut output = String::new();
+    for (index, (key, value)) in entries.iter().enumerate() {
+        output.push_str(newline);
+        output.push_str(base);
+        output.push_str(unit);
+        output.push_str(key);
+        if let Some(value) = value {
+            if align {
+                output.extend(std::iter::repeat_n(
+                    ' ',
+                    width - UnicodeWidthStr::width(*key) + 1,
+                ));
+                output.push_str("= ");
+            } else {
+                output.push('=');
+            }
+            output.push_str(value);
+        }
+        if index + 1 < entries.len() || trailing_comma {
+            output.push(',');
+        }
+    }
+    output.push_str(newline);
+    output.push_str(base);
+    Some(output)
 }
 
 fn overridden_reader(source: &str, at: usize) -> bool {

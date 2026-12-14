@@ -17,11 +17,12 @@ mod scanner;
 pub(crate) struct Activity {
     algorithm2e: bool,
     expl3: bool,
+    algpseudocode: bool,
 }
 
 impl Activity {
     pub(crate) const fn active(self) -> bool {
-        self.algorithm2e || self.expl3
+        self.algorithm2e || self.expl3 || self.algpseudocode
     }
 }
 
@@ -48,6 +49,10 @@ pub(crate) fn activity(source: &str, config: &CompiledConfig) -> Activity {
     Activity {
         algorithm2e: config.config.code.algorithm2e && has_algorithm_environment(source),
         expl3: config.config.code.expl3 && has_expl3_marker(source),
+        algpseudocode: config.config.indent.algpseudocode
+            && source.contains(r"\begin")
+            && source.contains("algorithmic")
+            && source.contains(r"\State"),
     }
 }
 
@@ -649,6 +654,13 @@ pub(crate) fn format_code_with_context<'s>(
         expl3_active,
     );
     if fragments.is_empty() {
+        if activity.algpseudocode {
+            let text = crate::packages::code_algorithms::wrap_states(source, config, parsing)?;
+            return Ok(CodeOutput {
+                text,
+                math_recheck: false,
+            });
+        }
         return Ok(CodeOutput {
             text: source.into(),
             math_recheck: false,
@@ -659,7 +671,13 @@ pub(crate) fn format_code_with_context<'s>(
         protected.extend(nested_data);
         protected = merged(protected);
     }
-    render_fragments(source, config, parsed, &protected, fragments)
+    let mut output = render_fragments(source, config, parsed, &protected, fragments)?;
+    if activity.algpseudocode {
+        let formatted =
+            crate::packages::code_algorithms::wrap_states(&output.text, config, parsing)?;
+        output.text = std::borrow::Cow::Owned(formatted.into_owned());
+    }
+    Ok(output)
 }
 
 fn extend_expl3_protection(

@@ -149,8 +149,46 @@ fn literal_entries(
             {
                 return true;
             }
+            if name == "sisetup" {
+                return siunitx_literal_value(key, value);
+            }
             safe_literal_value(value)
         })
+}
+
+fn siunitx_literal_value(key: &str, value: &str) -> bool {
+    if value.is_empty() || value.contains(['%', '#', '^', '$', '&', '~']) {
+        return false;
+    }
+    let one_of = |choices: &[&str]| choices.contains(&value);
+    match key {
+        "separate-uncertainty"
+        | "detect-all"
+        | "parse-numbers"
+        | "parse-units"
+        | "retain-explicit-plus"
+        | "retain-unity-mantissa"
+        | "group-digits"
+        | "tight-spacing"
+        | "drop-exponent" => one_of(&["true", "false"]),
+        "per-mode" => one_of(&["reciprocal", "symbol", "fraction", "power"]),
+        "uncertainty-mode" => one_of(&["compact", "separate"]),
+        "output-decimal-marker"
+        | "input-decimal-markers"
+        | "group-separator"
+        | "group-minimum-digits"
+        | "exponent-product"
+        | "product-symbol"
+        | "list-separator"
+        | "range-phrase"
+        | "range-units" => {
+            value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" \t{},.\\:+-*/=".contains(&byte))
+                || matches!(value, r"{\,}" | r"{\;}")
+        }
+        _ => safe_literal_value(value),
+    }
 }
 
 fn literal_key(name: &str, key: &str) -> bool {

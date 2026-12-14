@@ -1,5 +1,6 @@
 //! Package commands and environment headers with literal option lists.
 
+mod environment_options;
 mod minted;
 mod selected_options;
 
@@ -13,7 +14,8 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     arguments.mode != "preserve"
         && arguments.split_commas
         && (arguments.mode == "expand" || config.config.wrap.mode != "preserve")
-        && (minted::is_active(source)
+        && (environment_options::is_active(source)
+            || minted::is_active(source)
             || selected_options::is_active(source)
             || source.contains(r"\setmainfont")
             || source.contains(r"\DeclareAcronym")
@@ -134,6 +136,7 @@ pub(super) fn format<'s>(
     }
     for (range, replacement) in minted::edits(source, config, parsing)?
         .into_iter()
+        .chain(environment_options::edits(source, config, parsing)?)
         .chain(selected_options::edits(source, config, parsing)?)
     {
         edits.replace(range, replacement);

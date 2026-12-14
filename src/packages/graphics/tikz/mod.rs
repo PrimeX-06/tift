@@ -197,6 +197,10 @@ fn statement(
                 operation(cursor);
                 cursor += 2;
             }
+            b't' if keyword(source, cursor, limit, "to") => {
+                operation(cursor);
+                cursor += 2;
+            }
             b'.' if source[cursor..limit].starts_with("..") => {
                 let next = trivia::skip_until(source, cursor + 2, limit);
                 if keyword(source, next, limit, "controls") {

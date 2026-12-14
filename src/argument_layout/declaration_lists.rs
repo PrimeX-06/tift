@@ -454,15 +454,12 @@ fn chemical_chain_bonds(body: &str) -> Option<Vec<ChemicalBond>> {
         while body.as_bytes().get(cursor) == Some(&b' ') {
             cursor += 1;
         }
-        if cursor == gap_start || body.as_bytes().get(cursor) != Some(&b'-') {
+        if body.as_bytes().get(cursor) != Some(&b'-') {
             return None;
         }
         let gap = gap_start..cursor;
         let bond = cursor;
         cursor += 1;
-        if body.as_bytes().get(cursor) != Some(&b' ') {
-            return None;
-        }
         while body.as_bytes().get(cursor) == Some(&b' ') {
             cursor += 1;
         }

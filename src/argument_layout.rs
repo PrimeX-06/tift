@@ -28,6 +28,7 @@ mod package_key_lists;
 mod package_records;
 mod repeated;
 mod tcolorbox_factory;
+mod titlesec_spacing;
 
 /// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1564,6 +1565,9 @@ fn format_special_arguments<'s>(
     if package_key_lists::is_active(&text, config)
         && let Cow::Owned(updated) = package_key_lists::format(&text, config, parsing)?
     {
+        text = Cow::Owned(updated);
+    }
+    if let Cow::Owned(updated) = titlesec_spacing::format(&text, config, parsing)? {
         text = Cow::Owned(updated);
     }
     if tcolorbox_factory::is_active(&text, config)

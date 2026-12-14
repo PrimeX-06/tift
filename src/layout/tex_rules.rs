@@ -305,7 +305,22 @@ impl RuleState {
                     || settings.breaks.pgfplots_named_tables && text.contains(r"\pgfplotstableread")
             }
             EtoolboxExpressions => text.contains(r"\ifboolexpr"),
-            PlotOptions => text.contains(r"\addplot") && text.contains("error bars/"),
+            PlotOptions => {
+                text.contains(r"\addplot") && text.contains("error bars/")
+                    || [
+                        r"\begin{axis}",
+                        r"\begin{semilogxaxis}",
+                        r"\begin{semilogyaxis}",
+                        r"\begin{loglogaxis}",
+                        r"\begin{polaraxis}",
+                        r"\begin{ternaryaxis}",
+                        r"\begin{smithchartaxis}",
+                        r"\begin{smithchart}",
+                        r"\begin{groupplot}",
+                    ]
+                    .iter()
+                    .any(|environment| text.contains(environment))
+            }
             _ => true,
         }
     }

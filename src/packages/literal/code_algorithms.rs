@@ -18,6 +18,135 @@ pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "algorithmic",
 ];
 
+pub fn wrap_states<'s>(
+    source: &'s str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Cow<'s, str>, FormatError> {
+    if !config.config.indent.algpseudocode || !source.contains(r"\State") {
+        return Ok(Cow::Borrowed(source));
+    }
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(&config.config);
+    let protected = &parsed.protected;
+    let mut edits = crate::edit_plan::EditPlan::new();
+    for block in syntax::verbatim_blocks_with_ranges(source, protected)
+        .into_iter()
+        .filter(|block| block.name == "algorithmic")
+    {
+        let context = analysis.model().invocation_context_at(block.begin.start);
+        if !context.has_package("algpseudocode")
+            || context.possibly_has_package("algorithmic")
+            || context.possibly_has_package("algpascal")
+            || context.possibly_has_package("algc")
+            || analysis.declared_environments().contains("algorithmic")
+            || config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key("algorithmic")
+        {
+            continue;
+        }
+        let body = &source[block.body.clone()];
+        let mut offset = 0;
+        let mut continuation_width = None;
+        for line in body.split_inclusive('\n') {
+            let end = offset + line.len();
+            let content = line.trim_end_matches(['\r', '\n']);
+            let first = content.len() - content.trim_start_matches([' ', '\t']).len();
+            let statement = &content[first..];
+            let Some((name, command_end)) = syntax::command_at(statement, 0) else {
+                if statement.trim().is_empty() || statement.starts_with('%') {
+                    continuation_width = None;
+                } else if let Some(width) = continuation_width {
+                    let rendered = format!("{}{statement}{}", " ".repeat(width), line_ending(line));
+                    if rendered != line {
+                        edits.replace(block.body.start + offset..block.body.start + end, rendered);
+                    }
+                }
+                offset = end;
+                continue;
+            };
+            continuation_width = None;
+            if !matches!(name, "State" | "Statex") {
+                offset = end;
+                continue;
+            }
+            let payload = &statement[command_end..];
+            if payload.contains(['\\', '{', '}', '$', '%', '#', '^', '~'])
+                || payload.trim().is_empty()
+            {
+                offset = end;
+                continue;
+            }
+            let prefix = format!("{}{} ", &content[..first], &statement[..command_end]);
+            let continuation = " ".repeat(crate::wrap::display_width(
+                &prefix,
+                0,
+                config.config.indent.width,
+            ));
+            let first_column = crate::wrap::display_width(&prefix, 0, config.config.indent.width);
+            continuation_width = Some(first_column);
+            if crate::wrap::display_width(content, 0, config.config.indent.width)
+                <= config.config.wrap.columns
+                || first_column >= config.config.wrap.columns
+            {
+                offset = end;
+                continue;
+            }
+            let words = payload.split_whitespace().collect::<Vec<_>>();
+            if words.len() < 2 {
+                offset = end;
+                continue;
+            }
+            let mut rendered = prefix.clone();
+            let mut column = first_column;
+            for word in words {
+                let word_width = crate::wrap::display_width(word, 0, config.config.indent.width);
+                if column > first_column && column + 1 + word_width > config.config.wrap.columns {
+                    rendered.push_str(line_ending(line));
+                    rendered.push_str(&continuation);
+                    rendered.push_str(word);
+                    column = crate::wrap::display_width(word, 0, config.config.indent.width)
+                        + continuation.len();
+                } else {
+                    if column > first_column {
+                        rendered.push(' ');
+                        column += 1;
+                    }
+                    rendered.push_str(word);
+                    column += word_width;
+                }
+            }
+            if line.ends_with("\r\n") {
+                rendered.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                rendered.push('\n');
+            }
+            if rendered != content {
+                edits.replace(block.body.start + offset..block.body.start + end, rendered);
+            }
+            offset = end;
+        }
+    }
+    if edits.is_empty() {
+        Ok(Cow::Borrowed(source))
+    } else {
+        edits.apply_borrowing(source)
+    }
+}
+
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
 pub fn align_comments<'s>(
     source: &'s str,
     config: &CompiledConfig,
