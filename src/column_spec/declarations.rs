@@ -9,6 +9,10 @@ use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 /// Called before the environment-only fast path in `preamble_edits`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declaration parsing, validation, and edit construction share one ordered token-preserving pass."
+)]
 pub(super) fn collect(
     source: &str,
     config: &CompiledConfig,

@@ -2427,6 +2427,10 @@ impl SemanticReader<'_> {
         self.index_from(config, loader_positions, purpose, None);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Source-ordered reader effects must settle before advancing to the next token."
+    )]
     fn index_from(
         &mut self,
         config: &Config,
@@ -4763,6 +4767,10 @@ fn normalize_equivalent_branches(body: &str) -> Option<String> {
 /// stand for neutral arguments only after each invocation proves those
 /// operands;
 /// dynamic names prevent that proof and delayed declarations remain data.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The environment effect follows a single ordered walk over the body."
+)]
 fn body_has_environment_effect(
     body: &str,
     config: &Config,
@@ -4934,6 +4942,10 @@ fn literal_option_list(value: &str, bindings: &HashMap<String, Binding>) -> bool
     true
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The opening and closing wrapper checks share the same local binding state."
+)]
 fn neutral_constructed_wrapper(
     body: &str,
     default: Option<&str>,

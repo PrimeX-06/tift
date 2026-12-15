@@ -93,6 +93,10 @@ pub enum LongWordsMode {
 /// Controls prose reflow, including which TeX arguments are eligible for wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each switch controls an independently configurable prose behavior."
+)]
 pub struct WrapConfig {
     /// Layout mode for description labels. `auto` keeps short labels inline.
     pub description_mode: LabelMode,
@@ -475,12 +479,16 @@ struct HardBreak {
 /// Apply active text transformations at the requested pipeline stage.
 pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
     (config.config.wrap.paragraph_mode != LabelMode::Inline
-        || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
+        || config.config.wrap.mode != crate::wrap::WrapMode::Preserve
+        || config.config.comments.wrap)
         && config.config.wrap.when == stage
-        || config.config.comments.wrap && config.config.wrap.when == stage
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The prose spacing pass shares token, protection, and wrapper state across its ordered edits."
+)]
 pub(crate) fn prose_spacing(
     source: &str,
     config: &CompiledConfig,
@@ -853,6 +861,10 @@ struct ProseScratch {
     balanced: balanced::Scratch,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Paragraph passes track independent prose, comment, sentence, and line-preservation settings."
+)]
 struct ParagraphPass<'a, 'scratch> {
     cjk_text: Range<usize>,
     source: &'a str,
@@ -2564,6 +2576,10 @@ impl ParagraphPass<'_, '_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Paragraph rendering applies ordered wrapping and sentence stages to shared canonical state."
+    )]
     fn render_paragraph(
         paragraph: &Paragraph,
         canonical: &Canonical,

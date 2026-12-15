@@ -10,6 +10,10 @@ pub(super) fn is_active(source: &str) -> bool {
         .any(|name| source.contains(name))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Minted signatures, safety checks, and option rendering form one coordinated rewrite."
+)]
 pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,

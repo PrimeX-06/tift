@@ -3558,6 +3558,10 @@ fn plain_list_prose(text: &str, require_content: bool) -> bool {
 /// Select comment-terminated line breaks in simple paired environment bodies.
 /// Only literal list structure and plain prose are eligible, so every original
 /// replacement token stays in its original body and retains its byte order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Eligibility checks and insertion offsets share one ordered scan of paired environment bodies."
+)]
 fn structural_environment_breaks(
     source: &str,
     definition: &MacroDefinition,
@@ -5190,6 +5194,10 @@ fn balanced_conditional_interval(
     balanced && groups.is_empty() && math.is_empty() && specials.is_empty()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Conditional branches and environment stacks must advance together across the token stream."
+)]
 fn add_conditional_environment_protection_until(
     source: &str,
     config: &Config,
@@ -6876,6 +6884,10 @@ fn apply_short_verbatim_declarations(pending: &mut Vec<(char, bool)>, active: &m
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Reader, catcode, directive, and inferred-environment state is coordinated in one source-order protection scan."
+)]
 fn protected_ranges_with_inferred_environments_inner(
     source: &str,
     config: &Config,
@@ -10482,6 +10494,10 @@ fn block_argument_ranges(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Block nesting, conditional scopes, and argument boundaries are paired in one ordered token pass."
+)]
 fn parse_blocks_from_tokens<S: NameStore>(
     source: &str,
     config: &crate::CompiledConfig,

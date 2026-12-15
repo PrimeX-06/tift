@@ -20,6 +20,10 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         && !source.contains("^^")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The guarded institute and epigraph rewrite is one cohesive edit pass."
+)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,

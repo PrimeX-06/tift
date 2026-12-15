@@ -14,6 +14,10 @@ pub(super) fn is_active(source: &str) -> bool {
     .any(|command| source.contains(command))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Selected package declarations share one validation and edit-collection pass."
+)]
 pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,

@@ -109,7 +109,10 @@ macro_rules! declarations {
 }
 
 use Context::{Any, DocumentClass, Package};
-use Layout::*;
+use Layout::{
+    Address, Authoring, BibliographyDriver, BookmarkDefinitions, Chemistry, GraphicsPaths, KeyList,
+    ListingsSet, ListingsStyle, Records, Sourcemap,
+};
 
 // Activation remains a deliberately broader source prefilter in the parent;
 // these gates apply to individual invocations, not to whole-source detection.

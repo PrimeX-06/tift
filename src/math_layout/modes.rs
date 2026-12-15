@@ -186,6 +186,10 @@ impl MathModes {
         result.index_environments();
         Ok(result)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Math block classification and mode transitions are handled in one ordered traversal."
+    )]
     fn collect_blocks(
         &mut self,
         source: &str,

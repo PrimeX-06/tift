@@ -718,6 +718,10 @@ pub enum IndentStyle {
 }
 
 /// Indentation defaults and construct-specific exceptions.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent settings describe indentation behavior in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct IndentConfig {
@@ -852,6 +856,10 @@ impl IndentConfig {
 }
 
 /// Cleanup of unprotected whitespace and blank lines.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each switch controls a separate whitespace normalization rule in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WhitespaceConfig {
@@ -990,6 +998,10 @@ pub struct BoundaryRules {
 }
 
 /// Structural line breaks, from construct defaults to named overrides.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Flags independently enable supported break categories in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BreakConfig {
@@ -1355,6 +1367,10 @@ pub struct PackageLoadEvent {
 }
 
 /// Argument, wrapper, and scope information exported by a command declaration.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These flags describe independent command semantics imported from configuration."
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ImportedCommand {
     /// Known argument specification, if one could be inferred.
@@ -1454,6 +1470,10 @@ where
 }
 
 /// Source regions that ordinary layout passes must leave intact.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The switches independently control protection sources in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ProtectConfig {

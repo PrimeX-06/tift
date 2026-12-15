@@ -147,6 +147,10 @@ fn baseline_info(name: &str) -> MathAtomInfo {
     info(class)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The command table is one auditable mapping from names to atom metadata."
+)]
 pub fn command_info(name: &str) -> MathAtomInfo {
     let baseline = baseline_info(name);
     let class = match name {

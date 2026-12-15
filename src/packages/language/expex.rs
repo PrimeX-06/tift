@@ -143,6 +143,10 @@ fn block(source: &str, header: usize) -> Option<(Vec<Row>, Option<Range<usize>>,
     .then_some((rows, translation, cursor))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The gloss scanner keeps layer boundaries, word spans, and their alignment edits in one source-order pass."
+)]
 pub fn format(
     source: &str,
     config: &CompiledConfig,

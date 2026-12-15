@@ -17,6 +17,10 @@ use crate::{
 
 mod init;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each bool maps to an independent mutually constrained command-line flag."
+)]
 #[derive(Debug, Parser)]
 #[command(
     name = "tift",
@@ -765,6 +769,10 @@ fn single_input_pool(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "This function coordinates CLI modes and dispatch with shared error handling."
+)]
 fn execute(args: &Args) -> Result<i32, String> {
     use clap::CommandFactory;
 
@@ -1436,6 +1444,10 @@ fn stdin(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     format_stdin(args, path, kind, effective, &input, target.as_ref())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stdin formatting coordinates the complete output and write-back lifecycle for one input."
+)]
 fn format_stdin(
     args: &Args,
     path: &Path,

@@ -6,7 +6,11 @@ use crate::source_model::{RuleMeaning, RuleOrigin};
 use crate::{CompiledConfig, FormatError, layout, syntax};
 use std::ops::Range;
 
-pub(crate) fn edits(
+#[expect(
+    clippy::too_many_lines,
+    reason = "Caption edits share invocation guards and a single non-overlapping option-list edit plan."
+)]
+pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
@@ -220,7 +224,7 @@ pub(crate) fn edits(
 fn caption_value(source: &str, options: Range<usize>) -> Option<Range<usize>> {
     let inner = options.start + 1..options.end.checked_sub(1)?;
     let mut found = None;
-    for entry in top_level_entries(source, inner.clone())? {
+    for entry in top_level_entries(source, inner)? {
         let entry = trim_range(source, entry);
         if entry.is_empty() {
             continue;

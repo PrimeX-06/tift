@@ -3,6 +3,10 @@ use crate::parse_context::ParsedText;
 use crate::syntax::{self, BlockKind};
 use std::ops::Range;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "List-item text discovery shares item bounds and syntax-protection checks in one traversal."
+)]
 pub(super) fn arguments<'s>(
     source: &'s str,
     config: &CompiledConfig,
@@ -72,9 +76,8 @@ pub(super) fn arguments<'s>(
                     .trim_start_matches([' ', '\t'])
                     .len(),
             );
-        let mut finish = block.body.end;
-        if bibliography_item {
-            finish = blocks
+        let mut finish = if bibliography_item {
+            blocks
                 .iter()
                 .find(|next| {
                     next.kind == BlockKind::Command
@@ -82,8 +85,10 @@ pub(super) fn arguments<'s>(
                         && next.parent == Some(parent_index)
                         && next.begin.start > block.begin.start
                 })
-                .map_or(parent.body.end, |next| next.begin.start);
-        }
+                .map_or(parent.body.end, |next| next.begin.start)
+        } else {
+            block.body.end
+        };
         while finish > start && source.as_bytes()[finish - 1].is_ascii_whitespace() {
             finish -= 1;
         }

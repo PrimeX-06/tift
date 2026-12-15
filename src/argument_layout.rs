@@ -44,6 +44,10 @@ pub enum ArgumentsMode {
 }
 
 /// Controls which command arguments may be split and how their entries are aligned.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent switches are the public serialized argument-layout configuration."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutConfig {
@@ -1687,6 +1691,10 @@ fn environment_selector<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Argument selection handles syntax forms while preserving one precedence order."
+)]
 fn selected_argument(
     source: &str,
     name: &str,

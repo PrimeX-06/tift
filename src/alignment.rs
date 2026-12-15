@@ -180,6 +180,10 @@ pub enum RegexEngine {
 }
 
 /// Default row and column layout, with optional overrides for individual environments.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent options configure separate alignment behaviors in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AlignmentConfig {
@@ -1994,6 +1998,10 @@ impl AlignmentDocument<'_> {
             && !self.analysis.declared_commands().contains("intertext")
             && !self.analysis.declared_commands().contains("shortintertext")
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Recursive rendering applies node-specific alignment rules in one traversal."
+    )]
     fn render(
         &self,
         tree: &AlignmentTree,

@@ -107,9 +107,12 @@ fn prose_bodies(
     let rule = command_rules::package_prose(name)?;
     let overlay = rule.shape == BodyShape::Overlay;
     let overlay_class = matches!(model.document_class(), Some("beamer" | "ltx-talk"));
-    if (overlay && !overlay_class)
-        || (overlay && !safe_overlay_frame(block, blocks, source))
-        || (!overlay && !context.has_package(rule.package))
+    let unsupported_context = if overlay {
+        !overlay_class || !safe_overlay_frame(block, blocks, source)
+    } else {
+        !context.has_package(rule.package)
+    };
+    if unsupported_context
         || !ordinary_ancestors(block, blocks, config, analysis)
         || model
             .opaque_ranges()
@@ -309,7 +312,7 @@ fn safe_overlay_frame(block: &SharedBlock, blocks: &[SharedBlock], source: &str)
     })
 }
 
-fn is_descendant(block: &SharedBlock, ancestor: usize, blocks: &[SharedBlock]) -> bool {
+const fn is_descendant(block: &SharedBlock, ancestor: usize, blocks: &[SharedBlock]) -> bool {
     let mut parent = block.parent;
     while let Some(index) = parent {
         if index == ancestor {

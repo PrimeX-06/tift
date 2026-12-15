@@ -8,6 +8,10 @@ pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
     config.config.breaks.enabled && source.contains(r"\CodeBefore") && source.contains(r"\Body")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CodeBefore and Body validation must stay coordinated before edits are emitted."
+)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,

@@ -16,6 +16,10 @@ pub(super) fn is_active(source: &str) -> bool {
     .any(|name| source.contains(name))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The environment option rewrite validates context, protection, and layout as one pass."
+)]
 pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,
@@ -143,6 +147,10 @@ pub(super) fn edits(
     Ok(edits)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Explicit allowlists keep supported literal options auditable in one place."
+)]
 fn allowed_entry(environment: &str, key: &str, value: Option<&str>) -> bool {
     let allowed = match environment {
         "itemize" | "enumerate" | "description" => matches!(

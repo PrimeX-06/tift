@@ -18,6 +18,10 @@ pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "algorithmic",
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Statement wrapping keeps package guards and continuation state in one source-order pass."
+)]
 pub fn wrap_states<'s>(
     source: &'s str,
     config: &CompiledConfig,
@@ -34,11 +38,11 @@ pub fn wrap_states<'s>(
         .into_iter()
         .filter(|block| block.name == "algorithmic")
     {
-        let context = analysis.model().invocation_context_at(block.begin.start);
-        if !context.has_package("algpseudocode")
-            || context.possibly_has_package("algorithmic")
-            || context.possibly_has_package("algpascal")
-            || context.possibly_has_package("algc")
+        let invocation = analysis.model().invocation_context_at(block.begin.start);
+        if !invocation.has_package("algpseudocode")
+            || invocation.possibly_has_package("algorithmic")
+            || invocation.possibly_has_package("algpascal")
+            || invocation.possibly_has_package("algc")
             || analysis.declared_environments().contains("algorithmic")
             || config
                 .config

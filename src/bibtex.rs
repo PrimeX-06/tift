@@ -43,6 +43,10 @@ pub enum ValueDelimiters {
 }
 
 /// BibTeX layout and sorting, with optional data edits in `cleanup`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The switches represent independent formatter and cleanup controls in the public config schema."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BibtexConfig {

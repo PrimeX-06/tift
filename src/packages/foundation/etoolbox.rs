@@ -6,6 +6,10 @@ use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax};
 use unicode_width::UnicodeWidthStr;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The etoolbox expression scanner preserves nested boolean operands while rewriting only literal top-level separators."
+)]
 pub fn expression_edits(
     source: &str,
     config: &CompiledConfig,

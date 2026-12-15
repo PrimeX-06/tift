@@ -47,6 +47,10 @@ fn item<'a>(source: &'a str, block: &SharedBlock, tab_width: usize) -> Option<It
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "List label edits share list scope, protection, and indentation measurements."
+)]
 pub fn list_edits(
     source: &str,
     config: &CompiledConfig,

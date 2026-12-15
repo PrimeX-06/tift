@@ -6,6 +6,10 @@ use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax, trivia};
 use unicode_width::UnicodeWidthStr;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Error-bar option groups share invocation and literal-data guards before edits are planned."
+)]
 pub fn error_bar_option_edits(
     source: &str,
     config: &CompiledConfig,

@@ -1299,6 +1299,10 @@ impl InferenceBuffer {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Lazy child reads, image mode, member collection, and boundary reuse track independent graph state."
+)]
 struct InputGraph {
     has_short_verbs: bool,
     // An executed inputenc load survives return from the included file.
@@ -1740,6 +1744,10 @@ impl LoaderRun {
         snapshot
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "A missing loader differs from a located loader with no document start offset."
+    )]
     fn locate(
         &mut self,
         graph: &mut InputGraph,
@@ -3170,6 +3178,10 @@ impl ProjectContext {
         (input, label)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "A traversal step advances the declaration, input, and source cursors together."
+    )]
     fn next_loader(
         &mut self,
         frame: &mut InputFrame,
@@ -3637,6 +3649,10 @@ impl ProjectContext {
         for directory in [root_directory, input_directory].into_iter().flatten() {
             let candidate = directory.join(name);
             // TeX also tries section.one.tex for \input{section.one}.
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "TeX adds the literal .tex suffix; an explicit .TEX name can coexist on disk."
+            )]
             let tex_candidate = (tex_input && !name.ends_with(".tex"))
                 .then(|| candidate.with_added_extension("tex"));
             for candidate in tex_candidate.into_iter().chain(std::iter::once(candidate)) {

@@ -578,6 +578,10 @@ fn observe_directive(
 
 /// Actual BibTeX comment directives, excluding braced/quoted values and
 /// @comment bodies. A directive touching an entry preserves that whole entry.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Directive and entry protection are derived together to preserve source-order semantics."
+)]
 pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
     if !source.contains('%') || !(source.contains("tift") || source.contains("tex-fmt")) {
         return Vec::new();
@@ -809,6 +813,10 @@ struct EntryDirectives<'scan> {
     touched: &'scan mut bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Entry scanning tracks nested BibTeX and TeX syntax in one stateful pass."
+)]
 fn scan_entry_end(
     source: &str,
     open: usize,

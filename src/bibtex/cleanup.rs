@@ -11,6 +11,10 @@ use std::ops::Range;
 
 /// Data cleanup operations are individually opt-in.
 /// Existing citation keys, macro expressions and conflicting data survive.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each bool independently enables a cleanup operation in the public config schema."
+)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CleanupConfig {

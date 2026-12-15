@@ -9,6 +9,10 @@ use std::ops::Range;
 mod numbered;
 mod package_continuations;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Indentation stages coordinate compatible edits and protected argument ranges in source order."
+)]
 pub(super) fn indent_with_argument_ranges<'s>(
     source: &'s str,
     kind: FileKind,
