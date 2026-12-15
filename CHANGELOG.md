@@ -1,14 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
+- **Breaking configuration and Rust API changes:** rename `alignment.align-row-breaks` / `alignment.align-last-row-break` to `alignment.align-row-terminators` / `alignment.align-last-row-terminator` (and the corresponding Rust fields); remove `bibtex.cleanup.enabled`; replace string policy fields with `ArgumentsMode`, `WrapMode`, `LongWordsMode`, `NameCase`, and `ValueDelimiters`.
+- Each selected BibTeX cleanup operation now activates independently, without a master switch.
 - Expand package-aware layout for tcolorbox and minted options, PGFPlots error bars, algorithm2e blocks, titlesec spacing, table boundaries, TikZ commands, and description labels.
-- Add safe prose wrapping for listing captions, selected package text arguments, and list-item text while preserving literal arguments, syntax-defined boundaries, and document structure.
-- Document the stable prose wrapping mode and its overflow behavior.
-- Make comment wrapping activate independently of prose `wrap.mode`, including trailing comments.
-- Use enums for closed wrapping, argument, and BibTeX policy settings; remove their duplicate string validation.
-- Remove the BibTeX cleanup master switch so each selected operation activates on its own.
-- Rename alignment settings to `align-row-terminators` and `align-last-row-terminator`; leave example file exclusions opt-in.
+- Wrap listing captions, selected package text arguments, and list-item text while preserving literal arguments and document structure.
+- Apply comment wrapping independently of prose `wrap.mode`, including to trailing comments.
+- Document the existing `stable` prose wrapping mode in the Rust API; keep example file exclusions opt-in.
 
 ## 0.3.1
 

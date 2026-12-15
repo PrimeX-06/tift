@@ -51,9 +51,16 @@ pub fn error_bar_option_edits(
                 PrefixMatches::new(source, reader_override_needles()),
                 PrefixMatches::new(
                     source,
-                    ["/.code", "/.style", "/.append", "/.prepend", "/.unknown", "/.search"]
-                        .into_iter()
-                        .map(str::to_owned),
+                    [
+                        "/.code",
+                        "/.style",
+                        "/.append",
+                        "/.prepend",
+                        "/.unknown",
+                        "/.search",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
                 ),
             )
         });
