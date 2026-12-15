@@ -7,7 +7,7 @@ beamer-columns = true # Indent the body of a standalone column command in Beamer
 pgfplots-panels = true # Indent each panel after a standalone \nextgroupplot.
 bibliography-items = true # Indent existing text lines after a standalone \bibitem.
 beamer-overprint = true # Indent overlay declarations inside overprint.
-beamer-onslide = true # 为普通平面 frame 中的声明式 \onslide 正文增加缩进。
+beamer-onslide = true # Indent declarative \onslide content in ordinary flat frames.
 algpseudocode = true # Indent matched control flow inside algorithmic environments.
 
 [indent.rules.document]

@@ -62,6 +62,52 @@ impl TableCommand<'_, '_> {
                 .is_some_and(|rule| rule.row == BreakMode::Line)
     }
 
+    fn index_marker(&self, output: &mut Vec<RowBreak>) {
+        let name = self.name();
+        if !matches!(name, "item" | "subitem" | "subsubitem" | "indexspace")
+            || self.block.name != "theindex"
+        {
+            return;
+        }
+        let config = &self.index.config.config;
+        if self.index.filecontents_ancestors[self.owner]
+            || self.declared_environments.contains("theindex")
+            || config.syntax.environment_arguments.contains_key("theindex")
+            || config
+                .protect
+                .environments
+                .iter()
+                .any(|env| env == "theindex")
+            || self.declared_commands.contains(name)
+            || config.syntax.commands.contains_key(name)
+            || config.breaks.rules.contains_key(name)
+            || config
+                .protect
+                .commands
+                .iter()
+                .any(|command| command == name)
+            || config
+                .breaks
+                .rule("environment", "theindex")
+                .is_none_or(|rule| rule.row != BreakMode::Line)
+        {
+            return;
+        }
+
+        let start = self.token.span.start;
+        let prefix = &self.source[self.block.body.start..start];
+        let mode = if prefix
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            BreakMode::Line
+        } else {
+            BreakMode::CommentLine
+        };
+        output.push(RowBreak::before(start, mode, EditOrigin::TableRow));
+    }
+
     fn spaced_marker(&self, in_bibitem: bool, output: &mut Vec<RowBreak>) {
         let name = self.name();
         let signature = match (self.block.name.as_str(), name) {
@@ -95,9 +141,15 @@ impl TableCommand<'_, '_> {
         }
         let start = self.token.span.start;
         let input = &self.source[..self.block.body.end];
-        if !input.as_bytes()[..start]
-            .last()
-            .is_some_and(u8::is_ascii_whitespace)
+        let adjacent_newblock = name == "newblock"
+            && in_bibitem
+            && !input.as_bytes()[..start]
+                .last()
+                .is_some_and(u8::is_ascii_whitespace);
+        if !adjacent_newblock
+            && !input.as_bytes()[..start]
+                .last()
+                .is_some_and(u8::is_ascii_whitespace)
         {
             return;
         }
@@ -125,7 +177,11 @@ impl TableCommand<'_, '_> {
 
         output.push(RowBreak::before(
             start,
-            BreakMode::Line,
+            if adjacent_newblock {
+                BreakMode::CommentLine
+            } else {
+                BreakMode::Line
+            },
             EditOrigin::TableRow,
         ));
         if !matches!(name, "newblock" | "column" | "onslide") {
@@ -561,6 +617,7 @@ pub(super) fn table_rule_boundaries(
                     declared_commands,
                     declared_environments,
                 };
+                command.index_marker(&mut output);
                 if command.name() == "bibitem" && blocks[owner].name == "thebibliography" {
                     bibliography_items.remove(&owner);
                     if !declared_commands.contains("bibitem")

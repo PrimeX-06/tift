@@ -18,6 +18,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod balanced;
 mod cjk_newline;
+mod list_item_text;
+mod listing_caption;
 mod package_text;
 mod theorem_titles;
 mod typography;
@@ -1468,6 +1470,12 @@ fn default_text_commands() -> &'static [String] {
             "href",
             "blockquote",
             "foreignquote",
+            "foreignlanguage",
+            "only",
+            "onslide",
+            "uncover",
+            "visible",
+            "invisible",
             "added",
             "deleted",
             "highlight",
@@ -1678,11 +1686,15 @@ fn can_wrap_text_arguments(source: &str, config: &CompiledConfig) -> bool {
     {
         return false;
     }
-    memchr::memchr_iter(b'\\', source.as_bytes()).any(|offset| {
-        crate::syntax::command_at(source, offset).is_some_and(|(name, _)| {
-            name.trim_end_matches('*') == "newtheorem" || config.text.text_commands.contains(name)
+    (source.contains(r"\task")
+        || source.contains(r"\bibitem")
+        || source.contains(r"\lstinputlisting"))
+        || memchr::memchr_iter(b'\\', source.as_bytes()).any(|offset| {
+            crate::syntax::command_at(source, offset).is_some_and(|(name, _)| {
+                name.trim_end_matches('*') == "newtheorem"
+                    || config.text.text_commands.contains(name)
+            })
         })
-    })
 }
 
 fn format_text_arguments<'s>(
@@ -1700,6 +1712,7 @@ fn format_text_arguments<'s>(
     let blocks = parsed.blocks.as_deref().expect("text argument structure");
     let declared = parsed.analysis(&config.config).declared_commands().clone();
     let mut arguments = package_text::arguments(source, config, parsed, &declared);
+    arguments.extend(list_item_text::arguments(source, config, parsed));
     let mut protected = parsed.protected.clone();
     for block in blocks {
         if block.kind == BlockKind::Environment && is_non_prose_environment(&block.name, config) {
@@ -1726,7 +1739,21 @@ fn format_text_arguments<'s>(
         consumed = body.end;
         layout.wrap_body(&context, body, name, blocks, scratch);
     }
-    Ok((layout.edits.apply_borrowing(source)?, layout.unblocked))
+    let formatted = layout.edits.apply_borrowing(source)?;
+    let output = match formatted {
+        Cow::Borrowed(text) => listing_caption::edits(text, config, parsing)?
+            .edits
+            .resolve_first_wins()
+            .apply_borrowing(text)?,
+        Cow::Owned(text) => Cow::Owned(
+            listing_caption::edits(&text, config, parsing)?
+                .edits
+                .resolve_first_wins()
+                .apply_borrowing(&text)?
+                .into_owned(),
+        ),
+    };
+    Ok((output, layout.unblocked))
 }
 
 fn collect_standard_text_arguments<'s>(
@@ -1863,7 +1890,32 @@ impl ArgumentEdits {
             || Cow::Owned(format!("{}{pending}", self.previous_line)),
             |newline| Cow::Borrowed(&pending[newline + 1..]),
         );
-        let continuation = argument_continuation(source, body.start, blocks, config);
+        let mut continuation = argument_continuation(source, body.start, blocks, config);
+        if name == "task" {
+            let line_start = source[..body.start]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            continuation = " ".repeat(display_width(
+                &source[line_start..body.start],
+                0,
+                config.config.indent.width,
+            ));
+        } else if name == "bibitem" {
+            continuation.push_str(&config.config.indent.unit("item", "item"));
+        } else if matches!(
+            name,
+            "only" | "onslide" | "uncover" | "visible" | "invisible"
+        ) {
+            let line_start = source[..body.start]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            let line = &source[line_start..body.start];
+            continuation = format!(
+                "{}{}",
+                &line[..line.len() - line.trim_start_matches([' ', '\t']).len()],
+                config.config.indent.unit("mandatory-argument", "argument")
+            );
+        }
         let replacement =
             wrap_text_argument(context, body.clone(), &header, &continuation, name, scratch);
         if replacement != original {
@@ -2324,12 +2376,23 @@ fn wrap_argument_lines(
         protect_argument_words(canonical);
         protect_package_phrases(canonical, name, continuation, config);
         let external = if index == 0 { header } else { "" };
-        let indent =
-            if index > 0 && matches!(name.trim_end_matches('*'), "paragraph" | "subparagraph") {
-                continuation
-            } else {
-                &content[..leading]
-            };
+        let indent = if index > 0
+            && matches!(
+                name.trim_end_matches('*'),
+                "paragraph"
+                    | "subparagraph"
+                    | "task"
+                    | "bibitem"
+                    | "only"
+                    | "onslide"
+                    | "uncover"
+                    | "visible"
+                    | "invisible"
+            ) {
+            continuation
+        } else {
+            &content[..leading]
+        };
         let prefix = format!("{external}{indent}");
         let retained_suffix = if let Some(closer) = argument_closer(name)
             && offset + line.len() == original.len()

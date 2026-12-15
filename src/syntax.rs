@@ -3276,7 +3276,7 @@ impl ListEnvironmentDependencies {
     }
 }
 
-/// Adjust leading indentation in structurally safe LaTeX definitions. Their
+/// Lay out structurally safe LaTeX definitions. Their
 /// bodies remain protected from the ordinary alignment, wrapping and
 /// replacement
 /// pipeline; ambiguous definitions retain their original source.
@@ -3531,23 +3531,265 @@ fn collect_macro_indent_edits(
     }
 }
 
+fn structural_list_command<'a>(body: &'a str, expected: &str) -> Option<(&'a str, usize)> {
+    let pos = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let (name, end) = command_at(body, pos)?;
+    if name != expected {
+        return None;
+    }
+    let group = skip_space(body, end);
+    let group_end = balanced_end(body, group, b'{', b'}')?;
+    let environment = &body[group + 1..group_end - 1];
+    if !matches!(
+        environment,
+        "itemize" | "enumerate" | "description" | "trivlist"
+    ) {
+        return None;
+    }
+    Some((environment, group_end))
+}
+
+fn plain_list_prose(text: &str, require_content: bool) -> bool {
+    !text.contains(['\\', '%', '{', '}', '$', '#', '&', '~', '^', '_', '[', ']'])
+        && !text.chars().any(|ch| ch.is_control() && ch != '\t')
+        && (!require_content || !text.trim().is_empty())
+}
+
+/// Select comment-terminated line breaks in simple paired environment bodies.
+/// Only literal list structure and plain prose are eligible, so every original
+/// replacement token stays in its original body and retains its byte order.
+fn structural_environment_breaks(
+    source: &str,
+    definition: &MacroDefinition,
+    config: &crate::CompiledConfig,
+) -> Vec<(Range<usize>, String)> {
+    if !config.config.breaks.enabled
+        || !matches!(
+            definition.name.as_str(),
+            "newenvironment" | "renewenvironment" | "NewDocumentEnvironment"
+        )
+        || definition.environment.is_none()
+        || definition.bodies.len() != 2
+        || !source[line_start(source, definition.start)..definition.start]
+            .trim_matches([' ', '\t'])
+            .is_empty()
+        || ["begin", "end", "item", definition.name.as_str()]
+            .iter()
+            .any(|name| {
+                config
+                    .config
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|entry| entry == name)
+                    || config.config.syntax.commands.contains_key(*name)
+            })
+        || !config.config.syntax.special.is_empty()
+        || config.config.syntax.command_pattern.is_some()
+        || config.config.syntax.environment_pattern.is_some()
+        || config.config.syntax.item_pattern.is_some()
+        || !config.config.syntax.items.iter().any(|name| name == "item")
+        || config
+            .config
+            .protect
+            .environments
+            .iter()
+            .chain(&config.config.protect.file_contents)
+            .any(|name| Some(name) == definition.environment.as_ref())
+    {
+        return Vec::new();
+    }
+    let begin_range = &definition.bodies[0];
+    let end_range = &definition.bodies[1];
+    let begin = &source[begin_range.clone()];
+    let end = &source[end_range.clone()];
+    if begin.contains(['\n', '\r']) || end.contains(['\n', '\r']) {
+        return Vec::new();
+    }
+
+    let Some((environment, after_begin)) = structural_list_command(begin, "begin") else {
+        return Vec::new();
+    };
+    if config
+        .config
+        .protect
+        .environments
+        .iter()
+        .chain(&config.config.protect.file_contents)
+        .any(|name| name == environment)
+        || config
+            .config
+            .syntax
+            .environment_arguments
+            .contains_key(environment)
+        || config
+            .config
+            .syntax
+            .environment_aliases
+            .contains_key(environment)
+        || environment != "trivlist"
+            && !config
+                .config
+                .syntax
+                .list_environments
+                .iter()
+                .any(|name| name == environment)
+    {
+        return Vec::new();
+    }
+    let mut cursor = after_begin;
+    let begin_command_start = begin.len() - begin.trim_start_matches([' ', '\t']).len();
+    let mut insertions = vec![begin_range.start + begin_command_start];
+    let mut item_count = 0usize;
+    loop {
+        let Some(next) = begin[cursor..].find('\\').map(|offset| cursor + offset) else {
+            if !plain_list_prose(&begin[cursor..], item_count > 0) {
+                return Vec::new();
+            }
+            break;
+        };
+        if !plain_list_prose(&begin[cursor..next], item_count > 0) {
+            return Vec::new();
+        }
+        if item_count == 0 && !begin[cursor..next].trim_matches([' ', '\t']).is_empty() {
+            return Vec::new();
+        }
+        let Some((item, item_end)) = command_at(begin, next) else {
+            return Vec::new();
+        };
+        if item != "item" {
+            return Vec::new();
+        }
+        insertions.push(begin_range.start + next);
+        item_count += 1;
+        cursor = item_end;
+    }
+    if item_count == 0 {
+        return Vec::new();
+    }
+
+    let Some((end_environment, after_end)) = structural_list_command(end, "end") else {
+        return Vec::new();
+    };
+    if end_environment != environment || !end[after_end..].trim_matches([' ', '\t']).is_empty() {
+        return Vec::new();
+    }
+    let end_command_start = skip_space(end, 0);
+    if !plain_list_prose(&end[..end_command_start], false) {
+        return Vec::new();
+    }
+
+    insertions.extend([
+        begin_range.end,
+        end_range.start + end_command_start,
+        end_range.end,
+    ]);
+    let newline = if source.contains("\r\n") {
+        "%\r\n"
+    } else {
+        "%\n"
+    };
+    insertions
+        .into_iter()
+        .map(|offset| (offset..offset, newline.to_owned()))
+        .collect()
+}
+
+fn strip_structural_newlines(body: &str) -> Option<(String, usize)> {
+    let bytes = body.as_bytes();
+    let mut output = String::with_capacity(body.len());
+    let mut markers = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\r' || bytes[pos] == b'\n' {
+            let crlf = bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n');
+            if pos == 0 || bytes[pos - 1] != b'%' {
+                return None;
+            }
+            output.pop();
+            markers += 1;
+            pos += if crlf { 2 } else { 1 };
+        } else {
+            let ch = body[pos..].chars().next()?;
+            output.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    (markers > 0).then_some((output, markers))
+}
+
+fn structural_environment_is_formatted(
+    source: &str,
+    definition: &MacroDefinition,
+    config: &crate::CompiledConfig,
+) -> bool {
+    if definition.bodies.len() != 2 {
+        return false;
+    }
+    let first = &definition.bodies[0];
+    let second = &definition.bodies[1];
+    let Some((begin, begin_markers)) = strip_structural_newlines(&source[first.clone()]) else {
+        return false;
+    };
+    let Some((end, end_markers)) = strip_structural_newlines(&source[second.clone()]) else {
+        return false;
+    };
+    let prefix = &source[..first.start];
+    let gap = &source[first.end..second.start];
+    let normalized = format!("{prefix}{begin}{gap}{end}");
+    let normalized_first = first.start..first.start + begin.len();
+    let normalized_second_start = normalized_first.end + gap.len();
+    let normalized_definition = MacroDefinition {
+        bodies: vec![
+            normalized_first,
+            normalized_second_start..normalized_second_start + end.len(),
+        ],
+        ..definition.clone()
+    };
+    let selected = structural_environment_breaks(&normalized, &normalized_definition, config);
+    !selected.is_empty() && selected.len() == begin_markers + end_markers
+}
+
 fn format_macro_definitions_parsed<'s>(
     source: &'s str,
     config: &crate::CompiledConfig,
     definitions: Vec<MacroDefinition>,
 ) -> Result<Cow<'s, str>, FormatError> {
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut structural_definitions = HashSet::new();
+    for definition in &definitions {
+        let selected = structural_environment_breaks(source, definition, config);
+        if !selected.is_empty() {
+            structural_definitions.insert(definition.start);
+            edits.extend(selected);
+        } else if structural_environment_is_formatted(source, definition, config) {
+            structural_definitions.insert(definition.start);
+        }
+    }
     if !definitions.iter().any(|definition| {
         definition
             .bodies
             .iter()
             .any(|body| source[body.clone()].contains('\n'))
-    }) {
+    }) && structural_definitions.is_empty()
+    {
         return Ok(Cow::Borrowed(source));
     }
-    let inner = macro_indent_config(config)?;
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let needs_indentation = definitions.iter().any(|definition| {
+        !structural_definitions.contains(&definition.start)
+            && definition
+                .bodies
+                .iter()
+                .any(|body| source[body.clone()].contains('\n'))
+    });
+    let inner = needs_indentation
+        .then(|| macro_indent_config(config))
+        .transpose()?;
     let mut pending: Vec<_> = definitions.into_iter().rev().collect();
     while let Some(definition) = pending.pop() {
+        if structural_definitions.contains(&definition.start) {
+            continue;
+        }
         // An inline declaration shares its line's indentation with preceding
         // executable text. Reindenting its closing line would move the next
         // declaration's apparent base and cause cascading changes on later
@@ -3566,7 +3808,9 @@ fn format_macro_definitions_parsed<'s>(
             continue;
         }
         let (synthetic, markers) = macro_body_fragment(source, &definition);
-        let mut parsing = crate::parse_context::ParseContext::new(&inner);
+        let mut parsing = crate::parse_context::ParseContext::new(
+            inner.as_ref().expect("multiline macro indentation config"),
+        );
         let Ok(parsed) = parsing.snapshot(&synthetic, true, true) else {
             if definition.bodies.len() > 1 && definition.environment.is_some() {
                 for body in &definition.bodies {
@@ -3586,7 +3830,7 @@ fn format_macro_definitions_parsed<'s>(
         };
         let Ok(formatted) = crate::layout::indent_after_arguments(
             &synthetic,
-            &inner,
+            inner.as_ref().expect("multiline macro indentation config"),
             crate::FileKind::Tex,
             &mut parsing,
             &[],

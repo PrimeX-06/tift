@@ -15,6 +15,8 @@ pub(super) fn command(name: &str) -> bool {
 
 pub(super) fn prose_package(name: &str) -> Option<&'static str> {
     Some(match name {
+        "foreignlanguage" => "babel",
+        "only" | "onslide" | "uncover" | "visible" | "invisible" => "beamer",
         "href" => "hyperref",
         "blockquote" | "foreignquote" => "csquotes",
         "todo" => "todonotes",
@@ -131,7 +133,16 @@ fn prose_bodies(
     }
     let context = model.invocation_context_at(block.begin.start);
     let package = prose_package(name)?;
-    if !context.has_package(package)
+    let overlay = matches!(
+        name,
+        "only" | "onslide" | "uncover" | "visible" | "invisible"
+    );
+    let foreign_language = name == "foreignlanguage";
+    let overlay_class = matches!(model.document_class(), Some("beamer" | "ltx-talk"));
+    if (overlay && !overlay_class)
+        || (overlay && !safe_overlay_frame(block, blocks, source))
+        || (foreign_language && !context.has_package("babel"))
+        || (!overlay && !foreign_language && !context.has_package(package))
         || !ordinary_ancestors(block, blocks, config, analysis)
         || model
             .opaque_ranges()
@@ -142,7 +153,11 @@ fn prose_bodies(
     }
 
     let mut inline_todo = false;
-    let (body, call_end) = if name == "href" {
+    let (body, call_end) = if overlay {
+        overlay_body(source, end)?
+    } else if foreign_language {
+        foreignlanguage_body(source, end)?
+    } else if name == "href" {
         href_body(source, end, analysis)?
     } else {
         let mut cursor = trivia::skip(source, end);
@@ -185,18 +200,26 @@ fn prose_bodies(
     let call = block.begin.start..call_end;
     if !matches!(name, "href" | "blockquote") {
         let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
-        let multiline = if name == "todo" {
+        let multiline = if matches!(
+            name,
+            "todo" | "only" | "onslide" | "uncover" | "visible" | "invisible" | "foreignlanguage"
+        ) {
             source[bodies[0].clone()].contains('\n')
         } else {
             source[call.clone()].contains('\n')
         };
-        if multiline
+        if (multiline
+            && !matches!(
+                name,
+                "only" | "onslide" | "uncover" | "visible" | "invisible" | "foreignlanguage"
+            ))
             || !source[call.end..line.end].trim().is_empty()
-            || super::display_width(
-                source[line].trim_end_matches(['\r', '\n']),
-                0,
-                config.config.indent.width,
-            ) <= config.config.wrap.columns
+            || (!multiline
+                && super::display_width(
+                    source[line].trim_end_matches(['\r', '\n']),
+                    0,
+                    config.config.indent.width,
+                ) <= config.config.wrap.columns)
             || (name == "affil" && !source[bodies[0].clone()].contains(", "))
         {
             return None;
@@ -215,6 +238,102 @@ fn prose_bodies(
         return None;
     }
     Some(bodies)
+}
+
+fn overlay_body(source: &str, end: usize) -> Option<(Range<usize>, usize)> {
+    let mut cursor = trivia::skip(source, end);
+    if source.as_bytes().get(cursor) == Some(&b'+') {
+        cursor += 1;
+    }
+    if source.as_bytes().get(cursor) != Some(&b'<') {
+        return None;
+    }
+    let spec_end = syntax::balanced_end(source, cursor, b'<', b'>')?;
+    if source[cursor + 1..spec_end - 1].trim().is_empty() {
+        return None;
+    }
+    cursor = trivia::skip(source, spec_end);
+    if source.as_bytes().get(cursor) != Some(&b'{') {
+        // In particular, keep unbraced onslide declarations available to
+        // Beamer's existing declaration indentation rules.
+        return None;
+    }
+    let group_end = syntax::balanced_end(source, cursor, b'{', b'}')?;
+    Some((cursor + 1..group_end - 1, group_end))
+}
+
+fn foreignlanguage_body(source: &str, end: usize) -> Option<(Range<usize>, usize)> {
+    let groups =
+        layout::signature_argument_ranges(source, end..source.len(), b"omm".iter().copied());
+    let (language, text) = match groups.as_slice() {
+        [language, text] => (language, text),
+        [option, language, text] if source.as_bytes().get(option.start) == Some(&b'[') => {
+            (language, text)
+        }
+        _ => return None,
+    };
+    if source.as_bytes().get(language.start) != Some(&b'{')
+        || source.as_bytes().get(text.start) != Some(&b'{')
+        || source[language.start + 1..language.end - 1]
+            .trim()
+            .is_empty()
+        || !source[language.start + 1..language.end - 1]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((text.start + 1..text.end - 1, text.end))
+}
+
+fn safe_overlay_frame(block: &SharedBlock, blocks: &[SharedBlock], source: &str) -> bool {
+    let mut parent = block.parent;
+    let mut frame = None;
+    while let Some(index) = parent {
+        let ancestor = &blocks[index];
+        if ancestor.kind == BlockKind::Environment && ancestor.name == "frame" {
+            frame = Some((index, ancestor));
+            break;
+        }
+        parent = ancestor.parent;
+    }
+    let Some((frame_index, frame)) = frame else {
+        return false;
+    };
+    let option_start = trivia::skip(source, frame.begin.end);
+    if source.as_bytes().get(option_start) == Some(&b'[')
+        && let Some(option_end) = syntax::balanced_end(source, option_start, b'[', b']')
+        && source[option_start + 1..option_end - 1]
+            .split(',')
+            .any(|option| option.trim().split('=').next() == Some("fragile"))
+    {
+        return false;
+    }
+    !blocks.iter().any(|candidate| {
+        candidate.kind == BlockKind::Environment
+            && matches!(
+                candidate.name.as_str(),
+                "verbatim"
+                    | "verbatim*"
+                    | "Verbatim"
+                    | "BVerbatim"
+                    | "LVerbatim"
+                    | "lstlisting"
+                    | "minted"
+            )
+            && is_descendant(candidate, frame_index, blocks)
+    })
+}
+
+fn is_descendant(block: &SharedBlock, ancestor: usize, blocks: &[SharedBlock]) -> bool {
+    let mut parent = block.parent;
+    while let Some(index) = parent {
+        if index == ancestor {
+            return true;
+        }
+        parent = blocks[index].parent;
+    }
+    false
 }
 
 fn href_body(

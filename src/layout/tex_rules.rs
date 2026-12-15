@@ -226,7 +226,7 @@ impl RuleState {
                     && settings.wrap.mode == "preserve"
                     && settings.wrap.collapse_spaces
             }
-            Description => settings.wrap.description_mode != crate::wrap::LabelMode::Inline,
+            Description => true,
             TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
             Alignment
             | TexRule::FlushFields

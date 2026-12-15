@@ -55,17 +55,20 @@ pub fn list_edits(
     let parsed = parsing.snapshot(source, false, true)?;
     let blocks = parsed.blocks.as_deref().expect("description list blocks");
     let tab_width = config.config.indent.width;
-    let mut lists = BTreeMap::<usize, Vec<Item<'_>>>::new();
+    let mut lists = BTreeMap::<usize, (Vec<Item<'_>>, bool)>::new();
     let mut plan = RuleEdits::default();
     let mut opaque = parsed.protected.clone();
     let analysis = parsed.analysis(&config.config);
     let supported = |block: &SharedBlock| supported_list(block, &analysis, config);
-    for block in blocks {
+    for (block_index, block) in blocks.iter().enumerate() {
         if block.kind == BlockKind::Environment && supported(block) {
             let start = source[..block.begin.start]
                 .rfind('\n')
                 .map_or(0, |at| at + 1);
             plan.reads.push(start..block.end.end);
+            if enumitem_nextline(source, block, &analysis) {
+                lists.entry(block_index).or_default().1 = true;
+            }
         }
         if matches!(
             block.kind,
@@ -85,7 +88,7 @@ pub fn list_edits(
             && supported(&blocks[parent])
             && let Some(item) = item(source, block, tab_width)
         {
-            lists.entry(parent).or_default().push(item);
+            lists.entry(parent).or_default().0.push(item);
         }
     }
     let opaque = crate::code_layout::merged(opaque);
@@ -98,7 +101,7 @@ pub fn list_edits(
     let mode = config.config.wrap.description_mode;
     let edits = &mut plan.edits;
     let columns = config.config.wrap.columns;
-    for items in lists.values() {
+    for (items, nextline) in lists.values() {
         let fits = |item: &Item<'_>| {
             let indent = wrap::display_width(item.indent, 0, tab_width);
             item.label_width < columns.saturating_sub(indent) / 2
@@ -112,6 +115,9 @@ pub fn list_edits(
                     .max()
             })
             .flatten();
+        if mode == LabelMode::Inline && !nextline {
+            continue;
+        }
         for item in items {
             let mut hanging = common.map_or_else(
                 || format!("{}{}", item.indent, unit),
@@ -130,12 +136,16 @@ pub fn list_edits(
                 }
             }
             let original_gap = &source[item.gap.clone()];
-            let gap = match (mode, inline_width) {
-                (LabelMode::Inline, _) => " ".to_owned(),
-                (LabelMode::Auto, Some(width)) if !original_gap.contains('\n') => {
-                    " ".repeat(width - item.label_width)
+            let gap = if *nextline {
+                format!("{newline}{hanging}")
+            } else {
+                match (mode, inline_width) {
+                    (LabelMode::Inline, _) => " ".to_owned(),
+                    (LabelMode::Auto, Some(width)) if !original_gap.contains('\n') => {
+                        " ".repeat(width - item.label_width)
+                    }
+                    (LabelMode::Hanging | LabelMode::Auto, _) => format!("{newline}{hanging}"),
                 }
-                (LabelMode::Hanging | LabelMode::Auto, _) => format!("{newline}{hanging}"),
             };
             if gap != original_gap {
                 edits.replace(item.gap.clone(), gap);
@@ -144,6 +154,58 @@ pub fn list_edits(
         }
     }
     Ok(plan)
+}
+
+fn enumitem_nextline(
+    source: &str,
+    block: &SharedBlock,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+) -> bool {
+    if !analysis
+        .model()
+        .invocation_context_at(block.begin.start)
+        .has_package("enumitem")
+    {
+        return false;
+    }
+    let body = &source[block.body.clone()];
+    let Some(first_item) = body.find(r"\item") else {
+        return false;
+    };
+    let header = &body[..first_item];
+    let mut cursor = 0;
+    while let Some(relative) = header[cursor..].find('[') {
+        let start = cursor + relative;
+        let Some(end) = syntax::balanced_end(header, start, b'[', b']') else {
+            return false;
+        };
+        let options = &header[start + 1..end - 1];
+        if top_level_options(options).any(|option| option.trim() == "style=nextline") {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+fn top_level_options(options: &str) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut braces = 0usize;
+    for (at, byte) in options.bytes().enumerate() {
+        match byte {
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            b',' if braces == 0 => {
+                parts.push(&options[start..at]);
+                start = at + 1;
+            }
+            b'%' => return parts.into_iter(),
+            _ => {}
+        }
+    }
+    parts.push(&options[start..]);
+    parts.into_iter()
 }
 
 fn supported_list(
