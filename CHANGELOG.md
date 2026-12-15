@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Expand package-aware layout for tcolorbox and minted options, PGFPlots error bars, algorithm2e blocks, titlesec spacing, table boundaries, TikZ commands, and description labels.
+- Add safe prose wrapping for listing captions, selected package text arguments, and list-item text while preserving literal arguments, syntax-defined boundaries, and document structure.
+- Document the stable prose wrapping mode and its overflow behavior.
+- Make comment wrapping activate independently of prose `wrap.mode`, including trailing comments.
+- Use enums for closed wrapping, argument, and BibTeX policy settings; remove their duplicate string validation.
+- Remove the BibTeX cleanup master switch so each selected operation activates on its own.
+- Rename alignment settings to `align-row-terminators` and `align-last-row-terminator`; leave example file exclusions opt-in.
+
 ## 0.3.1
 
 - Expand safe option and content layouts for tcolorbox, minted, newfloat, caption, todonotes, array, csvsimple, ExPex and nicematrix; split static etoolbox boolean expressions and PGFPlots error-bar options.

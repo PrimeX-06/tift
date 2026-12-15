@@ -45,8 +45,8 @@ pub(super) fn format(
     }
     let line_start = syntax::line_start(source, at);
     let column = |text: &str| super::super::column(text, settings.indent.width);
-    if settings.arguments.mode != "expand"
-        && (settings.wrap.mode == "preserve"
+    if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+        && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
             || !source[group.clone()].contains('\n')
                 && column(&source[line_start..group.end]) <= settings.wrap.columns)
     {

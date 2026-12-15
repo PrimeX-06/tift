@@ -34,8 +34,8 @@ pub(super) fn format(
         return None;
     }
     let column = |line: &str| super::super::column(line, settings.indent.width);
-    if settings.arguments.mode != "expand"
-        && (settings.wrap.mode == "preserve"
+    if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+        && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
             || !call.contains('\n')
                 && column(&source[at - base.len()..group.end]) <= settings.wrap.columns)
     {

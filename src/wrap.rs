@@ -61,6 +61,34 @@ pub enum LabelMode {
     Auto,
 }
 
+/// Selects how eligible prose lines are joined and wrapped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WrapMode {
+    /// Keep prose line breaks unchanged.
+    #[default]
+    Preserve,
+    /// Wrap overflowing lines while keeping existing line boundaries.
+    Wrap,
+    /// Carry overflow onto following lines while retaining later boundaries.
+    Stable,
+    /// Join eligible lines without applying a width limit.
+    Unwrap,
+    /// Join eligible lines and wrap the resulting paragraphs.
+    Rewrap,
+}
+
+/// Controls whether a word wider than the available line is split.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LongWordsMode {
+    /// Keep long words intact, allowing them to overflow.
+    #[default]
+    Overflow,
+    /// Split long plain words at grapheme boundaries.
+    Break,
+}
+
 /// Controls prose reflow, including which TeX arguments are eligible for wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -74,7 +102,7 @@ pub struct WrapConfig {
     /// Layout mode for paragraph and subparagraph titles.
     pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `stable`, `unwrap`, or `rewrap` (join then wrap).
-    pub mode: String,
+    pub mode: WrapMode,
     /// Breakpoint selection in wrap, stable and rewrap modes.
     pub strategy: WrapStrategy,
     /// Target display width; tabs and Unicode graphemes count by column, not byte.
@@ -111,7 +139,7 @@ pub struct WrapConfig {
     pub separator: String,
     /// `overflow` keeps words intact; `break` splits plain text at graphemes.
     #[serde(rename = "long-words")]
-    pub huge: String,
+    pub huge: LongWordsMode,
 }
 
 impl Default for WrapConfig {
@@ -119,7 +147,7 @@ impl Default for WrapConfig {
         Self {
             description_mode: LabelMode::Inline,
             paragraph_mode: LabelMode::Inline,
-            mode: "preserve".into(),
+            mode: WrapMode::Preserve,
             strategy: WrapStrategy::Greedy,
             columns: 88,
             prefer_sentence_ends: true,
@@ -135,7 +163,7 @@ impl Default for WrapConfig {
             end_before_pattern: None,
             follow_pattern: None,
             separator: String::new(),
-            huge: "overflow".into(),
+            huge: LongWordsMode::Overflow,
         }
     }
 }
@@ -257,7 +285,10 @@ fn compile_wrap_commands(wrap: &WrapConfig) -> Result<(HashSet<String>, HashSet<
     }
     let mut text_commands = HashSet::new();
     let selected = wrap.text_commands.as_deref().unwrap_or_else(|| {
-        if matches!(wrap.mode.as_str(), "wrap" | "stable" | "rewrap") {
+        if matches!(
+            wrap.mode,
+            WrapMode::Wrap | WrapMode::Stable | WrapMode::Rewrap
+        ) {
             default_text_commands()
         } else {
             &[]
@@ -301,17 +332,8 @@ fn optional_pattern(
 ///
 /// Returns an error when a configured pattern or boundary is invalid.
 pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<CompiledText, String> {
-    if !matches!(
-        wrap.mode.as_str(),
-        "preserve" | "wrap" | "stable" | "unwrap" | "rewrap"
-    ) {
-        return Err("wrap.mode must be preserve, wrap, stable, unwrap, or rewrap".into());
-    }
     if wrap.columns == 0 || wrap.columns > 1_000_000 {
         return Err("wrap.columns must be between 1 and 1000000".into());
-    }
-    if !matches!(wrap.huge.as_str(), "overflow" | "break") {
-        return Err("wrap.long-words must be overflow or break".into());
     }
     let (prose_commands, text_commands) = compile_wrap_commands(wrap)?;
     if wrap.break_chars.iter().any(|character| {
@@ -449,8 +471,9 @@ struct HardBreak {
 /// Apply active text transformations at the requested pipeline stage.
 pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
     (config.config.wrap.paragraph_mode != LabelMode::Inline
-        || config.config.wrap.mode != "preserve")
+        || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
         && config.config.wrap.when == stage
+        || config.config.comments.wrap && config.config.wrap.when == stage
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
@@ -684,11 +707,13 @@ fn format_text_with_arguments<'s>(
     arguments: bool,
     scratch: &mut ProseScratch,
 ) -> Result<Cow<'s, str>, FormatError> {
-    let wrap_here = config.config.wrap.mode != "preserve" && config.config.wrap.when == stage;
+    let wrap_here = config.config.wrap.mode != crate::wrap::WrapMode::Preserve
+        && config.config.wrap.when == stage;
+    let comments_here = config.config.comments.wrap && config.config.wrap.when == stage;
     let headings_here =
         config.config.wrap.paragraph_mode != LabelMode::Inline && config.config.wrap.when == stage;
     let sentences_here = config.config.sentences.enabled && config.config.sentences.when == stage;
-    if !wrap_here && !sentences_here && !headings_here {
+    if !wrap_here && !comments_here && !sentences_here && !headings_here {
         return Ok(Cow::Borrowed(source));
     }
     let mut output = if headings_here {
@@ -697,7 +722,7 @@ fn format_text_with_arguments<'s>(
     } else {
         Cow::Borrowed(source)
     };
-    if !wrap_here && !sentences_here {
+    if !wrap_here && !comments_here && !sentences_here {
         return Ok(output);
     }
     let source = output.as_ref();
@@ -706,17 +731,20 @@ fn format_text_with_arguments<'s>(
         || (stage == Stage::After
             && sentences_here
             && config.config.wrap.when == Stage::Before
-            && config.config.wrap.mode != "preserve");
+            && config.config.wrap.mode != crate::wrap::WrapMode::Preserve);
     let sentences_active = sentences_here
         || (stage == Stage::After
             && wrap_here
             && config.config.sentences.when == Stage::Before
             && config.config.sentences.enabled);
     let preserve_lines = wrap_active
-        && matches!(config.config.wrap.mode.as_str(), "wrap" | "stable")
+        && matches!(
+            config.config.wrap.mode,
+            crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable
+        )
         || sentences_active
             && config.config.sentences.preserve_line_breaks
-            && !(wrap_active && config.config.wrap.mode == "rewrap");
+            && !(wrap_active && config.config.wrap.mode == crate::wrap::WrapMode::Rewrap);
     let opaque = paragraph_opaque(source, config, parsing)?;
     let blocked = opaque
         .iter()
@@ -730,6 +758,7 @@ fn format_text_with_arguments<'s>(
         opaque,
         blocked,
         wrap_active,
+        comments_active: comments_here,
         sentences_active,
         preserve_lines,
         edits: EditPlan::new(),
@@ -744,8 +773,10 @@ fn format_text_with_arguments<'s>(
     if arguments
         && wrap_active
         && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "stable" | "rewrap"
+            config.config.wrap.mode,
+            crate::wrap::WrapMode::Wrap
+                | crate::wrap::WrapMode::Stable
+                | crate::wrap::WrapMode::Rewrap
         )
         && (!config.text.text_commands.is_empty() || output.contains(r"\newtheorem"))
     {
@@ -753,7 +784,7 @@ fn format_text_with_arguments<'s>(
         if let Cow::Owned(formatted) = formatted {
             output = Cow::Owned(formatted);
         }
-        if unblocked && config.config.wrap.mode == "rewrap" {
+        if unblocked && config.config.wrap.mode == crate::wrap::WrapMode::Rewrap {
             // A formerly multiline inline atom no longer blocks its paragraph.
             // Reflow that newly available prose with the final argument text;
             // argument layout is already complete for this stage.
@@ -833,6 +864,7 @@ struct ParagraphPass<'a, 'scratch> {
     edits: EditPlan<'static>,
     blocked_item: Option<(usize, String)>,
     wrap_active: bool,
+    comments_active: bool,
     sentences_active: bool,
     preserve_lines: bool,
 }
@@ -868,7 +900,7 @@ impl<'a> ParagraphPass<'a, '_> {
         let source = self.source;
         let config = self.config;
         let mut offset = 0;
-        let diagrams = if self.wrap_active && config.config.comments.wrap && source.contains("--") {
+        let diagrams = if self.comments_active && source.contains("--") {
             comment_diagrams(source)
         } else {
             Vec::new()
@@ -1002,8 +1034,7 @@ impl<'a> ParagraphPass<'a, '_> {
         let indent_len = body_start - start;
         let config = self.config;
         let comment_text = &body[prefix_len..];
-        if !self.wrap_active
-            || !config.config.comments.wrap
+        if !self.comments_active
             || comment_text.trim().is_empty()
             || comment_text.starts_with("arara:")
         {
@@ -1088,8 +1119,10 @@ impl<'a> ParagraphPass<'a, '_> {
                 && next_body[..prefix_len].trim_end_matches([' ', '\t']) == marker
         });
         if !source[text_start..content_end].trim().is_empty()
-            && (matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
-                || continues
+            && (matches!(
+                config.config.wrap.mode,
+                crate::wrap::WrapMode::Unwrap | crate::wrap::WrapMode::Rewrap
+            ) || continues
                 || display_width(content, 0, config.config.indent.width)
                     > config.config.wrap.columns)
         {
@@ -1150,14 +1183,20 @@ impl<'a> ParagraphPass<'a, '_> {
                 .is_empty()
             || ends_control_word(prefix)
             || !(self.preserve_lines
-                || matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
+                || matches!(
+                    config.config.wrap.mode,
+                    crate::wrap::WrapMode::Unwrap | crate::wrap::WrapMode::Rewrap
+                )
                 || config.config.wrap.separator.starts_with('%')
-                || config.config.wrap.huge == "break"
+                || config.config.wrap.huge == crate::wrap::LongWordsMode::Break
                 || custom_break)
             || (!self.preserve_lines
-                && !matches!(config.config.wrap.mode.as_str(), "unwrap" | "rewrap")
+                && !matches!(
+                    config.config.wrap.mode,
+                    crate::wrap::WrapMode::Unwrap | crate::wrap::WrapMode::Rewrap
+                )
                 && !prefix.ends_with([' ', '\t'])
-                && config.config.wrap.huge != "break"
+                && config.config.wrap.huge != crate::wrap::LongWordsMode::Break
                 && !custom_break)
         {
             None
@@ -1207,8 +1246,7 @@ impl<'a> ParagraphPass<'a, '_> {
         let source = self.source;
         let config = self.config;
         let comment = comment_start(source, body_start..content_end, &self.opaque);
-        if self.wrap_active
-            && config.config.comments.wrap
+        if self.comments_active
             && let Some(marker) = comment
             && self.trailing_comment(line, marker)?
         {
@@ -2214,7 +2252,7 @@ fn wrap_text_argument(
         name,
         config,
     };
-    let output = if config.config.wrap.mode == "rewrap" {
+    let output = if config.config.wrap.mode == crate::wrap::WrapMode::Rewrap {
         rewrap_text_argument(original, &atoms, &layout, scratch)
     } else {
         wrap_argument_lines(original, &atoms, &layout, scratch)
@@ -2238,7 +2276,7 @@ fn wrap_text_argument(
         };
         // Moving the opener to its own line frees its columns on the first
         // body line. Measure reflowable text with the final block indent.
-        let output = if config.config.wrap.mode == "rewrap" {
+        let output = if config.config.wrap.mode == crate::wrap::WrapMode::Rewrap {
             let block_layout = ArgumentLayout {
                 lines: LineLayout {
                     prefix: continuation,
@@ -2591,8 +2629,10 @@ impl ParagraphPass<'_, '_> {
         if self.wrap_active
             && !paragraph.comment
             && matches!(
-                config.config.wrap.mode.as_str(),
-                "wrap" | "stable" | "rewrap"
+                config.config.wrap.mode,
+                crate::wrap::WrapMode::Wrap
+                    | crate::wrap::WrapMode::Stable
+                    | crate::wrap::WrapMode::Rewrap
             )
         {
             keep_prose_pairs(canonical, &paragraph.continuation, config);
@@ -2637,8 +2677,10 @@ impl ParagraphPass<'_, '_> {
         let prefer_endings = wrap_active
             && config.config.wrap.prefer_sentence_ends
             && matches!(
-                config.config.wrap.mode.as_str(),
-                "wrap" | "rewrap" | "stable"
+                config.config.wrap.mode,
+                crate::wrap::WrapMode::Wrap
+                    | crate::wrap::WrapMode::Rewrap
+                    | crate::wrap::WrapMode::Stable
             )
             && !paragraph.comment
             && !sentence_excluded;
@@ -2653,13 +2695,23 @@ impl ParagraphPass<'_, '_> {
         } else {
             std::slice::from_ref(&paragraph_range)
         };
-        let preserve_lines = wrap_active
-            && matches!(config.config.wrap.mode.as_str(), "wrap" | "stable")
+        let preserve_lines = paragraph.comment
+            && config.config.comments.wrap
+            && (!wrap_active
+                || matches!(
+                    config.config.wrap.mode,
+                    crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable
+                ))
+            || wrap_active
+                && matches!(
+                    config.config.wrap.mode,
+                    crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable
+                )
             || sentences_active
                 && !paragraph.comment
                 && !sentence_excluded
                 && config.config.sentences.preserve_line_breaks
-                && !(wrap_active && config.config.wrap.mode == "rewrap");
+                && !(wrap_active && config.config.wrap.mode == crate::wrap::WrapMode::Rewrap);
         let sentence_prefix = (sentences.len() > 1).then(|| {
             format!(
                 "{}{}",
@@ -2704,11 +2756,14 @@ impl ParagraphPass<'_, '_> {
                         },
                     },
                     sentence_boundaries: prefer_endings.then_some(detected.as_slice()),
-                    wrap: wrap_active
-                        && matches!(
-                            config.config.wrap.mode.as_str(),
-                            "wrap" | "stable" | "rewrap"
-                        ),
+                    wrap: paragraph.comment && config.config.comments.wrap
+                        || wrap_active
+                            && matches!(
+                                config.config.wrap.mode,
+                                crate::wrap::WrapMode::Wrap
+                                    | crate::wrap::WrapMode::Stable
+                                    | crate::wrap::WrapMode::Rewrap
+                            ),
                     comment: paragraph.comment,
                     config,
                 },
@@ -3300,7 +3355,7 @@ fn emit_lines(
                 balanced,
             )?;
             if wrap
-                && config.config.wrap.mode == "stable"
+                && config.config.wrap.mode == crate::wrap::WrapMode::Stable
                 && !boundary.newline.contains('%')
                 && let Some((source_start, output_start)) = carry
             {
@@ -3510,7 +3565,7 @@ impl WrapMargin<'_> {
             prefix_width: continuation_width,
             ..
         } = *self;
-        let break_huge = config.config.wrap.huge == "break";
+        let break_huge = config.config.wrap.huge == crate::wrap::LongWordsMode::Break;
         let mut line_has_text = false;
         let mut carry = None;
         let mut error = None;

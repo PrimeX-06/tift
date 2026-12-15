@@ -104,7 +104,7 @@ pub(super) fn arguments<'s>(
         }
         result.push((command, start..finish));
     }
-    if config.config.wrap.mode == "preserve" {
+    if config.config.wrap.mode == crate::wrap::WrapMode::Preserve {
         result.clear();
     }
     result

@@ -11,9 +11,10 @@ use std::ops::Range;
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
-    arguments.mode != "preserve"
+    arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && arguments.split_commas
-        && (arguments.mode == "expand" || config.config.wrap.mode != "preserve")
+        && (arguments.mode == crate::argument_layout::ArgumentsMode::Expand
+            || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
         && (environment_options::is_active(source)
             || minted::is_active(source)
             || selected_options::is_active(source)
@@ -117,7 +118,7 @@ pub(super) fn format<'s>(
             continue;
         }
         let start = syntax::line_start(source, at);
-        if config.config.arguments.mode != "expand"
+        if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && super::column(&source[start..group.end], config.config.indent.width)
                 <= config.config.wrap.columns
         {

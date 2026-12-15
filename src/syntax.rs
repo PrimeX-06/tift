@@ -3330,7 +3330,7 @@ fn macro_indent_config(
     let mut options = config.config.fragment_settings(Vec::new());
     options.protect.format_macro_bodies = false;
     options.syntax.infer_list_environments = false;
-    options.wrap.mode = "preserve".into();
+    options.wrap.mode = crate::wrap::WrapMode::Preserve;
     options.wrap.collapse_spaces = false;
     options.sentences.enabled = false;
     options.alignment.enabled = false;

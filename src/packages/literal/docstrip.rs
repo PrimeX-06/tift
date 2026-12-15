@@ -40,7 +40,7 @@ pub fn format_docstrip(
     // Size documentation alignment columns after applying the requested math spacing.
     settings.math.enabled = kind == FileKind::Dtx && config.config.math.enabled;
     settings.math.wrap = crate::math_layout::MathWrap::Preserve;
-    settings.wrap.mode = "preserve".into();
+    settings.wrap.mode = crate::wrap::WrapMode::Preserve;
     settings.wrap.collapse_spaces = false;
     settings.sentences.enabled = false;
     settings.protect.expl3 = true;
@@ -537,7 +537,7 @@ pub fn preamble_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range<us
 }
 
 pub fn documentation_is_active(config: &CompiledConfig) -> bool {
-    config.config.wrap.mode != "preserve" || config.config.sentences.enabled
+    config.config.wrap.mode != crate::wrap::WrapMode::Preserve || config.config.sentences.enabled
 }
 
 pub fn format_documentation(source: &str, config: &CompiledConfig) -> Result<String, FormatError> {

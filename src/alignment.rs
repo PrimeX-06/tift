@@ -212,13 +212,13 @@ pub struct AlignmentConfig {
     /// Gap between the last cell and its row terminator, before any extra alignment padding.
     pub spaces_before_row_break: usize,
     /// Pad eligible rows to line up their terminators, including custom row-break matches.
-    #[serde(rename = "align-row-breaks")]
-    pub align_double_backslash: bool,
-    /// Include the last eligible row when `align_double_backslash` aligns terminators.
-    #[serde(rename = "align-last-row-break")]
-    pub align_final_double_backslash: bool,
+    #[serde(rename = "align-row-terminators")]
+    pub align_row_terminators: bool,
+    /// Include the last eligible row when `align_row_terminators` aligns terminators.
+    #[serde(rename = "align-last-row-terminator")]
+    pub align_last_row_terminator: bool,
     /// Keep same-line content with its row terminator and align the terminators even when
-    /// `align_double_backslash` is off.
+    /// `align_row_terminators` is off.
     pub align_content_after_row_break: bool,
     /// Spaces before nonempty same-line content when `align_content_after_row_break` is enabled.
     pub spaces_after_row_break: usize,
@@ -291,8 +291,8 @@ impl Default for AlignmentConfig {
             spaces_before: 1,
             spaces_after: 1,
             spaces_before_row_break: 1,
-            align_double_backslash: true,
-            align_final_double_backslash: true,
+            align_row_terminators: true,
+            align_last_row_terminator: true,
             align_content_after_row_break: false,
             spaces_after_row_break: 1,
             format_children: true,
@@ -345,11 +345,11 @@ pub struct AlignmentRule {
     /// Base spacing between a row's last cell and its terminator.
     pub spaces_before_row_break: Option<usize>,
     /// Pad rows in this block so that their terminators line up.
-    #[serde(rename = "align-row-breaks")]
-    pub align_double_backslash: Option<bool>,
+    #[serde(rename = "align-row-terminators")]
+    pub align_row_terminators: Option<bool>,
     /// Include the block's last eligible row in ordinary terminator alignment.
-    #[serde(rename = "align-last-row-break")]
-    pub align_final_double_backslash: Option<bool>,
+    #[serde(rename = "align-last-row-terminator")]
+    pub align_last_row_terminator: Option<bool>,
     /// Align terminators and keep following same-line content attached to its row.
     pub align_content_after_row_break: Option<bool>,
     /// Gap before same-line content when alignment after the terminator is enabled.
@@ -470,8 +470,8 @@ pub fn compile(config: &AlignmentConfig) -> Result<CompiledAlignment, String> {
             spaces_before,
             spaces_after,
             spaces_before_row_break,
-            align_double_backslash,
-            align_final_double_backslash,
+            align_row_terminators,
+            align_last_row_terminator,
             align_content_after_row_break,
             spaces_after_row_break,
             format_children,
@@ -2124,8 +2124,10 @@ impl AlignmentDocument<'_> {
                     && rule.settings.delimiter == "&"
                     && rule.settings.row_break == DEFAULT_ROW_BREAK
                     && (matches!(
-                        config.config.wrap.mode.as_str(),
-                        "wrap" | "stable" | "rewrap"
+                        config.config.wrap.mode,
+                        crate::wrap::WrapMode::Wrap
+                            | crate::wrap::WrapMode::Stable
+                            | crate::wrap::WrapMode::Rewrap
                     ) || rule.settings.wrap_rows)
                     && !self.analysis.declared_commands().contains("multicolumn")
                     && !config.config.syntax.commands.contains_key("multicolumn")
@@ -3632,9 +3634,9 @@ impl SectionGrid {
     fn aligns_break(&self, row: &MeasuredRow, settings: &AlignmentConfig) -> bool {
         row.has_row_break()
             && (settings.align_content_after_row_break
-                || settings.align_double_backslash
+                || settings.align_row_terminators
                     && (Some(row.original.start) != self.last_data
-                        || settings.align_final_double_backslash))
+                        || settings.align_last_row_terminator))
     }
 
     fn delimiter_overflows(

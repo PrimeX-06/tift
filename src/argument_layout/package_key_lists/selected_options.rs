@@ -24,7 +24,7 @@ pub(super) fn edits(
     parsing: &mut ParseContext<'_>,
 ) -> Result<Vec<(Range<usize>, String)>, FormatError> {
     let settings = &config.config;
-    if settings.arguments.mode == "preserve"
+    if settings.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
         || !settings.arguments.split_commas
         || !settings.breaks.enabled
         || !settings.syntax.entry_short_verbs.is_empty()
@@ -118,8 +118,8 @@ pub(super) fn edits(
         let over_width = source[line_start..last_end].lines().any(|line| {
             super::super::column(line, config.config.indent.width) > config.config.wrap.columns
         });
-        if config.config.arguments.mode != "expand"
-            && (config.config.wrap.mode == "preserve"
+        if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+            && (config.config.wrap.mode == crate::wrap::WrapMode::Preserve
                 || !over_width
                     && !targets
                         .iter()

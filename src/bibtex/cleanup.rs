@@ -9,7 +9,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-/// Data cleanup is opt-in at both the group and individual operation levels.
+/// Data cleanup operations are individually opt-in.
 /// Existing citation keys, macro expressions and conflicting data survive.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -18,8 +18,6 @@ use std::ops::Range;
     reason = "Each flag opts into a distinct serialized cleanup operation."
 )]
 pub struct CleanupConfig {
-    /// Master switch. Every cleanup operation remains opt-in when this is false.
-    pub enabled: bool,
     /// Convert literal month names and numbers to BibTeX month macros.
     pub months: bool,
     /// Repair all-uppercase literal title fields while respecting TeX braces.
@@ -48,17 +46,16 @@ impl CleanupConfig {
     /// a second list when new cleanup operations are added.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.enabled
-            && (self.months
-                || self.sentence_case_titles
-                || self.remove_duplicate_fields
-                || self.remove_empty_fields
-                || self.merge_duplicate_entries
-                || self.normalize_urls
-                || self.normalize_page_ranges
-                || self.escape_special_characters
-                || self.generate_missing_keys
-                || self.max_authors.is_some())
+        self.months
+            || self.sentence_case_titles
+            || self.remove_duplicate_fields
+            || self.remove_empty_fields
+            || self.merge_duplicate_entries
+            || self.normalize_urls
+            || self.normalize_page_ranges
+            || self.escape_special_characters
+            || self.generate_missing_keys
+            || self.max_authors.is_some()
     }
 }
 

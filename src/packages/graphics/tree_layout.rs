@@ -469,7 +469,7 @@ fn forest_option_edits(
     {
         return None;
     }
-    if config.config.wrap.mode == "preserve" {
+    if config.config.wrap.mode == crate::wrap::WrapMode::Preserve {
         return None;
     }
     let spans = literal_forest_options(options)?;

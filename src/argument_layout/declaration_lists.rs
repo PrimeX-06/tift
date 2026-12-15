@@ -12,7 +12,7 @@ use std::ops::Range;
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
-    arguments.mode != "preserve"
+    arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && (source.contains(r"\lstdefinelanguage")
             || package_options::is_active(source, config)
             || source.contains(r"\newgeometry")
@@ -328,7 +328,7 @@ fn format_chemfig(
         (single_group
             && package_context.has_package("chemfig")
             && !conditional
-            && config.config.wrap.mode != "preserve"
+            && config.config.wrap.mode != crate::wrap::WrapMode::Preserve
             && config.config.breaks.enabled)
             .then(|| {
                 let newline = if source.contains("\r\n") {
@@ -499,7 +499,7 @@ fn chemical_chain(
                 + crate::wrap::display_width(unit, 0, config.config.indent.width);
             width >= maximum
         })
-        || config.config.wrap.mode == "preserve"
+        || config.config.wrap.mode == crate::wrap::WrapMode::Preserve
         || !config.config.breaks.enabled
     {
         return None;
@@ -683,7 +683,7 @@ fn render_declaration(
                 group
             };
             let width = config.config.wrap.columns;
-            let expand = options.mode == "expand"
+            let expand = options.mode == crate::argument_layout::ArgumentsMode::Expand
                 || source[target.clone()].contains('\n')
                 || source[start - base.len()..target.end]
                     .lines()

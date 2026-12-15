@@ -7,7 +7,7 @@ use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(super) enum Layout<'a> {
-    Argument(&'a Settings<'a>),
+    Argument(&'a Settings),
     Declaration { listings: bool },
 }
 
@@ -131,7 +131,8 @@ pub(super) fn render(
         Layout::Argument(settings) => {
             if settings.equals {
                 for row in &mut rows {
-                    row.break_value = settings.mode == "expand"
+                    row.break_value = settings.mode
+                        == crate::argument_layout::ArgumentsMode::Expand
                         || settings.width.is_some_and(|width| {
                             line.clear();
                             line.push_str(&inner);

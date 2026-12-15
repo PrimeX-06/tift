@@ -8,11 +8,16 @@ use std::{borrow::Cow, ops::Range};
 pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
     let settings = &config.config;
     settings.breaks.enabled
-        && settings.arguments.mode != "preserve"
+        && settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && settings.arguments.split_commas
         && !settings.arguments.rules.contains_key("csvreader")
         && !settings.breaks.rules.contains_key("csvreader")
-        && matches!(settings.wrap.mode.as_str(), "wrap" | "stable" | "rewrap")
+        && matches!(
+            settings.wrap.mode,
+            crate::wrap::WrapMode::Wrap
+                | crate::wrap::WrapMode::Stable
+                | crate::wrap::WrapMode::Rewrap
+        )
         && !source.contains("^^")
         && source.contains(r"\csvreader")
 }

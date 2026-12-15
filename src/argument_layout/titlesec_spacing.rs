@@ -11,8 +11,9 @@ pub(super) fn format<'s>(
 ) -> Result<Cow<'s, str>, FormatError> {
     let settings = &config.config;
     if !settings.breaks.enabled
-        || settings.arguments.mode == "preserve"
-        || (settings.arguments.mode != "expand" && settings.wrap.mode == "preserve")
+        || settings.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
+        || (settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+            && settings.wrap.mode == crate::wrap::WrapMode::Preserve)
         || !source.contains(r"\titlespacing")
     {
         return Ok(Cow::Borrowed(source));
@@ -55,7 +56,7 @@ pub(super) fn format<'s>(
         let last = groups.last().expect("titlesec spacing arguments");
         let line_start = syntax::line_start(source, at);
         let line_end = syntax::line_end(source, last.end);
-        if settings.arguments.mode != "expand"
+        if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && crate::wrap::display_width(
                 source[line_start..line_end].trim_end(),
                 0,

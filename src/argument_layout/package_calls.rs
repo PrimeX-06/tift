@@ -8,10 +8,12 @@ use std::{borrow::Cow, ops::Range};
 
 pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
     config.config.breaks.enabled
-        && config.config.arguments.mode != "preserve"
+        && config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "stable" | "rewrap"
+            config.config.wrap.mode,
+            crate::wrap::WrapMode::Wrap
+                | crate::wrap::WrapMode::Stable
+                | crate::wrap::WrapMode::Rewrap
         )
         && !source.contains("^^")
         && has_package_call(source)

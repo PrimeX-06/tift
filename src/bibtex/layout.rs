@@ -168,7 +168,7 @@ pub fn format_bibtex_detailed(
         Err(FormatError::Syntax(message)) => {
             // A failed transformed document must still refer to the caller's
             // original offsets. Recheck only this error path without cleanup.
-            let message = if config.config.bibtex.cleanup.enabled {
+            let message = if config.config.bibtex.cleanup.is_active() {
                 match format_bibtex_layout(source, config) {
                     Err(FormatError::Syntax(original)) => original,
                     _ => message,
@@ -972,9 +972,9 @@ fn format_fields(
             || config.wrap_name_lists
             || config.wrap_keyword_lists
             || config.wrap_related_lists
-            || config.name_case != "preserve"
+            || config.name_case != crate::bibtex::NameCase::Preserve
             || !config.field_order.is_empty()
-            || config.value_delimiters != "preserve")
+            || config.value_delimiters != crate::bibtex::ValueDelimiters::Preserve)
     {
         return normalization::format_fields(output, source, start, end, layout, sort);
     }

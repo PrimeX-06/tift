@@ -8,11 +8,13 @@ use crate::{CompiledConfig, FormatError, syntax};
 use std::{borrow::Cow, ops::Range};
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
-    config.config.arguments.mode != "preserve"
-        && (config.config.arguments.mode == "expand"
+    config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
+        && (config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Expand
             || matches!(
-                config.config.wrap.mode.as_str(),
-                "wrap" | "stable" | "rewrap"
+                config.config.wrap.mode,
+                crate::wrap::WrapMode::Wrap
+                    | crate::wrap::WrapMode::Stable
+                    | crate::wrap::WrapMode::Rewrap
             ))
         && (source.contains(r"\institute") || source.contains(r"\epigraph"))
         && !source.contains("^^")
@@ -108,7 +110,7 @@ pub(super) fn format<'s>(
         let indent = &config.config.indent;
         if gaps.is_empty()
             || (!multiline
-                && config.config.arguments.mode != "expand"
+                && config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && column(&source[at - base.len()..last.end], indent.width)
                     <= config.config.wrap.columns)
         {

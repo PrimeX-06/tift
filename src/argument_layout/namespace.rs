@@ -151,7 +151,7 @@ pub(super) fn eligible(
     source: &str,
     token: &crate::lexical_index::SourceToken,
     name: &str,
-    options: &Settings<'_>,
+    options: &Settings,
     config: &CompiledConfig,
     analysis: &SourceAnalysis<'_>,
 ) -> bool {

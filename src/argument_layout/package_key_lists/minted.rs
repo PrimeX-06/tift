@@ -90,7 +90,7 @@ pub(super) fn edits(
             continue;
         }
         let start = syntax::line_start(source, token.span.start);
-        if config.config.arguments.mode != "expand"
+        if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && !source[target.clone()].contains('\n')
             && super::super::column(&source[start..last.end], config.config.indent.width)
                 <= config.config.wrap.columns

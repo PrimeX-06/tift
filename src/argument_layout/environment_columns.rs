@@ -7,7 +7,7 @@ use crate::{CompiledConfig, FormatError, syntax, trivia};
 use std::{borrow::Cow, ops::Range};
 
 pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
-    config.config.arguments.mode != "preserve"
+    config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && (source.contains(r"\begin{choices}") || source.contains(r"\acro"))
         && !source.contains("^^")
 }

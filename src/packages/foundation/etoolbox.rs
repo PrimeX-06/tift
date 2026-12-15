@@ -16,7 +16,9 @@ pub fn expression_edits(
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
     let mut edits = RuleEdits::default();
-    if !config.config.breaks.enabled || config.config.arguments.mode == "preserve" {
+    if !config.config.breaks.enabled
+        || config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
+    {
         return Ok(edits);
     }
     if source.contains("^^")
@@ -100,7 +102,7 @@ pub fn expression_edits(
         edits
             .reads
             .push(syntax::line_start(source, token.span.start)..call.end);
-        if config.config.arguments.mode != "expand"
+        if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && source[syntax::line_start(source, token.span.start)..call.end]
                 .lines()
                 .all(|line| {

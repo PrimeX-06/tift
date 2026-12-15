@@ -24,8 +24,9 @@ pub(super) fn edits(
     let settings = &config.config;
     if !settings.breaks.enabled
         || !settings.arguments.split_commas
-        || settings.arguments.mode == "preserve"
-        || (settings.arguments.mode != "expand" && settings.wrap.mode == "preserve")
+        || settings.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
+        || (settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+            && settings.wrap.mode == crate::wrap::WrapMode::Preserve)
         || ![
             "itemize",
             "enumerate",
@@ -96,7 +97,7 @@ pub(super) fn edits(
         let line_start = syntax::line_start(source, at);
         let line_end = syntax::line_end(source, option.end);
         let line = &source[line_start..line_end];
-        if settings.arguments.mode != "expand"
+        if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && super::super::column(line.trim_end(), settings.indent.width) <= settings.wrap.columns
         {
             continue;

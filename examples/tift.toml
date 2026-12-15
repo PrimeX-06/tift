@@ -29,7 +29,7 @@ enabled = true
 width = "display" # Measure Unicode display columns. "graphemes" counts grapheme clusters.
 spaces-before = 1
 spaces-after = 1
-align-row-breaks = true
+align-row-terminators = true
 nested-environment-indent = "structural" # "hanging" indents nested alignment bodies from inline \begin columns.
 tikzcd-arrows = true # Give multiple outgoing arrows of a diagram node separate source lines.
 align-decimals = true # Align the mantissas in S and D columns, including 1.2(3) and -4.56e-7.
@@ -37,7 +37,7 @@ align-equation-labels = true # Align trailing \label commands in multi-equation 
 align-by-section = false # Measure columns independently across midrule and longtable section markers.
 wrap-rows = false # Fold wide table rows at outer cell boundaries using wrap.columns.
 # The default row regex also recognizes \tabularnewline and its modifiers.
-align-last-row-break = true
+align-last-row-terminator = true
 align-content-after-row-break = false
 format-children = true
 allow-full-span-overflow = true # Let a full-width multicolumn row extend beyond the data columns. Set false to widen them.
@@ -208,7 +208,6 @@ sort-by = ["key"] # For example ["author", "-year", "title", "key"].
 case-sensitive = false
 
 [bibtex.cleanup]
-enabled = false
 months = false
 sentence-case-titles = false
 remove-duplicate-fields = false
@@ -264,7 +263,7 @@ backtrack-limit = 1000000
 enabled = false
 
 [files]
-exclude = ["generated/", "vendor/", "*.generated.tex"]
+# exclude = ["generated/", "vendor/", "*.generated.tex"] # Opt in only when these paths should stay untouched.
 
 [cache]
 # Disable optional performance caches with false or CLI --no-cache.

@@ -72,7 +72,10 @@ pub(super) fn emit(
     }
     // Tabs have position-dependent widths. Grapheme splitting inside long words
     // is handled by the streaming emitter, which tracks the actual start column.
-    if source.contains('\t') || (wrap.huge == "break" && matches!(domain, Domain::Prose { .. })) {
+    if source.contains('\t')
+        || (wrap.huge == crate::wrap::LongWordsMode::Break
+            && matches!(domain, Domain::Prose { .. }))
+    {
         return Ok(None);
     }
     let Scratch {

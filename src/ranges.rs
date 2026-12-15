@@ -417,7 +417,7 @@ fn project_selection(
 
 fn supports_local_formatting(source: &str, kind: FileKind, settings: &crate::Config) -> bool {
     kind == FileKind::Tex
-        && settings.wrap.mode == "preserve"
+        && settings.wrap.mode == crate::wrap::WrapMode::Preserve
         && !settings.whitespace.pangu
         && !settings.whitespace.normalize_punctuation
         && !settings.sentences.enabled

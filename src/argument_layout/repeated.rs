@@ -14,18 +14,20 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         .any(|name| source.contains(name) && options(name, config).is_some())
 }
 
-fn options<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> {
+fn options(name: &str, config: &CompiledConfig) -> Option<Settings> {
     if config.config.arguments.rules.contains_key(name) {
         return super::settings(name, config)
             .filter(|settings| settings.argument == 0 && settings.optional_argument.is_none());
     }
-    let mode = config.config.arguments.mode.as_str();
+    let mode = config.config.arguments.mode;
     let width = matches!(
-        config.config.wrap.mode.as_str(),
-        "wrap" | "stable" | "rewrap"
+        config.config.wrap.mode,
+        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
     )
     .then_some(config.config.wrap.columns);
-    (mode != "preserve" && (mode == "expand" || width.is_some())).then_some(Settings {
+    (mode != crate::argument_layout::ArgumentsMode::Preserve
+        && (mode == crate::argument_layout::ArgumentsMode::Expand || width.is_some()))
+    .then_some(Settings {
         mode,
         width,
         argument: 0,
@@ -149,10 +151,10 @@ fn brace(source: &str, start: usize) -> Option<Range<usize>> {
 fn should_expand(
     source: &str,
     call: Range<usize>,
-    settings: &Settings<'_>,
+    settings: &Settings,
     config: &CompiledConfig,
 ) -> bool {
-    settings.mode == "expand"
+    settings.mode == crate::argument_layout::ArgumentsMode::Expand
         || source[call.clone()].contains('\n')
         || settings.width.is_some_and(|width| {
             let line_start = syntax::line_start(source, call.start);
@@ -170,7 +172,7 @@ fn citation(
     source: &str,
     at: usize,
     end: usize,
-    settings: &Settings<'_>,
+    settings: &Settings,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     newline: &str,
@@ -318,7 +320,7 @@ fn number_list(
     source: &str,
     at: usize,
     end: usize,
-    settings: &Settings<'_>,
+    settings: &Settings,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     newline: &str,

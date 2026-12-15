@@ -94,15 +94,6 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub(super) fn validate(config: &BibtexConfig) -> Result<(), String> {
-    if !matches!(config.name_case.as_str(), "preserve" | "lower" | "upper") {
-        return Err("bibtex.name-case must be preserve, lower, or upper".into());
-    }
-    if !matches!(
-        config.value_delimiters.as_str(),
-        "preserve" | "braces" | "quotes"
-    ) {
-        return Err("bibtex.value-delimiters must be preserve, braces, or quotes".into());
-    }
     if config.sort_by.is_empty() {
         return Err("bibtex.sort-by must contain at least one criterion".into());
     }
@@ -267,12 +258,13 @@ pub(super) fn write_value(output: &mut String, value: &str, field: &str, config:
     } else {
         value
     };
-    let mode = config.value_delimiters.as_str();
+    let mode = config.value_delimiters;
     let preserve_spaces = config.wrap_values
         && value.contains('#')
         && !value.is_empty()
         && layout::value_token_end(value, 0, value.len()).is_ok_and(|end| end < value.len());
-    if (mode == "preserve" && (preserve_spaces || !value.contains("  "))) || is_atomic_field(field)
+    if (mode == super::ValueDelimiters::Preserve && (preserve_spaces || !value.contains("  ")))
+        || is_atomic_field(field)
     {
         output.push_str(value);
         return;
@@ -295,7 +287,9 @@ pub(super) fn write_value(output: &mut String, value: &str, field: &str, config:
         };
         if matches!(opening, b'{' | b'"') {
             let inner = &value[cursor + 1..end - 1];
-            let (left, right) = if mode == "braces" || opening == b'{' && mode != "quotes" {
+            let (left, right) = if mode == super::ValueDelimiters::Braces
+                || opening == b'{' && mode != super::ValueDelimiters::Quotes
+            {
                 ('{', '}')
             } else if opening == b'"' || quote_safe(inner) {
                 ('"', '"')

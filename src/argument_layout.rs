@@ -30,6 +30,19 @@ mod repeated;
 mod tcolorbox_factory;
 mod titlesec_spacing;
 
+/// Controls whether selected argument lists are preserved, expanded by width, or always split.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArgumentsMode {
+    /// Expand selected lists when they exceed the configured width.
+    #[default]
+    Auto,
+    /// Preserve selected lists in their current layout.
+    Preserve,
+    /// Expand selected lists regardless of width.
+    Expand,
+}
+
 /// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -39,7 +52,7 @@ mod titlesec_spacing;
 )]
 pub struct ArgumentLayoutConfig {
     /// `preserve`, `auto` (width-sensitive), or `expand`.
-    pub mode: String,
+    pub mode: ArgumentsMode,
     /// Selectors may name a command or use `begin{name}` for an environment header.
     pub commands: Vec<String>,
     /// Start a new entry after each top-level comma when expanding the selected argument.
@@ -65,7 +78,7 @@ pub struct ArgumentLayoutConfig {
 impl Default for ArgumentLayoutConfig {
     fn default() -> Self {
         Self {
-            mode: "auto".into(),
+            mode: ArgumentsMode::Auto,
             commands: [
                 "pgfkeys",
                 "tikzset",
@@ -126,7 +139,7 @@ pub enum ForeachListMode {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutRule {
     /// Inherit the global layout mode when omitted.
-    pub mode: Option<String>,
+    pub mode: Option<ArgumentsMode>,
     /// Select a zero-based mandatory brace argument. Inherits the command's built-in selector.
     pub mandatory_argument: Option<usize>,
     /// Select a zero-based optional bracket argument instead of a mandatory argument.
@@ -144,14 +157,8 @@ pub struct ArgumentLayoutRule {
 ///
 /// # Errors
 ///
-/// Returns an error for unknown modes, empty command names or argument indices above 255.
+/// Returns an error for empty command names or argument indices above 255.
 pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
-    let mode = |value: &str| {
-        matches!(value, "auto" | "preserve" | "expand")
-            .then_some(())
-            .ok_or_else(|| format!("arguments.mode must be auto, preserve or expand: {value:?}"))
-    };
-    mode(&config.mode)?;
     for (name, rule) in &config.rules {
         if name.is_empty()
             || rule.mandatory_argument.is_some_and(|i| i > 255)
@@ -166,9 +173,6 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
                 "argument rule {name:?} cannot set both mandatory-argument and optional-argument"
             ));
         }
-        if let Some(value) = &rule.mode {
-            mode(value)?;
-        }
     }
     if config.commands.iter().any(String::is_empty) {
         return Err("arguments.commands must contain nonempty command names".into());
@@ -176,8 +180,8 @@ pub fn validate(config: &ArgumentLayoutConfig) -> Result<(), String> {
     Ok(())
 }
 
-struct Settings<'config> {
-    mode: &'config str,
+struct Settings {
+    mode: ArgumentsMode,
     width: Option<usize>,
     argument: usize,
     optional_argument: Option<usize>,
@@ -186,7 +190,7 @@ struct Settings<'config> {
     align_equals: bool,
 }
 
-fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> {
+fn settings(name: &str, config: &CompiledConfig) -> Option<Settings> {
     let base = &config.config.arguments;
     let unstarred = name.trim_end_matches('*');
     let rule = base.rules.get(name).or_else(|| base.rules.get(unstarred));
@@ -205,8 +209,10 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
     let implicitly_selected_optional = matches!(unstarred, "documentclass" | "usepackage")
         || unstarred == "includegraphics"
             && matches!(
-                config.config.wrap.mode.as_str(),
-                "wrap" | "stable" | "rewrap"
+                config.config.wrap.mode,
+                crate::wrap::WrapMode::Wrap
+                    | crate::wrap::WrapMode::Stable
+                    | crate::wrap::WrapMode::Rewrap
             );
     if rule.is_none()
         && !implicitly_selected_optional
@@ -217,7 +223,7 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
     {
         return None;
     }
-    let mode = rule.and_then(|r| r.mode.as_deref()).unwrap_or(&base.mode);
+    let mode = rule.and_then(|r| r.mode).unwrap_or(base.mode);
     let width = (matches!(
         unstarred,
         "documentclass"
@@ -237,8 +243,8 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
             | "begin{talltblr}"
             | "begin{tcolorbox}"
     ) || matches!(
-        config.config.wrap.mode.as_str(),
-        "wrap" | "stable" | "rewrap"
+        config.config.wrap.mode,
+        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
     ))
     .then_some(config.config.wrap.columns);
     let optional_argument = rule.and_then(|r| r.optional_argument).or_else(|| {
@@ -258,8 +264,11 @@ fn settings<'a>(name: &str, config: &'a CompiledConfig) -> Option<Settings<'a>> 
         && rule
             .and_then(|r| r.align_equals)
             .unwrap_or(base.align_equals);
-    (mode != "preserve"
-        && (mode == "expand" || width.is_some() || align_equals || unstarred == "hypersetup"))
+    (mode != ArgumentsMode::Preserve
+        && (mode == ArgumentsMode::Expand
+            || width.is_some()
+            || align_equals
+            || unstarred == "hypersetup"))
         .then_some(Settings {
             mode,
             width,
@@ -834,7 +843,7 @@ fn format_key_entries(
 
 fn format_group(
     source: &str,
-    candidate: &Candidate<'_>,
+    candidate: &Candidate,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     children: &[Replacement<'_>],
@@ -843,7 +852,7 @@ fn format_group(
 ) -> Option<String> {
     let group = candidate.group.clone();
     let settings = &candidate.settings;
-    let expand = settings.mode != "auto"
+    let expand = settings.mode != ArgumentsMode::Auto
         || candidate.ctex_keys && source[group.clone()].contains('\n')
         || settings.width.is_some_and(|width| {
             // Sibling or nested arguments on a line share its original width,
@@ -943,7 +952,7 @@ fn format_group(
 
 fn align_group_result(
     source: &str,
-    candidate: &Candidate<'_>,
+    candidate: &Candidate,
     expanded: Option<String>,
     children: &[Replacement<'_>],
     config: &CompiledConfig,
@@ -1211,7 +1220,7 @@ fn normalize_commented_group<'a>(
 fn expand_group(
     source: &str,
     group: Range<usize>,
-    settings: &Settings<'_>,
+    settings: &Settings,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     newline: &str,
@@ -1297,7 +1306,7 @@ fn expand_group(
             })
             .flatten();
         let expand_equal = equal.is_some()
-            && (settings.mode == "expand"
+            && (settings.mode == ArgumentsMode::Expand
                 || settings
                     .width
                     .is_some_and(|width| column(&format!("{inner}{text}"), tab) > width));
@@ -1336,7 +1345,7 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
 }
 
 fn bibliographic_list_candidates(source: &str, config: &CompiledConfig) -> bool {
-    config.config.arguments.mode != "preserve"
+    config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && source.contains(',')
         && (source.contains("cite")
             || source.contains("Cite")
@@ -1480,12 +1489,12 @@ pub fn format_arguments(source: &str, config: &CompiledConfig) -> Result<String,
     format_arguments_for_kind(source, config, FileKind::Tex)
 }
 
-struct Candidate<'config> {
+struct Candidate {
     group: Range<usize>,
     ctex_keys: bool,
     hyper_options: bool,
     namespaces: bool,
-    settings: Settings<'config>,
+    settings: Settings,
     children: Vec<usize>,
     resume: usize,
 }
@@ -1809,12 +1818,12 @@ fn skip_text_math(
 }
 
 #[derive(Default)]
-struct CandidateTree<'config> {
-    candidates: Vec<Candidate<'config>>,
+struct CandidateTree {
+    candidates: Vec<Candidate>,
     parents: Vec<usize>,
     roots: Vec<usize>,
 }
-impl<'config> CandidateTree<'config> {
+impl CandidateTree {
     fn resume_after_groups(&mut self, mut cursor: usize) -> Option<usize> {
         let depth = self.parents.len();
         while let Some(parent) = self
@@ -1825,7 +1834,7 @@ impl<'config> CandidateTree<'config> {
         }
         (depth != self.parents.len()).then_some(cursor)
     }
-    fn insert(&mut self, candidate: Candidate<'config>) -> Option<usize> {
+    fn insert(&mut self, candidate: Candidate) -> Option<usize> {
         let resume = candidate.resume;
         if self
             .parents
@@ -1863,13 +1872,13 @@ fn has_literate_setting(source: &str, group: &Range<usize>) -> bool {
                     .is_some_and(|(key, _)| key.trim() == "literate")
             })
 }
-fn scan_candidates<'a>(
+fn scan_candidates(
     source: &str,
-    config: &'a CompiledConfig,
+    config: &CompiledConfig,
     analysis: &SourceAnalysis,
     protected: &[Range<usize>],
     selected: &HashSet<&str>,
-) -> (Vec<Candidate<'a>>, Vec<usize>) {
+) -> (Vec<Candidate>, Vec<usize>) {
     let declared = analysis.declared_commands();
     let lexical_tokens = analysis.model().tokens();
     let selected_name =
@@ -2061,7 +2070,8 @@ fn library_loader(name: &str) -> bool {
 }
 
 fn load_arguments_present(source: &str, config: &CompiledConfig) -> bool {
-    config.config.arguments.mode != "preserve" && LOADERS.iter().any(|name| source.contains(name))
+    config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
+        && LOADERS.iter().any(|name| source.contains(name))
 }
 
 /// Loader names and outer option separators have a literal grammar. Keep
@@ -2095,10 +2105,7 @@ fn normalize_load_arguments<'s>(
         if !LOADERS.contains(&name)
             || config.config.syntax.commands.contains_key(name)
             || rule.is_some_and(|rule| {
-                rule.mode
-                    .as_deref()
-                    .unwrap_or(&config.config.arguments.mode)
-                    == "preserve"
+                rule.mode.unwrap_or(config.config.arguments.mode) == ArgumentsMode::Preserve
                     || rule.mandatory_argument.is_some()
                     || rule.optional_argument.is_some()
             })

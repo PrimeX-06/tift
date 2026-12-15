@@ -115,8 +115,10 @@ fn format_package_records<'s>(
         let unit = config.config.indent.unit("mandatory-argument", "argument");
         let inner = format!("{base}{unit}");
         let wide = matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "rewrap" | "stable"
+            config.config.wrap.mode,
+            crate::wrap::WrapMode::Wrap
+                | crate::wrap::WrapMode::Rewrap
+                | crate::wrap::WrapMode::Stable
         ) && super::column(
             line.trim_end_matches(['\r', '\n']),
             config.config.indent.width,
@@ -199,7 +201,7 @@ fn format_record_command(
         "ex" if matches!(env, None | Some("document")) && rest.starts_with('.') => {
             format_ex_rows(s, at, inner, blocked, record);
         }
-        _ if config.config.arguments.mode == "preserve" => (),
+        _ if config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve => (),
         "DeclareGraphicsExtensions" => format_graphics_extensions(s, end, only_tail, record),
         "ifstrequal" if wide => format_ifstrequal(s, at, end, inner, nl, only_tail, record),
         "captionsetup" | "DeclareAcronym" if config.config.arguments.split_commas => {

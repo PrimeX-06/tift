@@ -19,7 +19,7 @@ pub fn error_bar_option_edits(
     let settings = &config.config;
     if !settings.breaks.enabled
         || !settings.arguments.split_commas
-        || settings.arguments.mode == "preserve"
+        || settings.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
         || settings
             .protect
             .commands
@@ -111,7 +111,7 @@ pub fn error_bar_option_edits(
         }
         let body = &source[options.clone()];
         edits.reads.push(line_start..syntax::line_end(source, end));
-        if settings.arguments.mode != "expand"
+        if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && !body.contains(['\r', '\n'])
             && display_width(
                 source[line_start..syntax::line_end(source, end)].trim_end(),
@@ -133,7 +133,7 @@ pub fn error_bar_option_edits(
             edits.edits.replace(options, rendered);
         }
     }
-    if settings.arguments.mode != "preserve" {
+    if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve {
         let mut cursor = 0;
         while let Some(relative) = source[cursor..].find(r"\begin") {
             let at = cursor + relative;
@@ -177,7 +177,7 @@ pub fn error_bar_option_edits(
             let original_line_end = syntax::line_end(source, option.end);
             let original_line = source[line_start..original_line_end].trim_end();
             let body = &source[option.start + 1..option.end - 1];
-            if settings.arguments.mode != "expand"
+            if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && !body.contains(['\r', '\n'])
                 && display_width(original_line, settings.indent.width) <= settings.wrap.columns
             {

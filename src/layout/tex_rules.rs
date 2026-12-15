@@ -223,7 +223,7 @@ impl RuleState {
             }
             ProseSpaces => {
                 kind == FileKind::Tex
-                    && settings.wrap.mode == "preserve"
+                    && settings.wrap.mode == crate::wrap::WrapMode::Preserve
                     && settings.wrap.collapse_spaces
             }
             Description => true,

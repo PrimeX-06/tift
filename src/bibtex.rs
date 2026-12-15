@@ -16,6 +16,32 @@ pub use cleanup::CleanupConfig;
 pub use layout::{format_bibtex, format_bibtex_detailed};
 pub(crate) use layout::{format_embedded_filecontents, protected_ranges};
 
+/// Case policy for BibTeX entry types and regular field names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NameCase {
+    /// Keep the source spelling.
+    #[default]
+    Preserve,
+    /// Convert names to lowercase.
+    Lower,
+    /// Convert names to uppercase.
+    Upper,
+}
+
+/// Delimiter policy for safe literal BibTeX values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ValueDelimiters {
+    /// Keep the source delimiters.
+    #[default]
+    Preserve,
+    /// Use braces around safe literal pieces.
+    Braces,
+    /// Use quotes around safe literal pieces.
+    Quotes,
+}
+
 /// BibTeX layout and sorting, with optional data edits in `cleanup`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -27,7 +53,7 @@ pub struct BibtexConfig {
     /// Normalize assignment layout. Field alignment also requires `align_fields`.
     pub normalize: bool,
     /// `preserve`, `lower`, or `upper` for entry types and regular field names.
-    pub name_case: String,
+    pub name_case: NameCase,
     /// Align regular field assignments while normalizing.
     pub align_fields: bool,
     /// Separate regular entries with a blank line when blank lines are allowed.
@@ -44,7 +70,7 @@ pub struct BibtexConfig {
     pub wrap_values: bool,
     /// `preserve`, `braces`, or `quotes`; applies only to safe literal value
     /// pieces.
-    pub value_delimiters: String,
+    pub value_delimiters: ValueDelimiters,
     /// Empty preserves order; `canonical`, `alphabetical`, or a list of field
     /// names.
     pub field_order: Vec<String>,
@@ -66,7 +92,7 @@ impl Default for BibtexConfig {
     fn default() -> Self {
         Self {
             normalize: true,
-            name_case: "preserve".into(),
+            name_case: NameCase::Preserve,
             align_fields: true,
             separate_entries: true,
             compact_strings: true,
@@ -74,7 +100,7 @@ impl Default for BibtexConfig {
             wrap_keyword_lists: false,
             wrap_related_lists: false,
             wrap_values: false,
-            value_delimiters: "preserve".into(),
+            value_delimiters: ValueDelimiters::Preserve,
             field_order: Vec::new(),
             normalize_chinese_names: false,
             pinyin_sort: false,
@@ -88,10 +114,10 @@ impl Default for BibtexConfig {
 
 impl BibtexConfig {
     fn name<'a>(&self, name: &'a str) -> Cow<'a, str> {
-        match self.name_case.as_str() {
-            "lower" => Cow::Owned(name.to_ascii_lowercase()),
-            "upper" => Cow::Owned(name.to_ascii_uppercase()),
-            _ => Cow::Borrowed(name),
+        match self.name_case {
+            NameCase::Lower => Cow::Owned(name.to_ascii_lowercase()),
+            NameCase::Upper => Cow::Owned(name.to_ascii_uppercase()),
+            NameCase::Preserve => Cow::Borrowed(name),
         }
     }
 }

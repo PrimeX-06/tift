@@ -77,8 +77,10 @@ pub(super) fn format(
     };
     let wrap_description = name.ends_with("glossaryentry")
         && matches!(
-            config.config.wrap.mode.as_str(),
-            "wrap" | "rewrap" | "stable"
+            config.config.wrap.mode,
+            crate::wrap::WrapMode::Wrap
+                | crate::wrap::WrapMode::Rewrap
+                | crate::wrap::WrapMode::Stable
         );
     if rows.is_empty() || rows.len() < 2 && !wrap_description && name != "lstdefinelanguage" {
         return None;
@@ -130,8 +132,8 @@ pub(super) fn authoring_breaks(
     }
     let affiliation = &source[token.span.clone()] == r"\affiliation";
     let multiline = source[at..last.end].contains('\n');
-    let forced = config.config.arguments.mode == "expand";
-    if (!forced && config.config.wrap.mode == "preserve")
+    let forced = config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Expand;
+    if (!forced && config.config.wrap.mode == crate::wrap::WrapMode::Preserve)
         || (!multiline
             && !forced
             && super::column(

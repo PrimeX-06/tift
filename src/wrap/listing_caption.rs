@@ -12,8 +12,10 @@ pub(crate) fn edits(
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
     let wrap = &config.config.wrap;
-    if !matches!(wrap.mode.as_str(), "wrap" | "stable" | "rewrap")
-        || config.config.arguments.mode == "preserve"
+    if !matches!(
+        wrap.mode,
+        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
+    ) || config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
         || !config.config.protect.dynamic_catcodes
         || config.config.syntax.command_pattern.is_some()
         || config.config.syntax.environment_pattern.is_some()

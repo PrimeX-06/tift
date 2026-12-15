@@ -30,7 +30,8 @@ pub(super) fn signature(name: &str) -> Option<&'static [u8]> {
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     config.config.arguments.split_commas
-        && (config.config.arguments.mode == "expand" || config.config.wrap.mode != "preserve")
+        && (config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Expand
+            || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
         && has_option_list(source)
 }
 
@@ -71,8 +72,8 @@ pub(super) fn format(
     let width = |text: &str| super::super::column(text, settings.indent.width);
     if !settings.arguments.split_commas
         || !settings.breaks.enabled
-        || settings.arguments.mode != "expand"
-            && (settings.wrap.mode == "preserve"
+        || settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
+            && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
                 || width(&source[line_start..last.end]) <= settings.wrap.columns)
         || last.end > at + line.trim_end_matches(['\r', '\n']).len()
         || !super::super::repeated::known_call(

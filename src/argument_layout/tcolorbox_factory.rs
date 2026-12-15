@@ -23,11 +23,16 @@ fn signature(name: &str) -> Option<&'static [u8]> {
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let settings = &config.config;
-    settings.arguments.mode != "preserve"
+    settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && settings.arguments.split_commas
         && settings.breaks.enabled
-        && (settings.arguments.mode == "expand"
-            || matches!(settings.wrap.mode.as_str(), "wrap" | "rewrap" | "stable"))
+        && (settings.arguments.mode == crate::argument_layout::ArgumentsMode::Expand
+            || matches!(
+                settings.wrap.mode,
+                crate::wrap::WrapMode::Wrap
+                    | crate::wrap::WrapMode::Rewrap
+                    | crate::wrap::WrapMode::Stable
+            ))
         && [
             "newtcolorbox",
             "renewtcolorbox",
@@ -109,7 +114,7 @@ pub(super) fn format<'s>(
             || source[at..target.end].contains(['%', '\n', '\r'])
             || !(source[target.end..line_end].trim().is_empty()
                 || source[target.end..line_end].trim().starts_with('%'))
-            || settings.arguments.mode != "expand"
+            || settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && super::column(&source[line_start..line_end], settings.indent.width)
                     <= settings.wrap.columns
         {
