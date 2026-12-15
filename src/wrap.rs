@@ -73,7 +73,7 @@ pub struct WrapConfig {
     pub description_mode: LabelMode,
     /// Layout mode for paragraph and subparagraph titles.
     pub paragraph_mode: LabelMode,
-    /// `preserve`, `wrap`, `unwrap`, or `rewrap` (join then wrap).
+    /// `preserve`, `wrap`, `stable`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: String,
     /// Breakpoint selection in wrap, stable and rewrap modes.
     pub strategy: WrapStrategy,
