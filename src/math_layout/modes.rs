@@ -186,10 +186,6 @@ impl MathModes {
         result.index_environments();
         Ok(result)
     }
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Collect related math blocks from one ordered structural scan to preserve source precedence."
-    )]
     fn collect_blocks(
         &mut self,
         source: &str,

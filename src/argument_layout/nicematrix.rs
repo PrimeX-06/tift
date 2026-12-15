@@ -8,10 +8,6 @@ pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
     config.config.breaks.enabled && source.contains(r"\CodeBefore") && source.contains(r"\Body")
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The nicematrix phases share environment scopes and exact cell-data spans while editing only code-before regions."
-)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,

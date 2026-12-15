@@ -5190,10 +5190,6 @@ fn balanced_conditional_interval(
     balanced && groups.is_empty() && math.is_empty() && specials.is_empty()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep the conditional environment state transitions in one scan."
-)]
 fn add_conditional_environment_protection_until(
     source: &str,
     config: &Config,
@@ -6880,10 +6876,6 @@ fn apply_short_verbatim_declarations(pending: &mut Vec<(char, bool)>, active: &m
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "At each source offset, apply deferred argument and branch boundaries before reading the token; record restart windows only where the resulting reader and catcode scopes permit."
-)]
 fn protected_ranges_with_inferred_environments_inner(
     source: &str,
     config: &Config,
@@ -10490,10 +10482,6 @@ fn block_argument_ranges(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Expire deferred conditions before selecting each token's parent; when an opaque token covers leading arguments, retain the pending command if a later argument still belongs to it."
-)]
 fn parse_blocks_from_tokens<S: NameStore>(
     source: &str,
     config: &crate::CompiledConfig,

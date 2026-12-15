@@ -9,10 +9,6 @@ use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 /// Called before the environment-only fast path in `preamble_edits`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Collect ordered column declarations and their source spans before applying one shared edit plan."
-)]
 pub(super) fn collect(
     source: &str,
     config: &CompiledConfig,

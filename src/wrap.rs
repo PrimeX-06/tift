@@ -11,13 +11,14 @@ use crate::{CompiledConfig, Config, FormatError};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod balanced;
 mod cjk_newline;
+mod command_rules;
 mod list_item_text;
 mod listing_caption;
 mod package_text;
@@ -92,10 +93,6 @@ pub enum LongWordsMode {
 /// Controls prose reflow, including which TeX arguments are eligible for wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Each switch controls an independently configurable prose behavior."
-)]
 pub struct WrapConfig {
     /// Layout mode for description labels. `auto` keeps short labels inline.
     pub description_mode: LabelMode,
@@ -269,6 +266,17 @@ pub struct CompiledText {
     break_chars: HashSet<char>,
 }
 
+fn add_text_command(entry: &str, text_commands: &mut HashSet<String>) -> Result<(), String> {
+    let name = entry.strip_prefix('\\').unwrap_or(entry);
+    if !command_rules::package_command(name) && command_rules::argument_signature(name).is_none() {
+        return Err(format!(
+            "wrap.text-commands requires a supported ordinary-text command: {entry:?}"
+        ));
+    }
+    text_commands.insert(name.to_owned());
+    Ok(())
+}
+
 fn compile_wrap_commands(wrap: &WrapConfig) -> Result<(HashSet<String>, HashSet<String>), String> {
     let mut prose_commands = HashSet::new();
     for name in &wrap.prose_commands {
@@ -284,24 +292,20 @@ fn compile_wrap_commands(wrap: &WrapConfig) -> Result<(HashSet<String>, HashSet<
         prose_commands.insert(name.to_owned());
     }
     let mut text_commands = HashSet::new();
-    let selected = wrap.text_commands.as_deref().unwrap_or_else(|| {
-        if matches!(
-            wrap.mode,
-            WrapMode::Wrap | WrapMode::Stable | WrapMode::Rewrap
-        ) {
-            default_text_commands()
-        } else {
-            &[]
+    if let Some(selected) = &wrap.text_commands {
+        for entry in selected {
+            add_text_command(entry, &mut text_commands)?;
         }
-    });
-    for entry in selected {
-        let name = entry.strip_prefix('\\').unwrap_or(entry);
-        if !package_text::command(name) && text_argument_signature(name).is_none() {
-            return Err(format!(
-                "wrap.text-commands requires a supported ordinary-text command: {entry:?}"
-            ));
+    } else if matches!(
+        wrap.mode,
+        WrapMode::Wrap | WrapMode::Stable | WrapMode::Rewrap
+    ) {
+        for &entry in command_rules::ARGUMENT_COMMANDS
+            .iter()
+            .chain(command_rules::PACKAGE_COMMANDS)
+        {
+            add_text_command(entry, &mut text_commands)?;
         }
-        text_commands.insert(name.to_owned());
     }
     Ok((prose_commands, text_commands))
 }
@@ -477,10 +481,6 @@ pub(crate) fn is_active(config: &CompiledConfig, stage: Stage) -> bool {
         || config.config.sentences.enabled && config.config.sentences.when == stage
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The prose spacing pass shares token, protection, and wrapper state across its ordered edits."
-)]
 pub(crate) fn prose_spacing(
     source: &str,
     config: &CompiledConfig,
@@ -1453,102 +1453,19 @@ fn paragraph_boundary(text: &str) -> Option<Cow<'static, str>> {
     })
 }
 
-/// Each segment ends with a printable, braced argument. Previous slots
-/// describe its optional short entry, colour, or float type.
-fn text_argument_signature(name: &str) -> Option<&'static [&'static str]> {
-    if package_text::legacy_command(name) {
-        return Some(if matches!(name, "intertext" | "shortintertext") {
-            &["m"]
-        } else {
-            &["mmm"]
-        });
-    }
-    Some(match name {
-        "caption" | "caption*" | "footnote" | "footnotetext" | "blockquote" => &["om"],
-        "longnewglossaryentry" => &["mmm"],
-        "captionof" | "captionof*" => &["mom"],
-        "textcolor" | "href" => &["omm"],
-        "bicaption" | "bisubcaption" | "subbicaption" => &["om", "om"],
-        "bicaption*" | "bisubcaption*" | "subbicaption*" => &["m", "m"],
-        "emph" | "textbf" | "textit" | "textsf" | "textrm" | "textsc" | "textnormal" | "textup"
-        | "textsl" | "underline" | "author" | "thanks" => &["m"],
-        _ => return None,
-    })
-}
-
-fn default_text_commands() -> &'static [String] {
-    static COMMANDS: OnceLock<Vec<String>> = OnceLock::new();
-    COMMANDS.get_or_init(|| {
-        [
-            "caption",
-            "caption*",
-            "captionof",
-            "captionof*",
-            "bicaption",
-            "bicaption*",
-            "bisubcaption",
-            "bisubcaption*",
-            "subbicaption",
-            "subbicaption*",
-            "footnote",
-            "footnotetext",
-            "author",
-            "thanks",
-            "emph",
-            "textbf",
-            "textit",
-            "textsf",
-            "textrm",
-            "textsc",
-            "textnormal",
-            "textup",
-            "textsl",
-            "underline",
-            "textcolor",
-            "href",
-            "blockquote",
-            "foreignquote",
-            "foreignlanguage",
-            "only",
-            "onslide",
-            "uncover",
-            "visible",
-            "invisible",
-            "added",
-            "deleted",
-            "highlight",
-            "replaced",
-            "endnote",
-            "endnotetext",
-            "pdfcomment",
-            "ParallelLText",
-            "ParallelRText",
-            "colchunk",
-            "pagenote",
-            "todo",
-            "affil",
-            "intertext",
-            "shortintertext",
-            "longnewglossaryentry",
-        ]
-        .map(String::from)
-        .into()
-    })
-}
-
 fn standard_arguments(
     source: &str,
     cursor: usize,
     name: &str,
     protected: &[Range<usize>],
 ) -> Option<Vec<Range<usize>>> {
-    if package_text::command(name) {
+    if command_rules::package_command(name) {
         return None;
     }
     text_arguments(
         source,
         cursor,
-        text_argument_signature(name)?,
+        command_rules::argument_signature(name)?,
         protected,
         false,
     )
@@ -1638,7 +1555,7 @@ fn safe_text_body(
                 let base = name.trim_end_matches('*');
                 if declared.contains(base)
                     || config.config.syntax.commands.contains_key(base)
-                    || package_text::legacy_command(name)
+                    || command_rules::legacy_command(name)
                 {
                     return false;
                 }
@@ -1680,7 +1597,7 @@ fn safe_text_body(
                         | "#"
                         | " "
                         | "and"
-                ) && text_argument_signature(name).is_none()
+                ) && command_rules::argument_signature(name).is_none()
                 {
                     return false;
                 }
@@ -1839,7 +1756,7 @@ fn collect_standard_text_arguments<'s>(
                     continue;
                 };
                 cursor = end;
-                if package_text::command(name) {
+                if command_rules::package_command(name) {
                     continue;
                 }
                 if !is_wrappable_command(name, config, declared) {
@@ -1940,10 +1857,7 @@ impl ArgumentEdits {
             ));
         } else if name == "bibitem" {
             continuation.push_str(&config.config.indent.unit("item", "item"));
-        } else if matches!(
-            name,
-            "only" | "onslide" | "uncover" | "visible" | "invisible"
-        ) {
+        } else if command_rules::overlay_command(name) {
             let line_start = source[..body.start]
                 .rfind('\n')
                 .map_or(0, |index| index + 1);
@@ -2173,24 +2087,28 @@ fn protect_package_phrases(
     continuation: &str,
     config: &CompiledConfig,
 ) {
-    if matches!(name, "href" | "blockquote") {
-        protect_short_prepositional_phrases(canonical, continuation, config);
-    } else if name == "affil" {
-        // A comma followed by a space separates affiliation components. Keep
-        // each component together, including the comma that terminates it.
-        let mut start = 0;
-        for (comma, _) in canonical.text.match_indices(", ") {
-            canonical.opaque.push(start..comma + 1);
-            start = comma + 1;
-            start += canonical.text[start..].len()
-                - canonical.text[start..]
-                    .trim_start_matches([' ', '\t'])
-                    .len();
+    match command_rules::phrase_policy(name) {
+        command_rules::PhrasePolicy::Words => {}
+        command_rules::PhrasePolicy::Prepositions => {
+            protect_short_prepositional_phrases(canonical, continuation, config);
         }
-        if start < canonical.text.len() {
-            canonical.opaque.push(start..canonical.text.len());
+        command_rules::PhrasePolicy::Components => {
+            // A comma followed by a space separates affiliation components. Keep
+            // each component together, including the comma that terminates it.
+            let mut start = 0;
+            for (comma, _) in canonical.text.match_indices(", ") {
+                canonical.opaque.push(start..comma + 1);
+                start = comma + 1;
+                start += canonical.text[start..].len()
+                    - canonical.text[start..]
+                        .trim_start_matches([' ', '\t'])
+                        .len();
+            }
+            if start < canonical.text.len() {
+                canonical.opaque.push(start..canonical.text.len());
+            }
+            crate::ranges::merge_ranges(&mut canonical.opaque);
         }
-        crate::ranges::merge_ranges(&mut canonical.opaque);
     }
 }
 
@@ -2198,7 +2116,7 @@ fn argument_closer(name: &str) -> Option<char> {
     if name == theorem_titles::NOTE {
         Some(']')
     } else {
-        package_text::prose_package(name).map(|_| '}')
+        command_rules::package_prose(name).map(|_| '}')
     }
 }
 
@@ -2415,18 +2333,11 @@ fn wrap_argument_lines(
         protect_package_phrases(canonical, name, continuation, config);
         let external = if index == 0 { header } else { "" };
         let indent = if index > 0
-            && matches!(
+            && (matches!(
                 name.trim_end_matches('*'),
-                "paragraph"
-                    | "subparagraph"
-                    | "task"
-                    | "bibitem"
-                    | "only"
-                    | "onslide"
-                    | "uncover"
-                    | "visible"
-                    | "invisible"
-            ) {
+                "paragraph" | "subparagraph" | "task" | "bibitem"
+            ) || command_rules::overlay_command(name))
+        {
             continuation
         } else {
             &content[..leading]

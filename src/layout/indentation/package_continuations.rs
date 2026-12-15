@@ -195,6 +195,7 @@ fn grammar_alternatives(
     }
     let indent = &config.config.indent;
     let unit = indent.unit_with_spaces("environment", "grammar", spaces);
+    let lines: Vec<_> = parsed.document.lines().collect();
     for grammar in blocks.iter().filter(|block| {
         block.kind == BlockKind::Environment
             && block.name == "grammar"
@@ -204,9 +205,10 @@ fn grammar_alternatives(
                 .has_package("syntax")
     }) {
         let mut production_column = None;
-        for (offset, line) in parsed.document.lines() {
-            if offset < grammar.body.start || offset >= grammar.body.end {
-                continue;
+        let first_line = lines.partition_point(|(offset, _)| *offset < grammar.body.start);
+        for &(offset, line) in &lines[first_line..] {
+            if offset >= grammar.body.end {
+                break;
             }
             let first = offset + line.len() - line.trim_start_matches([' ', '\t']).len();
             let body = line.trim_end_matches(['\r', '\n']);

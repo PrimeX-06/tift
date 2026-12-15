@@ -45,10 +45,6 @@ pub enum ValueDelimiters {
 /// BibTeX layout and sorting, with optional data edits in `cleanup`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Each flag controls a separately configurable bibliography option."
-)]
 pub struct BibtexConfig {
     /// Normalize assignment layout. Field alignment also requires `align_fields`.
     pub normalize: bool,

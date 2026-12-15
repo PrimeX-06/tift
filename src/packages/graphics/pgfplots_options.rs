@@ -6,10 +6,6 @@ use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax, trivia};
 use unicode_width::UnicodeWidthStr;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Error-bar option groups are validated together so nested values and protected plot data remain untouched."
-)]
 pub fn error_bar_option_edits(
     source: &str,
     config: &CompiledConfig,
@@ -33,6 +29,7 @@ pub fn error_bar_option_edits(
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(settings);
+    let mut prefix_matches = None;
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -46,8 +43,21 @@ pub fn error_bar_option_edits(
         let Some((name, command_end)) = syntax::command_at(source, at) else {
             continue;
         };
-        if name != "addplot"
-            || syntax::is_protected(at, &parsed.protected)
+        if name != "addplot" {
+            continue;
+        }
+        let prefix_matches = prefix_matches.get_or_insert_with(|| {
+            (
+                PrefixMatches::new(source, reader_override_needles()),
+                PrefixMatches::new(
+                    source,
+                    ["/.code", "/.style", "/.append", "/.prepend", "/.unknown", "/.search"]
+                        .into_iter()
+                        .map(str::to_owned),
+                ),
+            )
+        });
+        if syntax::is_protected(at, &parsed.protected)
             || analysis.declared_commands().contains(name)
             || settings.syntax.commands.contains_key(name)
             || settings
@@ -70,7 +80,7 @@ pub fn error_bar_option_edits(
                 .model()
                 .invocation_rule(at)
                 .is_some_and(|rule| rule.origin != RuleOrigin::Builtin)
-            || overridden_reader(source, at)
+            || prefix_matches.0.contains_before(at)
         {
             continue;
         }
@@ -96,16 +106,7 @@ pub fn error_bar_option_edits(
         // static keys qualify; a protected option group belongs to its reader.
         if syntax::overlaps(&options, &parsed.protected)
             || source[command_end..cursor].contains('%')
-            || [
-                "/.code",
-                "/.style",
-                "/.append",
-                "/.prepend",
-                "/.unknown",
-                "/.search",
-            ]
-            .iter()
-            .any(|handler| source[..at].contains(handler))
+            || prefix_matches.1.contains_before(at)
         {
             continue;
         }
@@ -265,23 +266,54 @@ fn render_axis_options(
     Some(output)
 }
 
-fn overridden_reader(source: &str, at: usize) -> bool {
-    let prefix = &source[..at];
-    ["pgfkeys", "pgfplotsset", "tikzset"].iter().any(|reader| {
-        [
-            format!(r"\let\{reader}"),
-            format!(r"\def\{reader}"),
-            format!(r"\gdef\{reader}"),
-            format!(r"\edef\{reader}"),
-            format!(r"\xdef\{reader}"),
-            format!(r"\newcommand{{\{reader}}}"),
-            format!(r"\renewcommand{{\{reader}}}"),
-            format!(r"\providecommand{{\{reader}}}"),
-            format!(r"\DeclareRobustCommand{{\{reader}}}"),
-        ]
-        .iter()
-        .any(|declaration| prefix.contains(declaration))
-    })
+struct PrefixMatches {
+    ends: Vec<usize>,
+    cursor: usize,
+}
+
+impl PrefixMatches {
+    fn new(source: &str, patterns: impl IntoIterator<Item = String>) -> Self {
+        let mut ends = Vec::new();
+        for pattern in patterns {
+            ends.extend(
+                source
+                    .match_indices(&pattern)
+                    .map(|(start, _)| start + pattern.len()),
+            );
+        }
+        ends.sort_unstable();
+        Self { ends, cursor: 0 }
+    }
+
+    fn contains_before(&mut self, position: usize) -> bool {
+        while self
+            .ends
+            .get(self.cursor)
+            .is_some_and(|&end| end <= position)
+        {
+            self.cursor += 1;
+        }
+        self.cursor != 0
+    }
+}
+
+fn reader_override_needles() -> Vec<String> {
+    ["pgfkeys", "pgfplotsset", "tikzset"]
+        .into_iter()
+        .flat_map(|reader| {
+            [
+                format!(r"\let\{reader}"),
+                format!(r"\def\{reader}"),
+                format!(r"\gdef\{reader}"),
+                format!(r"\edef\{reader}"),
+                format!(r"\xdef\{reader}"),
+                format!(r"\newcommand{{\{reader}}}"),
+                format!(r"\renewcommand{{\{reader}}}"),
+                format!(r"\providecommand{{\{reader}}}"),
+                format!(r"\DeclareRobustCommand{{\{reader}}}"),
+            ]
+        })
+        .collect()
 }
 
 fn plot_environment(name: &str) -> bool {

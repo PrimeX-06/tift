@@ -24,10 +24,6 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
             || source.contains(r"\printbibliography"))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Package option handlers share one ordered parser and submit non-overlapping edits from a single source snapshot."
-)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,

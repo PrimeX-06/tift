@@ -720,10 +720,6 @@ pub enum IndentStyle {
 /// Indentation defaults and construct-specific exceptions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Public indentation settings independently enable rules for different LaTeX environments."
-)]
 pub struct IndentConfig {
     /// Characters to use when a rule has no literal indentation string.
     pub style: IndentStyle,
@@ -858,10 +854,6 @@ impl IndentConfig {
 /// Cleanup of unprotected whitespace and blank lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Each TOML switch selects an independent whitespace rule."
-)]
 pub struct WhitespaceConfig {
     /// Use one space after commas in recognized theindex page lists.
     pub index_page_spacing: bool,
@@ -1000,10 +992,6 @@ pub struct BoundaryRules {
 /// Structural line breaks, from construct defaults to named overrides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Paths, coordinates, and table breaks are independently selectable in the public TOML schema."
-)]
 pub struct BreakConfig {
     /// Enable structural line breaking.
     pub enabled: bool,
@@ -1368,10 +1356,6 @@ pub struct PackageLoadEvent {
 
 /// Argument, wrapper, and scope information exported by a command declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Serialized command metadata independently records literal arguments, wrapper behavior, and scope."
-)]
 pub struct ImportedCommand {
     /// Known argument specification, if one could be inferred.
     pub arguments: Option<EnvironmentArguments>,
@@ -1472,10 +1456,6 @@ where
 /// Source regions that ordinary layout passes must leave intact.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Public protection settings independently control catcodes, macro bodies, and inactive branches."
-)]
 pub struct ProtectConfig {
     /// Environments whose contents are read as verbatim material.
     pub environments: Vec<String>,

@@ -10,10 +10,6 @@ pub(super) fn is_active(source: &str) -> bool {
         .any(|name| source.contains(name))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Recognized minted options share command, environment, and literal-data guards before their key spans are edited."
-)]
 pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,

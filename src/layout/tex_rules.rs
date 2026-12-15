@@ -4,203 +4,334 @@ use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FileKind, FormatError, syntax};
 
-/// Each rule reads the preceding rule's output. Follow-up passes consult the
-/// edit status of their prerequisites, including on the untraced entry point.
-#[derive(Clone, Copy)]
-enum TexRule {
-    Macros,
-    Math,
-    Arguments,
-    ProseSpaces,
-    Typography,
-    Description,
-    TextBefore,
-    Alignment,
-    TextAfter,
-    WhitespaceAfter,
-    Code,
-    MathFinal,
-    MacrosFinal,
-    WhitespaceFinal,
-    ColumnSpecs,
-    FlushFields,
-    IndexPages,
-    Bytefield,
-    Tabbing,
-    Glosses,
-    ExPex,
-    Trees,
-    PlotTables,
-    PlotOptions,
-    EtoolboxExpressions,
-    Foreach,
-    Consecutive,
-    Easylist,
-    TrailingComments,
+// The declaration order fixes both rule bits and execution order. Dispatch expands
+// to direct matches; local rules share the fallback unless they provide one.
+macro_rules! tex_rules {
+    (
+        context($state:ident, $source:ident, $kind:ident, $config:ident, $parsing:ident,
+            $joined:ident, $combine_columns:ident, $settings:ident);
+        $(
+            $variant:ident($name:literal) {
+                $(configured: $configured:expr,)?
+                $(enabled: $enabled:expr,)?
+                dispatch: $mode:ident($($dispatch:tt)*)
+            }
+        ),+ $(,)?
+    ) => {
+        /// Each rule reads the preceding rule's output. Follow-up passes consult the
+        /// edit status of their prerequisites, including on the untraced entry point.
+        #[derive(Clone, Copy)]
+        enum TexRule {
+            $($variant),+
+        }
+
+        impl TexRule {
+            const ORDER: &[Self] = &[$(Self::$variant),+];
+
+            const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            const fn bit(self) -> u32 {
+                1 << self as u8
+            }
+
+            fn can_batch(self, $source: &str, $config: &CompiledConfig) -> bool {
+                match self {
+                    $(Self::$variant => tex_rules!(@batch $mode($($dispatch)*))),+
+                }
+            }
+
+            fn local_edits(
+                self,
+                $source: &str,
+                $config: &CompiledConfig,
+                $parsing: &mut ParseContext<'_>,
+                $joined: &mut bool,
+                $combine_columns: bool,
+            ) -> Result<RuleEdits, FormatError> {
+                match self {
+                    $(Self::$variant => tex_rules!(@local $mode($($dispatch)*))),+
+                }
+            }
+        }
+
+        impl RuleState {
+            fn configured(&$state, rule: TexRule, $kind: FileKind, $config: &CompiledConfig) -> bool {
+                let $settings = &$config.config;
+                match rule {
+                    $(TexRule::$variant => tex_rules!(@gate $($configured)?)),+
+                }
+            }
+
+            fn enabled(&mut $state, rule: TexRule, $source: &str, $config: &CompiledConfig) -> bool {
+                let $settings = &$config.config;
+                match rule {
+                    $(TexRule::$variant => tex_rules!(@gate $($enabled)?)),+
+                }
+            }
+
+            fn apply<'s>(
+                &mut $state,
+                rule: TexRule,
+                $source: &'s str,
+                $kind: FileKind,
+                $config: &CompiledConfig,
+                $parsing: &mut ParseContext<'_>,
+            ) -> Result<DocumentInput<'s>, FormatError> {
+                let result = match rule {
+                    $(TexRule::$variant => tex_rules!(
+                        @apply (rule, $source, $config, $parsing) $mode($($dispatch)*)
+                    )),+
+                };
+                result.map(DocumentInput::from)
+            }
+        }
+    };
+    (@gate $gate:expr) => { $gate };
+    (@gate) => { true };
+    (@batch local($batch:expr, $edits:expr $(, $apply:expr)?)) => { $batch };
+    (@batch nonlocal($apply:expr)) => { false };
+    (@local local($batch:expr, $edits:expr $(, $apply:expr)?)) => { $edits };
+    (@local nonlocal($apply:expr)) => {
+        unreachable!("nonlocal rule cannot submit to the local layout batch")
+    };
+    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+        local($batch:expr, $edits:expr)) => {
+        $rule
+            .local_edits($source, $config, $parsing, &mut false, false)?
+            .edits
+            .resolve_first_wins()
+            .apply_borrowing($source)
+    };
+    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+        local($batch:expr, $edits:expr, $apply:expr)) => { $apply };
+    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+        nonlocal($apply:expr)) => { $apply };
 }
 
-impl TexRule {
-    const ORDER: &[Self] = &[
-        Self::Macros,
-        Self::Math,
-        Self::Arguments,
-        Self::ProseSpaces,
-        Self::Typography,
-        Self::Description,
-        Self::TextBefore,
-        Self::Alignment,
-        Self::TextAfter,
-        Self::WhitespaceAfter,
-        Self::Code,
-        Self::MathFinal,
-        Self::MacrosFinal,
-        Self::WhitespaceFinal,
-        Self::ColumnSpecs,
-        Self::FlushFields,
-        Self::IndexPages,
-        Self::Bytefield,
-        Self::Tabbing,
-        Self::Glosses,
-        Self::ExPex,
-        Self::Trees,
-        Self::PlotTables,
-        Self::PlotOptions,
-        Self::EtoolboxExpressions,
-        Self::Foreach,
-        Self::Consecutive,
-        Self::Easylist,
-        Self::TrailingComments,
-    ];
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Macros => "macro-bodies",
-            Self::Math => "math",
-            Self::Arguments => "arguments",
-            Self::ProseSpaces => "prose-spaces",
-            Self::Typography => "prose-typography",
-            Self::Description => "description",
-            Self::TextBefore => "text-before",
-            Self::Alignment => "alignment",
-            Self::TextAfter => "text-after",
-            Self::WhitespaceAfter => "whitespace-after",
-            Self::Code => "code",
-            Self::MathFinal => "math-final",
-            Self::MacrosFinal => "macro-bodies-final",
-            Self::WhitespaceFinal => "whitespace-final",
-            Self::FlushFields => "flush-fields",
-            Self::IndexPages => "index-pages",
-            Self::Bytefield => "bytefield",
-            Self::Tabbing => "tabbing",
-            Self::Glosses => "gb4e-glosses",
-            Self::ExPex => "expex-gloss-layers",
-            Self::ColumnSpecs => "column-specs",
-            Self::Trees => "trees",
-            Self::PlotTables => "pgfplots-tables",
-            Self::PlotOptions => "pgfplots-error-bar-options",
-            Self::EtoolboxExpressions => "etoolbox-boolean-expressions",
-            Self::Foreach => "foreach-lists",
-            Self::Consecutive => "consecutive-arguments",
-            Self::Easylist => "easylist-lists",
-            Self::TrailingComments => "trailing-comments",
-        }
-    }
-
-    const fn bit(self) -> u32 {
-        1 << self as u8
-    }
-
-    fn can_batch(self, text: &str, config: &CompiledConfig) -> bool {
-        match self {
-            Self::ProseSpaces
-            | Self::Description
-            | Self::IndexPages
-            | Self::FlushFields
-            | Self::Bytefield
-            | Self::Tabbing
-            | Self::Glosses
-            | Self::ExPex
-            | Self::ColumnSpecs
-            | Self::Trees
-            | Self::PlotTables
-            | Self::PlotOptions
-            | Self::EtoolboxExpressions
-            | Self::Foreach
-            | Self::Consecutive
-            | Self::Easylist
-            | Self::TrailingComments => true,
-            Self::Alignment => crate::alignment::single_pass_alignment(text, config),
-            _ => false,
-        }
-    }
-
-    fn local_edits(
-        self,
-        source: &str,
-        config: &CompiledConfig,
-        parsing: &mut ParseContext<'_>,
-        joined: &mut bool,
-        combine_columns: bool,
-    ) -> Result<RuleEdits, FormatError> {
-        match self {
-            Self::Consecutive => {
-                let plan =
-                    crate::argument_layout::consecutive::collect_edits(source, config, parsing)?;
-                if combine_columns {
-                    crate::wrap::comment_edits(source, config, parsing, plan)
-                } else {
-                    Ok(plan)
-                }
+tex_rules! {
+    context(self, source, kind, config, parsing, joined, combine_columns, settings);
+    Macros("macro-bodies") {
+        enabled: syntax::macro_layout_active(source, config),
+        dispatch: nonlocal(syntax::format_macro_definitions_with_context(source, config, parsing))
+    },
+    Math("math") {
+        enabled: crate::math_layout::is_active(source, config),
+        dispatch: nonlocal(format_math_rule(source, kind, config, parsing))
+    },
+    Arguments("arguments") {
+        enabled: crate::argument_layout::is_active(source, config),
+        dispatch: nonlocal(crate::argument_layout::format_arguments_with_context(source, config, kind, parsing))
+    },
+    ProseSpaces("prose-spaces") {
+        configured: kind == FileKind::Tex
+            && settings.wrap.mode == crate::wrap::WrapMode::Preserve
+            && settings.wrap.collapse_spaces,
+        enabled: source.contains("  "),
+        dispatch: local(true, crate::wrap::prose_spacing(source, config, parsing, false, false))
+    },
+    Typography("prose-typography") {
+        configured: kind == FileKind::Tex
+            && (settings.whitespace.pangu || settings.whitespace.normalize_punctuation),
+        dispatch: local(false, crate::wrap::prose_spacing(source, config, parsing, true, false))
+    },
+    Description("description") {
+        enabled: ["description", "compactdesc", "asparadesc"]
+            .iter()
+            .any(|name| source.contains(name))
+            && source.contains(r"\item"),
+        dispatch: local(true, crate::description::list_edits(source, config, parsing))
+    },
+    TextBefore("text-before") {
+        configured: crate::wrap::is_active(config, crate::wrap::Stage::Before),
+        dispatch: nonlocal(crate::wrap::format_text_with_context(
+            source,
+            config,
+            crate::wrap::Stage::Before,
+            parsing,
+        ))
+    },
+    Alignment("alignment") {
+        configured: settings.alignment.enabled,
+        dispatch: local(
+            crate::alignment::single_pass_alignment(source, config),
+            crate::alignment::indented_edits(source, config, parsing, joined),
+            crate::alignment::format_alignment_after_indent(source, kind, config, parsing)
+        )
+    },
+    TextAfter("text-after") {
+        configured: crate::wrap::is_active(config, crate::wrap::Stage::After),
+        dispatch: nonlocal(crate::wrap::format_text_with_context(
+            source,
+            config,
+            crate::wrap::Stage::After,
+            parsing,
+        ))
+    },
+    WhitespaceAfter("whitespace-after") {
+        enabled: super::whitespace_cleanup_needed(source, config),
+        dispatch: nonlocal({
+            return super::clean_whitespace_parsed(source, config, parsing, None);
+        })
+    },
+    Code("code") {
+        enabled: {
+            let activity = crate::code_layout::activity(source, config);
+            self.code_activity = Some(activity);
+            activity.active()
+        },
+        dispatch: nonlocal({
+            let output = crate::code_layout::format_code_with_context(
+                source,
+                kind,
+                config,
+                parsing,
+                self.code_activity.expect("code eligibility checked"),
+            )?;
+            self.math_recheck = output.math_recheck;
+            Ok(output.text)
+        })
+    },
+    MathFinal("math-final") {
+        configured: self.changed & Code.bit() != 0 && self.math_recheck,
+        enabled: crate::math_layout::is_active(source, config),
+        dispatch: nonlocal(format_math_rule(source, kind, config, parsing))
+    },
+    MacrosFinal("macro-bodies-final") {
+        configured: self.changed & (Code.bit() | CLEANUP_INPUTS) != 0,
+        dispatch: nonlocal(syntax::format_macro_definitions_with_context(source, config, parsing))
+    },
+    WhitespaceFinal("whitespace-final") {
+        configured: self.changed & Macros.bit() != 0
+            || self.code_activity.is_some_and(crate::code_layout::Activity::active),
+        enabled: super::whitespace_cleanup_needed(source, config),
+        dispatch: nonlocal({
+            return super::clean_whitespace_parsed(source, config, parsing, None);
+        })
+    },
+    ColumnSpecs("column-specs") {
+        configured: settings.alignment.column_spec != crate::alignment::ColumnSpecLayout::Preserve
+            || settings.alignment.rules.values().any(|rule| rule.column_spec.is_some()),
+        dispatch: local(true, crate::alignment::preamble_edits(source, config, parsing))
+    },
+    FlushFields("flush-fields") {
+        configured: settings.alignment.enabled,
+        enabled: ["flushleft", "flushright"]
+            .iter()
+            .any(|name| source.contains(name) && super::flush_layout::enabled(config, name)),
+        dispatch: local(true, super::flush_layout::collect(source, config, parsing))
+    },
+    IndexPages("index-pages") {
+        configured: settings.whitespace.index_page_spacing,
+        enabled: source.contains("{theindex}") && source.contains(','),
+        dispatch: local(true, super::structured_lines::index_pages(source, config, parsing))
+    },
+    Bytefield("bytefield") {
+        configured: settings.alignment.enabled,
+        enabled: source.contains("{bytefield}") && source.contains(r"\bitbox"),
+        dispatch: local(true, super::structured_lines::bytefield(source, config, parsing))
+    },
+    Tabbing("tabbing") {
+        configured: settings.alignment.enabled,
+        enabled: source.contains("{tabbing}"),
+        dispatch: local(true, super::structured_lines::tabbing(source, config, parsing))
+    },
+    Glosses("gb4e-glosses") {
+        configured: settings.alignment.enabled,
+        enabled: source.contains(r"\gll") && source.contains("{exe}"),
+        dispatch: local(true, crate::packages::gb4e::align(source, config, parsing))
+    },
+    ExPex("expex-gloss-layers") {
+        configured: settings.alignment.enabled,
+        enabled: source.contains(r"\begingl") && source.contains(r"\gla"),
+        dispatch: local(true, crate::packages::expex::format(source, config, parsing))
+    },
+    Trees("trees") {
+        configured: settings.trees.forest || settings.trees.qtree || settings.trees.dirtree,
+        enabled: settings.trees.forest && source.contains("forest")
+            || settings.trees.qtree && source.contains(r"\Tree")
+            || settings.trees.dirtree && source.contains(r"\dirtree"),
+        dispatch: local(true, crate::tree_layout::tree_edits(source, config, parsing))
+    },
+    PlotTables("pgfplots-tables") {
+        configured: settings.breaks.enabled
+            && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables),
+        enabled: settings.breaks.pgfplots_tables && source.contains(r"\addplot")
+            || settings.breaks.pgfplots_named_tables && source.contains(r"\pgfplotstableread"),
+        dispatch: local(true, crate::pgfplots_table::table_edits(source, config, parsing))
+    },
+    PlotOptions("pgfplots-error-bar-options") {
+        enabled: source.contains(r"\addplot") && source.contains("error bars/")
+            || [
+                r"\begin{axis}",
+                r"\begin{semilogxaxis}",
+                r"\begin{semilogyaxis}",
+                r"\begin{loglogaxis}",
+                r"\begin{polaraxis}",
+                r"\begin{ternaryaxis}",
+                r"\begin{smithchartaxis}",
+                r"\begin{smithchart}",
+                r"\begin{groupplot}",
+            ]
+            .iter()
+            .any(|environment| source.contains(environment)),
+        dispatch: local(true, crate::packages::pgfplots_options::error_bar_option_edits(source, config, parsing))
+    },
+    EtoolboxExpressions("etoolbox-boolean-expressions") {
+        enabled: source.contains(r"\ifboolexpr"),
+        dispatch: local(true, crate::packages::etoolbox::expression_edits(source, config, parsing))
+    },
+    Foreach("foreach-lists") {
+        configured: settings.arguments.foreach_lists != crate::argument_layout::ForeachListMode::Preserve,
+        dispatch: local(true, crate::foreach::list_edits(source, config, parsing))
+    },
+    Consecutive("consecutive-arguments") {
+        configured: settings.arguments.align_consecutive,
+        dispatch: local(true, {
+            let plan =
+                crate::argument_layout::consecutive::collect_edits(source, config, parsing)?;
+            if combine_columns {
+                crate::wrap::comment_edits(source, config, parsing, plan)
+            } else {
+                Ok(plan)
             }
-            Self::TrailingComments => {
-                let output =
-                    crate::packages::code_algorithms::align_comments(source, config, parsing)?;
-                let aligned = match output {
-                    std::borrow::Cow::Borrowed(_) => source.to_owned(),
-                    std::borrow::Cow::Owned(output) => output,
-                };
-                let comments =
-                    crate::wrap::comment_edits(&aligned, config, parsing, RuleEdits::default())?;
-                if comments.edits.is_empty() && aligned == source {
-                    Ok(comments)
-                } else {
-                    let mut edits = RuleEdits::default();
-                    let final_text = comments.edits.apply_ordered(&aligned)?;
-                    edits.edits.replace(0..source.len(), final_text);
-                    edits.reads.push(0..source.len());
-                    Ok(edits)
-                }
+        })
+    },
+    Easylist("easylist-lists") {
+        configured: settings.breaks.enabled,
+        enabled: source.contains(r"\begin{easylist}"),
+        dispatch: local(true, crate::easylist::collect_edits(source, config, parsing))
+    },
+    TrailingComments("trailing-comments") {
+        configured: settings.comments.align_trailing,
+        dispatch: local(true, {
+            let output =
+                crate::packages::code_algorithms::align_comments(source, config, parsing)?;
+            let aligned = match output {
+                std::borrow::Cow::Borrowed(_) => source.to_owned(),
+                std::borrow::Cow::Owned(output) => output,
+            };
+            let comments =
+                crate::wrap::comment_edits(&aligned, config, parsing, RuleEdits::default())?;
+            if comments.edits.is_empty() && aligned == source {
+                Ok(comments)
+            } else {
+                let mut edits = RuleEdits::default();
+                let final_text = comments.edits.apply_ordered(&aligned)?;
+                edits.edits.replace(0..source.len(), final_text);
+                edits.reads.push(0..source.len());
+                Ok(edits)
             }
-            Self::Alignment => crate::alignment::indented_edits(source, config, parsing, joined),
-            Self::ProseSpaces => crate::wrap::prose_spacing(source, config, parsing, false, false),
-            Self::Typography => crate::wrap::prose_spacing(source, config, parsing, true, false),
-            Self::Description => crate::description::list_edits(source, config, parsing),
-            Self::FlushFields => super::flush_layout::collect(source, config, parsing),
-            Self::IndexPages => super::structured_lines::index_pages(source, config, parsing),
-            Self::Bytefield => super::structured_lines::bytefield(source, config, parsing),
-            Self::Tabbing => super::structured_lines::tabbing(source, config, parsing),
-            Self::Glosses => crate::packages::gb4e::align(source, config, parsing),
-            Self::ExPex => crate::packages::expex::format(source, config, parsing),
-            Self::ColumnSpecs => crate::alignment::preamble_edits(source, config, parsing),
-            Self::Trees => crate::tree_layout::tree_edits(source, config, parsing),
-            Self::PlotTables => crate::pgfplots_table::table_edits(source, config, parsing),
-            Self::PlotOptions => {
-                crate::packages::pgfplots_options::error_bar_option_edits(source, config, parsing)
-            }
-            Self::EtoolboxExpressions => {
-                crate::packages::etoolbox::expression_edits(source, config, parsing)
-            }
-            Self::Foreach => crate::foreach::list_edits(source, config, parsing),
-            Self::Easylist => crate::easylist::collect_edits(source, config, parsing),
-            _ => unreachable!("nonlocal rule cannot submit to the local layout batch"),
-        }
-    }
+        })
+    },
 }
 
 use TexRule::{
-    Alignment, Arguments, Code, ColumnSpecs, Consecutive, Description, Easylist,
-    EtoolboxExpressions, Foreach, Macros, MacrosFinal, Math, MathFinal, PlotOptions, PlotTables,
-    ProseSpaces, TextAfter, TextBefore, TrailingComments, Trees, WhitespaceAfter, WhitespaceFinal,
+    Alignment, Arguments, Code, Macros, MacrosFinal, Math, TextAfter, TextBefore, TrailingComments,
+    WhitespaceAfter, WhitespaceFinal,
 };
 const CLEANUP_INPUTS: u32 =
     Math.bit() | Arguments.bit() | TextBefore.bit() | Alignment.bit() | TextAfter.bit();
@@ -212,206 +343,26 @@ struct RuleState {
     math_recheck: bool,
 }
 
-impl RuleState {
-    fn configured(&self, rule: TexRule, kind: FileKind, config: &CompiledConfig) -> bool {
-        let settings = &config.config;
-        match rule {
-            TexRule::IndexPages => settings.whitespace.index_page_spacing,
-            TexRule::Typography => {
-                kind == FileKind::Tex
-                    && (settings.whitespace.pangu || settings.whitespace.normalize_punctuation)
-            }
-            ProseSpaces => {
-                kind == FileKind::Tex
-                    && settings.wrap.mode == crate::wrap::WrapMode::Preserve
-                    && settings.wrap.collapse_spaces
-            }
-            Description => true,
-            TextBefore => crate::wrap::is_active(config, crate::wrap::Stage::Before),
-            Alignment
-            | TexRule::FlushFields
-            | TexRule::Bytefield
-            | TexRule::Tabbing
-            | TexRule::Glosses
-            | TexRule::ExPex => settings.alignment.enabled,
-            TextAfter => crate::wrap::is_active(config, crate::wrap::Stage::After),
-            MathFinal => self.changed & Code.bit() != 0 && self.math_recheck,
-            MacrosFinal => self.changed & (Code.bit() | CLEANUP_INPUTS) != 0,
-            WhitespaceFinal => {
-                self.changed & Macros.bit() != 0
-                    || self
-                        .code_activity
-                        .is_some_and(crate::code_layout::Activity::active)
-            }
-            ColumnSpecs => {
-                settings.alignment.column_spec != crate::alignment::ColumnSpecLayout::Preserve
-                    || settings
-                        .alignment
-                        .rules
-                        .values()
-                        .any(|rule| rule.column_spec.is_some())
-            }
-            Trees => settings.trees.forest || settings.trees.qtree || settings.trees.dirtree,
-            PlotTables => {
-                settings.breaks.enabled
-                    && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables)
-            }
-            Foreach => {
-                settings.arguments.foreach_lists
-                    != crate::argument_layout::ForeachListMode::Preserve
-            }
-            Consecutive => settings.arguments.align_consecutive,
-            Easylist => settings.breaks.enabled,
-            TrailingComments => settings.comments.align_trailing,
-            _ => true,
-        }
+fn format_math_rule<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    if config.config.breaks.enabled
+        && config.config.math.wrap == crate::math_layout::MathWrap::Break
+        && source.contains("substack")
+        && let std::borrow::Cow::Owned(text) =
+            super::breaks::break_substacks(source, kind, config, parsing)?
+    {
+        return Ok(
+            match crate::math_layout::format_math_with_context(&text, kind, config, parsing)? {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(text),
+                std::borrow::Cow::Owned(output) => std::borrow::Cow::Owned(output),
+            },
+        );
     }
-
-    fn enabled(&mut self, rule: TexRule, text: &str, config: &CompiledConfig) -> bool {
-        let settings = &config.config;
-        match rule {
-            Macros => syntax::macro_layout_active(text, config),
-            Math | MathFinal => crate::math_layout::is_active(text, config),
-            Arguments => crate::argument_layout::is_active(text, config),
-            TexRule::IndexPages => text.contains("{theindex}") && text.contains(','),
-            TexRule::FlushFields => ["flushleft", "flushright"]
-                .iter()
-                .any(|name| text.contains(name) && super::flush_layout::enabled(config, name)),
-            TexRule::Bytefield => text.contains("{bytefield}") && text.contains(r"\bitbox"),
-            TexRule::Tabbing => text.contains("{tabbing}"),
-            TexRule::Glosses => text.contains(r"\gll") && text.contains("{exe}"),
-            TexRule::ExPex => text.contains(r"\begingl") && text.contains(r"\gla"),
-            ProseSpaces => text.contains("  "),
-            Description => {
-                ["description", "compactdesc", "asparadesc"]
-                    .iter()
-                    .any(|name| text.contains(name))
-                    && text.contains(r"\item")
-            }
-            WhitespaceAfter | WhitespaceFinal => super::whitespace_cleanup_needed(text, config),
-            Code => {
-                let activity = crate::code_layout::activity(text, config);
-                self.code_activity = Some(activity);
-                activity.active()
-            }
-            Trees => {
-                settings.trees.forest && text.contains("forest")
-                    || settings.trees.qtree && text.contains(r"\Tree")
-                    || settings.trees.dirtree && text.contains(r"\dirtree")
-            }
-            Easylist => text.contains(r"\begin{easylist}"),
-            PlotTables => {
-                settings.breaks.pgfplots_tables && text.contains(r"\addplot")
-                    || settings.breaks.pgfplots_named_tables && text.contains(r"\pgfplotstableread")
-            }
-            EtoolboxExpressions => text.contains(r"\ifboolexpr"),
-            PlotOptions => {
-                text.contains(r"\addplot") && text.contains("error bars/")
-                    || [
-                        r"\begin{axis}",
-                        r"\begin{semilogxaxis}",
-                        r"\begin{semilogyaxis}",
-                        r"\begin{loglogaxis}",
-                        r"\begin{polaraxis}",
-                        r"\begin{ternaryaxis}",
-                        r"\begin{smithchartaxis}",
-                        r"\begin{smithchart}",
-                        r"\begin{groupplot}",
-                    ]
-                    .iter()
-                    .any(|environment| text.contains(environment))
-            }
-            _ => true,
-        }
-    }
-
-    fn apply<'s>(
-        &mut self,
-        rule: TexRule,
-        source: &'s str,
-        kind: FileKind,
-        config: &CompiledConfig,
-        parsing: &mut ParseContext<'_>,
-    ) -> Result<DocumentInput<'s>, FormatError> {
-        let result = match rule {
-            Macros | MacrosFinal => {
-                syntax::format_macro_definitions_with_context(source, config, parsing)
-            }
-            Math | MathFinal => {
-                if config.config.breaks.enabled
-                    && config.config.math.wrap == crate::math_layout::MathWrap::Break
-                    && source.contains("substack")
-                    && let std::borrow::Cow::Owned(text) =
-                        super::breaks::break_substacks(source, kind, config, parsing)?
-                {
-                    return Ok(
-                        match crate::math_layout::format_math_with_context(
-                            &text, kind, config, parsing,
-                        )? {
-                            std::borrow::Cow::Borrowed(_) => DocumentInput::owned(text),
-                            std::borrow::Cow::Owned(output) => DocumentInput::owned(output),
-                        },
-                    );
-                }
-                crate::math_layout::format_math_with_context(source, kind, config, parsing)
-            }
-            Arguments => {
-                crate::argument_layout::format_arguments_with_context(source, config, kind, parsing)
-            }
-            TextBefore => crate::wrap::format_text_with_context(
-                source,
-                config,
-                crate::wrap::Stage::Before,
-                parsing,
-            ),
-            Alignment => {
-                crate::alignment::format_alignment_after_indent(source, kind, config, parsing)
-            }
-            TextAfter => crate::wrap::format_text_with_context(
-                source,
-                config,
-                crate::wrap::Stage::After,
-                parsing,
-            ),
-            WhitespaceAfter | WhitespaceFinal => {
-                return super::clean_whitespace_parsed(source, config, parsing, None);
-            }
-            Code => {
-                let output = crate::code_layout::format_code_with_context(
-                    source,
-                    kind,
-                    config,
-                    parsing,
-                    self.code_activity.expect("code eligibility checked"),
-                )?;
-                self.math_recheck = output.math_recheck;
-                Ok(output.text)
-            }
-            TexRule::Typography
-            | TexRule::IndexPages
-            | TexRule::FlushFields
-            | TexRule::Bytefield
-            | TexRule::Tabbing
-            | TexRule::Glosses
-            | TexRule::ExPex
-            | ProseSpaces
-            | Description
-            | ColumnSpecs
-            | Trees
-            | PlotTables
-            | PlotOptions
-            | EtoolboxExpressions
-            | Foreach
-            | Consecutive
-            | Easylist
-            | TrailingComments => rule
-                .local_edits(source, config, parsing, &mut false, false)?
-                .edits
-                .resolve_first_wins()
-                .apply_borrowing(source),
-        };
-        result.map(DocumentInput::from)
-    }
+    crate::math_layout::format_math_with_context(source, kind, config, parsing)
 }
 
 fn flush_batch(

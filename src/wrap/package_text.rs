@@ -1,5 +1,6 @@
 //! Package-owned prose that needs stricter eligibility than ordinary arguments.
 
+use super::command_rules::{self, BodyShape, LinePolicy, PackageProse, PhrasePolicy};
 use super::{intersects, is_non_prose_environment, is_wrappable_command, safe_text_body};
 use crate::parse_context::ParsedText;
 use crate::source_analysis::SourceAnalysis;
@@ -8,35 +9,6 @@ use crate::syntax::{self, BlockKind, SharedBlock};
 use crate::{CompiledConfig, layout, trivia};
 use std::collections::HashSet;
 use std::ops::Range;
-
-pub(super) fn command(name: &str) -> bool {
-    legacy_command(name) || prose_package(name).is_some()
-}
-
-pub(super) fn prose_package(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "foreignlanguage" => "babel",
-        "only" | "onslide" | "uncover" | "visible" | "invisible" => "beamer",
-        "href" => "hyperref",
-        "blockquote" | "foreignquote" => "csquotes",
-        "todo" => "todonotes",
-        "affil" => "authblk",
-        "added" | "deleted" | "highlight" | "replaced" => "changes",
-        "endnote" | "endnotetext" => "endnotes",
-        "pdfcomment" => "pdfcomment",
-        "ParallelLText" | "ParallelRText" => "parallel",
-        "colchunk" => "parcolumns",
-        "pagenote" => "pagenote",
-        _ => return None,
-    })
-}
-
-pub(super) fn legacy_command(name: &str) -> bool {
-    matches!(
-        name,
-        "intertext" | "shortintertext" | "longnewglossaryentry"
-    )
-}
 
 pub(super) fn inline_link_body(source: &str, start: usize) -> Option<(Range<usize>, usize)> {
     let ("href", mut cursor) = crate::syntax::command_at(source, start)? else {
@@ -77,8 +49,8 @@ pub(super) fn arguments<'s>(
         let Some((name, end)) = syntax::command_at(source, block.begin.start) else {
             continue;
         };
-        let package_owned = !legacy_command(name);
-        if !command(name)
+        let package_owned = !command_rules::legacy_command(name);
+        if !command_rules::package_command(name)
             || (!package_owned && !is_wrappable_command(name, config, declared))
             || (package_owned && !is_configured_text_command(name, config))
             || !builtin_binding(block.begin.start, name, config, &analysis)
@@ -132,17 +104,12 @@ fn prose_bodies(
         return None;
     }
     let context = model.invocation_context_at(block.begin.start);
-    let package = prose_package(name)?;
-    let overlay = matches!(
-        name,
-        "only" | "onslide" | "uncover" | "visible" | "invisible"
-    );
-    let foreign_language = name == "foreignlanguage";
+    let rule = command_rules::package_prose(name)?;
+    let overlay = rule.shape == BodyShape::Overlay;
     let overlay_class = matches!(model.document_class(), Some("beamer" | "ltx-talk"));
     if (overlay && !overlay_class)
         || (overlay && !safe_overlay_frame(block, blocks, source))
-        || (foreign_language && !context.has_package("babel"))
-        || (!overlay && !foreign_language && !context.has_package(package))
+        || (!overlay && !context.has_package(rule.package))
         || !ordinary_ancestors(block, blocks, config, analysis)
         || model
             .opaque_ranges()
@@ -152,83 +119,14 @@ fn prose_bodies(
         return None;
     }
 
-    let mut inline_todo = false;
-    let (body, call_end) = if overlay {
-        overlay_body(source, end)?
-    } else if foreign_language {
-        foreignlanguage_body(source, end)?
-    } else if name == "href" {
-        href_body(source, end, analysis)?
-    } else {
-        let mut cursor = trivia::skip(source, end);
-        if matches!(
-            package,
-            "changes" | "endnotes" | "pdfcomment" | "parcolumns" | "todonotes" | "authblk"
-        ) && source.as_bytes().get(cursor) == Some(&b'[')
-        {
-            let option_end = syntax::balanced_end(source, cursor, b'[', b']')?;
-            inline_todo = name == "todo" && source[cursor + 1..option_end - 1].trim() == "inline";
-            cursor = trivia::skip(source, option_end);
-        }
-        if name == "foreignquote" {
-            let language_end = syntax::literal_group_end(source, cursor)?;
-            let language = &source[cursor + 1..language_end - 1];
-            if language.is_empty()
-                || !language
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return None;
-            }
-            cursor = trivia::skip(source, language_end);
-        }
-        if source.as_bytes().get(cursor) != Some(&b'{') {
-            return None;
-        }
-        let group = syntax::balanced_end(source, cursor, b'{', b'}')?;
-        (cursor + 1..group - 1, group)
-    };
-    let mut bodies = vec![body];
-    let call_end = if name == "replaced" {
-        let start = trivia::skip(source, call_end);
-        let end = syntax::balanced_end(source, start, b'{', b'}')?;
-        bodies.push(start + 1..end - 1);
-        end
-    } else {
-        call_end
-    };
+    let (bodies, call_end, inline) = package_bodies(source, end, rule.shape, analysis)?;
     let call = block.begin.start..call_end;
-    if !matches!(name, "href" | "blockquote") {
-        let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
-        let multiline = if matches!(
-            name,
-            "todo" | "only" | "onslide" | "uncover" | "visible" | "invisible" | "foreignlanguage"
-        ) {
-            source[bodies[0].clone()].contains('\n')
-        } else {
-            source[call.clone()].contains('\n')
-        };
-        if (multiline
-            && !matches!(
-                name,
-                "only" | "onslide" | "uncover" | "visible" | "invisible" | "foreignlanguage"
-            ))
-            || !source[call.end..line.end].trim().is_empty()
-            || (!multiline
-                && super::display_width(
-                    source[line].trim_end_matches(['\r', '\n']),
-                    0,
-                    config.config.indent.width,
-                ) <= config.config.wrap.columns)
-            || (name == "affil" && !source[bodies[0].clone()].contains(", "))
-        {
-            return None;
-        }
+    if !eligible_lines(source, call.clone(), &bodies[0], rule, config) {
+        return None;
     }
     let prefix = &source[syntax::line_start(source, call.start)..call.start];
-    if !(standalone_call(source, call.clone()) || inline_todo && plain_prose_body(prefix))
-        || (matches!(name, "href" | "blockquote" | "foreignquote" | "added")
-            && !standalone_predecessor(source, call.clone()))
+    if !(standalone_call(source, call.clone()) || inline && plain_prose_body(prefix))
+        || (rule.predecessor && !standalone_predecessor(source, call.clone()))
         || bodies
             .iter()
             .any(|body| intersects(body.clone(), model.lexical_protection()))
@@ -238,6 +136,92 @@ fn prose_bodies(
         return None;
     }
     Some(bodies)
+}
+
+fn package_bodies(
+    source: &str,
+    end: usize,
+    shape: BodyShape,
+    analysis: &SourceAnalysis<'_>,
+) -> Option<(Vec<Range<usize>>, usize, bool)> {
+    if shape == BodyShape::Overlay {
+        let (body, call_end) = overlay_body(source, end)?;
+        return Some((vec![body], call_end, false));
+    }
+    if shape == BodyShape::Language {
+        let (body, call_end) = foreignlanguage_body(source, end)?;
+        return Some((vec![body], call_end, false));
+    }
+    if shape == BodyShape::Link {
+        let (body, call_end) = href_body(source, end, analysis)?;
+        return Some((vec![body], call_end, false));
+    }
+
+    let mut cursor = trivia::skip(source, end);
+    let mut inline = false;
+    if matches!(
+        shape,
+        BodyShape::Optional | BodyShape::InlineOption | BodyShape::Pair
+    ) && source.as_bytes().get(cursor) == Some(&b'[')
+    {
+        let option_end = syntax::balanced_end(source, cursor, b'[', b']')?;
+        inline = shape == BodyShape::InlineOption
+            && source[cursor + 1..option_end - 1].trim() == "inline";
+        cursor = trivia::skip(source, option_end);
+    }
+    if shape == BodyShape::QuotedLanguage {
+        let language_end = syntax::literal_group_end(source, cursor)?;
+        let language = &source[cursor + 1..language_end - 1];
+        if language.is_empty()
+            || !language
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return None;
+        }
+        cursor = trivia::skip(source, language_end);
+    }
+    if source.as_bytes().get(cursor) != Some(&b'{') {
+        return None;
+    }
+    let body_end = syntax::balanced_end(source, cursor, b'{', b'}')?;
+    let mut bodies = Vec::with_capacity(if shape == BodyShape::Pair { 2 } else { 1 });
+    bodies.push(cursor + 1..body_end - 1);
+    let mut call_end = body_end;
+    if shape == BodyShape::Pair {
+        let second_start = trivia::skip(source, call_end);
+        let second_end = syntax::balanced_end(source, second_start, b'{', b'}')?;
+        bodies.push(second_start + 1..second_end - 1);
+        call_end = second_end;
+    }
+    Some((bodies, call_end, inline))
+}
+
+fn eligible_lines(
+    source: &str,
+    call: Range<usize>,
+    body: &Range<usize>,
+    rule: PackageProse,
+    config: &CompiledConfig,
+) -> bool {
+    if rule.lines == LinePolicy::Unrestricted {
+        return true;
+    }
+    let line = syntax::line_start(source, call.start)..syntax::line_end(source, call.end);
+    let multiline = match rule.lines {
+        LinePolicy::SingleCall => source[call.clone()].contains('\n'),
+        LinePolicy::SingleBody | LinePolicy::MultilineBody => source[body.clone()].contains('\n'),
+        LinePolicy::Unrestricted => unreachable!(),
+    };
+    (rule.lines == LinePolicy::MultilineBody || !multiline)
+        && source[call.end..line.end].trim().is_empty()
+        && (multiline
+            || super::display_width(
+                source[line].trim_end_matches(['\r', '\n']),
+                0,
+                config.config.indent.width,
+            ) > config.config.wrap.columns)
+        && (rule.phrases != PhrasePolicy::Components || source[body.clone()].contains(", "))
 }
 
 fn overlay_body(source: &str, end: usize) -> Option<(Range<usize>, usize)> {

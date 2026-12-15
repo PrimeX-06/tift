@@ -182,10 +182,6 @@ pub enum RegexEngine {
 /// Default row and column layout, with optional overrides for individual environments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "These independent alignment switches are public configuration keys."
-)]
 pub struct AlignmentConfig {
     /// Enable the alignment pass for configured blocks.
     pub enabled: bool,
@@ -1998,7 +1994,6 @@ impl AlignmentDocument<'_> {
             && !self.analysis.declared_commands().contains("intertext")
             && !self.analysis.declared_commands().contains("shortintertext")
     }
-    #[allow(clippy::too_many_lines)]
     fn render(
         &self,
         tree: &AlignmentTree,

@@ -189,16 +189,16 @@ fn header_rows(
 ) -> Option<Vec<(usize, usize, usize)>> {
     let mut rows = Vec::new();
     let mut row_start = open + 1;
+    let mut equals_index = 0;
     for end in commas.iter().copied().chain(std::iter::once(cursor)) {
-        let matches: Vec<_> = equals
-            .iter()
-            .copied()
-            .filter(|&at| row_start < at && at < end)
-            .collect();
-        let [eq] = matches.as_slice() else {
+        while equals.get(equals_index).is_some_and(|&at| at <= row_start) {
+            equals_index += 1;
+        }
+        let eq = *equals.get(equals_index).filter(|&&at| at < end)?;
+        equals_index += 1;
+        if equals.get(equals_index).is_some_and(|&at| at < end) {
             return None;
-        };
-        let eq = *eq;
+        }
         let key_start = row_start + source[row_start..eq].len()
             - source[row_start..eq]
                 .trim_start_matches([' ', '\t', '\r', '\n'])

@@ -9,7 +9,6 @@ use std::ops::Range;
 mod numbered;
 mod package_continuations;
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn indent_with_argument_ranges<'s>(
     source: &'s str,
     kind: FileKind,

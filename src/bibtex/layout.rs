@@ -551,6 +551,31 @@ pub(super) fn physical_line_start(source: &str, cursor: usize) -> usize {
     source[..cursor].rfind('\n').map_or(0, |n| n + 1)
 }
 
+fn append_protected_range(
+    ranges: &mut Vec<Range<usize>>,
+    protected_end: &mut usize,
+    range: Range<usize>,
+) {
+    *protected_end = (*protected_end).max(range.end);
+    ranges.push(range);
+}
+
+fn observe_directive(
+    state: &mut FormatDirectiveState,
+    source: &str,
+    comment_start: usize,
+    finish: usize,
+    ranges: &mut Vec<Range<usize>>,
+    protected_end: &mut usize,
+) -> usize {
+    let previous_len = ranges.len();
+    let next = state.observe(source, comment_start, finish, ranges);
+    for range in &ranges[previous_len..] {
+        *protected_end = (*protected_end).max(range.end);
+    }
+    next
+}
+
 /// Actual BibTeX comment directives, excluding braced/quoted values and
 /// @comment bodies. A directive touching an entry preserves that whole entry.
 pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
@@ -560,6 +585,7 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut entries = Vec::new();
     let mut directives = FormatDirectiveState::default();
+    let mut protected_end = 0;
     let mut cursor = 0;
     let bytes = source.as_bytes();
     while cursor < bytes.len() {
@@ -570,7 +596,14 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
                 .last()
                 .is_some_and(|range: &Range<usize>| range.start <= cursor && cursor < range.end)
             {
-                directives.observe(source, cursor, finish, &mut ranges);
+                observe_directive(
+                    &mut directives,
+                    source,
+                    cursor,
+                    finish,
+                    &mut ranges,
+                    &mut protected_end,
+                );
             }
             cursor = finish;
             continue;
@@ -603,9 +636,8 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
             // before a replacement repairs an otherwise malformed entry.
             continue;
         }
-        let initial_protection = ranges
-            .iter()
-            .any(|range| range.start <= entry_start && entry_start < range.end);
+        // Every accumulated range starts at or before this source-order cursor.
+        let initial_protection = entry_start < protected_end;
         let mut touched = initial_protection;
         let close = scan_entry_end(
             source,
@@ -613,6 +645,7 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
             Some(EntryDirectives {
                 state: &mut directives,
                 ranges: &mut ranges,
+                protected_end: &mut protected_end,
                 touched: &mut touched,
             }),
         );
@@ -620,7 +653,9 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
             Ok(close) => {
                 let end = close + 1;
                 if touched {
-                    ranges.push(
+                    append_protected_range(
+                        &mut ranges,
+                        &mut protected_end,
                         physical_line_start(source, entry_start)
                             ..line_end(source, close, source.len()),
                     );
@@ -629,7 +664,11 @@ pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
                 cursor = end;
             }
             Err(_) if touched || directives.is_disabled() => {
-                ranges.push(physical_line_start(source, entry_start)..source.len());
+                append_protected_range(
+                    &mut ranges,
+                    &mut protected_end,
+                    physical_line_start(source, entry_start)..source.len(),
+                );
                 break;
             }
             Err(_) => break,
@@ -766,6 +805,7 @@ pub(super) fn find_entry_end(source: &str, open: usize) -> Result<usize, FormatE
 struct EntryDirectives<'scan> {
     state: &'scan mut FormatDirectiveState,
     ranges: &'scan mut Vec<Range<usize>>,
+    protected_end: &'scan mut usize,
     touched: &'scan mut bool,
 }
 
@@ -787,9 +827,14 @@ fn scan_entry_end(
         {
             if bytes[cursor] == b'%' {
                 let finish = line_end(source, cursor, bytes.len());
-                context
-                    .state
-                    .observe(source, cursor, finish, context.ranges);
+                observe_directive(
+                    context.state,
+                    source,
+                    cursor,
+                    finish,
+                    context.ranges,
+                    context.protected_end,
+                );
                 *context.touched = true;
                 cursor = finish;
                 continue;
@@ -855,9 +900,14 @@ fn scan_entry_end(
                         .is_some_and(|range| range.start <= cursor && cursor < range.end)
                 {
                     let previous = context.ranges.len();
-                    context
-                        .state
-                        .observe(source, cursor, finish, context.ranges);
+                    observe_directive(
+                        context.state,
+                        source,
+                        cursor,
+                        finish,
+                        context.ranges,
+                        context.protected_end,
+                    );
                     *context.touched |=
                         context.ranges.len() != previous || context.state.is_disabled();
                 }

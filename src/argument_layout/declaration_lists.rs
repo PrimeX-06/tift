@@ -1,6 +1,7 @@
 //! Locate standalone declarations and reflow their literal list arguments.
 
 mod bibliography_driver;
+mod metadata;
 mod package_options;
 mod sourcemap;
 
@@ -8,6 +9,7 @@ use super::ForeachListMode;
 use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FormatError, syntax};
+use metadata::{Context, Declaration, Layout, Protection, Record};
 use std::ops::Range;
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
@@ -35,7 +37,6 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
                 && source.contains(r"\lst"))
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,
@@ -52,14 +53,10 @@ pub(super) fn format<'s>(
             continue;
         }
         let raw_name = &source[token.span.start + 1..token.span.end];
-        let name = match raw_name {
-            "longnewglossaryentry*" => "longnewglossaryentry",
-            "DeclareCiteCommand*" => "DeclareCiteCommand",
-            _ => raw_name,
-        };
-        let Some(signature) = declaration_signature(name, options) else {
+        let Some(declaration) = metadata::declaration(raw_name, options) else {
             continue;
         };
+        let name = declaration.name;
         if declared.contains(name)
             || config.config.syntax.commands.contains_key(name)
             || config.config.syntax.commands.contains_key(raw_name)
@@ -79,7 +76,7 @@ pub(super) fn format<'s>(
             continue;
         }
         let Some((argument_start, signature)) =
-            declaration_header(source, token, raw_name, name, signature, &analysis)
+            declaration_header(source, token, raw_name, declaration, &analysis)
         else {
             continue;
         };
@@ -88,84 +85,85 @@ pub(super) fn format<'s>(
             argument_start..source.len(),
             signature.iter().copied(),
         );
-        if name == "DeclareBibliographyDriver" {
-            if let Some((target, text)) = bibliography_driver::format(
-                source,
-                token,
-                &groups,
-                &parsed.protected,
-                &analysis,
-                config,
-            ) {
-                consumed = target.end;
-                edits.replace(target, text);
-            }
-            continue;
-        }
-        if package_options::package(name).is_some()
-            && let Some((target, text)) = package_options::format(
-                source,
-                token,
-                &groups,
-                &parsed.protected,
-                &analysis,
-                config,
-            )
-        {
-            consumed = groups.last().expect("complete declaration").end;
-            edits.replace(target, text);
-            continue;
-        }
-        if matches!(
-            name,
-            "declaretheorem" | "declaretheoremstyle" | "newacronym" | "sisetup"
-        ) {
-            continue;
-        }
-        let Some(group) =
-            editable_declaration_group(source, name, token.span.start, &groups, &parsed.protected)
-        else {
-            continue;
+        let call = DeclarationCall {
+            declaration,
+            token,
+            base,
+            groups: &groups,
+            arity: signature.len(),
         };
-        if name == "address" {
-            consumed = group.end;
-            if let Some(text) = letter_address(source, token, group, base, config, &analysis) {
+        if let Some(end) = format_declaration(
+            source,
+            &call,
+            &parsed.protected,
+            &analysis,
+            config,
+            &mut edits,
+        ) {
+            consumed = end;
+        }
+    }
+    edits.resolve_first_wins().apply_borrowing(source)
+}
+
+struct DeclarationCall<'a> {
+    declaration: Declaration<'a>,
+    token: &'a syntax::LayoutToken,
+    base: &'a str,
+    groups: &'a [Range<usize>],
+    arity: usize,
+}
+
+fn format_declaration(
+    source: &str,
+    call: &DeclarationCall<'_>,
+    protected: &[Range<usize>],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+    edits: &mut EditPlan<'_>,
+) -> Option<usize> {
+    let DeclarationCall {
+        declaration,
+        token,
+        base,
+        groups,
+        arity,
+    } = *call;
+    let name = declaration.name;
+    if matches!(declaration.layout, Layout::BibliographyDriver) {
+        let (target, text) =
+            bibliography_driver::format(source, token, groups, protected, analysis, config)?;
+        let end = target.end;
+        edits.replace(target, text);
+        return Some(end);
+    }
+    if package_options::package(name).is_some()
+        && let Some((target, text)) =
+            package_options::format(source, token, groups, protected, analysis, config)
+    {
+        edits.replace(target, text);
+        return Some(groups.last().expect("complete declaration").end);
+    }
+    if matches!(declaration.layout, Layout::PackageOptions) {
+        return None;
+    }
+    let group =
+        editable_declaration_group(source, declaration, token.span.start, groups, protected)?;
+    match declaration.layout {
+        Layout::Address => {
+            if let Some(text) = letter_address(source, token, group, base, config, analysis) {
                 edits.replace(group.clone(), text);
             }
-            continue;
         }
-        if name == "DeclareSourcemap" {
-            consumed = group.end;
-            if let Some(text) = sourcemap::format(source, token, base, group, &analysis, config) {
+        Layout::Sourcemap => {
+            if let Some(text) = sourcemap::format(source, token, base, group, analysis, config) {
                 edits.replace(group.clone(), text);
             }
-            continue;
         }
-        if matches!(name, "affiliation" | "DeclareCiteCommand") {
-            consumed = group.end;
-            super::declaration_records::authoring_breaks(
-                source, token, base, &groups, &analysis, config, &mut edits,
-            );
-            continue;
-        }
-        let simple_listings = name == "lstset"
-            && options.split_commas
-            && options.commands.iter().any(|command| command == name)
-            && analysis
-                .model()
-                .invocation_context_at(token.span.start)
-                .has_package("listings");
-        consumed = group.end;
-        if matches!(name, "newgeometry" | "captionsetup") || simple_listings {
-            if let Some(text) = long_key_list(source, group, config, simple_listings) {
-                edits.replace(group.clone(), text);
-                continue;
-            }
-            if !simple_listings {
-                continue;
-            }
-        }
-        if name == "chemfig" {
+        Layout::Authoring => super::declaration_records::authoring_breaks(
+            source, token, base, groups, analysis, config, edits,
+        ),
+        Layout::Chemistry => {
             let body = group.start + 1..group.end - 1;
             if let Some(text) = format_chemfig(
                 source,
@@ -173,35 +171,53 @@ pub(super) fn format<'s>(
                 base,
                 groups.len() == 1,
                 token.span.start,
-                &analysis,
+                analysis,
                 config,
             ) {
                 edits.replace(body, text);
             }
-        } else {
+        }
+        _ => {
+            let options = &config.config.arguments;
+            let simple_listings = matches!(declaration.layout, Layout::ListingsSet)
+                && options.split_commas
+                && options.commands.iter().any(|command| command == name)
+                && analysis
+                    .model()
+                    .invocation_context_at(token.span.start)
+                    .has_package("listings");
+            if matches!(declaration.layout, Layout::KeyList) || simple_listings {
+                if let Some(text) = long_key_list(source, group, config, simple_listings) {
+                    edits.replace(group.clone(), text);
+                    return Some(group.end);
+                }
+                if !simple_listings {
+                    return Some(group.end);
+                }
+            }
             render_declaration(
                 source,
                 config,
-                name,
+                declaration,
                 token.span.start - base.len()..token.span.start,
-                &groups,
-                signature.len(),
-                &mut edits,
+                groups,
+                arity,
+                edits,
             );
         }
     }
-    edits.resolve_first_wins().apply_borrowing(source)
+    Some(group.end)
 }
 
 fn editable_declaration_group<'g>(
     source: &str,
-    name: &str,
+    declaration: Declaration<'_>,
     at: usize,
     groups: &'g [Range<usize>],
     protected: &[Range<usize>],
 ) -> Option<&'g Range<usize>> {
     let group = groups.last()?;
-    let glossary = name.ends_with("glossaryentry");
+    let glossary = matches!(declaration.protection, Protection::Glossary);
     let header = if glossary {
         at..groups.get(1)?.end
     } else {
@@ -211,19 +227,19 @@ fn editable_declaration_group<'g>(
         return None;
     }
     if syntax::overlaps(&header, protected) {
-        let editable = match name {
-            "captionsetup" => protected
+        let editable = match declaration.protection {
+            Protection::Caption => protected
                 .iter()
                 .filter(|span| span.start < header.end && header.start < span.end)
                 .all(|span| span.start == groups[0].start && span.end == group.end),
-            "chemfig" | "pdfstringdefDisableCommands" | "DeclareSourcemap" => protected
+            Protection::Operands => protected
                 .iter()
                 .filter(|span| span.start < header.end && header.start < span.end)
                 .all(|span| groups.contains(span)),
-            _ if glossary => {
+            Protection::Glossary => {
                 super::declaration_records::glossary_data(&groups[..2], protected, &header)
             }
-            _ => false,
+            Protection::Opaque => false,
         };
         if !editable {
             return None;
@@ -342,24 +358,24 @@ fn format_chemfig(
     })
 }
 
-fn declaration_header<'a>(
+fn declaration_header(
     source: &str,
     token: &syntax::LayoutToken,
     raw_name: &str,
-    name: &str,
-    signature: &'a [u8],
+    declaration: Declaration<'_>,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
-) -> Option<(usize, &'a [u8])> {
+) -> Option<(usize, &'static [u8])> {
+    let name = declaration.name;
     let mut argument_start = token.span.end;
-    let package = match name {
-        "newgeometry" => Some("geometry"),
-        "captionsetup" => Some("caption"),
-        "pdfstringdefDisableCommands" => Some("hyperref"),
-        "address" if analysis.model().document_class() == Some("letter") => Some("letter"),
-        "affiliation" if analysis.model().document_class() == Some("acmart") => Some("acmart"),
-        "address" | "affiliation" => return None,
-        "DeclareCiteCommand" | "DeclareSourcemap" => Some("biblatex"),
-        _ => None,
+    let package = match declaration.context {
+        Context::Any => None,
+        Context::Package(package) => Some(package),
+        Context::DocumentClass(class) => {
+            if analysis.model().document_class() != Some(class) {
+                return None;
+            }
+            Some(class)
+        }
     };
     if package.is_some_and(|pkg| {
         !analysis
@@ -384,7 +400,10 @@ fn declaration_header<'a>(
             }
         }
     }
-    let signature = if name == "lstdefinelanguage" {
+    let signature = if matches!(
+        declaration.layout,
+        Layout::Records(Record::ListingsLanguage)
+    ) {
         let head = crate::layout::signature_argument_ranges(
             source,
             argument_start..source.len(),
@@ -399,32 +418,9 @@ fn declaration_header<'a>(
             b"omm".as_slice()
         }
     } else {
-        signature
+        declaration.signature
     };
     Some((argument_start, signature))
-}
-
-fn declaration_signature(
-    name: &str,
-    options: &super::ArgumentLayoutConfig,
-) -> Option<&'static [u8]> {
-    Some(match name {
-        "newgeometry" if options.split_commas && options.commands.iter().any(|c| c == name) => b"m",
-        "captionsetup" if options.split_commas => b"og",
-        "pdfstringdefDisableCommands" | "hyphenation" | "DeclareSourcemap" | "address" => b"m",
-        "newglossaryentry" | "provideglossaryentry" | "DeclareBibliographyDriver" => b"mm",
-        "longnewglossaryentry" | "longprovideglossaryentry" => b"mmm",
-        "lstdefinelanguage" => b"omomm",
-        "chemfig" => b"om",
-        "DeclareFontShape" => b"mmmmmm",
-        "affiliation" => b"og",
-        "DeclareCiteCommand" => b"mogggg",
-        "graphicspath" if options.graphics_paths != ForeachListMode::Preserve => b"m",
-        "lstset" if options.listings_literate || options.split_commas => b"m",
-        "lstdefinestyle" if options.listings_literate || options.split_commas => b"omom",
-        _ if options.split_commas => return package_options::signature(name),
-        _ => return None,
-    })
 }
 
 struct ChemicalBond {
@@ -631,22 +627,22 @@ fn long_key_list(
 fn render_declaration(
     source: &str,
     config: &CompiledConfig,
-    name: &str,
+    declaration: Declaration<'_>,
     prefix: Range<usize>,
     groups: &[Range<usize>],
     arity: usize,
     edits: &mut EditPlan<'_>,
 ) {
+    let name = declaration.name;
     let start = prefix.end;
     let base = &source[prefix];
     let options = &config.config.arguments;
     let group = groups.last().expect("parsed declaration argument");
-    let glossary = name.ends_with("glossaryentry");
     let ending = source[start..]
         .split_once('\n')
         .map_or_else(|| source.contains("\r\n"), |(line, _)| line.ends_with('\r'));
     let newline = if ending { "\r\n" } else { "\n" };
-    if name == "pdfstringdefDisableCommands" {
+    if matches!(declaration.layout, Layout::BookmarkDefinitions) {
         if let Some(text) = crate::packages::links_color_columns::bookmark_definitions(
             &source[group.clone()],
             base,
@@ -656,7 +652,7 @@ fn render_declaration(
         }
         return;
     }
-    if name == "chemfig" {
+    if matches!(declaration.layout, Layout::Chemistry) {
         if let Some(text) = super::declaration_records::chemical_branches(
             &source[group.start + 1..group.end - 1],
             base,
@@ -666,21 +662,14 @@ fn render_declaration(
         }
         return;
     }
-    if glossary
-        || matches!(
-            name,
-            "hyphenation" | "DeclareFontShape" | "lstdefinelanguage"
-        )
-    {
-        if (name == "lstdefinelanguage" && groups.len() >= 2)
+    if let Layout::Records(record) = declaration.layout {
+        if (matches!(record, Record::ListingsLanguage) && groups.len() >= 2)
             || groups.len() == arity && groups.iter().all(|g| source.as_bytes()[g.start] == b'{')
         {
-            let target = if glossary {
-                &groups[1]
-            } else if name == "DeclareFontShape" {
-                &groups[4]
-            } else {
-                group
+            let target = match record {
+                Record::Glossary => &groups[1],
+                Record::FontShape => &groups[4],
+                Record::Hyphenation | Record::ListingsLanguage => group,
             };
             let width = config.config.wrap.columns;
             let expand = options.mode == crate::argument_layout::ArgumentsMode::Expand
@@ -702,12 +691,12 @@ fn render_declaration(
         }
         return;
     }
-    if name == "lstset" && !options.listings_literate {
+    if matches!(declaration.layout, Layout::ListingsSet) && !options.listings_literate {
         return;
     }
     let body = group.start + 1..group.end - 1;
     let unit = config.config.indent.unit("mandatory-argument", "argument");
-    if name == "graphicspath" {
+    if matches!(declaration.layout, Layout::GraphicsPaths) {
         if let Some(rendered) = graphics_paths(
             &source[body.clone()],
             base,

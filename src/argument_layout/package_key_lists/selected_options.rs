@@ -14,10 +14,6 @@ pub(super) fn is_active(source: &str) -> bool {
     .any(|command| source.contains(command))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Selected package option declarations share source-order checks and one non-overlapping edit plan."
-)]
 pub(super) fn edits(
     source: &str,
     config: &CompiledConfig,

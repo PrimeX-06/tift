@@ -13,10 +13,6 @@ use std::ops::Range;
 /// Existing citation keys, macro expressions and conflicting data survive.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Each flag opts into a distinct serialized cleanup operation."
-)]
 pub struct CleanupConfig {
     /// Convert literal month names and numbers to BibTeX month macros.
     pub months: bool,

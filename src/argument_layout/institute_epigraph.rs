@@ -20,7 +20,6 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         && !source.contains("^^")
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn format<'s>(
     source: &'s str,
     config: &CompiledConfig,

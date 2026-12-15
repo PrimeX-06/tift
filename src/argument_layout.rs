@@ -46,10 +46,6 @@ pub enum ArgumentsMode {
 /// Controls which command arguments may be split and how their entries are aligned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Splitting, alignment and listings support are independent public configuration keys."
-)]
 pub struct ArgumentLayoutConfig {
     /// `preserve`, `auto` (width-sensitive), or `expand`.
     pub mode: ArgumentsMode,
@@ -1691,7 +1687,6 @@ fn environment_selector<'a>(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn selected_argument(
     source: &str,
     name: &str,
