@@ -450,14 +450,40 @@ mod export_reuse;
 
 /// State after a fully consumed top-level declaration. The prefix may also
 /// contain terminated comments and literal class, package and file loaders.
+#[derive(Clone)]
 struct ExportCheckpoint {
     end: usize,
     bindings: HashMap<String, Binding>,
     context: crate::packages::context::ContextIndex,
     document_class: Option<String>,
+    semantic_settings: (
+        crate::config::SyntaxConfig,
+        bool,
+        crate::config::ProtectConfig,
+    ),
 }
 
 impl ExportCheckpoint {
+    fn semantic_settings(
+        config: &Config,
+    ) -> (
+        crate::config::SyntaxConfig,
+        bool,
+        crate::config::ProtectConfig,
+    ) {
+        (
+            config.syntax.clone(),
+            config.arguments.align_consecutive,
+            config.protect.clone(),
+        )
+    }
+
+    fn matches_settings(&self, config: &Config) -> bool {
+        self.semantic_settings.0 == config.syntax
+            && self.semantic_settings.1 == config.arguments.align_consecutive
+            && self.semantic_settings.2 == config.protect
+    }
+
     // Only accept these readers *before* a declaration the interpreter actually
     // consumed. A cut at the end of a loader might still acquire a date option,
     // filename or another operand when the next file is appended.
@@ -507,13 +533,22 @@ impl ExportCheckpoint {
         byte.is_ascii_alphanumeric() || b" -_./,=".contains(&byte)
     }
 
-    fn settled_end(source: &str, mut end: usize, declarations: &[Declaration]) -> Option<usize> {
+    fn settled_end(
+        source: &str,
+        mut end: usize,
+        declarations: &[Declaration],
+        constructed: &PositionMap<(String, usize)>,
+    ) -> Option<usize> {
         for declaration in declarations {
             let span = &declaration.span;
             if span.start < end || !Self::closed_preamble(&source[end..span.start]) {
                 return None;
             }
-            let (name, _) = syntax::command_at(source, span.start)?;
+            let name = constructed
+                .get(span.start)
+                .filter(|(_, finish)| *finish <= span.end)
+                .map(|(name, _)| name.as_str())
+                .or_else(|| syntax::command_at(source, span.start).map(|(name, _)| name))?;
             if !matches!(
                 name,
                 "def"
@@ -841,20 +876,35 @@ impl ProjectExportIndex {
             .get(keep)
             .map_or(source.len(), |token| token.span.start);
         let (tokens, keep) = self.projection.update(source, config, tokens, keep);
+        let constructed = if self.may_construct {
+            syntax::constant_constructed_commands(source, config, ranges)
+        } else {
+            PositionMap::default()
+        };
         let syntax = &config.syntax;
-        let resumable = !self.may_construct
-            && syntax.inferred_environment_aliases.is_empty()
+        let incomplete_reader = tokens
+            .last()
+            .is_some_and(|token| token.kind == SourceTokenKind::Control && token.span.len() == 1)
+            || self.may_construct && source_has_incomplete_constructed_reader(source, tokens);
+        let resumable = syntax.inferred_environment_aliases.is_empty()
             && syntax.command_import_events.is_empty()
             && syntax.environment_alias_events.is_empty()
             && syntax.environment_argument_events.is_empty()
+            && syntax.column_import_events.is_empty()
             && syntax.package_load_events.is_empty()
             && syntax.verbatim_environment_events.is_empty();
+        // A construction can change token ownership until its closing reader
+        // boundary is visible. Keep the prior checkpoint for complete lines;
+        // an incomplete appended line must be replayed from the last proven
+        // semantic boundary.
+        let resumable = resumable && !incomplete_reader;
         let stable_projection = tokens
             .get(keep)
             .map_or(source.len(), |token| token.span.start);
         if !resumable
             || self.checkpoint.as_ref().is_some_and(|saved| {
-                saved.end > stable_bytes.min(stable_projection)
+                !saved.matches_settings(config)
+                    || saved.end > stable_bytes.min(stable_projection)
                     || tokens
                         .get(tokens.partition_point(|t| t.span.end <= saved.end))
                         .is_some_and(|token| token.span.start < saved.end)
@@ -862,16 +912,22 @@ impl ProjectExportIndex {
         {
             self.checkpoint = None;
         }
+        if incomplete_reader {
+            // A partial constructed reader can retain a token prefix whose
+            // binding effects are no longer valid. Use the complete oracle for
+            // this snapshot and restart the semantic cursor on the next append.
+            self.positions = ExportReaderPositions::default();
+            self.projection = export_reuse::ExportProjection::default();
+            self.checkpoint = None;
+            self.pending_restart = Some(0);
+            self.last_semantic_start = 0;
+            return SourceModel::project_exports(source, config);
+        }
         self.last_semantic_start = self.checkpoint.as_ref().map_or(0, |saved| saved.end);
         self.positions.truncate(keep);
         for (index, token) in tokens.iter().enumerate().skip(keep) {
             self.positions.observe(source, index, token);
         }
-        let constructed = if self.may_construct {
-            syntax::constant_constructed_commands(source, config, ranges)
-        } else {
-            PositionMap::default()
-        };
         self.positions
             .analyze(
                 source,
@@ -883,6 +939,21 @@ impl ProjectExportIndex {
             )
             .into_exports()
     }
+}
+
+fn source_has_incomplete_constructed_reader(source: &str, tokens: &[SourceToken]) -> bool {
+    // Only the final csname can still be open. An earlier csname with a
+    // missing terminator would own the remainder of the source, so a later
+    // csname token cannot be complete independently. Checking candidates in
+    // reverse avoids reparsing every constructed reader at every append.
+    let Some((_, end)) = tokens
+        .iter()
+        .rev()
+        .find_map(|token| token.control(source).filter(|(name, _)| *name == "csname"))
+    else {
+        return false;
+    };
+    syntax::csname_end(source, end, syntax::command_at).is_none()
 }
 
 impl SourceModel {
@@ -2468,8 +2539,7 @@ impl SemanticReader<'_> {
             IndexPurpose::IndexedExports { closing_group, .. } => closing_group(index),
             _ => pairs.get(&index).copied(),
         };
-        let mut continuation = continuation;
-        let prior = continuation.as_deref_mut().and_then(Option::take);
+        let prior = continuation.as_deref().and_then(Option::as_ref).cloned();
         let start = prior.as_ref().map_or(0, |saved| saved.end);
         let mut bindings = if let Some(saved) = prior {
             self.semantic.context = saved.context;
@@ -3861,8 +3931,12 @@ impl SemanticReader<'_> {
             && !unconditional_document
             && unresolved_alias_suffix.is_none()
             && self.diagnostics.is_empty()
-            && let Some(end) =
-                ExportCheckpoint::settled_end(self.source, start, &self.semantic.declarations)
+            && let Some(end) = ExportCheckpoint::settled_end(
+                self.source,
+                start,
+                &self.semantic.declarations,
+                &self.semantic.constructed,
+            )
         {
             self.export_bindings(&bindings);
             *slot = Some(ExportCheckpoint {
@@ -3870,6 +3944,7 @@ impl SemanticReader<'_> {
                 bindings,
                 context: self.semantic.context.clone(),
                 document_class: self.semantic.document_class.take(),
+                semantic_settings: ExportCheckpoint::semantic_settings(config),
             });
         } else {
             self.finish_bindings(bindings, purpose);

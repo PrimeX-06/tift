@@ -207,6 +207,7 @@ pub(crate) struct Opaque<'s> {
     source: std::borrow::Cow<'s, str>,
     marker_prefix: String,
     entries: Vec<(String, &'s str, bool, bool)>,
+    offsets: Vec<(Range<usize>, usize)>,
 }
 
 impl<'s> Opaque<'s> {
@@ -216,6 +217,7 @@ impl<'s> Opaque<'s> {
                 source: std::borrow::Cow::Borrowed(source),
                 marker_prefix: String::new(),
                 entries: Vec::new(),
+                offsets: Vec::new(),
             };
         }
         let mut prefix = "TiftOpaque".to_owned();
@@ -225,6 +227,7 @@ impl<'s> Opaque<'s> {
         let marker_prefix = format!("\\{prefix}");
         let mut output = String::with_capacity(source.len());
         let mut entries = Vec::new();
+        let mut offsets = Vec::new();
         let mut cursor = 0;
         for (index, range) in merged(ranges).into_iter().enumerate() {
             output.push_str(&source[cursor..range.start]);
@@ -277,6 +280,7 @@ impl<'s> Opaque<'s> {
             }
             let newline_before = source[..range.start].ends_with('\n');
             entries.push((marker, original, starts_line, newline_before));
+            offsets.push((range.start + leading_space..range.end, output.len()));
             cursor = range.end;
         }
         output.push_str(&source[cursor..]);
@@ -284,11 +288,29 @@ impl<'s> Opaque<'s> {
             source: std::borrow::Cow::Owned(output),
             marker_prefix,
             entries,
+            offsets,
         }
     }
 
     pub(crate) fn source(&self) -> &str {
         &self.source
+    }
+
+    fn projected(&self, at: usize) -> Option<usize> {
+        let i = self.offsets.partition_point(|(range, _)| range.end <= at);
+        if self
+            .offsets
+            .get(i)
+            .is_some_and(|(range, _)| range.start < at)
+        {
+            return None;
+        }
+        Some(if i == 0 {
+            at
+        } else {
+            let (range, next) = &self.offsets[i - 1];
+            next + (at - range.end)
+        })
     }
 
     pub(crate) fn restore<'f>(&self, formatted: &'f str) -> Option<std::borrow::Cow<'f, str>> {
@@ -666,12 +688,22 @@ pub(crate) fn format_code_with_context<'s>(
             math_recheck: false,
         });
     }
-    if expl3_active {
-        let nested_data = nested_expl3_data(source, &fragments, &protected);
+    let program = if expl3_active {
+        let analysis = parsed.analysis(&config.config);
+        let program = expl3::Program::parse(
+            source,
+            false,
+            &protected,
+            Some((&config.config, analysis.model())),
+        );
+        let nested_data = nested_expl3_data(source, &fragments, &protected, &program);
         protected.extend(nested_data);
         protected = merged(protected);
-    }
-    let mut output = render_fragments(source, config, parsed, &protected, fragments)?;
+        program
+    } else {
+        expl3::Program::default()
+    };
+    let mut output = render_fragments(source, config, parsed, &protected, fragments, &program)?;
     if activity.algpseudocode {
         let formatted =
             crate::packages::code_algorithms::wrap_states(&output.text, config, parsing)?;
@@ -818,9 +850,13 @@ fn code_fragments(
     fragments
 }
 
-fn literal_call_ranges(data: &str, commands: &[Command<'_>]) -> Vec<Range<usize>> {
+fn literal_call_ranges(
+    data: &str,
+    commands: &[Command<'_>],
+    program: &expl3::Program<'_>,
+) -> Vec<Range<usize>> {
     let mut literal_calls = Vec::new();
-    for &Command { start, name, end } in commands {
+    for &Command { start, name, .. } in commands {
         let setting = crate::packages::keys::setting_command(name);
         let has_expanded_argument = name
             .rsplit_once(':')
@@ -828,20 +864,22 @@ fn literal_call_ranges(data: &str, commands: &[Command<'_>]) -> Vec<Range<usize>
         if !setting && !has_expanded_argument {
             continue;
         }
-        let Some(call) = expl3::parse_call(data, name, end) else {
+        let Some(call) = program.call(start) else {
             continue;
         };
         if setting
-            && !call.arguments.iter().enumerate().any(|(slot, _)| {
-                expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
-            })
+            && !call
+                .arguments
+                .iter()
+                .enumerate()
+                .any(|(slot, _)| expl3::is_code_argument(call, slot))
         {
             literal_calls.push(start..call.end);
             continue;
         }
         for (slot, argument) in call.arguments.iter().enumerate() {
-            if call.signature.as_bytes()[slot] != b'e'
-                || expl3::is_code_argument(&call, slot, call.signature.as_bytes()[slot])
+            if call.signature.as_bytes().get(slot) != Some(&b'e')
+                || expl3::is_code_argument(call, slot)
             {
                 continue;
             }
@@ -863,6 +901,7 @@ fn nested_expl3_data(
     source: &str,
     fragments: &[(Range<usize>, bool)],
     protected: &[Range<usize>],
+    program: &expl3::Program<'_>,
 ) -> Vec<Range<usize>> {
     let mut nested_data = Vec::new();
     for (fragment, expl3) in fragments {
@@ -882,7 +921,8 @@ fn nested_expl3_data(
             })
             .collect::<Vec<_>>();
         let commands: Vec<_> = scanner::commands(data, &excluded).collect();
-        let literal_calls = literal_call_ranges(data, &commands);
+        let local = program.project(fragment, Some);
+        let literal_calls = literal_call_ranges(data, &commands, &local);
         nested_data.extend(
             literal_calls
                 .iter()
@@ -905,11 +945,23 @@ fn nested_expl3_data(
             if fragment.start + start < end_of_data {
                 continue;
             }
-            if let Some(argument) = crate::expl3_semantics::stored_arguments(data, name, end) {
-                let literal_call = expl3::parse_call(data, name, end).filter(|call| {
-                    !call.arguments.iter().enumerate().any(|(slot, _)| {
-                        expl3::is_code_argument(call, slot, call.signature.as_bytes()[slot])
-                    })
+            let call = local.call(start);
+            let argument = call
+                .as_ref()
+                .and_then(|call| {
+                    let slots = crate::expl3_semantics::stored_slots(call.base, call.signature)?;
+                    let first = call.arguments.get(slots.start)?;
+                    let last = call.arguments.get(slots.end.checked_sub(1)?)?;
+                    Some(first.range.start..last.range.end)
+                })
+                .or_else(|| crate::expl3_semantics::stored_arguments(data, name, end));
+            if let Some(argument) = argument {
+                let literal_call = call.filter(|call| {
+                    !call
+                        .arguments
+                        .iter()
+                        .enumerate()
+                        .any(|(slot, _)| expl3::is_code_argument(call, slot))
                 });
                 if let Some(call) = literal_call {
                     end_of_data = fragment.start + call.end;
@@ -970,6 +1022,7 @@ fn render_fragments<'s>(
     parsed: &crate::parse_context::ParsedText,
     protected: &[Range<usize>],
     fragments: Vec<(Range<usize>, bool)>,
+    program: &expl3::Program<'_>,
 ) -> Result<CodeOutput<'s>, FormatError> {
     let mathematics = math_ranges(source, protected);
     let recheck_ranges = if config.config.math.enabled {
@@ -1011,6 +1064,7 @@ fn render_fragments<'s>(
                 .has_package("algorithm2e");
         let formatted = printer::format(
             &opaque,
+            &program.project(&fragment, |at| opaque.projected(at)),
             expl3,
             config.config.indent.width,
             algorithm_statements,

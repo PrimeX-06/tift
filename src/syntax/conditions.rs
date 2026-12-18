@@ -432,7 +432,11 @@ fn literal_dimension(source: &str, start: usize) -> Option<(i64, usize)> {
     Some((sign * scaled, cursor + 2))
 }
 
-fn numeric_operand_end(source: &str, mut start: usize, dimension: bool) -> Option<usize> {
+pub(super) fn numeric_operand_end(
+    source: &str,
+    mut start: usize,
+    dimension: bool,
+) -> Option<usize> {
     loop {
         start = syntax::skip_trivia(source, start);
         let literal = if dimension {

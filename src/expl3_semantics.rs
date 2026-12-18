@@ -186,40 +186,29 @@ struct DefinitionParts {
 fn definition_parts(source: &str, command: &str, end: usize) -> Option<DefinitionParts> {
     let (base, variant) = split_name(command)?;
     let shape = definition_shape(base, variant)?;
-    let mut cursor = trivia::skip(source, end);
+    let call = crate::code_layout::expl3::parse_call(source, command, end)?;
+    let target_range = call.arguments.first()?.range.clone();
+    let raw = &source[target_range];
     let target = if shape.target_kind == b'N' {
-        let (name, finish) = syntax::command_at(source, cursor)?;
-        cursor = finish;
-        Some(name.to_owned())
+        let (name, finish) = syntax::command_at(raw, 0)?;
+        (finish == raw.len()).then(|| name.to_owned())
     } else {
-        let target = crate::layout::signature_argument_ranges(
-            source,
-            cursor..source.len(),
-            std::iter::once(b'm'),
-        )
-        .into_iter()
-        .next()?;
-        cursor = target.end;
-        let bytes = source.as_bytes();
-        (bytes.get(target.start) == Some(&b'{') && target.end > target.start + 1)
-            .then(|| source[target.start + 1..target.end - 1].trim())
+        raw.strip_prefix('{')
+            .and_then(|group| group.strip_suffix('}'))
+            .map(str::trim)
             .filter(|name| split_name(name).is_some())
             .map(str::to_owned)
     };
-    cursor = trivia::skip(source, cursor);
-    let parameter_text = if shape.parameter_text {
-        let start = cursor;
-        cursor = syntax::parameter_text_end(source, cursor)?;
-        Some(start..cursor)
-    } else {
-        None
-    };
-    cursor = trivia::skip(source, cursor);
-    if shape.conditional_forms {
-        cursor = syntax::balanced_end(source, cursor, b'{', b'}')?;
-        cursor = trivia::skip(source, cursor);
+    let parameter_text = shape
+        .parameter_text
+        .then(|| call.arguments[1].range.clone());
+    let body = call.arguments.last()?.range.clone();
+    if !source[body.clone()].starts_with('{')
+        || (shape.conditional_forms
+            && !source[call.arguments[call.arguments.len() - 2].range.clone()].starts_with('{'))
+    {
+        return None;
     }
-    let body = cursor..syntax::balanced_end(source, cursor, b'{', b'}')?;
     Some(DefinitionParts {
         target,
         parameter_text,
@@ -299,8 +288,8 @@ pub fn command_declaration(
         let text = parts.parameter_text?;
         let parameter_text = &source[text.clone()];
         let signature = match syntax::arguments::parameter_signature(parameter_text) {
-            Some(signature) => signature,
-            None if expl_syntax_active_at(source, start) => {
+            Some(signature) if !signature.contains("u{ ") => signature,
+            _ if expl_syntax_active_at(source, start) => {
                 let mut normalized = String::with_capacity(text.len());
                 let mut comment = false;
                 let mut cursor = text.start;
@@ -335,7 +324,7 @@ pub fn command_declaration(
                 }
                 syntax::arguments::parameter_signature(&normalized)?
             }
-            None => return None,
+            _ => return None,
         };
         signature
             .bytes()

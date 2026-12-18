@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use super::{balanced_end, command_at};
 use crate::trivia;
@@ -87,9 +87,9 @@ impl SignatureCache {
     }
 }
 
-fn signature_cache() -> &'static Mutex<SignatureCache> {
-    static CACHE: OnceLock<Mutex<SignatureCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(SignatureCache::default()))
+fn signature_cache() -> &'static RwLock<SignatureCache> {
+    static CACHE: OnceLock<RwLock<SignatureCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(SignatureCache::default()))
 }
 
 const MANDATORY: Slot = Slot {
@@ -392,7 +392,7 @@ impl Signature {
         }
         let cacheable = source.len() <= SIGNATURE_CACHE_MAX_BYTES;
         if cacheable
-            && let Ok(cache) = signature_cache().lock()
+            && let Ok(cache) = signature_cache().read()
             && let Some(slots) = cache.get(source)
         {
             return Some(Self {
@@ -401,7 +401,7 @@ impl Signature {
         }
         let slots = parse_extended_slots(source)?;
         let slots = Arc::from(slots.into_boxed_slice());
-        if cacheable && let Ok(mut cache) = signature_cache().lock() {
+        if cacheable && let Ok(mut cache) = signature_cache().write() {
             cache.insert(source, Arc::clone(&slots));
         }
         Some(Self {
@@ -614,11 +614,16 @@ impl Signature {
                     )?;
                 }
                 Kind::Until(delimiter) => {
-                    let end = until_end(source, start, body.end, delimiter)?;
+                    let (stop, end) = if let Some(rest) = delimiter.strip_prefix(' ') {
+                        space_delimiter(source, start, body.end, rest)?
+                    } else {
+                        let end = until_end(source, start, body.end, delimiter)?;
+                        (end - delimiter.len(), end)
+                    };
                     visit(
                         ArgumentSlot {
                             range: start..end,
-                            body: start..end - delimiter.len(),
+                            body: start..stop,
                             slot: argument_slot,
                         },
                         true,
@@ -758,6 +763,41 @@ fn delimited_end(
     None
 }
 
+fn space_delimiter(
+    source: &str,
+    mut at: usize,
+    limit: usize,
+    rest: &str,
+) -> Option<(usize, usize)> {
+    while at < limit {
+        let byte = source.as_bytes()[at];
+        if byte == b'%' {
+            at = trivia::skip_until(source, at, limit);
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            let stop = at;
+            at += source[at..limit]
+                .bytes()
+                .take_while(u8::is_ascii_whitespace)
+                .count();
+            if source[at..limit].starts_with(rest) {
+                return Some((stop, at + rest.len()));
+            }
+            continue;
+        }
+        let end = argument_end(source, at, limit)?;
+        let word = byte == b'\\'
+            && source[at + 1..end].starts_with(|c: char| c.is_alphabetic() || c == '@');
+        at = if word {
+            trivia::skip_until(source, end, limit)
+        } else {
+            end
+        };
+    }
+    None
+}
+
 pub(super) fn until_end(
     source: &str,
     start: usize,
@@ -769,7 +809,12 @@ pub(super) fn until_end(
     }
     let mut cursor = start;
     while cursor < limit {
-        if source[cursor..limit].starts_with(delimiter) {
+        if source[cursor..limit].starts_with(delimiter)
+            && delimiter.rfind('\\').is_none_or(|last| {
+                command_at(delimiter, last).is_none_or(|(_, end)| end < delimiter.len())
+                    || matches_token(source, cursor + last, limit, &delimiter[last..])
+            })
+        {
             return Some(cursor + delimiter.len());
         }
         if source.as_bytes()[cursor] == b'}' {

@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 
 mod breaks;
 mod document_stages;
+pub(crate) mod document_trace;
 mod flush_layout;
 mod indentation;
 mod opening_line;
 mod structured_lines;
 mod table_breaks;
 mod tex_rules;
+
+use document_trace::DocumentEndWork;
 
 /// Borrowed or shared-owned representation of an input document.
 #[derive(Clone)]
@@ -231,7 +234,7 @@ pub fn project_document_close(
     opener: usize,
     config: &CompiledConfig,
 ) -> Option<usize> {
-    project_document_close_in(source, opener, 0, config)
+    project_document_close_in(source, opener, 0, source.len(), config, None)
 }
 
 fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -248,11 +251,36 @@ fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usi
         })
 }
 
-/// Whether a newly appended input segment contains a possible document terminator.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[must_use]
-pub(crate) fn has_document_end(segment: &str) -> bool {
-    segment.contains("document") && document_ends(segment, 0).next().is_some()
+/// File-local literal document terminators and the input bytes scanned to build the index.
+pub(crate) struct DocumentEndIndex {
+    candidates: Vec<(usize, usize)>,
+    scan_bytes: usize,
+}
+
+impl DocumentEndIndex {
+    pub(crate) fn candidates(&self) -> &[(usize, usize)] {
+        &self.candidates
+    }
+
+    pub(crate) const fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    pub(crate) const fn scan_bytes(&self) -> usize {
+        self.scan_bytes
+    }
+
+    pub(crate) const fn storage_bytes(&self) -> usize {
+        self.candidates.capacity() * std::mem::size_of::<(usize, usize)>()
+    }
+}
+
+/// Index literal document terminators once for reuse across project prefixes.
+pub(crate) fn document_end_candidates(source: &str) -> DocumentEndIndex {
+    DocumentEndIndex {
+        candidates: document_ends(source, 0).collect(),
+        scan_bytes: source.len(),
+    }
 }
 
 /// Validate only new candidates, using the entire expanded prefix for reader context.
@@ -261,11 +289,53 @@ pub(crate) fn project_document_close_in(
     source: &str,
     opener: usize,
     start: usize,
+    close_limit: usize,
     config: &CompiledConfig,
+    work: Option<&mut DocumentEndWork>,
 ) -> Option<usize> {
-    let (_, model) = document_prefix(source, &DocumentInput::Borrowed(source), config, start)?;
+    let mut work = work;
+    let started = work.as_ref().map(|_| Instant::now());
+    let candidates = document_end_candidates(source);
+    if let Some(work) = work.as_deref_mut() {
+        work.record_candidate_rescan(
+            candidates.scan_bytes(),
+            candidates.candidate_count(),
+            started.map(|started| started.elapsed()),
+        );
+    }
+    project_document_close_in_indexed(
+        source,
+        opener,
+        start,
+        candidates.candidates(),
+        close_limit,
+        config,
+        work,
+    )
+}
+
+/// Validate indexed candidates against the expanded project prefix.
+#[must_use]
+pub(crate) fn project_document_close_in_indexed(
+    source: &str,
+    opener: usize,
+    start: usize,
+    candidates: &[(usize, usize)],
+    close_limit: usize,
+    config: &CompiledConfig,
+    work: Option<&mut DocumentEndWork>,
+) -> Option<usize> {
+    let (_, model) = document_prefix(
+        source,
+        &DocumentInput::Borrowed(source),
+        config,
+        start,
+        Some(candidates),
+        work,
+    )?;
     let block = root_document(&model)?;
-    (block.begin.start == opener && !block.end.is_empty()).then_some(block.end.end)
+    (block.begin.start == opener && !block.end.is_empty() && block.end.end <= close_limit)
+        .then_some(block.end.end)
 }
 
 /// A document terminator inside a macro, example or verbatim block cannot
@@ -275,7 +345,10 @@ fn document_prefix(
     input: &DocumentInput<'_>,
     config: &CompiledConfig,
     start: usize,
+    candidates: Option<&[(usize, usize)]>,
+    work: Option<&mut DocumentEndWork>,
 ) -> Option<(usize, crate::source_model::SourceModel)> {
+    let mut work = work;
     if !source.contains(r"\documentclass") {
         return None;
     }
@@ -287,7 +360,20 @@ fn document_prefix(
             usize::from(source[end..].starts_with('\n'))
         }
     };
-    let (_, last) = document_ends(source, start).last()?;
+    let indexed_candidates = candidates.is_some();
+    let discovered;
+    let candidates = if let Some(candidates) = candidates {
+        candidates
+    } else {
+        // The ordinary single-document path only needs the final candidate
+        // for its fast validation. Materialize all candidates only if the
+        // parser later needs to inspect unparseable trailing input.
+        discovered = vec![document_ends(source, start).last()?];
+        discovered.as_slice()
+    };
+    let first = candidates.partition_point(|(at, _)| *at < start);
+    let candidates = &candidates[first..];
+    let (_, last) = candidates.last().copied()?;
     // Include the remainder of the last candidate's physical line. A short
     // verbatim reader can close immediately after the apparent terminator.
     let limit = if last >= content_end {
@@ -298,16 +384,34 @@ fn document_prefix(
     if start > 0 {
         // Skip structural and semantic analysis when the reader scan already
         // accounts for every apparent terminator in the new segment.
-        if let Ok(ranges) = syntax::declaration_export_protection(
+        let started = work.as_ref().map(|_| Instant::now());
+        let ranges = syntax::declaration_export_protection(
             &source[..limit],
             &config.config,
             Some(config.compiled_syntax()),
-        ) && document_ends(source, start).all(|(at, _)| syntax::is_protected(at, &ranges))
+        );
+        if let Some(work) = work.as_deref_mut() {
+            work.record_protection_scan(limit, started.map(|started| started.elapsed()));
+        }
+        if let Ok(ranges) = ranges
+            && candidates
+                .iter()
+                .all(|(at, _)| syntax::is_protected(*at, &ranges))
         {
+            if let Some(work) = work.as_deref_mut() {
+                work.record_local_skip(candidates.len());
+            }
             return None;
         }
     }
+    if let Some(work) = work.as_deref_mut() {
+        work.record_project_fallback();
+    }
+    let started = work.as_ref().map(|_| Instant::now());
     let model = input.analyze(&source[..limit], config);
+    if let Some(work) = work.as_deref_mut() {
+        work.record_model_scan(limit, started.map(|started| started.elapsed()));
+    }
     if let Some(close) = root_document(&model).map(|block| &block.end)
         && source[close.clone()].starts_with(r"\end")
         && matches!(syntax::env_after_command(source, "end", close.start + 4),
@@ -321,7 +425,11 @@ fn document_prefix(
         if tail == limit {
             return Some((limit, model));
         }
+        let started = work.as_ref().map(|_| Instant::now());
         let prefix = input.analyze(&source[..tail], config);
+        if let Some(work) = work.as_deref_mut() {
+            work.record_model_scan(tail, started.map(|started| started.elapsed()));
+        }
         if root_document(&prefix).map(|block| &block.end) == Some(close) {
             return Some((tail, prefix));
         }
@@ -330,7 +438,14 @@ fn document_prefix(
     // A real document may be followed by unparseable material. Validate its
     // prefix independently, keeping reader spans from the untruncated line.
     let protected = model.lexical_protection();
-    for (at, end) in document_ends(source, start).filter(|(_, end)| *end < content_end) {
+    let fallback_candidates;
+    let candidates = if indexed_candidates {
+        candidates
+    } else {
+        fallback_candidates = document_ends(source, start).collect::<Vec<_>>();
+        &fallback_candidates
+    };
+    for &(at, end) in candidates.iter().filter(|(_, end)| *end < content_end) {
         let i = protected.partition_point(|r| r.end <= at);
         if protected
             .get(i)
@@ -339,7 +454,11 @@ fn document_prefix(
             continue;
         }
         let tail = prefix_end(end);
+        let started = work.as_ref().map(|_| Instant::now());
         let prefix = input.analyze(&source[..tail], config);
+        if let Some(work) = work.as_deref_mut() {
+            work.record_model_scan(tail, started.map(|started| started.elapsed()));
+        }
         if root_document(&prefix).map(|block| &block.end) == Some(&(at..end)) {
             return Some((tail, prefix));
         }
@@ -407,7 +526,8 @@ pub(crate) fn apply_pangu_only(
     let pangu =
         CompiledConfig::new(settings).map_err(|error| FormatError::Syntax(error.to_string()))?;
     let input = DocumentInput::Borrowed(source);
-    let end = document_prefix(source, &input, &pangu, 0).map_or(source.len(), |(end, _)| end);
+    let end =
+        document_prefix(source, &input, &pangu, 0, None, None).map_or(source.len(), |(end, _)| end);
     let mut parsing = ParseContext::new(&pangu);
     let mut edits =
         crate::wrap::prose_spacing(&source[..end], &pangu, &mut parsing, true, true)?.edits;
@@ -449,7 +569,7 @@ fn format_document_impl(
             _ => source,
         };
         let (end, model) = (kind == FileKind::Tex)
-            .then(|| document_prefix(source, &input, config, 0))
+            .then(|| document_prefix(source, &input, config, 0, None, None))
             .flatten()
             .unwrap_or_else(|| (source.len(), input.analyze(source, config)));
         (end, Some(model))

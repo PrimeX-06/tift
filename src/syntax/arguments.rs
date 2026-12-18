@@ -625,8 +625,8 @@ pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
 
 /// Literal primitive delimiters share the xparse boundary representation.
 /// A one-token prefix can open the first slot; following slots end at their
-/// declared token sequence. Catcode-dependent and whitespace delimiters stay
-/// unknown so the reader cannot change their meaning.
+/// declared token sequence. A terminal blank alone remains ambiguous in
+/// declarations whose surrounding syntax mode is unavailable here.
 pub fn parameter_signature(parameter_text: &str) -> Option<String> {
     let uncommented;
     let parameter_text = if parameter_text.contains('%') {
@@ -637,6 +637,10 @@ pub fn parameter_signature(parameter_text: &str) -> Option<String> {
                 cursor += parameter_text[cursor..]
                     .find('\n')
                     .map_or(parameter_text.len() - cursor, |at| at + 1);
+                cursor += parameter_text[cursor..]
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
             } else if let Some((_, end)) = syntax::command_at(parameter_text, cursor) {
                 output.push_str(&parameter_text[cursor..end]);
                 cursor = end;
@@ -699,9 +703,20 @@ pub fn parameter_signature(parameter_text: &str) -> Option<String> {
             signature.push(' ');
         } else if delimiter.is_empty() {
             signature.push_str("m ");
-        } else if literal(delimiter) {
+        } else if literal(delimiter)
+            || (index + 1 < parameters.len()
+                && delimiter.starts_with(' ')
+                && !delimiter
+                    .trim_start_matches(' ')
+                    .contains([' ', '\t', '\r', '\n', '{', '}', '#', '%', '\\']))
+        {
             signature.push_str("u{");
-            signature.push_str(delimiter);
+            if delimiter.starts_with(' ') {
+                signature.push(' ');
+                signature.push_str(delimiter.trim_start_matches(' '));
+            } else {
+                signature.push_str(delimiter);
+            }
             signature.push_str("} ");
         } else {
             return None;

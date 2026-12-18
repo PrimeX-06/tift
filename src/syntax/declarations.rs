@@ -71,9 +71,8 @@ pub struct DeclarationIndex {
 #[derive(Clone)]
 struct ProtectionSnapshot {
     end: usize,
-    digest: blake3::Hash,
     ranges: Arc<Vec<Range<usize>>>,
-    plain_append: bool,
+    checkpoint: super::protection_checkpoint::ProtectionCheckpoint,
 }
 
 struct SuppliedProtection {
@@ -161,8 +160,18 @@ impl InferredSettings {
     }
 }
 
-pub(super) fn plain_protection_text(text: &str) -> bool {
-    !text.contains(['\\', '%', '^', '`', '!', '{', '}', '[', ']'])
+pub(super) fn checkpoint_config_supported(config: &Config) -> bool {
+    syntax::declaration_reuse_config_supported(config)
+        && config.syntax.environment_aliases.is_empty()
+        && config.syntax.inferred_environment_aliases.is_empty()
+        && config.syntax.environment_alias_events.is_empty()
+        && config.syntax.environment_argument_events.is_empty()
+        && config.syntax.verbatim_environment_events.is_empty()
+        && config.syntax.package_load_events.is_empty()
+        && config.syntax.command_import_events.is_empty()
+        && config.syntax.column_import_events.is_empty()
+        && config.syntax.entry_short_verbs.is_empty()
+        && config.syntax.special.is_empty()
 }
 
 const fn has_reader_events(syntax: &SyntaxConfig) -> bool {
@@ -171,66 +180,6 @@ const fn has_reader_events(syntax: &SyntaxConfig) -> bool {
         || !syntax.command_import_events.is_empty()
         || !syntax.environment_alias_events.is_empty()
         || !syntax.environment_argument_events.is_empty()
-}
-
-fn after_plain_definition<'a>(source: &'a str, config: &Config) -> Option<&'a str> {
-    let (name @ ("newcommand" | "renewcommand" | "providecommand" | "def"), end) =
-        syntax::command_at(source, 0)?
-    else {
-        return None;
-    };
-    if config.syntax.commands.contains_key(name)
-        || config.protect.commands.iter().any(|cmd| cmd == name)
-    {
-        return None;
-    }
-    let header = &source[end..];
-    let header = if name == "def" {
-        header
-    } else {
-        header.strip_prefix('{')?
-    };
-    let (target, end) = syntax::command_at(header, 0)?;
-    if !target.bytes().all(|byte| byte.is_ascii_alphabetic())
-        || !super::declaration_ordinary_binding_name(target)
-    {
-        return None;
-    }
-    let mut tail = &header[end..];
-    if name == "def" {
-        while let [b'#', b'1'..=b'9', ..] = tail.as_bytes() {
-            tail = &tail[2..];
-        }
-    } else {
-        tail = tail.strip_prefix('}')?;
-        if let [b'[', b'0'..=b'9', b']', ..] = tail.as_bytes() {
-            tail = &tail[3..];
-        }
-    }
-    let (body, rest) = tail.strip_prefix('{')?.split_once('}')?;
-    plain_protection_text(body).then_some(rest)
-}
-
-pub(super) fn plain_protection_boundary(mut source: &str, config: &Config) -> bool {
-    let syntax = &config.syntax;
-    if !syntax::declaration_reuse_config_supported(config)
-        || has_reader_events(syntax)
-        || !syntax.environment_aliases.is_empty()
-        || !syntax.inferred_environment_aliases.is_empty()
-        || !(source.is_empty() || source.ends_with('\n'))
-    {
-        return false;
-    }
-    while let Some(at) = source.find('\\') {
-        if !plain_protection_text(&source[..at]) {
-            return false;
-        }
-        let Some(rest) = after_plain_definition(&source[at..], config) else {
-            return false;
-        };
-        source = rest;
-    }
-    plain_protection_text(source)
 }
 
 pub(super) struct ProtectionConfig {
@@ -326,8 +275,7 @@ impl DeclarationIndex {
                     .is_some_and(|output| output.commands.contains_key(loader))
         };
         if let Some(previous) = previous
-            && previous.end == source.len()
-            && previous.digest == blake3::hash(source.as_bytes())
+            && previous.checkpoint.is_exact(source, config)
         {
             return Some(previous_shadow());
         }
@@ -347,7 +295,10 @@ impl DeclarationIndex {
                 .selected
                 .keys()
                 .all(|(environment, _)| !environment)
-            && blake3::hash(&source.as_bytes()[..previous.end]) == previous.digest
+            && previous
+                .checkpoint
+                .validate_append(source, previous.end, config)
+                .is_some()
             && previous.reader_prefix_matches(source, &offer.ranges)
         {
             (&source[previous.end..], previous_shadow())
@@ -508,19 +459,11 @@ impl DeclarationIndex {
     /// settings.
     #[doc(hidden)]
     #[must_use]
-    pub fn protected_prefix(&self, source: &str) -> Option<&[Range<usize>]> {
+    pub fn protected_prefix(&self, source: &str, config: &Config) -> Option<&[Range<usize>]> {
         let snapshot = self.protection.as_ref()?;
-        let suffix = source.get(snapshot.end..)?;
-        if !(suffix.is_empty()
-            || snapshot.plain_append
-                && suffix
-                    .bytes()
-                    .all(|byte| matches!(byte, b'\n' | b'\r' | b' ' | b'\t')))
-        {
-            return None;
-        }
-        (blake3::hash(&source.as_bytes()[..snapshot.end]) == snapshot.digest)
-            .then_some(snapshot.ranges.as_slice())
+        (snapshot.checkpoint.config.matches(config)
+            && snapshot.checkpoint.resumes_whitespace(source))
+        .then_some(snapshot.checkpoint.ranges.as_slice())
     }
 }
 
@@ -551,10 +494,12 @@ struct DeclarationProtection<'a> {
     source: &'a str,
     config: &'a Config,
     digest: Option<blake3::Hash>,
+    hasher: Option<blake3::Hasher>,
     previous: Option<ProtectionSnapshot>,
     supplied: Option<Arc<SuppliedProtection>>,
     compiled: Option<Arc<CompiledSyntax>>,
     incremental: bool,
+    append_plan: Option<super::protection_checkpoint::AppendPlan<'a>>,
 }
 
 impl<'a> DeclarationProtection<'a> {
@@ -585,33 +530,34 @@ impl<'a> DeclarationProtection<'a> {
             None
         };
         let mut previous = index.as_mut().and_then(|index| index.protection.take());
+        let mut append_plan = None;
+        let mut hasher = None;
         let digest = index.as_ref().map(|_| {
-            let mut hash = blake3::Hasher::new();
             if let Some(snapshot) = &previous
-                && let Some(suffix) = source.get(snapshot.end..)
+                && let Some(validated) =
+                    snapshot
+                        .checkpoint
+                        .validate_append(source, snapshot.end, config)
             {
-                hash.update(&source.as_bytes()[..snapshot.end]);
-                if hash.finalize() != snapshot.digest {
-                    previous = None;
-                }
-                hash.update(suffix.as_bytes());
+                let digest = validated.digest();
+                hasher = Some(validated.hasher());
+                append_plan = validated.plan(config);
+                digest
             } else {
                 previous = None;
+                let mut hash = blake3::Hasher::new();
                 hash.update(source.as_bytes());
+                let digest = hash.finalize();
+                hasher = Some(hash);
+                digest
             }
-            hash.finalize()
         });
         if previous.is_none()
             && let Some(index) = index.as_mut()
         {
             index.markers = Arc::default();
         }
-        let protection_incremental = previous.as_ref().is_some_and(|snapshot| {
-            snapshot.plain_append
-                && source
-                    .get(snapshot.end..)
-                    .is_some_and(|suffix| !suffix.is_empty() && plain_protection_text(suffix))
-        });
+        let protection_incremental = append_plan.is_some();
         let supplied = supplied.filter(|offer| {
             offer.end == source.len()
                 && Some(offer.digest) == digest
@@ -622,10 +568,12 @@ impl<'a> DeclarationProtection<'a> {
             source,
             config,
             digest,
+            hasher,
             previous,
             supplied,
             compiled,
             incremental: protection_incremental,
+            append_plan,
         }
     }
 
@@ -637,8 +585,24 @@ impl<'a> DeclarationProtection<'a> {
         let config = self.config;
         if let Some(offer) = &self.supplied {
             Ok(Arc::clone(&offer.ranges))
-        } else if let Some(snapshot) = self.previous.as_ref().filter(|_| self.incremental) {
-            Ok(Arc::clone(&snapshot.ranges))
+        } else if let Some(plan) = &self.append_plan {
+            let suffix = plan.suffix();
+            let previous = self
+                .previous
+                .as_ref()
+                .expect("append plans require a prior checkpoint");
+            if plan.scan_bytes() == 0 {
+                return Ok(Arc::clone(&previous.ranges));
+            }
+            super::protected_ranges_indexed(
+                suffix,
+                config,
+                self.compiled.as_deref(),
+                Some(&mut Vec::new()),
+                super::ReaderScan::default(),
+                None,
+            )
+            .map(|suffix_ranges| plan.ranges(&previous.ranges, &suffix_ranges))
         } else if let Some(index) = index {
             if source.len() < 32 * 1024 {
                 return syntax::declaration_export_protection(
@@ -664,38 +628,56 @@ impl<'a> DeclarationProtection<'a> {
         }
     }
 
-    fn snapshot(&self, ranges: Arc<Vec<Range<usize>>>) -> ProtectionSnapshot {
+    fn snapshot(&mut self, ranges: Arc<Vec<Range<usize>>>) -> ProtectionSnapshot {
         let source = self.source;
+        let digest = self.digest.expect("only indexed scans publish protection");
+        let settings = self
+            .previous
+            .as_ref()
+            .map(|previous| Arc::clone(&previous.checkpoint.config))
+            .filter(|settings| settings.matches(self.config))
+            .unwrap_or_else(|| Arc::new(self.config.into()));
+        let checkpoint = self.append_plan.take().map_or_else(
+            || {
+                super::protection_checkpoint::ProtectionCheckpoint::scanned(
+                    source,
+                    digest,
+                    self.config,
+                    Arc::clone(&settings),
+                    Arc::clone(&ranges),
+                    self.hasher
+                        .take()
+                        .expect("only indexed scans publish protection"),
+                )
+            },
+            |plan| plan.finish(Arc::clone(&settings), Arc::clone(&ranges)),
+        );
         ProtectionSnapshot {
             end: source.len(),
-            digest: self.digest.expect("only indexed scans publish protection"),
-            plain_append: ranges.last().is_none_or(|range| range.end < source.len())
-                && (if self.incremental {
-                    source.ends_with('\n')
-                } else {
-                    let checked = self
-                        .previous
-                        .as_ref()
-                        .filter(|snapshot| snapshot.plain_append)
-                        .map_or(0, |snapshot| snapshot.end);
-                    plain_protection_boundary(&source[checked..], self.config)
-                }),
             ranges,
+            checkpoint,
         }
     }
 
     fn without_declarations(
-        &self,
+        &mut self,
         reuse: bool,
         mut index: Option<&mut DeclarationIndex>,
     ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
         let source = self.source;
         let config = self.config;
         let validate_protection = syntax::declaration_protection_validation_needed(source, config);
-        let needs_protection_scan = self.supplied.is_none() && !self.incremental;
         if let Some(index) = index.as_mut() {
             index.last_protection_scan_bytes =
-                usize::from(needs_protection_scan && (validate_protection || reuse)) * source.len();
+                if self.supplied.is_some() || !(validate_protection || reuse) {
+                    0
+                } else if self.incremental {
+                    self.append_plan
+                        .as_ref()
+                        .map_or(0, super::protection_checkpoint::AppendPlan::scan_bytes)
+                } else {
+                    source.len()
+                };
         }
         // The original no-declaration inference only validates protection
         // when requested by its established gate. Conservative false metadata
@@ -1183,7 +1165,7 @@ fn infer_declaration_config_impl(
     mut index: Option<&mut DeclarationIndex>,
     exports: Option<ExportRequest<'_>>,
 ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-    let protection = DeclarationProtection::prepare(source, config, index.as_deref_mut());
+    let mut protection = DeclarationProtection::prepare(source, config, index.as_deref_mut());
     let indexed = index.is_some();
     let was_reusable = index
         .as_deref_mut()
@@ -1192,8 +1174,16 @@ fn infer_declaration_config_impl(
         return protection.without_declarations(reuse, index);
     }
     if let Some(index) = index.as_mut() {
-        index.last_protection_scan_bytes =
-            usize::from(protection.supplied.is_none() && !protection.incremental) * source.len();
+        index.last_protection_scan_bytes = if protection.supplied.is_some() {
+            0
+        } else if protection.incremental {
+            protection
+                .append_plan
+                .as_ref()
+                .map_or(0, super::protection_checkpoint::AppendPlan::scan_bytes)
+        } else {
+            source.len()
+        };
     }
     let protected = protection.ranges(index.as_deref_mut())?;
     let boundary = if reuse {

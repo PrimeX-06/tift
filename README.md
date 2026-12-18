@@ -70,7 +70,7 @@ tift 0.2.9 took **20 ms** to check the *Web Scraping with R* slides, **141 ms** 
 | [Grammatical Theory references](https://github.com/langsci/25/blob/59eec1d2f610ef92a57aee8dddba66df82047677/gt.bib) | 1 | 13 | 12–30 |
 | [WALS Online](https://github.com/cldf-datasets/wals/blob/81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd/cldf/sources.bib) | 1 | 25 | 23–28 |
 
-Each row is one `tift --check` invocation in the original project directory, with one worker and tift's configuration files and cache disabled. After one warm-up per workload, the [benchmark runner](performance/authored_works.py) ran seven measured passes in varying order on a Core i9-14900HX. The range is the fastest to slowest of those seven checks. The median total sums each measured pass's CLI times. Downloading and unpacking the pinned sources are outside the timer.
+Each row is one `tift --check` invocation in the original project directory, with one worker and tift's configuration files and cache disabled. The published table above used seven measured passes in varying order on a Core i9-14900HX. New formal runs use ten measured passes after one warm-up per workload. The range is the fastest to slowest measured check. The median total sums each measured pass's CLI times. Downloading and unpacking the pinned sources are outside the timer.
 
 ```sh
 python performance/authored_works.py --mode formal --tift path/to/tift

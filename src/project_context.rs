@@ -159,6 +159,9 @@ impl SourceSlot {
                 Arc::new(ImportSource {
                     text: Arc::clone(&source.text),
                     candidates: input_candidates(&source.text).collect(),
+                    may_contain_document_end: source.text.contains("document")
+                        && source.text.contains(r"\end"),
+                    document_end_index: OnceLock::new(),
                     loaders: OnceLock::new(),
                 })
             }),
@@ -189,6 +192,10 @@ impl SourceSlot {
                         .iter()
                         .map(|input| input.name.capacity())
                         .sum::<usize>()
+                    + source
+                        .document_end_index
+                        .get()
+                        .map_or(0, |index| index.storage_bytes())
             });
             total.saturating_add(decoded).saturating_add(imports)
         })
@@ -259,10 +266,21 @@ impl SourceWindow {
 struct ImportSource {
     text: Arc<String>,
     candidates: Vec<Input>,
+    may_contain_document_end: bool,
+    document_end_index: OnceLock<Arc<crate::layout::DocumentEndIndex>>,
     loaders: OnceLock<HashMap<usize, (String, usize)>>,
 }
 
 impl ImportSource {
+    fn document_end_index(&self) -> (&Arc<crate::layout::DocumentEndIndex>, bool) {
+        let mut initialized = false;
+        let index = self.document_end_index.get_or_init(|| {
+            initialized = true;
+            Arc::new(crate::layout::document_end_candidates(&self.text))
+        });
+        (index, initialized)
+    }
+
     fn loader_at(&self, start: usize) -> Option<&(String, usize)> {
         self.loaders
             .get_or_init(|| crate::source_model::SourceModel::loader_occurrences(&self.text))
@@ -1643,6 +1661,10 @@ struct PendingLoader {
 
 struct InputFrame {
     document_end: Option<ProjectDocumentEnd>,
+    document_end_checked: usize,
+    document_end_candidate_cursor: usize,
+    document_end_index: Option<Arc<crate::layout::DocumentEndIndex>>,
+    document_end_pending: Vec<usize>,
     short_verbs: Option<Vec<char>>,
     path: PathBuf,
     file: Arc<ImportSource>,
@@ -1970,7 +1992,7 @@ impl InputGraph {
                     } else {
                         preview
                             .unwrap_or(&self.declaration_index)
-                            .protected_prefix(&self.source)
+                            .protected_prefix(&self.source, config)
                     };
                     let run = self.protection_run.as_ref();
                     let borrowed = protection
@@ -1989,7 +2011,7 @@ impl InputGraph {
                         metrics.export_ahead_hits +=
                             usize::from(borrowed.is_some() || ahead.is_some());
                         metrics.export_input_bytes += self.source.len();
-                        metrics.record_export_index(&self.export_index);
+                        metrics.record_export_index(&self.export_index, self.source.len());
                         if protection.is_none() {
                             metrics.export_protection_input_bytes += self.source.len();
                         }
@@ -2623,7 +2645,7 @@ impl InputGraph {
             metrics.export_input_bytes += self.source.len();
             metrics.export_ahead_hits += usize::from(ahead);
             metrics.export_protection_input_bytes += usize::from(!ahead) * self.source.len();
-            metrics.record_export_index(&self.export_index);
+            metrics.record_export_index(&self.export_index, self.source.len());
             metrics.export_elapsed += elapsed;
         }
         self.source.full.truncate(end);
@@ -2654,7 +2676,7 @@ impl InputGraph {
             if let Some(exports) = exports {
                 self.inferred_exports = Some((self.source.len(), Arc::new(exports)));
                 if let Some(metrics) = &mut self.metrics {
-                    metrics.record_export_index(&self.export_index);
+                    metrics.record_export_index(&self.export_index, self.source.len());
                 }
             }
             result
@@ -3115,6 +3137,10 @@ impl InputFrame {
             .flatten();
         Self {
             document_end: None,
+            document_end_checked: 0,
+            document_end_candidate_cursor: 0,
+            document_end_index: None,
+            document_end_pending: Vec::new(),
             short_verbs: graph
                 .has_short_verbs
                 .then(|| short_verbs(&graph.source, config))
@@ -3445,22 +3471,160 @@ impl InputFrame {
 }
 
 impl InputFrame {
-    fn find_document_end(&mut self, limit: usize, config: &CompiledConfig, graph: &InputGraph) {
+    fn find_document_end(&mut self, limit: usize, config: &CompiledConfig, graph: &mut InputGraph) {
+        let started = graph.metrics.as_ref().map(|_| Instant::now());
+        let mut work = graph
+            .metrics
+            .as_ref()
+            .map(|_| crate::layout::document_trace::DocumentEndWork::default());
+        self.find_document_end_inner(limit, config, graph, work.as_mut());
+        if let Some(mut work) = work {
+            work.record_call(started.map(|started| started.elapsed()));
+            if let Some(metrics) = graph.metrics.as_mut() {
+                metrics.record_document_end(work);
+            }
+        }
+    }
+
+    fn find_document_end_inner(
+        &mut self,
+        limit: usize,
+        config: &CompiledConfig,
+        graph: &InputGraph,
+        mut work: Option<&mut crate::layout::document_trace::DocumentEndWork>,
+    ) {
         let Some(opener) = graph.preamble_end else {
             return;
         };
         let Some(segment) = self.file.text.get(self.cursor..limit) else {
             return;
         };
-        if !crate::layout::has_document_end(segment) {
+        let checked = self.document_end_checked.max(self.cursor);
+        if checked > limit || segment.get(checked - self.cursor..).is_none() {
             return;
         }
+        let candidate_started = work.as_ref().map(|_| Instant::now());
+        let mut candidate_scan_bytes = 0;
+        if self.document_end_index.is_none() {
+            let new_segment = &segment[checked - self.cursor..];
+            // Most input files contain ordinary environment terminators. Keep
+            // the cheap document-name guard before building the file-wide
+            // candidate index; indexing every ordinary end command made the
+            // project path slower for files that cannot contain a document end.
+            if !self.file.may_contain_document_end || !new_segment.contains(r"\end") {
+                // Keep enough overlap for a control word split across two
+                // loader slices. Once the introducer is seen, the file index
+                // handles any amount of trivia before the environment name.
+                self.document_end_checked = limit.saturating_sub(r"\end".len() - 1).max(checked);
+                return;
+            }
+            let (index, built) = self.file.document_end_index();
+            if built {
+                candidate_scan_bytes = index.scan_bytes();
+                debug_assert_eq!(index.candidate_count(), index.candidates().len());
+            }
+            self.document_end_index = Some(Arc::clone(index));
+        }
+        let index = Arc::clone(
+            self.document_end_index
+                .as_ref()
+                .expect("document-end index initialized"),
+        );
+        let candidates = index.candidates();
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        let mut reader_waiting = Vec::new();
+        for candidate in self.document_end_pending.drain(..) {
+            let (_, end) = candidates[candidate];
+            if end <= limit {
+                if document_end_reader_end(&self.file.text, end) <= limit {
+                    ready.push(candidate);
+                } else {
+                    reader_waiting.push(candidate);
+                }
+            } else {
+                pending.push(candidate);
+            }
+        }
+        while self.document_end_candidate_cursor < candidates.len()
+            && candidates[self.document_end_candidate_cursor].0 < limit
+        {
+            let candidate = self.document_end_candidate_cursor;
+            self.document_end_candidate_cursor += 1;
+            let (at, end) = candidates[candidate];
+            if at < checked && end <= checked {
+                continue;
+            }
+            if end <= limit {
+                if document_end_reader_end(&self.file.text, end) <= limit {
+                    ready.push(candidate);
+                } else {
+                    reader_waiting.push(candidate);
+                }
+            } else {
+                pending.push(candidate);
+            }
+        }
+        // Keep a candidate pending until the complete physical line is part
+        // of the executed prefix. A short verb may close after the apparent
+        // terminator; lookahead beyond the loader cut cannot establish that
+        // the candidate is safe to commit.
+        pending.extend(reader_waiting);
+        let validation_limit = limit;
+        self.document_end_pending = pending;
+        self.document_end_checked = limit;
+        if let Some(work) = work.as_deref_mut() {
+            work.record_candidate_scan(
+                candidate_scan_bytes,
+                ready.len(),
+                candidate_started.map(|started| started.elapsed()),
+            );
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let Some(validation_segment) = self.file.text.get(self.cursor..validation_limit) else {
+            return;
+        };
         let mut expanded = graph.source.to_string();
         let offset = expanded.len();
-        expanded.push_str(segment);
-        if let Some(close) =
-            crate::layout::project_document_close_in(&expanded, opener, offset, config)
-            && close > offset
+        expanded.push_str(validation_segment);
+        if ready
+            .iter()
+            .any(|&candidate| candidates[candidate].0 < checked)
+        {
+            if let Some(close) = crate::layout::project_document_close_in(
+                &expanded,
+                opener,
+                0,
+                offset + limit - self.cursor,
+                config,
+                work,
+            ) && close > offset
+            {
+                let local_end = self.cursor + close - offset;
+                self.document_end = Some(ProjectDocumentEnd::Child(local_end));
+                self.file_endinput = Some(local_end);
+            }
+            return;
+        }
+        let indexed: Vec<_> = ready
+            .iter()
+            .map(|&candidate| {
+                let (at, end) = candidates[candidate];
+                (offset + at - self.cursor, offset + end - self.cursor)
+            })
+            .collect();
+        let start = offset + checked - self.cursor;
+        if let Some(close) = crate::layout::project_document_close_in_indexed(
+            &expanded,
+            opener,
+            start,
+            &indexed,
+            offset + limit - self.cursor,
+            config,
+            work,
+        ) && close > offset
         {
             let local_end = self.cursor + close - offset;
             self.document_end = Some(ProjectDocumentEnd::Child(local_end));
@@ -3500,6 +3664,11 @@ impl InputFrame {
             return;
         }
         let after = graph.versions.record(&mut graph.version_snapshot, after);
+        // Equal exported facts retain their version even when snapshot
+        // allocation changed. Do not propagate an empty loader event.
+        if before == after {
+            return;
+        }
         self.imports.push(LoaderChange {
             at: input.span.end,
             loader: self.file.loader_at(input.span.start).cloned(),
@@ -3968,6 +4137,10 @@ fn wrapper_chapter_call(graph: &PreparedGraph, path: &Path, config: &Config) -> 
 
 fn mentions_short_verbs(source: &str) -> bool {
     source.contains("ShortVerb") || source.contains("ShortInline")
+}
+
+fn document_end_reader_end(source: &str, candidate_end: usize) -> usize {
+    syntax::line_end(source, candidate_end)
 }
 
 fn short_verbs(prefix: &str, config: &Config) -> Option<Vec<char>> {

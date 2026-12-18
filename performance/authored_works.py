@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Benchmark tift on 14 authored works from 13 pinned public repositories (Python 3.10+).
 
-verify checks the corpus without invoking tift. formal measures seven passes after
+verify checks the corpus without invoking tift. formal measures ten passes after
 one warm-up; local defaults to five measured passes and accepts --runs/--threads.
 Each pass launches one read-only process per work, serially, in a deterministic
 order. Times are wall-clock milliseconds including CLI startup. Per-work ranges
@@ -236,7 +236,7 @@ def benchmark(args, binary, roots, report, work):
     threads = str(args.threads)
     flags = ["--check", "--no-cache", "--no-config", "--threads", threads]
     env = dict(os.environ, RAYON_NUM_THREADS=threads, TMP=str(work), TEMP=str(work), TMPDIR=str(work))
-    measured = 7 if args.mode == "formal" else args.runs or 5
+    measured = 10 if args.mode == "formal" else args.runs or 5
     report.update(binary=str(binary), binary_sha256=sha(binary), flags=flags, RAYON_NUM_THREADS=threads,
                   warmups=1, measured=measured, concurrent_cli=1, passes=[])
     report["version"] = subprocess.check_output([binary, "--version"], cwd=work, env=env, text=True, timeout=30).strip()

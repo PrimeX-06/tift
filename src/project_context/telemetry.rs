@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::layout::document_trace::DocumentEndWork;
+
 use super::InputGraph;
 
 macro_rules! project_metrics {
@@ -41,6 +43,9 @@ project_metrics! {
     export_input_bytes: usize,
     export_lexed_bytes: usize,
     export_resumed_prefix_bytes: usize,
+    export_semantic_replay_input_bytes: usize,
+    export_checkpoint_hits: usize,
+    export_full_replay_calls: usize,
     export_protection_input_bytes: usize,
     ahead_cuts: usize,
     ahead_bytes: usize,
@@ -52,15 +57,78 @@ project_metrics! {
     prefix_preview_calls: usize,
     prefix_input_bytes: usize,
     prefix_elapsed: Duration,
+    document_end_calls: usize,
+    document_end_indexed_candidates: usize,
+    document_end_locally_skipped: usize,
+    document_end_project_fallbacks: usize,
+    document_end_elapsed: Duration,
+    document_end_candidate_index_lookups: usize,
+    document_end_candidate_index_build_bytes: usize,
+    document_end_candidate_elapsed: Duration,
+    document_end_candidate_rescan_calls: usize,
+    document_end_candidate_rescan_bytes: usize,
+    document_end_candidate_rescan_candidates: usize,
+    document_end_candidate_rescan_elapsed: Duration,
+    document_end_protection_calls: usize,
+    document_end_protection_full_replay_calls: usize,
+    document_end_protection_full_replay_bytes: usize,
+    document_end_protection_full_replay_elapsed: Duration,
+    document_end_model_calls: usize,
+    document_end_model_full_replay_calls: usize,
+    document_end_model_full_replay_bytes: usize,
+    document_end_model_full_replay_elapsed: Duration,
 }
 
 impl ProjectMetrics {
-    pub(super) const fn record_export_index(
+    pub(super) fn record_document_end(&mut self, work: DocumentEndWork) {
+        self.document_end_calls += work.calls;
+        self.document_end_indexed_candidates += work.indexed_candidates;
+        self.document_end_locally_skipped += work.locally_skipped;
+        self.document_end_project_fallbacks += work.project_fallbacks;
+        add_elapsed(&mut self.document_end_elapsed, work.elapsed);
+
+        self.document_end_candidate_index_lookups += work.candidate_index_lookups;
+        self.document_end_candidate_index_build_bytes += work.candidate_index_build_bytes;
+        add_elapsed(
+            &mut self.document_end_candidate_elapsed,
+            work.candidate_index_elapsed,
+        );
+        self.document_end_candidate_rescan_calls += work.candidate_rescan_calls;
+        self.document_end_candidate_rescan_bytes += work.candidate_rescan_bytes;
+        self.document_end_candidate_rescan_candidates += work.candidate_rescan_candidates;
+        add_elapsed(
+            &mut self.document_end_candidate_rescan_elapsed,
+            work.candidate_rescan_elapsed,
+        );
+
+        self.document_end_protection_calls += work.protection_scan.calls;
+        self.document_end_protection_full_replay_calls += work.protection_scan.full_replay_calls;
+        self.document_end_protection_full_replay_bytes += work.protection_scan.full_replay_bytes;
+        add_elapsed(
+            &mut self.document_end_protection_full_replay_elapsed,
+            work.protection_scan.full_replay_elapsed,
+        );
+
+        self.document_end_model_calls += work.model_scan.calls;
+        self.document_end_model_full_replay_calls += work.model_scan.full_replay_calls;
+        self.document_end_model_full_replay_bytes += work.model_scan.full_replay_bytes;
+        add_elapsed(
+            &mut self.document_end_model_full_replay_elapsed,
+            work.model_scan.full_replay_elapsed,
+        );
+    }
+
+    pub(super) fn record_export_index(
         &mut self,
         index: &crate::source_model::ProjectExportIndex,
+        input_bytes: usize,
     ) {
+        let semantic_start = index.last_semantic_start();
         self.export_lexed_bytes += index.last_lexed_bytes();
-        self.export_resumed_prefix_bytes += index.last_semantic_start();
+        self.export_resumed_prefix_bytes += semantic_start;
+        self.export_semantic_replay_input_bytes += input_bytes.saturating_sub(semantic_start);
+        self.export_checkpoint_hits += if semantic_start > 0 { 1 } else { 0 };
+        self.export_full_replay_calls += if semantic_start == 0 { 1 } else { 0 };
     }
 
     fn report(&self, root: &Path) {
@@ -72,7 +140,9 @@ impl ProjectMetrics {
                 protection-scan-bytes={}, declaration-incremental={}, declaration-full-scans={}, \
                 declaration-cache-hits={}, declaration-ms={:.3}, alias-index-lexed-bytes={}, \
                 export-calls={}, export-input-bytes={}, export-lexed-bytes={}, \
-                export-resumed-prefix-bytes={}, export-protection-input-bytes={}, export-ahead-cuts={}, \
+                export-resumed-prefix-bytes={}, export-semantic-replay-input-bytes={}, \
+                export-checkpoint-hits={}, \
+                export-full-replay-calls={}, export-protection-input-bytes={}, export-ahead-cuts={}, \
                 export-ahead-protection-bytes={}, export-ahead-hits={}, loader-ahead-hits={}, \
                 export-cache-hits={}, export-ms={:.3}, prefix-calls={}, prefix-previews={}, \
                 prefix-suffix-bytes={}, prefix-ms={:.3}, index-ms={elapsed_ms:.3}",
@@ -96,6 +166,9 @@ impl ProjectMetrics {
             self.export_input_bytes,
             self.export_lexed_bytes,
             self.export_resumed_prefix_bytes,
+            self.export_semantic_replay_input_bytes,
+            self.export_checkpoint_hits,
+            self.export_full_replay_calls,
             self.export_protection_input_bytes + self.ahead_bytes,
             self.ahead_cuts,
             self.ahead_bytes,
@@ -108,6 +181,47 @@ impl ProjectMetrics {
             self.prefix_input_bytes,
             self.prefix_elapsed.as_secs_f64() * 1000.0,
         );
+        eprintln!(
+            "trace: project-document-end: root={}, calls={}, indexed-candidates={}, locally-skipped={}, \
+                project-fallbacks={}, elapsed={:.3} ms, candidate-index-lookups={}, \
+                candidate-index-build-bytes={}, candidate-index-ms={:.3}, \
+                candidate-rescan-calls={}, candidate-rescan-bytes={}, \
+                candidate-rescan-candidates={}, candidate-rescan-ms={:.3}, \
+                protection-calls={}, \
+                protection-full-replay-calls={}, \
+                protection-full-replay-bytes={}, protection-full-replay-ms={:.3}, \
+                model-calls={}, model-full-replay-calls={}, \
+                model-full-replay-bytes={}, model-full-replay-ms={:.3}",
+            root.display(),
+            self.document_end_calls,
+            self.document_end_indexed_candidates,
+            self.document_end_locally_skipped,
+            self.document_end_project_fallbacks,
+            self.document_end_elapsed.as_secs_f64() * 1000.0,
+            self.document_end_candidate_index_lookups,
+            self.document_end_candidate_index_build_bytes,
+            self.document_end_candidate_elapsed.as_secs_f64() * 1000.0,
+            self.document_end_candidate_rescan_calls,
+            self.document_end_candidate_rescan_bytes,
+            self.document_end_candidate_rescan_candidates,
+            self.document_end_candidate_rescan_elapsed.as_secs_f64() * 1000.0,
+            self.document_end_protection_calls,
+            self.document_end_protection_full_replay_calls,
+            self.document_end_protection_full_replay_bytes,
+            self.document_end_protection_full_replay_elapsed
+                .as_secs_f64()
+                * 1000.0,
+            self.document_end_model_calls,
+            self.document_end_model_full_replay_calls,
+            self.document_end_model_full_replay_bytes,
+            self.document_end_model_full_replay_elapsed.as_secs_f64() * 1000.0,
+        );
+    }
+}
+
+fn add_elapsed(total: &mut Duration, elapsed: Option<Duration>) {
+    if let Some(elapsed) = elapsed {
+        *total += elapsed;
     }
 }
 

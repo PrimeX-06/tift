@@ -49,6 +49,8 @@ fn compact(source: &str, mut write: impl FnMut(&str)) {
 }
 
 struct Printer<'a> {
+    program: &'a expl3::Program<'a>,
+    root: &'a str,
     output: String,
     width: usize,
     level: usize,
@@ -276,6 +278,15 @@ impl Printer<'_> {
         let mut finish = end;
         for (slot, argument) in call.arguments.iter().enumerate() {
             let range = &argument.range;
+            if argument.kind == ArgumentKind::Projected {
+                if slot == 0 {
+                    self.argument_comments(&source[finish..range.start]);
+                    self.argument_space();
+                    self.append(&source[range.clone()]);
+                    finish = range.end;
+                }
+                continue;
+            }
             self.argument_comments(&source[finish..range.start]);
             if argument.kind == ArgumentKind::ParameterText {
                 let parameters = &source[range.clone()];
@@ -287,15 +298,17 @@ impl Printer<'_> {
                         self.append_compact(parameters);
                     }
                 }
+            } else if argument.kind == ArgumentKind::Delimited {
+                self.argument_space();
+                self.append(&source[range.clone()]);
             } else if source.as_bytes().get(range.start) == Some(&b'{') {
                 let body = &source[range.start + 1..range.end - 1];
-                let kind = call.signature.as_bytes()[slot];
                 if call.base == "keys_define" && slot == 1 {
                     self.newline();
                     self.level += 1;
                     self.keys_group(body);
                     self.level -= 1;
-                } else if expl3::is_code_argument(call, slot, kind) {
+                } else if expl3::is_code_argument(call, slot) {
                     self.newline();
                     self.level += 1;
                     self.group(body, true, false, depth);
@@ -359,6 +372,8 @@ impl Printer<'_> {
             self.append(source);
             return;
         }
+        // Every recursive body is a subslice of the same projected fragment.
+        let offset = source.as_ptr() as usize - self.root.as_ptr() as usize;
         let mut cursor = 0;
         let mut text = 0;
         while cursor < source.len() {
@@ -376,6 +391,11 @@ impl Printer<'_> {
                 cursor = source.ceil_char_boundary(cursor + 1);
                 continue;
             };
+            if expl3 && let Some((_, _, finish)) = expl3::document_header(source, name, end) {
+                // The declaration target is a name, not an invocation.
+                cursor = finish;
+                continue;
+            }
             let pending = &source[text..cursor];
             cursor = if !self.marker_prefix.is_empty()
                 && name
@@ -393,7 +413,16 @@ impl Printer<'_> {
                     self.algorithm_environment(source, pending, cursor, end, expl3, depth)
             {
                 next
-            } else if expl3 && matches!(name, "group_begin:" | "group_end:") {
+            } else if expl3
+                && matches!(name, "group_begin:" | "group_end:")
+                && self
+                    .program
+                    .nodes
+                    .get(&(offset + cursor))
+                    .is_some_and(|node| {
+                        matches!(node.role, expl3::Role::GroupBegin | expl3::Role::GroupEnd)
+                    })
+            {
                 self.expl3_group(pending, &source[cursor..end], name == "group_begin:");
                 end
             } else if !expl3
@@ -407,16 +436,55 @@ impl Printer<'_> {
                 )
             {
                 cursor + consumed
-            } else if expl3 && expl3::is_expl3_name(name) {
-                let Some(call) = expl3::parse_call(source, name, end) else {
-                    self.text(pending, true);
-                    self.append(&source[cursor..]);
-                    return;
+            } else if expl3 && expl3::is_expl3_name(syntax::unstarred(name)) {
+                let Some(node) = self.program.nodes.get(&(offset + cursor)) else {
+                    cursor = end;
+                    continue;
                 };
+                let end = end - (name.len() - syntax::unstarred(name).len());
+                if node.end > offset + source.len() || node.end < offset + end {
+                    cursor = end;
+                    continue;
+                }
+                let Some(mut call) = node.call.clone() else {
+                    if matches!(
+                        node.role,
+                        expl3::Role::Unknown | expl3::Role::Error | expl3::Role::Prefix
+                    ) {
+                        self.text(pending, true);
+                        cursor = node.end - offset;
+                        self.append(&source[text + pending.len()..cursor]);
+                        text = cursor;
+                    } else {
+                        cursor = end;
+                    }
+                    continue;
+                };
+                call.end -= offset;
+                for arg in &mut call.arguments {
+                    arg.range = arg.range.start - offset..arg.range.end - offset;
+                }
                 self.text(pending, true);
                 self.newline();
                 self.append(&source[cursor..end]);
-                self.expl3_arguments(source, &call, end, depth)
+                if call.fixed_spelling
+                    || call
+                        .arguments
+                        .iter()
+                        .any(|a| a.kind == ArgumentKind::Delimited)
+                    || node.meaning.issue.is_some()
+                {
+                    self.append(&source[end..call.end]);
+                    if !source[call.end..]
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with('%')
+                    {
+                        self.newline();
+                    }
+                    call.end
+                } else {
+                    self.expl3_arguments(source, &call, end, depth)
+                }
             } else if name == ";" && statements {
                 self.text(&source[text..end], expl3);
                 let next = end
@@ -440,11 +508,14 @@ impl Printer<'_> {
 
 pub(super) fn format(
     opaque: &Opaque,
+    program: &expl3::Program<'_>,
     expl3: bool,
     width: usize,
     algorithm_statements: bool,
 ) -> String {
     let mut printer = Printer {
+        program,
+        root: opaque.source(),
         output: String::new(),
         width,
         level: 0,

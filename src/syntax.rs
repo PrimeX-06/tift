@@ -5,6 +5,7 @@ mod context_verbatim;
 mod declarations;
 mod passive_runs;
 mod protection_branch;
+mod protection_checkpoint;
 mod protection_tape;
 #[doc(hidden)]
 pub use protection_tape::ProtectionTape;
@@ -236,6 +237,17 @@ fn special_matches(
             })
         })
         .collect()
+}
+
+fn special_match_starts(matches: &[SpecialMatches]) -> Vec<usize> {
+    let mut starts = matches
+        .iter()
+        .flat_map(|matched| [&matched.begin, &matched.middle, &matched.end])
+        .flat_map(|ranges| ranges.iter().map(|range| range.start))
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
 }
 
 /// Tests a byte offset against sorted, non-overlapping protected ranges.
@@ -643,6 +655,11 @@ fn has_single_expandafter_prefix(source: &str, command_end: usize, command: &str
         && !before
             .trim_end_matches([' ', '\t', '\r', '\n'])
             .ends_with("\\expandafter")
+}
+
+pub(crate) fn dimension_operand_end(source: &str, start: usize) -> Option<usize> {
+    let end = conditions::numeric_operand_end(source, start, true)?;
+    Some(end - usize::from(source[..end].ends_with('*')))
 }
 
 fn primitive_test_end(source: &str, name: &str, end: usize) -> Option<usize> {
@@ -2231,6 +2248,11 @@ pub(crate) fn source_command_declaration(
         crate::expl3_semantics::command_declaration(source, start, command, end)
     {
         return Some(declaration);
+    }
+    // The body reader assumes a declaration. An ordinary command followed
+    // by a macro invocation must not rebind the invoked macro.
+    if !matches!(command, "def" | "gdef" | "edef" | "xdef") && !latex_macro_definition(command) {
+        return None;
     }
     let (body, first_end) = macro_body_parts(source, command, end)?;
     let parsed =
@@ -4488,19 +4510,10 @@ pub fn declaration_export_protection(
 #[derive(Default)]
 pub(crate) struct ExportProtectionCursor {
     markers: protection_tape::MarkerCursor,
-    settled: Option<SettledProtection>,
+    settled: Option<protection_checkpoint::ProtectionCheckpoint>,
     /// Settings of the last scan, kept while they keep matching so that a
     /// rescan under the same settings does not copy them again.
     config: Option<Arc<declarations::ProtectionConfig>>,
-}
-
-/// A successful protection scan of one exact prefix under one configuration.
-struct SettledProtection {
-    end: usize,
-    digest: blake3::Hash,
-    config: Arc<declarations::ProtectionConfig>,
-    ranges: Arc<Vec<Range<usize>>>,
-    plain_append: bool,
 }
 
 impl ExportProtectionCursor {
@@ -4512,27 +4525,40 @@ impl ExportProtectionCursor {
         raw: Option<RawReaderFacts<'_, '_>>,
     ) -> Result<Arc<Vec<Range<usize>>>, FormatError> {
         let candidates = self.markers.update(source, Some(previous_len));
-        if let Some(prior) = self.settled.as_mut()
-            && prior.plain_append
-            && previous_len == prior.end
-            && let Some(suffix) = source.get(prior.end..)
-            && declarations::plain_protection_text(suffix)
-            && prior.config.matches(config)
+        if raw.is_none()
+            && let Some(prior) = self.settled.as_ref()
+            && let Some(plan) = prior
+                .validate_append(source, previous_len, config)
+                .and_then(|append| append.plan(config))
         {
-            let mut digest = blake3::Hasher::new();
-            digest.update(&source.as_bytes()[..prior.end]);
-            if digest.finalize() == prior.digest {
-                #[cfg(debug_assertions)]
-                debug_assert_eq!(
-                    &*prior.ranges,
-                    &declaration_export_protection(source, config, None)?
-                );
-                digest.update(suffix.as_bytes());
-                prior.digest = digest.finalize();
-                prior.end = source.len();
-                prior.plain_append = source.ends_with('\n');
-                return Ok(Arc::clone(&prior.ranges));
-            }
+            let suffix = plan.suffix();
+            let suffix_ranges = if plan.scan_bytes() == 0 {
+                Vec::new()
+            } else {
+                protected_ranges_indexed(
+                    suffix,
+                    config,
+                    None,
+                    Some(&mut Vec::new()),
+                    ReaderScan::default(),
+                    None,
+                )?
+            };
+            let ranges = plan.ranges(&prior.ranges, &suffix_ranges);
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                &*ranges,
+                &declaration_export_protection(source, config, None)?
+            );
+            let settings = self
+                .config
+                .as_ref()
+                .filter(|settings| settings.matches(config))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(config.into()));
+            self.config = Some(Arc::clone(&settings));
+            self.settled = Some(plan.finish(settings, Arc::clone(&ranges)));
+            return Ok(ranges);
         }
         let scanned = protected_ranges_indexed(
             source,
@@ -4553,14 +4579,17 @@ impl ExportProtectionCursor {
                     _ => Arc::new(config.into()),
                 };
                 self.config = Some(Arc::clone(&settings));
-                self.settled = Some(SettledProtection {
-                    end: source.len(),
-                    digest: blake3::hash(source.as_bytes()),
-                    config: settings,
-                    plain_append: ranges.last().is_none_or(|range| range.end < source.len())
-                        && declarations::plain_protection_boundary(source, config),
-                    ranges: Arc::clone(&ranges),
-                });
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(source.as_bytes());
+                let digest = hasher.finalize();
+                self.settled = Some(protection_checkpoint::ProtectionCheckpoint::scanned(
+                    source,
+                    digest,
+                    config,
+                    settings,
+                    Arc::clone(&ranges),
+                    hasher,
+                ));
                 Ok(ranges)
             }
             Err(error) => {
@@ -4574,9 +4603,8 @@ impl ExportProtectionCursor {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn settled(&self, source: &str, config: &Config) -> Option<Arc<Vec<Range<usize>>>> {
         let settled = self.settled.as_ref()?;
-        (settled.end == source.len()
-            && settled.config.matches(config)
-            && blake3::hash(source.as_bytes()) == settled.digest)
+        settled
+            .is_exact(source, config)
             .then(|| Arc::clone(&settled.ranges))
     }
 }
@@ -4849,7 +4877,11 @@ pub(crate) fn inferred_condition(name: &str, source: &str, end: usize) -> bool {
             && crate::packages::command_signature(source, name, end).is_none()
 }
 
-fn short_verbatim_declaration(source: &str, name: &str, end: usize) -> Option<(char, bool, usize)> {
+pub(crate) fn short_verbatim_declaration(
+    source: &str,
+    name: &str,
+    end: usize,
+) -> Option<(char, bool, usize)> {
     let name = name.trim_end_matches('*');
     if !matches!(
         name,
@@ -5379,7 +5411,7 @@ pub(crate) fn inferred_environment_end(
     source.len()
 }
 
-const fn default_catcode(character: u32) -> u8 {
+pub(crate) const fn default_catcode(character: u32) -> u8 {
     match char::from_u32(character) {
         Some('\\') => 0,
         Some('{') => 1,
@@ -5478,7 +5510,7 @@ fn literal_catcode_assignment(
     Some((character, code, finish))
 }
 
-fn catcode_assignment(
+pub(crate) fn catcode_assignment(
     source: &str,
     name: &str,
     end: usize,
@@ -5509,6 +5541,7 @@ fn catcode_assignment(
 // suffix.
 #[derive(Default)]
 struct CatcodeScan<'a> {
+    verbatim: Vec<crate::packages::environments::VerbatimDeclaration>,
     closed_scope: bool,
     literal_carets: Option<&'a mut Vec<usize>>,
 }
@@ -5817,6 +5850,25 @@ impl CatcodeState {
         if primitive_condition(command) || inferred_condition(command, source, finish) {
             self.pending_conditions.push(self.nested.len());
             return Continue(primitive_test_end(source, command, finish).unwrap_or(finish));
+        }
+        // A temporary active punctuation character does not hide a top-level
+        // FancyVerb declaration used after normal catcodes are restored.
+        if self.nested.is_empty()
+            && self.pending_conditions.is_empty()
+            && matches!(
+                command,
+                "DefineVerbatimEnvironment"
+                    | "CustomVerbatimEnvironment"
+                    | "RecustomVerbatimEnvironment"
+            )
+            && self
+                .changed
+                .iter()
+                .all(|(&ch, &code)| code == 13 && default_catcode(ch) == 12)
+            && let Some(declaration) =
+                crate::packages::code::source_declaration(source, command, finish)
+        {
+            scan.verbatim.push(declaration);
         }
         if let Some(next) = catcode_data_end(source, command, finish) {
             return Continue(next);
@@ -6446,8 +6498,8 @@ pub(crate) fn preserve_literal_translations(
                 false,
                 kernel_active,
                 &mut CatcodeScan {
-                    closed_scope: false,
                     literal_carets: Some(&mut caret_literals),
+                    ..Default::default()
                 },
             );
         }
@@ -8938,6 +8990,13 @@ fn protected_ranges_with_inferred_environments_inner(
                         !xparse_bindings.contains(false, "active"),
                         &mut catcodes,
                     );
+                    for declaration in catcodes.verbatim {
+                        if declaration.end <= finish {
+                            for name in declaration.names {
+                                package_verbatim.insert(name, declaration.terminator);
+                            }
+                        }
+                    }
                     if executed_name == "ExplSyntaxOn" {
                         // Literal factories in a preserved expl3 preamble still
                         // establish readers used by the following document.
@@ -9547,6 +9606,7 @@ impl LexMathState {
         mut pos: usize,
         next_protected: Option<&Range<usize>>,
         special_matches: &[SpecialMatches],
+        special_starts: Option<&[usize]>,
     ) -> (TokenKind, usize) {
         let kind = match source.as_bytes()[pos] {
             b'%' => {
@@ -9600,19 +9660,29 @@ impl LexMathState {
                     .next()
                     .expect("valid position")
                     .len_utf8();
-                let special_limit = special_matches
-                    .iter()
-                    .flat_map(|m| {
-                        [
-                            next_match(&m.begin, pos),
-                            next_match(&m.middle, pos),
-                            next_match(&m.end, pos),
-                        ]
-                    })
-                    .flatten()
-                    .map(|m| m.start)
-                    .min()
-                    .unwrap_or(source.len());
+                let special_limit = special_starts.map_or_else(
+                    || {
+                        special_matches
+                            .iter()
+                            .flat_map(|m| {
+                                [
+                                    next_match(&m.begin, pos),
+                                    next_match(&m.middle, pos),
+                                    next_match(&m.end, pos),
+                                ]
+                            })
+                            .flatten()
+                            .map(|m| m.start)
+                            .min()
+                            .unwrap_or(source.len())
+                    },
+                    |starts| {
+                        starts
+                            .get(starts.partition_point(|&start| start < pos))
+                            .copied()
+                            .unwrap_or(source.len())
+                    },
+                );
                 while pos < source.len()
                     && !matches!(
                         source.as_bytes()[pos],
@@ -9642,6 +9712,11 @@ fn lex_with_constructed_commands<T: LexRecord>(
 ) -> Result<Vec<T>, FormatError> {
     let mut pool = T::Pool::default();
     let special_matches = special_matches(source, config, compiled, false)?;
+    // The lookup table pays for itself on long inputs with many special
+    // ranges. Keep the original linear search for small documents where the
+    // allocation and sort are a fixed cost.
+    let special_starts = (source.len() >= 64 * 1024 && special_matches.len() > 1)
+        .then(|| special_match_starts(&special_matches));
     let mut output = Vec::with_capacity((token_start_limit / 32).min(65_536));
     let mut pos = 0usize;
     let mut protected_index = 0usize;
@@ -9706,7 +9781,13 @@ fn lex_with_constructed_commands<T: LexRecord>(
                 .or_else(|| command_at(source, pos));
             math.control_token(source, pos, control, model, constructed_commands)?
         } else {
-            math.plain_token(source, pos, ranges.get(protected_index), &special_matches)
+            math.plain_token(
+                source,
+                pos,
+                ranges.get(protected_index),
+                &special_matches,
+                special_starts.as_deref(),
+            )
         };
         pos = end;
         if !matches!(
@@ -10455,11 +10536,7 @@ fn block_argument_ranges(
             && let Some(call) = crate::code_layout::expl3::parse_call(source, name, end)
         {
             for (slot, argument) in call.arguments.iter().enumerate() {
-                if crate::code_layout::expl3::is_code_argument(
-                    &call,
-                    slot,
-                    call.signature.as_bytes()[slot],
-                ) {
+                if crate::code_layout::expl3::is_code_argument(&call, slot) {
                     deferred_ranges.push(argument.range.clone());
                     if call.base == "reverse_if"
                         && slot == 0
