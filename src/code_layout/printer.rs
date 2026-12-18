@@ -1,8 +1,9 @@
 //! Bounded printers for braced algorithm statements and expl3 calls.
 
 use super::expl3::{self, ArgumentKind, Call};
-use super::{Opaque, scanner};
+use super::{CodeBodyStyle, Opaque, scanner};
 use crate::syntax;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_DEPTH: usize = 256;
 
@@ -53,6 +54,8 @@ struct Printer<'a> {
     root: &'a str,
     output: String,
     width: usize,
+    line_width: usize,
+    body_style: CodeBodyStyle,
     level: usize,
     expl3_scope_depth: usize,
     marker_prefix: &'a str,
@@ -132,7 +135,57 @@ impl Printer<'_> {
         }
     }
 
-    fn group(&mut self, body: &str, expl3: bool, statements: bool, depth: usize) {
+    fn body_opens_inline(
+        &self,
+        body: &str,
+        input_gap: &str,
+        expl3: bool,
+        statements: bool,
+        depth: usize,
+    ) -> bool {
+        match self.body_style {
+            CodeBodyStyle::Inline => true,
+            CodeBodyStyle::Newline => false,
+            CodeBodyStyle::Preserve => !input_gap.contains(['\n', '\r']),
+            CodeBodyStyle::Latex3 => {
+                let mut preview = Printer {
+                    program: self.program,
+                    root: self.root,
+                    output: String::new(),
+                    width: self.width,
+                    line_width: self.line_width,
+                    body_style: CodeBodyStyle::Inline,
+                    level: self.level + 1,
+                    expl3_scope_depth: self.expl3_scope_depth,
+                    marker_prefix: self.marker_prefix,
+                    algorithm_statements: self.algorithm_statements,
+                };
+                preview.body(body, expl3, statements, depth + 1);
+                let mut compact_body = String::new();
+                compact(&preview.output, |chunk| compact_body.push_str(chunk));
+                if compact_body.contains(['\n', '\r']) {
+                    return false;
+                }
+                let current = self.output.rsplit('\n').next().unwrap_or_default();
+                let current_columns = UnicodeWidthStr::width(current);
+                let spacer = usize::from(!current.ends_with([' ', '\t']));
+                current_columns + spacer + UnicodeWidthStr::width(compact_body.as_str()) + 2
+                    <= self.line_width
+            }
+        }
+    }
+
+    fn group(
+        &mut self,
+        body: &str,
+        expl3: bool,
+        statements: bool,
+        depth: usize,
+        inline_open: bool,
+    ) {
+        if !inline_open {
+            self.newline();
+        }
         self.append("{");
         self.newline();
         self.level += 1;
@@ -253,12 +306,15 @@ impl Printer<'_> {
                     if index < first_body {
                         self.append_compact(&source[argument.clone()]);
                     } else {
-                        self.group(
-                            &source[argument.start + 1..argument.end - 1],
-                            false,
-                            true,
-                            depth,
-                        );
+                        let body = &source[argument.start + 1..argument.end - 1];
+                        let input_gap = if index == 0 {
+                            &source[end..argument.start]
+                        } else {
+                            &source[arguments[index - 1].end..argument.start]
+                        };
+                        let inline_open =
+                            self.body_opens_inline(body, input_gap, false, true, depth);
+                        self.group(body, false, true, depth, inline_open);
                     }
                 }
                 self.newline();
@@ -309,9 +365,18 @@ impl Printer<'_> {
                     self.keys_group(body);
                     self.level -= 1;
                 } else if expl3::is_code_argument(call, slot) {
-                    self.newline();
                     self.level += 1;
-                    self.group(body, true, false, depth);
+                    let inline_open = self.body_opens_inline(
+                        body,
+                        &source[finish..range.start],
+                        true,
+                        false,
+                        depth,
+                    );
+                    if inline_open {
+                        self.argument_space();
+                    }
+                    self.group(body, true, false, depth, inline_open);
                     self.level -= 1;
                 } else {
                     self.argument_space();
@@ -511,6 +576,8 @@ pub(super) fn format(
     program: &expl3::Program<'_>,
     expl3: bool,
     width: usize,
+    line_width: usize,
+    body_style: CodeBodyStyle,
     algorithm_statements: bool,
 ) -> String {
     let mut printer = Printer {
@@ -518,6 +585,8 @@ pub(super) fn format(
         root: opaque.source(),
         output: String::new(),
         width,
+        line_width,
+        body_style,
         level: 0,
         expl3_scope_depth: 0,
         marker_prefix: opaque.marker_prefix.trim_start_matches('\\'),

@@ -34,6 +34,23 @@ pub struct CodeConfig {
     pub algorithm2e: bool,
     /// Apply the expl3 printer to recognized `LaTeX3` code regions.
     pub expl3: bool,
+    /// Layout style for recognized structured code bodies.
+    pub body_style: CodeBodyStyle,
+}
+
+/// Controls whether a structured code body's opening brace stays on its call line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeBodyStyle {
+    /// Keep short bodies on the call line and move long bodies to the next line.
+    #[default]
+    Latex3,
+    /// Keep the opening brace on the call line.
+    Inline,
+    /// Put the opening brace on the next line.
+    Newline,
+    /// Keep the input's choice of line for the opening brace.
+    Preserve,
 }
 
 impl Default for CodeConfig {
@@ -41,6 +58,7 @@ impl Default for CodeConfig {
         Self {
             algorithm2e: true,
             expl3: true,
+            body_style: CodeBodyStyle::Latex3,
         }
     }
 }
@@ -1067,6 +1085,8 @@ fn render_fragments<'s>(
             &program.project(&fragment, |at| opaque.projected(at)),
             expl3,
             config.config.indent.width,
+            config.config.wrap.columns,
+            config.config.code.body_style,
             algorithm_statements,
         );
         let line_start = source[..fragment.start]

@@ -222,6 +222,7 @@ generate-missing-keys = false
 [code]
 algorithm2e = true # Expand braced control flow and separate algorithm2e statements.
 expl3 = true # Format explicit or package-declared expl3 regions.
+body-style = "latex3" # "inline", "newline", or "preserve" controls structured code body braces.
 
 [math]
 enabled = true # Set false to retain formula-internal spacing and line breaks.
