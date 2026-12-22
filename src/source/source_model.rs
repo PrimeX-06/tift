@@ -1000,6 +1000,7 @@ impl SourceModel {
     #[must_use]
     pub fn from_declaration_source(source: &str, config: &Config) -> Self {
         let document = SourceDocument::new(source);
+        let _scan = syntax::DeclarationScan::new(&document);
         match Self::scan_document(
             document.clone(),
             config,
@@ -1125,6 +1126,7 @@ impl SourceModel {
         purpose: IndexPurpose<'_>,
     ) -> Self {
         let source = document.as_str();
+        let _scan = syntax::DeclarationScan::new(&document);
         match Self::scan_document(
             document.clone(),
             config,
@@ -5644,7 +5646,7 @@ fn primitive_definition(
         }
     });
     let body_start = tokens.get(cursor)?.span.start;
-    let body_end = syntax::balanced_end(source, body_start, b'{', b'}')?;
+    let body_end = syntax::declaration_group_end(source, body_start)?;
     let finish = token_after_read(tokens, cursor, body_end);
     Some((
         Declaration {

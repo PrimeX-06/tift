@@ -1794,10 +1794,7 @@ impl LoaderRun {
                                 .map_or((line, false), |text| (text, true));
                             let text = text.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
                             text.is_empty()
-                                || finished
-                                    && text.starts_with('%')
-                                    && !text.contains("tift:")
-                                    && !text.contains("tex-fmt:")
+                                || finished && text.starts_with('%') && !text.contains("tift:")
                         })
                     || !candidate
                         .plain_file(source, syntax::command_at(source, candidate.span.start)?.0)

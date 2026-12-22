@@ -31,7 +31,7 @@ use crate::semantic_index::PositionMap;
 use crate::source_document::SourceDocument;
 use crate::{Config, FormatError};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -1144,6 +1144,117 @@ pub(crate) fn constant_constructed_commands(
         .into()
 }
 
+// Different declaration readers can visit the same unfinished groups. Keep
+// their failed lookups local to a single model build, including on unwind.
+struct UnclosedGroups {
+    text: Arc<String>,
+    starts: Vec<usize>,
+    bracket_limit: std::cell::OnceCell<usize>,
+}
+
+thread_local! {
+    static UNCLOSED: RefCell<Option<UnclosedGroups>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct DeclarationScan(Option<UnclosedGroups>);
+
+impl DeclarationScan {
+    pub(crate) fn new(document: &SourceDocument) -> Self {
+        Self(UNCLOSED.replace(Some(UnclosedGroups {
+            text: Arc::clone(document.shared_text()),
+            starts: Vec::new(),
+            bracket_limit: std::cell::OnceCell::new(),
+        })))
+    }
+}
+
+impl Drop for DeclarationScan {
+    fn drop(&mut self) {
+        UNCLOSED.set(self.0.take());
+    }
+}
+
+// A literal closer is necessary even when comments and groups hide other brackets.
+fn no_closing_bracket(source: &str, start: usize) -> bool {
+    UNCLOSED.with_borrow(|current| {
+        current.as_ref().is_some_and(|groups| {
+            if !std::ptr::eq(groups.text.as_str(), source) {
+                return false;
+            }
+            let limit = groups
+                .bracket_limit
+                .get_or_init(|| source.rfind(']').map_or(0, |i| i + 1));
+            start >= *limit
+        })
+    })
+}
+
+pub(crate) fn declaration_group_end(source: &str, start: usize) -> Option<usize> {
+    if source.len().saturating_sub(start) < 256 {
+        return balanced_end(source, start, b'{', b'}');
+    }
+    UNCLOSED.with_borrow_mut(|current| {
+        let Some(groups) = current
+            .as_mut()
+            .filter(|g| std::ptr::eq(g.text.as_str(), source))
+        else {
+            return balanced_end(source, start, b'{', b'}');
+        };
+        if groups.starts.binary_search(&start).is_ok() {
+            return None;
+        }
+        let end = balanced_end(source, start, b'{', b'}');
+        if end.is_none() && groups.starts.is_empty() && source.as_bytes()[start] == b'{' {
+            // Reuse the exact reader so escaped braces and comments never
+            // introduce false negatives for later lookups.
+            groups.starts.push(start);
+            scan_braces(source.as_bytes(), start, true, |at, opening| {
+                if opening {
+                    groups.starts.push(at);
+                } else {
+                    groups.starts.pop();
+                }
+            });
+        }
+        end
+    })
+}
+
+fn scan_braces(
+    bytes: &[u8],
+    start: usize,
+    comments: bool,
+    mut observe: impl FnMut(usize, bool),
+) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut cursor = start + 1;
+    while let Some(&byte) = bytes.get(cursor) {
+        cursor += 1;
+        match byte {
+            b'}' => {
+                observe(cursor - 1, false);
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            b'{' => {
+                observe(cursor - 1, true);
+                depth += 1;
+            }
+            b'\\' => {
+                bytes.get(cursor)?;
+                cursor += 1;
+            }
+            b'%' if comments => {
+                cursor += memchr::memchr(b'\n', &bytes[cursor..])? + 1;
+            }
+            _ => (),
+        }
+    }
+    None
+}
+
 /// Returns the byte after the matching closer, skipping comments and control sequences.
 #[must_use]
 pub fn balanced_end(source: &str, start: usize, open: u8, close: u8) -> Option<usize> {
@@ -1167,29 +1278,9 @@ fn balanced_end_with_comments(
         return None;
     }
     if open == b'{' && close == b'}' {
-        let bytes = source.as_bytes();
-        let mut depth = 1usize;
-        let mut cursor = start + 1;
-        while let Some(&byte) = bytes.get(cursor) {
-            cursor += 1;
-            match byte {
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(cursor);
-                    }
-                }
-                b'{' => depth += 1,
-                b'\\' => {
-                    bytes.get(cursor)?;
-                    cursor += 1;
-                }
-                b'%' if comments => {
-                    cursor += memchr::memchr(b'\n', &bytes[cursor..])? + 1;
-                }
-                _ => (),
-            }
-        }
+        return scan_braces(source.as_bytes(), start, comments, |_, _| {});
+    }
+    if open == b'[' && close == b']' && no_closing_bracket(source, start) {
         return None;
     }
     let mut depth = 1usize;
@@ -1297,7 +1388,7 @@ impl FormatDirectiveState {
         let Some((namespace, action)) = comment.trim_start_matches(' ').split_once(':') else {
             return finish;
         };
-        if !matches!(namespace, "tift" | "tex-fmt") || !action.starts_with(' ') {
+        if namespace != "tift" || !action.starts_with(' ') {
             return finish;
         }
         match action
@@ -1325,7 +1416,7 @@ impl FormatDirectiveState {
                 let standalone = source[start..comment_start]
                     .trim_matches([' ', '\t'])
                     .is_empty();
-                let end = if namespace == "tift" && standalone && finish < source.len() {
+                let end = if standalone && finish < source.len() {
                     line_end(source, finish)
                 } else {
                     finish
@@ -1358,13 +1449,7 @@ pub(crate) fn inline_end(source: &str, name: &str, mut pos: usize) -> Option<usi
             pos = source.len() - source[pos..].trim_start_matches([' ', '\t']).len();
         }
         let delimiter = source[pos..].chars().next()?;
-        if delimiter.is_whitespace() {
-            return None;
-        }
-        let body = pos + delimiter.len_utf8();
-        return source[body..line_end(source, body)]
-            .find(delimiter)
-            .map(|i| body + i + delimiter.len_utf8());
+        return crate::packages::code::delimited_end(source, pos + delimiter.len_utf8(), delimiter);
     }
     pos = skip_space(source, pos);
     if source.as_bytes().get(pos) == Some(&b'[') {
@@ -1382,14 +1467,7 @@ pub(crate) fn inline_end(source: &str, name: &str, mut pos: usize) -> Option<usi
         return balanced_end(source, pos, b'{', b'}');
     }
     let delimiter = source[pos..].chars().next()?;
-    if delimiter.is_whitespace() {
-        return None;
-    }
-    let body = pos + delimiter.len_utf8();
-    let suffix = &source[body..line_end(source, body)];
-    suffix
-        .find(delimiter)
-        .map(|i| body + i + delimiter.len_utf8())
+    crate::packages::code::delimited_end(source, pos + delimiter.len_utf8(), delimiter)
 }
 
 /// Find the first begin-group token after a TeX parameter text.
@@ -1412,7 +1490,7 @@ fn macro_body(source: &str, name: &str, end: usize) -> Option<Range<usize>> {
 fn macro_body_parts(source: &str, name: &str, end: usize) -> Option<(Range<usize>, usize)> {
     let name = name.trim_end_matches('*');
     let pos = macro_body_start(source, name, end)?;
-    let first_end = balanced_end(source, pos, b'{', b'}')?;
+    let first_end = declaration_group_end(source, pos)?;
     let mut finish = first_end;
     if fixed_command_factory_signature(name).is_some() {
         let options = skip_trivia(source, finish);
@@ -1434,7 +1512,7 @@ fn macro_body_parts(source: &str, name: &str, end: usize) -> Option<(Range<usize
 fn macro_body_start(source: &str, name: &str, end: usize) -> Option<usize> {
     let mut pos = skip_trivia(source, end);
     if matches!(name, "@namedef" | "csdef" | "csgdef" | "csedef" | "csxdef") {
-        pos = balanced_end(source, pos, b'{', b'}')?;
+        pos = declaration_group_end(source, pos)?;
         pos = parameter_text_end(source, pos)?;
     } else if matches!(name, "def" | "gdef" | "edef" | "xdef") {
         if source.as_bytes().get(pos) == Some(&b'\\') {
@@ -1443,7 +1521,7 @@ fn macro_body_start(source: &str, name: &str, end: usize) -> Option<usize> {
         pos = parameter_text_end(source, pos)?;
     } else {
         if source.as_bytes().get(pos) == Some(&b'{') {
-            pos = balanced_end(source, pos, b'{', b'}')?;
+            pos = declaration_group_end(source, pos)?;
         } else if source.as_bytes().get(pos) == Some(&b'\\') {
             pos = command_at(source, pos)?.1;
         } else {
@@ -1454,7 +1532,7 @@ fn macro_body_start(source: &str, name: &str, end: usize) -> Option<usize> {
             pos = skip_trivia(source, balanced_end(source, pos, b'[', b']')?);
         }
         if name.contains("Document") || name.ends_with("AcroCommand") {
-            pos = skip_trivia(source, balanced_end(source, pos, b'{', b'}')?);
+            pos = skip_trivia(source, declaration_group_end(source, pos)?);
         }
     }
     Some(pos)
@@ -6822,7 +6900,7 @@ fn verbatim_environment_end(
             .find(|(offset, _)| {
                 let start = finish + offset;
                 !line_delimited
-                    || (line_start(source, start) == start
+                    || ((start == 0 || source.as_bytes().get(start - 1) == Some(&b'\n'))
                         && source[start + terminator.len()..line_end(source, start)]
                             .trim_end_matches(['\r', '\n', ' '])
                             .is_empty())
@@ -7091,6 +7169,7 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut raw_tokens = scan.raw.map(|raw| raw.tokens.borrow_mut());
     let mut raw_cursor = 0;
     let mut at_delimits_verb = false;
+    let mut short_verb_line_end = 0;
     let passive = scan
         .tape
         .map(|facts| &facts.passive)
@@ -7200,7 +7279,10 @@ fn protected_ranges_with_inferred_environments_inner(
         }
         if short_verbatim.contains(&character) && !directives.is_disabled() && noindent.is_empty() {
             let body = pos + character.len_utf8();
-            let mut limit = line_end(source, body);
+            if body >= short_verb_line_end {
+                short_verb_line_end = line_end(source, body);
+            }
+            let mut limit = short_verb_line_end;
             if character == '|'
                 && package_context.at(pos).has_package("compsci-shortverb")
                 && package_context.at(pos).environment() == Some("command")
@@ -7239,12 +7321,12 @@ fn protected_ranges_with_inferred_environments_inner(
             continue;
         }
         if c == b'%' {
-            let finish = line_end(source, pos);
-            let comment = source[pos + 1..finish].trim();
             if is_escaped(source, pos) {
                 pos += 1;
                 continue;
             }
+            let finish = line_end(source, pos);
+            let comment = source[pos + 1..finish].trim();
             let mut resume = directives.observe(source, pos, finish, &mut ranges);
             if resume > finish {
                 let line = &source[finish..resume];
@@ -12008,7 +12090,7 @@ pub fn declaration_neutral_segment_with_syntax(
     if !declaration_reuse_config_supported(config) {
         return false;
     }
-    if source.contains("tift:") || source.contains("tex-fmt:") {
+    if source.contains("tift:") {
         return false;
     }
     if source.trim().is_empty() {

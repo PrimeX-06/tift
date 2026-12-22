@@ -1614,6 +1614,7 @@ fn row_boundaries(
     blocks: &[Block],
     declared_environments: &std::collections::HashSet<String>,
     index: &BoundaryIndex<'_, '_>,
+    protected: &[Range<usize>],
 ) -> Vec<(usize, BreakMode, EditOrigin)> {
     use syntax::TokenKind;
     let config = index.config;
@@ -1624,6 +1625,7 @@ fn row_boundaries(
     let mut depth = 0usize;
     let mut skip_until = 0usize;
     let mut output = Vec::new();
+    let mut previous_colchunk: Option<(usize, usize)> = None;
     for token in tokens {
         if token.span.start < skip_until {
             continue;
@@ -1649,6 +1651,55 @@ fn row_boundaries(
             | TokenKind::OpenBracket
             | TokenKind::CloseBracket => {
                 update_delimiter_depth(&mut depth, token, brackets);
+            }
+            TokenKind::Command if &source[token.span.clone()] == r"\colchunk" => {
+                let at = token.span.start;
+                if let Some(("colchunk", end)) = syntax::command_at(source, at) {
+                    let context = analysis.model().invocation_context_at(at);
+                    if context.has_package("parcolumns")
+                        && context.environment() == Some("parcolumns")
+                        && stack.last().is_some_and(|(index, baseline)| {
+                            blocks[*index].name == "parcolumns" && depth == *baseline
+                        })
+                        && !analysis.declared_commands().contains("colchunk")
+                        && !config.config.syntax.commands.contains_key("colchunk")
+                        && !syntax::is_protected(at, protected)
+                    {
+                        let args =
+                            signature_argument_ranges(source, end..source.len(), "om".bytes());
+                        let option_count = args
+                            .iter()
+                            .filter(|arg| source.as_bytes()[arg.start] == b'[')
+                            .count();
+                        let body = args.iter().find(|arg| source.as_bytes()[arg.start] == b'{');
+                        if option_count <= 1
+                            && let Some(body) = body
+                        {
+                            let (env_index, previous_end) = previous_colchunk
+                                .filter(|(env_index, _)| {
+                                    blocks[*env_index].body.start <= at
+                                        && at < blocks[*env_index].body.end
+                                })
+                                .unwrap_or((usize::MAX, 0));
+                            let env_index =
+                                stack.last().map(|(index, _)| *index).unwrap_or(env_index);
+                            if previous_end > 0 && env_index != usize::MAX && previous_end <= at {
+                                let gap = &source[previous_end..at];
+                                if gap.bytes().all(|byte| byte.is_ascii_whitespace()) {
+                                    let mode = if gap.is_empty() {
+                                        BreakMode::CommentLine
+                                    } else {
+                                        BreakMode::Line
+                                    };
+                                    output.push((at, mode, EditOrigin::Layout));
+                                }
+                            }
+                            previous_colchunk = Some((env_index, body.end));
+                        }
+                    } else if context.environment() != Some("parcolumns") {
+                        previous_colchunk = None;
+                    }
+                }
             }
             TokenKind::Command
                 if matches!(

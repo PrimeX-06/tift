@@ -217,6 +217,8 @@ pub fn literal_regions(
     let mut ranges = Vec::new();
     let mut start = None;
     let mut printed_end = None;
+    let mut plain_ends = source.match_indices(r"%    \end{macrocode}");
+    let mut starred_ends = source.match_indices(r"%    \end{macrocode*}");
     let mut example: Option<(usize, &str)> = None;
     let listing_names = listing_environment_names(source);
     let mut offset = 0;
@@ -274,12 +276,12 @@ pub fn literal_regions(
                         start = Some(offset);
                         // doc.sty reads through a literal percent and four spaces.
                         // A shorter apparent end marker is printed as source.
-                        let marker = if line.contains("{macrocode*}") {
-                            r"%    \end{macrocode*}"
+                        let ends = if line.contains("{macrocode*}") {
+                            &mut starred_ends
                         } else {
-                            r"%    \end{macrocode}"
+                            &mut plain_ends
                         };
-                        printed_end = source[offset..].find(marker).map(|at| offset + at);
+                        printed_end = ends.find(|&(at, _)| at >= offset).map(|(at, _)| at);
                     }
                 }
                 Some(MacrocodeBoundary::End) => {

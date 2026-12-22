@@ -37,7 +37,7 @@ fn lexemes(line: &str) -> impl Iterator<Item = (usize, &str)> {
 /// Locate directive-protected bytes and, optionally, strings and comments.
 #[must_use]
 pub fn protected_ranges(source: &str, include_literals: bool) -> Vec<Range<usize>> {
-    if !(include_literals || source.contains("tift:") || source.contains("tex-fmt:")) {
+    if !(include_literals || source.contains("tift:")) {
         return Vec::new();
     }
     let mut ranges = Vec::new();

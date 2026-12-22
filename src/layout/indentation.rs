@@ -85,6 +85,28 @@ pub(super) fn indent_with_argument_ranges<'s>(
             );
         }
     }
+    if source.contains(r"\tabenum") || source.contains(r"\subtabenum") || source.contains(r"\ea") {
+        let analysis = parsed.analysis(&config.config);
+        for list in super::breaks::command_lists::blocks(
+            source,
+            parsed.tokens.as_deref().expect("parsed tokens"),
+            config,
+            &analysis,
+            protected,
+        ) {
+            projected_blocks
+                .get_or_insert_with(|| original_blocks.clone())
+                .push(Block {
+                    kind: BlockKind::Special,
+                    name: list.name.into(),
+                    begin: list.begin,
+                    end: list.end,
+                    body: list.body,
+                    parent: None,
+                    branches: Vec::new(),
+                });
+        }
+    }
     let blocks = projected_blocks.as_ref().unwrap_or(original_blocks);
     let mut events = Vec::new();
     // Validated indentation widths are bounded by 256. Events borrow slices

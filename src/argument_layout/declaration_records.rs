@@ -46,7 +46,7 @@ pub(super) fn format(
                 .match_indices('%')
                 .any(|(at, _)| !crate::syntax::is_escaped(body, at))
             {
-                if !options.align_equals || body.contains("tift:") || body.contains("tex-fmt:") {
+                if !options.align_equals || body.contains("tift:") {
                     return None;
                 }
                 let aligned = super::align_group_equals(group, config, None, None)?;

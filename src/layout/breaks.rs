@@ -1,4 +1,5 @@
 mod beamer_notes;
+pub(super) mod command_lists;
 
 use super::{BoundaryIndex, opening_line, table_breaks};
 use crate::config::{BoundaryRules, BreakMode, LineEnding};
@@ -1436,6 +1437,7 @@ impl BreakLayout<'_, '_> {
         let declared_environments = analysis.declared_environments();
         let tokens = self.tokens;
         let protected = self.protected;
+        self.package_command_boundaries(plan);
         if source.contains(r"\ParallelLText") {
             self.parallel_paragraphs(plan);
         }
@@ -1446,9 +1448,14 @@ impl BreakLayout<'_, '_> {
                 plan.record(pos, mode, before, EditOrigin::TableRow);
             }
         }
-        for (pos, mode, origin) in
-            super::row_boundaries(source, tokens, blocks, declared_environments, &self.index)
-        {
+        for (pos, mode, origin) in super::row_boundaries(
+            source,
+            tokens,
+            blocks,
+            declared_environments,
+            &self.index,
+            protected,
+        ) {
             plan.record(pos, mode, false, origin);
         }
         for request in table_breaks::table_rule_boundaries(
@@ -1473,6 +1480,39 @@ impl BreakLayout<'_, '_> {
                 continue;
             }
             plan.record(pos, mode, before, EditOrigin::TikzPath);
+        }
+    }
+
+    fn package_command_boundaries(&self, plan: &mut Boundaries<'_>) {
+        for pos in command_lists::environment_item_boundaries(
+            self.source,
+            self.tokens,
+            self.index.config,
+            self.index.analysis,
+            self.protected,
+        ) {
+            let mode = if pos > 0 && self.source.as_bytes()[pos - 1].is_ascii_whitespace() {
+                BreakMode::Line
+            } else {
+                BreakMode::CommentLine
+            };
+            plan.record(pos, mode, true, EditOrigin::Layout);
+        }
+        for block in command_lists::blocks(
+            self.source,
+            self.tokens,
+            self.index.config,
+            self.index.analysis,
+            self.protected,
+        ) {
+            for pos in block.boundaries {
+                let mode = if pos > 0 && self.source.as_bytes()[pos - 1].is_ascii_whitespace() {
+                    BreakMode::Line
+                } else {
+                    BreakMode::CommentLine
+                };
+                plan.record(pos, mode, true, EditOrigin::Layout);
+            }
         }
     }
 }

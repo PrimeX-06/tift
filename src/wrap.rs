@@ -514,6 +514,12 @@ pub(crate) fn prose_spacing(
     let declared_commands = analysis.declared_commands();
     let declared_environments = analysis.declared_environments();
     let mut opaque = parsed.protected.clone();
+    opaque.extend(crate::packages::gb4e::linguex_opaque_ranges(
+        source,
+        analysis.model(),
+        declared_commands,
+        config,
+    ));
     let mut inline_math = Vec::new();
     let mut body = 0..source.len();
     if needs_environments {
@@ -826,6 +832,12 @@ fn paragraph_opaque(
     };
     let analysis = parsed.analysis(&config.config);
     let declared_commands = analysis.declared_commands();
+    opaque.extend(crate::packages::gb4e::linguex_opaque_ranges(
+        source,
+        analysis.model(),
+        declared_commands,
+        config,
+    ));
     if inline_paths && let Some(blocks) = &parsed.blocks {
         opaque.extend(
             blocks

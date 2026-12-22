@@ -29,16 +29,11 @@ pub fn collect_edits(
     // Malformed or incomplete environments must not turn this optional rule
     // into a formatting error for the whole document.
     let parsed = parsing.snapshot(source, true, false)?;
-    let Some(tokens) = parsed.tokens.as_deref() else {
+    let Ok(environments) = parsed.environment_ranges(&config.config) else {
         return Ok(plan);
     };
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
-    let candidates =
-        syntax::environment_ranges_with_tokens(source, tokens, &parsed.protected, &config.config);
-    let Ok(environments) = candidates else {
-        return Ok(plan);
-    };
 
     for environment in environments.iter().filter(|env| env.name == "easylist") {
         let inspected = 0..environment.end.end;

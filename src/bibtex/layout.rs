@@ -7,6 +7,7 @@ use crate::parse_context::ParseContext;
 use crate::replacements::Scope;
 use crate::syntax::{self, FormatDirectiveState};
 use crate::{CompiledConfig, Diagnostic, FileKind, FormatError, FormatOutput, Severity};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
@@ -386,18 +387,23 @@ impl PrintedBibliography {
         let entry_start = entry.start;
         let body_start = entry.open + 1;
         let close = entry.end - 1;
-        let base = entry_indent(source, entry_start);
-        let indent = format!("{base}{}", config.config.indent.unit("bibtex", kind));
+        let base = entry_indent_prefix(source, entry_start);
+        let mut indent = config.config.indent.unit("bibtex", kind);
+        indent.insert_str(0, base);
         let printed_kind = config.config.bibtex.name(kind);
-        let opening = format!(
-            "@{printed_kind}{}",
-            char::from(source.as_bytes()[entry.open])
-        );
+        let opening = if entry.open == entry_start + 1 + kind.len() && printed_kind == kind {
+            Cow::Borrowed(&source[entry_start..=entry.open])
+        } else {
+            Cow::Owned(format!(
+                "@{printed_kind}{}",
+                char::from(source.as_bytes()[entry.open])
+            ))
+        };
         let closing = &source[close..=close];
         let layout = EntryLayout {
             opening: &opening,
             closing,
-            base: &base,
+            base,
             indent: &indent,
             newline,
             config: &config.config.bibtex,
@@ -450,7 +456,7 @@ impl PrintedBibliography {
                 output,
                 printed_start..output.len(),
                 opening.len(),
-                &base,
+                base,
                 config,
             )
         {
@@ -583,7 +589,7 @@ fn observe_directive(
     reason = "Directive and entry protection are derived together to preserve source-order semantics."
 )]
 pub fn protected_ranges(source: &str) -> Vec<Range<usize>> {
-    if !source.contains('%') || !(source.contains("tift") || source.contains("tex-fmt")) {
+    if !source.contains('%') || !source.contains("tift") {
         return Vec::new();
     }
     let mut ranges = Vec::new();
@@ -724,15 +730,10 @@ pub(super) fn syntax_error(offset: usize, message: &str) -> FormatError {
     FormatError::Syntax(format!("BibTeX at byte {offset}: {message}"))
 }
 
-pub(super) fn entry_indent(source: &str, offset: usize) -> String {
-    entry_indent_prefix(source, offset).into()
-}
-
 pub(super) fn entry_indent_prefix(source: &str, offset: usize) -> &str {
-    let start = source[..offset].rfind('\n').map_or(0, |n| n + 1);
-    let prefix = &source[start..offset];
-    if prefix.chars().all(|c| c == ' ' || c == '\t') {
-        prefix
+    let before = source[..offset].trim_end_matches([' ', '\t']);
+    if before.is_empty() || before.ends_with('\n') {
+        &source[before.len()..offset]
     } else {
         ""
     }

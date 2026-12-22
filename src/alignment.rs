@@ -901,32 +901,26 @@ fn hanging_nested_alignment_indentation<'s>(
     }) {
         return Ok(source.into());
     }
-    let parsed = parsing.snapshot(source, true, true)?;
+    let parsed = parsing.snapshot(source, true, false)?;
     let environments = parsed.environment_ranges(&config.config)?;
-    let is_alignment = |environment: &Environment| {
-        config
-            .alignment
-            .rules
-            .get(&environment.name)
-            .is_some_and(|rule| rule.settings.enabled)
-    };
+    // Ranges arrive in closing order. In opening order the furthest prior
+    // end answers every containment query, including across disabled wrappers.
+    let mut enabled: Vec<_> = environments
+        .iter()
+        .filter_map(|env| {
+            let rule = &config.alignment.rules.get(&env.name)?.settings;
+            rule.enabled
+                .then_some((env, rule.nested_environment_indent))
+        })
+        .collect();
+    enabled.sort_unstable_by_key(|(env, _)| env.begin.start);
+    let mut enclosing_end = 0;
     let mut lines = None;
     let mut shift_events = None;
-    for child in environments.iter().filter(|environment| {
-        config
-            .alignment
-            .rules
-            .get(&environment.name)
-            .is_some_and(|rule| {
-                rule.settings.enabled
-                    && rule.settings.nested_environment_indent == NestedEnvironmentIndent::Hanging
-            })
-    }) {
-        if !environments.iter().any(|parent| {
-            parent.begin.start < child.begin.start
-                && child.end.end <= parent.end.end
-                && is_alignment(parent)
-        }) {
+    for (child, indent) in enabled {
+        let nested = child.end.end <= enclosing_end;
+        enclosing_end = enclosing_end.max(child.end.end);
+        if !nested || indent != NestedEnvironmentIndent::Hanging {
             continue;
         }
         let begin_line = syntax::line_start(source, child.begin.start);

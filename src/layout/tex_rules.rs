@@ -241,7 +241,10 @@ tex_rules! {
     },
     Glosses("gb4e-glosses") {
         configured: settings.alignment.enabled,
-        enabled: source.contains(r"\gll") && source.contains("{exe}"),
+        enabled: source.contains(r"\gll")
+            || source.contains(r"\glll")
+            || source.contains(r"\exg.")
+            || source.contains(r"\ag."),
         dispatch: local(true, crate::packages::gb4e::align(source, config, parsing))
     },
     ExPex("expex-gloss-layers") {

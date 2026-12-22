@@ -26,7 +26,6 @@ impl PassiveRuns {
                     let comment = text[start + 1..line_end].trim_start();
                     if comment.starts_with('\\')
                         || comment.starts_with("tift:")
-                        || comment.starts_with("tex-fmt:")
                         || crate::syntax::is_escaped(text, start)
                     {
                         offset

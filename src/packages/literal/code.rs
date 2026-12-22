@@ -912,16 +912,21 @@ fn braced_or_delimited_code_end(source: &str, cursor: usize) -> Option<usize> {
     delimited_end(source, cursor + delimiter.len_utf8(), delimiter)
 }
 
-fn delimited_end(source: &str, body: usize, delimiter: char) -> Option<usize> {
+pub(crate) fn delimited_end(source: &str, body: usize, delimiter: char) -> Option<usize> {
     if delimiter.is_whitespace() {
         return None;
     }
-    let line_end = source[body..]
-        .find(['\r', '\n'])
-        .map_or(source.len(), |offset| body + offset);
-    source[body..line_end]
-        .find(delimiter)
-        .map(|offset| body + offset + delimiter.len_utf8())
+    let tail = &source[body..];
+    if delimiter.is_ascii() {
+        let bytes = tail.as_bytes();
+        let marker = delimiter as u8;
+        let at = memchr::memchr3(marker, b'\r', b'\n', bytes)?;
+        return (bytes[at] == marker).then_some(body + at + 1);
+    }
+    let at = tail.find([delimiter, '\r', '\n'])?;
+    tail[at..]
+        .starts_with(delimiter)
+        .then_some(body + at + delimiter.len_utf8())
 }
 
 fn argument<'a>(source: &'a str, cursor: &mut usize) -> Option<&'a str> {

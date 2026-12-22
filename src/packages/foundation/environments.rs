@@ -102,12 +102,16 @@ pub const ADDITIONAL_LIST_ENVIRONMENTS: &[&str] = &[
 
 pub fn is_package_item(name: &str, environment: &str) -> bool {
     name.trim_end_matches('*') == "task" && environment == "tasks"
+        || matches!(name.trim_end_matches('*'), "item" | "subitem")
+            && matches!(environment, "tabenum" | "subtabenum" | "rtabenum")
         || name == "qitem" && environment == "epigraphs"
         || crate::packages::documents::is_item(name, environment)
 }
 
 fn additional_header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
+        "tabenum" => "oo",
+        "rtabenum" | "rsubtabenum" => "",
         "minsizebox" | "minsizebox*" | "maxsizebox" | "maxsizebox*"
         // changepage.sty: two mandatory left/right margin adjustments.
         | "adjustwidth" | "adjustwidth*" => "mm",
@@ -458,7 +462,11 @@ pub use crate::config::VerbatimTerminator;
 
 fn argument(source: &str, cursor: &mut usize, open: u8, close: u8) -> Option<Range<usize>> {
     let start = trivia::skip(source, *cursor);
-    let end = crate::syntax::balanced_end(source, start, open, close)?;
+    let end = if open == b'{' && close == b'}' {
+        crate::syntax::declaration_group_end(source, start)?
+    } else {
+        crate::syntax::balanced_end(source, start, open, close)?
+    };
     *cursor = end;
     Some(start + 1..end - 1)
 }
@@ -926,9 +934,9 @@ pub fn is_source_verbatim_environment_outside(
                     .find('\n')
                     .map_or(source.len(), |n| cursor + n + 1);
                 let comment = source[cursor + 1..end].trim();
-                if matches!(comment, "tift: off" | "tex-fmt: off") {
+                if comment == "tift: off" {
                     disabled += 1;
-                } else if matches!(comment, "tift: on" | "tex-fmt: on") {
+                } else if comment == "tift: on" {
                     disabled = disabled.saturating_sub(1);
                 }
                 cursor = end;

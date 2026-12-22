@@ -83,6 +83,7 @@ pub(super) fn format(
     let mut edits = crate::edit_plan::EditPlan::new();
     let tokens = snapshot.tokens.as_deref().expect("header tokens");
     let history = column_spec::declared_types(source, tokens, config);
+    let mut next_marker = None;
     for token in tokens {
         let marker = &source[token.span.clone()];
         if token.kind != TokenKind::Command || !MARKERS.contains(&marker) {
@@ -104,7 +105,14 @@ pub(super) fn format(
         let Some(end) = syntax::balanced_end(source, start, b'{', b'}') else {
             continue;
         };
-        let table = following_table(source, end, &analysis, config);
+        let next = crate::trivia::skip(source, end);
+        // Only the immediate successor in a scanned chain shares its table.
+        // A marker inside an argument must perform its own lookahead.
+        let table = match next_marker {
+            Some((at, table)) if at == token.span.start => table,
+            _ => following_table(source, next, &analysis, config),
+        };
+        next_marker = (next < table).then_some((next, table));
         let Some((name, header, rule)) = supertabular_rule(source, table, config, &analysis) else {
             continue;
         };
@@ -190,11 +198,10 @@ fn indented_header(lines: &[&str], prefix: &str, unit: &str) -> String {
 
 fn following_table(
     source: &str,
-    end: usize,
+    mut table: usize,
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
     config: &CompiledConfig,
 ) -> usize {
-    let mut table = crate::trivia::skip(source, end);
     while let Some((next, cursor)) = syntax::command_at(source, table) {
         if !MARKERS.contains(&&source[table..cursor])
             || analysis.declared_commands().contains(next)

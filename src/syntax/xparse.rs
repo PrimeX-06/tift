@@ -807,8 +807,40 @@ pub(super) fn until_end(
     if delimiter.is_empty() {
         return Some(start);
     }
+    if delimiter == "]" && super::no_closing_bracket(source, start) {
+        return None;
+    }
     let mut cursor = start;
+    if delimiter.len() >= 16 && !delimiter.contains('\\') {
+        // Keep the next literal match until a group, comment or command
+        // consumes its start. Resume there to allow overlapping matches.
+        loop {
+            let candidate = cursor + source.get(cursor..limit)?.find(delimiter)?;
+            while let Some(offset) = source[cursor..candidate].find(['{', '}', '%', '\\']) {
+                cursor += offset;
+                cursor = if source.as_bytes()[cursor] == b'%' {
+                    trivia::skip_until(source, cursor, limit)
+                } else {
+                    argument_end(source, cursor, limit)?
+                };
+                if cursor > candidate {
+                    break;
+                }
+            }
+            if cursor <= candidate {
+                return Some(candidate + delimiter.len());
+            }
+        }
+    }
+    let command_delimiter = delimiter.starts_with('\\');
     while cursor < limit {
+        if command_delimiter {
+            // A command delimiter can only start at an escape. Stop at any
+            // other token that changes how the following text is scanned.
+            cursor += source.as_bytes()[cursor..limit]
+                .iter()
+                .position(|byte| matches!(byte, b'\\' | b'{' | b'}' | b'%'))?;
+        }
         if source[cursor..limit].starts_with(delimiter)
             && delimiter.rfind('\\').is_none_or(|last| {
                 command_at(delimiter, last).is_none_or(|(_, end)| end < delimiter.len())

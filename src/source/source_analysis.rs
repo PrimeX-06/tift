@@ -31,6 +31,7 @@ pub struct AnalysisMemo {
     model: OnceCell<Rc<SourceModel>>,
     exposed_model: RefCell<Option<Rc<SourceModel>>>,
     declaration_tokens: OnceCell<bool>,
+    double_caret: OnceCell<bool>,
     boxes: OnceCell<HashMap<String, EnvironmentArguments>>,
     arguments: OnceCell<HashMap<String, EnvironmentArguments>>,
     definitions: OnceCell<Vec<MacroDefinition>>,
@@ -131,6 +132,14 @@ impl<'a> SourceAnalysis<'a> {
             Rc::new(model)
         })
     }
+
+    pub(crate) fn has_double_caret(&self) -> bool {
+        *self
+            .memo
+            .double_caret
+            .get_or_init(|| self.source.contains("^^"))
+    }
+
     fn has_declaration_tokens(&self) -> bool {
         *self
             .memo

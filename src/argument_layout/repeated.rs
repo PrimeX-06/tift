@@ -52,6 +52,7 @@ pub(super) fn format<'s>(
     };
     let mut edits = EditPlan::new();
     let mut consumed = 0;
+    let mut verified_units = None;
     for token in analysis.model().tokens() {
         let Some((name, end)) = token.control(source) else {
             continue;
@@ -89,7 +90,7 @@ pub(super) fn format<'s>(
                 &parsed.protected,
                 newline,
             )
-        } else if default_units(source, at, config, &analysis) {
+        } else if default_units(source, at, config, &analysis, &mut verified_units) {
             number_list(
                 source,
                 at,
@@ -232,6 +233,11 @@ fn citation(
     Some((end..cursor, text))
 }
 
+struct VerifiedUnits {
+    load: usize,
+    through: usize,
+}
+
 /// A definite package flag is not evidence that its unrecorded options/defaults
 /// are known. Require the actual, option-free source load at its semantic load
 /// position; project-injected package events intentionally do not qualify.
@@ -240,6 +246,7 @@ fn default_units(
     at: usize,
     config: &CompiledConfig,
     analysis: &SourceAnalysis<'_>,
+    verified: &mut Option<VerifiedUnits>,
 ) -> bool {
     if !config.config.protect.dynamic_catcodes
         || !config.config.syntax.package_load_events.is_empty()
@@ -249,7 +256,6 @@ fn default_units(
             .declarations()
             .iter()
             .any(|definition| definition.span.start < at)
-        || source[..at].contains("sisetup")
     {
         return false;
     }
@@ -260,10 +266,17 @@ fn default_units(
     else {
         return false;
     };
-    let mut found = false;
-    for token in analysis
-        .model()
-        .tokens()
+    // Calls are visited in source order. The previous call starts with a
+    // backslash, so a literal "sisetup" cannot straddle the checkpoint.
+    let previous = verified.as_ref().filter(|prefix| prefix.load == load);
+    let start = previous.map_or(0, |prefix| prefix.through);
+    if source[start..at].contains("sisetup") {
+        return false;
+    }
+    let mut found = previous.is_some();
+    let tokens = analysis.model().tokens();
+    let first = tokens.partition_point(|token| token.span.start < start);
+    for token in tokens[first..]
         .iter()
         .take_while(|token| token.span.start < at)
     {
@@ -313,6 +326,9 @@ fn default_units(
             found = true;
         }
     }
+    if found {
+        *verified = Some(VerifiedUnits { load, through: at });
+    }
     found
 }
 
@@ -344,9 +360,10 @@ fn number_list(
     let call_end = args.last()?.end;
     // Keep U protection in the syntax model. This operation is authorized only
     // when every overlapping protected byte is covered by this call's operands.
-    if protected
+    let first = protected.partition_point(|span| span.end <= at);
+    if protected[first..]
         .iter()
-        .filter(|span| span.start < call_end && at < span.end)
+        .take_while(|span| span.start < call_end)
         .any(|span| {
             let mut cursor = span.start;
             for arg in &args {

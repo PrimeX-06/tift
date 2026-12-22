@@ -68,6 +68,18 @@ fn pgfplots_continuations(
         return;
     }
     let environments = analysis.declared_environments();
+    let commands: Vec<_> = blocks
+        .iter()
+        .filter(|block| {
+            block.kind == BlockKind::Command
+                && matches!(block.name.as_str(), "addplot" | "addlegendentry")
+        })
+        .collect();
+    if commands.len() < 2 {
+        return;
+    }
+    // Projected commands can be appended out of source order.
+    let ordered = commands.is_sorted_by_key(|block| block.begin.start);
     for axis in blocks.iter().filter(|block| {
         block.kind == BlockKind::Environment
             && matches!(
@@ -92,13 +104,21 @@ fn pgfplots_continuations(
                 .invocation_context_at(block.begin.start)
                 .has_package("pgfplots")
     }) {
-        align_axis_candidates(context, axis, splits, relative);
+        let candidates = if ordered {
+            let first = commands.partition_point(|block| block.begin.start < axis.body.start);
+            let last = commands.partition_point(|block| block.begin.start <= axis.body.end);
+            &commands[first..last]
+        } else {
+            &commands[..]
+        };
+        align_axis_candidates(context, axis, candidates, splits, relative);
     }
 }
 
 fn align_axis_candidates(
     context: &PgfplotsContext<'_>,
     axis: &Block,
+    commands: &[&Block],
     splits: &mut Vec<(std::ops::Range<usize>, String)>,
     relative: &mut BTreeMap<usize, (usize, usize)>,
 ) {
@@ -106,18 +126,15 @@ fn align_axis_candidates(
     let analysis = context.analysis;
     let parsed = context.parsed;
     let indent = &context.config.config.indent;
-    let candidates: Vec<_> = context
-        .blocks
+    let candidates = commands
         .iter()
-        .filter(|block| {
-            block.kind == BlockKind::Command
-                && block.begin.start >= axis.body.start
-                && block.end.end <= axis.body.end
-                && matches!(block.name.as_str(), "addplot" | "addlegendentry")
-        })
-        .collect();
-    for pair in candidates.windows(2) {
-        let (plot, legend) = (pair[0], pair[1]);
+        .copied()
+        .filter(|block| block.begin.start >= axis.body.start && block.end.end <= axis.body.end);
+    let mut previous = None;
+    for legend in candidates {
+        let Some(plot) = previous.replace(legend) else {
+            continue;
+        };
         if plot.name != "addplot" || legend.name != "addlegendentry" {
             continue;
         }

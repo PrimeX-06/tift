@@ -606,10 +606,7 @@ fn tree_boundaries(
                 let end = source[at..root.end]
                     .find('\n')
                     .map_or(root.end, |n| at + n + 1);
-                if matches!(
-                    source[at + 1..end].trim(),
-                    "tift: off" | "tift: on" | "tex-fmt: off" | "tex-fmt: on"
-                ) {
+                if matches!(source[at + 1..end].trim(), "tift: off" | "tift: on") {
                     return None;
                 }
                 at = end;

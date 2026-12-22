@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Expand LaTeX3 parsing for structured code, including user-defined commands, xparse signatures, aliases, variants, conditionals, loops, mappings, callbacks, projections, and nested executable bodies. Preserve literal arguments and recover safely when a call cannot be resolved.
+- Improve LaTeX3 formatting of structured code bodies and share the same code-body handling with algorithmic environments. Add `code.body-style` with `latex3`, `inline`, `newline`, and `preserve` modes; the default keeps short bodies inline and moves longer bodies to a new line.
+- Improve project-aware formatting by reusing document-end candidates, declaration protection checkpoints, exported semantic state, and source models across incremental file updates. Handle appended constructed readers and loader boundaries more safely while reducing repeated project scans.
+- Improve syntax handling for xparse space-delimited arguments, constructed commands, temporary catcodes, and verbatim environment declarations. Speed up lookup of special protected ranges in large documents and retain more source context when declarations or readers are incomplete.
+
 ## 0.4.0
 
 - **Breaking configuration and Rust API changes:** rename `alignment.align-row-breaks` / `alignment.align-last-row-break` to `alignment.align-row-terminators` / `alignment.align-last-row-terminator` (and the corresponding Rust fields); remove `bibtex.cleanup.enabled`; replace string policy fields with `ArgumentsMode`, `WrapMode`, `LongWordsMode`, `NameCase`, and `ValueDelimiters`.

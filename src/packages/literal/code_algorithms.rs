@@ -419,7 +419,7 @@ fn stored_context_uncertain(
 ) -> bool {
     // Macro expansion, external files, custom algorithm languages and uncertain
     // execution cannot establish a unique same-file save/restore history.
-    if source.contains("^^") || source.contains("tift:") || source.contains("tex-fmt:") {
+    if source.contains("^^") || source.contains("tift:") {
         return true;
     }
     let mut pos = 0;

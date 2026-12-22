@@ -180,8 +180,7 @@ fn has_format_directive(source: &str) -> bool {
             let Some((namespace, action)) = comment.trim().split_once(':') else {
                 return false;
             };
-            matches!(namespace, "tift" | "tex-fmt")
-                && matches!(action.trim(), "off" | "on" | "skip")
+            namespace == "tift" && matches!(action.trim(), "off" | "on" | "skip")
         })
     })
 }

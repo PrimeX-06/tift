@@ -309,12 +309,13 @@ fn format_ex_rows(
     record: &mut impl FnMut(Range<usize>, String),
 ) {
     let mut start = syntax::line_end(source, at);
-    for (i, child) in ["a", "b"].iter().enumerate() {
+    for child in ["a", "b", "c", "d", "e", "f"] {
         let row = &source[start..syntax::line_end(source, start)];
         let p = start + hspace(row);
-        if !source[p..].starts_with(if i == 0 { r"\a." } else { r"\b." })
+        let marker = format!(r"\{child}.");
+        if !source[p..].starts_with(&marker)
             || blocked(child, p)
-            || !plain(&source[p + 3..start + row.len()])
+            || !plain(&source[p + marker.len()..start + row.len()])
         {
             break;
         }
