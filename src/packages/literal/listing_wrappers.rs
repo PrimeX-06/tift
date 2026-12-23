@@ -183,6 +183,14 @@ pub fn context_header_signature(
     context: &InvocationContext<'_>,
 ) -> Option<&'static str> {
     match name {
+        // cje.cls uses a delimited macro with other-character backslashes.
+        "smallverbatim" if context.has_package("cje") => Some(""),
+        // pdfwidgets.sty writes the source with moreverb's verbatimwrite.
+        "vquote" if context.has_package("pdfwidgets") => Some(""),
+        // ctex-faq.sty uses verbatim@start to collect the example file.
+        "example" | "code" | "prompt" if context.has_package("ctex-faq") => Some(""),
+        // figput.sty collects JavaScript with xsim or discards it as a comment.
+        "figput" if context.has_package("figput") => Some("m"),
         "tdoccode" if context.has_package("tutodoc") => Some("odm"),
         "tdoclatex" if context.has_package("tutodoc") => Some("od"),
         // neoschool.cls defines code with NewTCBListing for both backends.

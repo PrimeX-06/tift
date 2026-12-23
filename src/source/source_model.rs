@@ -21,7 +21,13 @@ use crate::{CompiledConfig, Config, Diagnostic, Severity, syntax};
 
 pub use crate::lexical_index::{MappedToken, SourceToken, SourceTokenKind};
 
+mod expansion;
+mod latex;
 mod named_wrapper;
+
+use expansion::Forwarding;
+pub use expansion::{BindingSite, Expansion, ExpansionStep, Resolution};
+pub use latex::{ArgumentRole, LatexNode, LatexTree, NodeKind};
 use named_wrapper::NamedWrapper;
 
 pub(crate) fn printed_command(name: &str) -> bool {
@@ -91,6 +97,8 @@ pub struct SyntaxRule {
 #[derive(Debug, Clone)]
 pub struct InvocationRule {
     pub(crate) rule: Arc<ResolvedRule>,
+    /// Declaration and forwarding evidence captured at invocation time.
+    pub expansion: Option<Box<Expansion>>,
     /// Byte range of the invocation in this source.
     pub span: Range<usize>,
 }
@@ -230,6 +238,7 @@ pub(crate) enum Replacement {
 
 #[derive(Debug, Clone)]
 struct Binding {
+    site: BindingSite,
     replacement: Replacement,
     candidate: bool,
     signature: Option<EnvironmentArguments>,
@@ -260,7 +269,7 @@ impl BindingScope {
 
 type ConditionalProofs = HashMap<
     usize,
-    HashMap<String, BTreeMap<usize, (Option<EnvironmentArguments>, u16, bool, bool)>>,
+    HashMap<String, BTreeMap<usize, (Option<EnvironmentArguments>, u16, bool, bool, usize)>>,
 >;
 
 fn join_conditional_data(
@@ -282,6 +291,11 @@ fn join_conditional_data(
         if variants.len() != branches.len() + 1 {
             continue;
         }
+        if let Some(binding) = bindings.get_mut(&name)
+            && matches!(binding.site, BindingSite::Uncertain)
+        {
+            binding.site = BindingSite::Branches(variants.values().map(|v| v.4).collect());
+        }
         let Some(Some(signature)) = variants
             .first_key_value()
             .map(|(_, value)| value.0.as_ref())
@@ -290,16 +304,16 @@ fn join_conditional_data(
         };
         if variants
             .values()
-            .any(|(other, _, _, candidate)| *candidate || other.as_ref() != Some(signature))
+            .any(|(other, _, _, candidate, _)| *candidate || other.as_ref() != Some(signature))
         {
             continue;
         }
         if let Some(binding) = bindings.get_mut(&name) {
             binding.signature = Some(signature.clone());
-            binding.literal_arguments = variants.values().all(|(_, _, literal, _)| *literal);
+            binding.literal_arguments = variants.values().all(|(_, _, literal, _, _)| *literal);
             binding.literal_slots = variants
                 .values()
-                .fold(u16::MAX, |mask, (_, slots, _, _)| mask & slots);
+                .fold(u16::MAX, |mask, (_, slots, _, _, _)| mask & slots);
             binding.stored_slots = binding.literal_slots;
         }
     }
@@ -337,6 +351,7 @@ impl SourceImportEvent<'_> {
                     scopes,
                     name,
                     Binding {
+                        site: BindingSite::Import,
                         replacement,
                         candidate: true,
                         signature: command.and_then(|command| command.arguments.clone()),
@@ -357,6 +372,7 @@ impl SourceImportEvent<'_> {
                 scopes,
                 &format!("environment:{name}"),
                 Binding {
+                    site: BindingSite::Import,
                     replacement: Replacement::Unknown,
                     candidate: false,
                     signature: signature.clone(),
@@ -377,6 +393,7 @@ impl SourceImportEvent<'_> {
                     scopes,
                     name,
                     Binding {
+                        site: BindingSite::Import,
                         replacement: if command.composable_environment_wrapper {
                             Replacement::NeutralWrapper
                         } else if command.neutral_environment_wrapper {
@@ -404,6 +421,7 @@ impl SourceImportEvent<'_> {
 #[derive(Debug, Clone)]
 pub struct SourceModel {
     source: SourceDocument,
+    tree: std::cell::OnceCell<std::rc::Rc<LatexTree>>,
     tokens: LexicalIndex,
     reader_windows: Vec<syntax::ReaderWindow>,
     diagnostics: Vec<Diagnostic>,
@@ -1126,6 +1144,31 @@ impl SourceModel {
         purpose: IndexPurpose<'_>,
     ) -> Self {
         let source = document.as_str();
+        let mut model = Self::build_active(document.clone(), config, compiled, purpose);
+        // Preserve the full index of package code following a document driver.
+        // Recover a verified root only when strict structure analysis failed.
+        if matches!(purpose, IndexPurpose::Document)
+            && model.structure.is_none()
+            && let Some(end) = crate::layout::inactive_tail(source, config, compiled)
+        {
+            model.structure = Self::build_active(
+                SourceDocument::new(&source[..end]),
+                config,
+                compiled,
+                purpose,
+            )
+            .structure;
+        }
+        model
+    }
+
+    fn build_active(
+        document: SourceDocument,
+        config: &Config,
+        compiled: Option<&CompiledConfig>,
+        purpose: IndexPurpose<'_>,
+    ) -> Self {
+        let source = document.as_str();
         let _scan = syntax::DeclarationScan::new(&document);
         match Self::scan_document(
             document.clone(),
@@ -1506,6 +1549,7 @@ impl SourceModel {
             mismatch: None,
             semantic,
             structure: None,
+            tree: std::cell::OnceCell::new(),
         };
         SemanticReader {
             source: &model.source,
@@ -1750,6 +1794,7 @@ impl SourceModel {
             protection_diagnostics: self.protection_diagnostics,
             mismatch: self.mismatch.clone(),
             structure: None,
+            tree: std::cell::OnceCell::new(),
         };
         remove_local(&mut updated.semantic);
         updated.relocate_semantics(change);
@@ -1781,6 +1826,7 @@ impl SourceModel {
             change.project(mismatch);
         }
         self.structure = None;
+        self.tree.take();
     }
 
     fn printed_edit_context(
@@ -1974,6 +2020,7 @@ impl SourceModel {
             at..at,
             new.semantic.invocations.iter().map(|rule| InvocationRule {
                 rule: Arc::clone(&rule.rule),
+                expansion: rule.expansion.clone(),
                 span: body.start + rule.span.start..body.start + rule.span.end,
             }),
         );
@@ -2357,6 +2404,7 @@ impl SemanticReader<'_> {
                 bindings.insert(
                     format!("environment:{name}"),
                     Binding {
+                        site: BindingSite::Unknown,
                         replacement: Replacement::Unknown,
                         candidate: false,
                         signature: Some(signature.clone()),
@@ -2393,6 +2441,7 @@ impl SemanticReader<'_> {
                 bindings.insert(
                     name.clone(),
                     Binding {
+                        site: BindingSite::Unknown,
                         replacement: Replacement::Boundary(alias.clone()),
                         candidate: true,
                         signature: None,
@@ -2410,6 +2459,7 @@ impl SemanticReader<'_> {
             bindings.insert(
                 name.clone(),
                 Binding {
+                    site: BindingSite::Unknown,
                     replacement: Replacement::Boundary(alias.clone()),
                     candidate: true,
                     signature: None,
@@ -2516,6 +2566,9 @@ impl SemanticReader<'_> {
             IndexPurpose::Document | IndexPurpose::Formatting | IndexPurpose::Exports
         );
         let mut invocation_rules = InvocationRules::default();
+        let mut arguments_reader = syntax::xparse::ArgumentReader::new(self.source);
+        let mut forwarding = Vec::new();
+        let track_sites = matches!(purpose, IndexPurpose::Document | IndexPurpose::Formatting);
         let stop_after = self.reader_limit(config, purpose);
         let transparent = self.transparent_groups(purpose);
         // Only foreach lookahead and grouped primitive definition targets need
@@ -2651,6 +2704,7 @@ impl SemanticReader<'_> {
                                 &mut scopes,
                                 &format!("environment:{name}"),
                                 Binding {
+                                    site: BindingSite::Unknown,
                                     replacement: if certain {
                                         Replacement::VerbatimEnvironment(declaration.terminator)
                                     } else {
@@ -2684,6 +2738,7 @@ impl SemanticReader<'_> {
             {
                 if record_invocations {
                     self.semantic.invocations.push(InvocationRule {
+                        expansion: None,
                         rule: invocation_rules.resolve(
                             name,
                             MeaningRef::Unknown,
@@ -2715,6 +2770,7 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         short,
                         Binding {
+                            site: BindingSite::Unknown,
                             replacement: meaning,
                             candidate: false,
                             signature: None,
@@ -2766,6 +2822,7 @@ impl SemanticReader<'_> {
                     &mut scopes,
                     &format!("column:{letter}"),
                     Binding {
+                        site: BindingSite::Unknown,
                         replacement,
                         candidate: false,
                         signature: None,
@@ -2963,6 +3020,21 @@ impl SemanticReader<'_> {
                         }
                     }
                 }
+                if track_sites
+                    && rule.origin == RuleOrigin::Source
+                    && let RuleMeaning::Arguments(args) = &rule.meaning
+                {
+                    let cursor = end
+                        - usize::from(
+                            constructed.is_none() && control.len() > 1 && control.ends_with('*'),
+                        );
+                    if let Some((_, slots)) =
+                        latex::read_arguments(&mut arguments_reader, cursor, args)
+                        && !slots.is_empty()
+                    {
+                        self.semantic.invocation_arguments.insert(start, slots);
+                    }
+                }
                 if let RuleMeaning::Arguments(arguments) = &rule.meaning
                     && !self.semantic.invocation_arguments.contains_key(start)
                     && let Some(signature) = arguments.signature.as_deref()
@@ -2988,7 +3060,21 @@ impl SemanticReader<'_> {
                         span,
                     });
                 }
+                let expansion = if track_sites && rule.origin == RuleOrigin::Source {
+                    current_binding.map(|binding| {
+                        let evidence = Expansion::resolve(binding, &bindings, &forwarding, config);
+                        if let Some(signature) = evidence.math_signature() {
+                            self.semantic
+                                .inferred_math_signatures
+                                .insert(start, signature);
+                        }
+                        Box::new(evidence)
+                    })
+                } else {
+                    None
+                };
                 self.semantic.invocations.push(InvocationRule {
+                    expansion,
                     rule,
                     span: start..end,
                 });
@@ -3160,6 +3246,7 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         &key,
                         Binding {
+                            site: BindingSite::Unknown,
                             replacement: if certain
                                 && name == "newtheorem"
                                 && self.semantic.context.at(start).has_package("amsthm")
@@ -3223,6 +3310,17 @@ impl SemanticReader<'_> {
                     self.semantic.protected.push(declaration.body.clone());
                 }
                 let body = &self.source[declaration.body.clone()];
+                let site = if track_sites {
+                    let index = self.semantic.declarations.len();
+                    forwarding.push(Forwarding::parse(
+                        body,
+                        name,
+                        declaration.signature.as_ref(),
+                    ));
+                    BindingSite::Declaration(index)
+                } else {
+                    BindingSite::Unknown
+                };
                 let discardable_slots = if certain {
                     discarded_parameter_mask(
                         name,
@@ -3411,6 +3509,7 @@ impl SemanticReader<'_> {
                                 },
                                 forwarded_data || literal_arguments,
                                 candidate,
+                                self.semantic.declarations.len(),
                             ),
                         );
                 }
@@ -3427,6 +3526,11 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         &declaration.name,
                         Binding {
+                            site: if certain {
+                                site
+                            } else {
+                                BindingSite::Uncertain
+                            },
                             replacement,
                             candidate,
                             signature: if certain {
@@ -3482,6 +3586,7 @@ impl SemanticReader<'_> {
                 syntax::command_copy(self.source, name, end)
             {
                 let mut binding = bindings.get(value).cloned().unwrap_or_else(|| Binding {
+                    site: BindingSite::Unknown,
                     replacement: Replacement::Forward(value.to_owned()),
                     candidate: resolve(value, &bindings).is_some(),
                     signature: None,
@@ -3495,6 +3600,7 @@ impl SemanticReader<'_> {
                     global: false,
                 });
                 if !certain {
+                    binding.site = BindingSite::Uncertain;
                     binding.replacement = Replacement::Unknown;
                     binding.signature = None;
                     binding.literal_arguments = false;
@@ -3538,6 +3644,7 @@ impl SemanticReader<'_> {
                             .and_then(|name| bindings.get(name))
                             .cloned()
                             .unwrap_or_else(|| Binding {
+                                site: BindingSite::Unknown,
                                 replacement: Replacement::Unknown,
                                 candidate: false,
                                 signature: None,
@@ -3554,6 +3661,7 @@ impl SemanticReader<'_> {
                                 global: false,
                             });
                         if !certain || name == "futurelet" {
+                            binding.site = BindingSite::Uncertain;
                             binding.replacement = Replacement::Unknown;
                             binding.signature = None;
                             binding.literal_arguments = false;
@@ -3601,6 +3709,7 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         target,
                         Binding {
+                            site: BindingSite::Unknown,
                             replacement: Replacement::LengthRegister,
                             candidate: false,
                             signature: None,
@@ -3633,6 +3742,7 @@ impl SemanticReader<'_> {
                         &mut scopes,
                         name,
                         Binding {
+                            site: BindingSite::Unknown,
                             replacement: Replacement::Unknown,
                             candidate: false,
                             signature: None,
@@ -4122,27 +4232,20 @@ fn invocation_arguments(
     end: usize,
     arguments: &EnvironmentArguments,
 ) -> Option<Vec<Range<usize>>> {
-    if let Some(signature) = &arguments.signature {
-        if syntax::xparse::extended(signature) {
-            let cursor = syntax::arguments::invocation_cursor(source, end, signature);
-            syntax::xparse::Signature::parse(signature)?.ranges(source, cursor..source.len())
-        } else {
-            Some(crate::layout::signature_argument_ranges(
-                source,
-                end..source.len(),
-                signature.bytes(),
-            ))
-        }
-    } else {
-        let shape = std::iter::once(b'o')
-            .take(usize::from(arguments.optional_arguments))
-            .chain(std::iter::repeat_n(b'm', arguments.arguments));
-        Some(crate::layout::signature_argument_ranges(
-            source,
-            end..source.len(),
-            shape,
-        ))
+    if let Some(shape) = arguments
+        .signature
+        .as_deref()
+        .filter(|s| syntax::xparse::extended(s))
+    {
+        let signature = syntax::xparse::Signature::parse(shape)?;
+        let cursor = signature.invocation_cursor(source, end);
+        return signature.ranges(source, cursor..source.len());
     }
+    Some(crate::layout::signature_argument_ranges(
+        source,
+        end..source.len(),
+        arguments.slots(),
+    ))
 }
 
 /// A source wrapper can forward opaque data without making it executable.
@@ -5600,13 +5703,24 @@ fn primitive_definition(
     let mut cursor = next(tokens, at + 1);
     let target = tokens.get(cursor)?;
     let target_group = target.kind == SourceTokenKind::OpenGroup;
-    let name_at = if target_group {
+    let mut name_at = if target_group {
         next(tokens, cursor + 1)
     } else {
         cursor
     };
+    // Paired expandafters hold the primitive and its target while expanding
+    // the parameter text. Never register expandafter itself as the target.
+    let expanded_parameters = !target_group
+        && target
+            .control(source)
+            .is_some_and(|(name, _)| name == "expandafter")
+        && syntax::expansion_precedes(source, tokens[at].span.start);
+    if expanded_parameters {
+        name_at = next(tokens, name_at + 1);
+    }
     let (mut name, mut name_end) = syntax::command_at(source, tokens.get(name_at)?.span.start)?;
     if !target_group
+        && !expanded_parameters
         && name == "csname"
         && syntax::expansion_precedes(source, tokens[at].span.start)
     {
@@ -5638,13 +5752,14 @@ fn primitive_definition(
         cursor += 1;
     }
     let parameter_text = &source[name_end..tokens[cursor].span.start];
-    let arguments = syntax::arguments::parameter_signature(parameter_text).map(|signature| {
-        EnvironmentArguments {
-            arguments: parameter_text.bytes().filter(|&byte| byte == b'#').count(),
+    let arguments = (!expanded_parameters)
+        .then(|| syntax::arguments::parameter_signature_and_count(parameter_text))
+        .flatten()
+        .map(|(signature, arguments)| EnvironmentArguments {
+            arguments,
             signature: Some(signature),
             ..Default::default()
-        }
-    });
+        });
     let body_start = tokens.get(cursor)?.span.start;
     let body_end = syntax::declaration_group_end(source, body_start)?;
     let finish = token_after_read(tokens, cursor, body_end);

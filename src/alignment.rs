@@ -1816,7 +1816,11 @@ impl AlignmentDocument<'_> {
                         }
                         let start = cell.start + raw.len()
                             - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-                        if let Cow::Owned(joined) = join_cell_lines(Cow::Borrowed(trimmed), true) {
+                        if let Cow::Owned(joined) = join_cell_lines(
+                            Cow::Borrowed(trimmed),
+                            true,
+                            config.config.math.enabled && !config.config.math.spacing,
+                        ) {
                             joins.push((start..start + trimmed.len(), joined));
                             *joined_cells = true;
                         }
@@ -2108,15 +2112,7 @@ impl AlignmentDocument<'_> {
                 tab_width: config.config.indent.width,
                 column_spec: columns.as_ref(),
                 wrap_columns: (columns.is_some()
-                    && matches!(
-                        block.name.as_str(),
-                        "tabular"
-                            | "tabular*"
-                            | "tabularx"
-                            | "longtable"
-                            | "xltabular"
-                            | "tabulary"
-                    )
+                    && is_tabular_environment(&block.name)
                     && rule.settings.allows_table_overflow(&block.name)
                     && rule.settings.delimiter == "&"
                     && rule.settings.row_break == DEFAULT_ROW_BREAK
@@ -3069,6 +3065,7 @@ struct RowMeasurement<'source, 'layout> {
     opaque: &'layout [Range<usize>],
     cell: CellMeasurement<'layout>,
     join_continuations: bool,
+    compact_math: bool,
     labels: bool,
 }
 impl<'source> RowMeasurement<'source, '_> {
@@ -3085,6 +3082,7 @@ impl<'source> RowMeasurement<'source, '_> {
                 self.cell
                     .column_environment
                     .is_some_and(|name| equation_labels::environment(name) || name == "empheq"),
+                self.compact_math,
             );
             *joined_cells |= !joined.contains('\n');
             joined
@@ -3127,6 +3125,7 @@ impl<'source> RowMeasurement<'source, '_> {
             opaque,
             cell: ref context,
             join_continuations,
+            compact_math: _,
             labels,
         } = *self;
         let settings = &rule.settings;
@@ -3193,7 +3192,11 @@ impl<'source> RowMeasurement<'source, '_> {
             row.full.start + prefix_len..row.tail.start.min(row.full.end),
             protected,
         );
-        let eligible = data_row && !unsafe_comment && !reader_spans_lines;
+        // A tabular template ends the cell with \unskip. Inserting a space
+        // after explicit glue changes which glue the template removes.
+        let trailing_glue = column_environment.is_some_and(is_tabular_environment)
+            && cells.iter().any(|cell| ends_with_hspace(&cell.text));
+        let eligible = data_row && !unsafe_comment && !reader_spans_lines && !trailing_glue;
         Ok::<_, FormatError>(MeasuredRow {
             equation_label: None,
             folded: false,
@@ -3220,6 +3223,23 @@ impl<'source> RowMeasurement<'source, '_> {
         })
     }
 }
+fn is_tabular_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "tabular" | "tabular*" | "tabularx" | "longtable" | "xltabular" | "tabulary"
+    )
+}
+
+fn ends_with_hspace(text: &str) -> bool {
+    const COMMAND: &str = r"\hspace";
+    text.ends_with('}')
+        && text.rfind(COMMAND).is_some_and(|at| {
+            let start = crate::trivia::skip(text, at + COMMAND.len());
+            !syntax::is_escaped(text, at)
+                && syntax::balanced_end(text, start, b'{', b'}') == Some(text.len())
+        })
+}
+
 fn fold_diagram_rows(measured: &mut [MeasuredRow], protected: &[Range<usize>], layout: &RowFold) {
     for row in measured
         .iter_mut()
@@ -3276,6 +3296,7 @@ fn format_rows(
         opaque,
         cell: context,
         labels: label_layout.is_some(),
+        compact_math: math_cells.is_some_and(|math| !math.config.config.math.spacing),
         join_continuations,
     };
     let mut cell_arena = Vec::new();
@@ -4370,7 +4391,11 @@ pub(crate) fn measure_width(cell: &str, width: Width) -> usize {
     }
 }
 
-fn join_cell_lines(text: Cow<'_, str>, keep_annotation_lines: bool) -> Cow<'_, str> {
+fn join_cell_lines(
+    text: Cow<'_, str>,
+    keep_annotation_lines: bool,
+    compact_math: bool,
+) -> Cow<'_, str> {
     let mut joined = String::with_capacity(text.len());
     for line in text.lines() {
         let line = line.trim_matches([' ', '\t']);
@@ -4381,7 +4406,9 @@ fn join_cell_lines(text: Cow<'_, str>, keep_annotation_lines: bool) -> Cow<'_, s
             if keep_annotation_lines && annotation_name(line).is_some() {
                 return text;
             }
-            joined.push(' ');
+            if !compact_math || !crate::math_layout::compact_continuation(line) {
+                joined.push(' ');
+            }
         }
         joined.push_str(line);
     }

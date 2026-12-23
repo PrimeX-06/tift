@@ -47,6 +47,9 @@ pub fn context_verbatim(name: &str, context: &super::InvocationContext<'_>) -> b
     matches!(name, "java" | "scheme" | "assembly" | "pseudocode")
         && context.has_package("brandeis-problemset")
         || name == "MacroCode" && context.has_package("skdoc")
+        // The class imports zero-argument environments, but their bodies are
+        // read by Lua after \startcode changes the catcodes of TeX specials.
+        || matches!(name, "code" | "code*" | "code+") && context.has_package("longmath-doc")
         || matches!(name, "sverbatim" | "fverbatim") && context.has_package("tex-live")
         || matches!(name, "example" | "sidebyside" | "sourcecode" | "bash")
             && context.has_package("cnltx-example")
@@ -65,6 +68,15 @@ pub fn context_command_data_ranges(
     end: usize,
     context: &super::InvocationContext<'_>,
 ) -> Option<Vec<std::ops::Range<usize>>> {
+    if name == "RCS" && context.has_package("ctex-faq") {
+        let start = crate::trivia::skip(source, end);
+        if source.as_bytes().get(start) == Some(&b'$')
+            && let Some(offset) = source[start + 1..].find('$')
+        {
+            return Some(std::iter::once(start..start + offset + 2).collect());
+        }
+        return None;
+    }
     if matches!(name, "lstset" | "lstdefinestyle") && context.has_package("listings") {
         let shape = if name == "lstset" { "m" } else { "omom" };
         let groups =

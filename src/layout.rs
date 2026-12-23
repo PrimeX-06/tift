@@ -338,6 +338,36 @@ pub(crate) fn project_document_close_in_indexed(
         .then_some(block.end.end)
 }
 
+/// Locate trailing material using the same executable boundary as layout.
+/// A normal single document ending at EOF needs no extra analysis.
+pub(crate) fn inactive_tail(
+    source: &str,
+    config: &crate::Config,
+    compiled: Option<&CompiledConfig>,
+) -> Option<usize> {
+    if !source.contains(r"\documentclass") {
+        return None;
+    }
+    let (_, first) = document_ends(source, 0).next()?;
+    if source[first..].trim().is_empty() {
+        return None;
+    }
+    let owned = compiled
+        .is_none()
+        .then(|| CompiledConfig::new(config.clone()).ok())
+        .flatten();
+    let config = compiled.or(owned.as_ref())?;
+    let (end, _) = document_prefix(
+        source,
+        &DocumentInput::Borrowed(source),
+        config,
+        0,
+        None,
+        None,
+    )?;
+    (end < source.len()).then_some(end)
+}
+
 /// A document terminator inside a macro, example or verbatim block cannot
 /// close the root environment. Validate the candidate with the normal parser.
 fn document_prefix(
@@ -1244,7 +1274,7 @@ fn paragraph_command_end(source: &str, block: &Block) -> Option<usize> {
     syntax::arguments::signature_end(source, block.begin.end, signature)
 }
 
-fn environment_argument_range(
+pub(crate) fn environment_argument_range(
     source: &str,
     cursor: usize,
     limit: usize,

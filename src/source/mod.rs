@@ -6,3 +6,4 @@ pub mod source_document;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub mod source_encoding;
 pub mod source_model;
+pub mod tex_cst;

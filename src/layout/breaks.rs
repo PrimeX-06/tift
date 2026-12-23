@@ -347,7 +347,10 @@ impl BreakLayout<'_, '_> {
                     && b.name == "picture"
                     && source[b.body.clone()].trim_start().starts_with('(')
             })
-            .map(|b| b.body.clone())
+            .filter_map(|b| {
+                let start = syntax::arguments::signature_end(source, b.body.start, "pp")?;
+                Some(start..b.body.end)
+            })
             .collect();
         let mut history = DeclarationHistory::default();
         let mut depth = 0usize;
@@ -947,6 +950,10 @@ impl<'s> Declaration<'s, '_> {
                 .unwrap_or("")
                 .trim()
                 .is_empty()
+            || base == "put"
+                && pictures
+                    .iter()
+                    .any(|body| body.contains(&at) && source[body.start..at].trim().is_empty())
         {
             *previous = Some(finish);
         }

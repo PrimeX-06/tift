@@ -74,4 +74,5 @@ pub(crate) use source::source_document;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use source::source_encoding;
 pub use source::source_model;
+pub use source::tex_cst;
 mod source;

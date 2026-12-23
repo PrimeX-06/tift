@@ -6,6 +6,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use super::arguments::parameters::{Parameters, Pattern, Text};
 use super::{balanced_end, command_at};
 use crate::trivia;
 
@@ -19,7 +20,8 @@ enum Kind {
     },
     Token(Cow<'static, str>),
     Embellishments(Vec<String>),
-    Until(String),
+    Until(Delimiter),
+    Primitive(Box<Parameters>),
     Verbatim,
     Body,
     VerbatimBody,
@@ -128,6 +130,68 @@ pub struct ArgumentSlot {
     pub slot: usize,
 }
 
+/// Reuse brace matches when reading calls inside a previously scanned operand.
+/// Matches belong to this spelling only, including its comment and escape rules.
+pub(crate) struct ArgumentReader<'a> {
+    pub source: &'a str,
+    groups: Vec<(usize, Option<usize>)>,
+}
+
+impl<'a> ArgumentReader<'a> {
+    pub fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            groups: Vec::new(),
+        }
+    }
+
+    fn end(&mut self, start: usize) -> Option<usize> {
+        let source = self.source;
+        if source.as_bytes().get(start) != Some(&b'{') {
+            return argument_end(source, start, source.len());
+        }
+        if self.groups.last().is_some_and(|&(last, _)| start <= last)
+            && let Ok(i) = self.groups.binary_search_by_key(&start, |&(at, _)| at)
+        {
+            return self.groups[i].1;
+        }
+        let end = balanced_end(source, start, b'{', b'}');
+        // Short groups are cheaper to rescan. Keep one large region, not an
+        // index of every brace in a file full of unrelated short operands.
+        if end.unwrap_or(source.len()) - start >= 512 {
+            self.groups.clear();
+            let mut stack = Vec::new();
+            super::scan_braces(source.as_bytes(), start, true, |at, opening| {
+                if opening {
+                    stack.push(self.groups.len());
+                    self.groups.push((at, None));
+                } else if let Some(i) = stack.pop() {
+                    self.groups[i].1 = Some(at + 1);
+                }
+            });
+        }
+        end
+    }
+
+    pub fn read(
+        &mut self,
+        signature: &Signature,
+        cursor: usize,
+    ) -> Option<(usize, Vec<ArgumentSlot>)> {
+        let mut slots = Vec::with_capacity(signature.slots.as_slice().len());
+        let end = signature.scan_with(
+            self.source,
+            cursor..self.source.len(),
+            |at| self.end(at),
+            |slot, _| {
+                slots.push(slot);
+                Some(())
+            },
+        )?;
+        Some((end, slots))
+    }
+}
+
 /// Tests whether a signature needs parsing beyond the compact argument alphabet.
 pub fn extended(signature: &str) -> bool {
     !signature.bytes().all(|byte| b"moOpgld".contains(&byte))
@@ -189,11 +253,19 @@ fn embellishment_tokens(
 }
 
 fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
-    let mut cursor = 0;
+    if let Some(text) = source
+        .strip_prefix("tex{")
+        .and_then(|s| s.strip_suffix('}'))
+    {
+        return Some(vec![Slot {
+            kind: Kind::Primitive(Box::new(Parameters::from_text(text)?)),
+            skip_space: true,
+        }]);
+    }
+    let mut cursor = trivia::skip(source, 0);
     let mut slots = Vec::new();
     let mut arguments = 0;
-    while trivia::skip(source, cursor) < source.len() {
-        cursor = trivia::skip(source, cursor);
+    while cursor < source.len() {
         let mut skip_space = true;
         let mut modifiers = false;
         loop {
@@ -271,7 +343,7 @@ fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
                 count = tokens.len();
                 Kind::Embellishments(tokens)
             }
-            b'u' => Kind::Until(source[group(source, &mut cursor)?].to_owned()),
+            b'u' => Kind::Until(Delimiter::parse(&source[group(source, &mut cursor)?])),
             b'v' => Kind::Verbatim,
             b'b' => Kind::Body,
             b'c' if trivia::skip(source, cursor) == source.len() => Kind::VerbatimBody,
@@ -285,6 +357,15 @@ fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
             return None;
         }
         slots.push(Slot { kind, skip_space });
+        // In expl3 source a tilde can separate argument types. Consume it
+        // only between complete slots, preserving tokens in t~, d~~ and u{~}.
+        cursor = trivia::skip(source, cursor);
+        if source.as_bytes().get(cursor) == Some(&b'~') {
+            cursor = trivia::skip(source, cursor + 1);
+            if cursor == source.len() {
+                return None;
+            }
+        }
     }
     Some(slots)
 }
@@ -355,15 +436,23 @@ impl Signature {
             .filter(|(index, slot)| *index < 9 && matches!(slot.kind, Kind::Token(_)))
             .fold(0, |mask, (index, _)| mask | (1 << index))
     }
-    /// The command lexer includes an adjacent star. Revisit it only when a
-    /// leading argument slot can consume that star as an xparse switch.
+    /// The command lexer includes an adjacent star. A primitive reader can
+    /// consume it as part of either the fixed spelling or the first operand.
     pub(crate) fn invocation_cursor(&self, source: &str, end: usize) -> usize {
-        if source.as_bytes().get(end.wrapping_sub(1)) != Some(&b'*') {
+        if source.as_bytes().get(end.wrapping_sub(1)) != Some(&b'*')
+            || super::is_escaped(source, end - 1)
+        {
             return end;
         }
         for slot in self.slots.as_slice() {
             match &slot.kind {
+                Kind::Primitive(_) | Kind::Until(_) => return end - 1,
                 Kind::Token(token) if token == "*" => return end - 1,
+                Kind::Optional {
+                    open,
+                    required: true,
+                    ..
+                } if open == "*" => return end - 1,
                 Kind::Optional {
                     required: false, ..
                 }
@@ -443,6 +532,21 @@ impl Signature {
     }
 
     pub(crate) fn literal_ranges(&self, source: &str, body: Range<usize>) -> Vec<Range<usize>> {
+        if let [
+            Slot {
+                kind: Kind::Primitive(parameters),
+                ..
+            },
+        ] = self.slots.as_slice()
+            && parameters.count() == 0
+        {
+            let start = trivia::skip_until(source, body.start, body.end);
+            return self
+                .end(source, body)
+                .filter(|&end| end > start)
+                .map(|end| std::iter::once(start..end).collect())
+                .unwrap_or_default();
+        }
         if let [slot] = self.slots.as_slice()
             && matches!(slot.kind, Kind::Mandatory)
         {
@@ -474,7 +578,7 @@ impl Signature {
         }
         let mut ranges = Vec::new();
         let end = self.scan(source, body, |argument, literal| {
-            if literal {
+            if literal && !argument.range.is_empty() {
                 ranges.push(argument.range);
             }
         });
@@ -515,7 +619,7 @@ impl Signature {
                 return None;
             }
             previous = range.end;
-            if mask & (1 << argument.slot) != 0 {
+            if mask & (1 << argument.slot) != 0 && !range.is_empty() {
                 ranges.push(range);
             }
             Some(())
@@ -545,6 +649,22 @@ impl Signature {
         &self,
         source: &str,
         body: Range<usize>,
+        visit: impl FnMut(ArgumentSlot, bool) -> Option<()>,
+    ) -> Option<usize> {
+        let limit = body.end;
+        self.scan_with(
+            source,
+            body,
+            |start| argument_end(source, start, limit),
+            visit,
+        )
+    }
+
+    fn scan_with(
+        &self,
+        source: &str,
+        body: Range<usize>,
+        mut mandatory_end: impl FnMut(usize) -> Option<usize>,
         mut visit: impl FnMut(ArgumentSlot, bool) -> Option<()>,
     ) -> Option<usize> {
         let mut cursor = body.start;
@@ -557,7 +677,7 @@ impl Signature {
             };
             match &slot.kind {
                 Kind::Mandatory => {
-                    let end = argument_end(source, start, body.end)?;
+                    let end = mandatory_end(start)?;
                     let body = argument_body(source, start..end);
                     visit(
                         ArgumentSlot {
@@ -574,7 +694,7 @@ impl Signature {
                     close,
                     required,
                 } => {
-                    if source.get(start..body.end)?.starts_with(open.as_ref()) {
+                    if matches_token(source, start, body.end, open) {
                         let end = delimited_end(source, start, body.end, open, close)?;
                         visit(
                             ArgumentSlot {
@@ -614,16 +734,14 @@ impl Signature {
                     )?;
                 }
                 Kind::Until(delimiter) => {
-                    let (stop, end) = if let Some(rest) = delimiter.strip_prefix(' ') {
-                        space_delimiter(source, start, body.end, rest)?
-                    } else {
-                        let end = until_end(source, start, body.end, delimiter)?;
-                        (end - delimiter.len(), end)
-                    };
+                    let skip = slot.skip_space
+                        && (cursor == body.start || follows_space_or_word(source, cursor));
+                    let (operand, end) =
+                        delimiter.read(source, if skip { start } else { cursor }..body.end)?;
                     visit(
                         ArgumentSlot {
-                            range: start..end,
-                            body: start..stop,
+                            range: operand.start..end,
+                            body: operand,
                             slot: argument_slot,
                         },
                         true,
@@ -644,6 +762,20 @@ impl Signature {
                     cursor = end;
                 }
                 Kind::Body | Kind::VerbatimBody => (),
+                Kind::Primitive(params) => {
+                    let mut input = Text::new(source, body, true)?;
+                    return params.read(&mut input, cursor, |slot, range, operand, delimited| {
+                        let literal = delimited
+                            || range.start != operand.start
+                            || source.as_bytes().get(operand.start) == Some(&b'\\');
+                        let body = if delimited {
+                            operand
+                        } else {
+                            argument_body(source, operand)
+                        };
+                        visit(ArgumentSlot { range, body, slot }, literal)
+                    });
+                }
             }
             argument_slot += match &slot.kind {
                 Kind::Embellishments(tokens) => tokens.len(),
@@ -763,39 +895,58 @@ fn delimited_end(
     None
 }
 
-fn space_delimiter(
-    source: &str,
-    mut at: usize,
-    limit: usize,
-    rest: &str,
-) -> Option<(usize, usize)> {
-    while at < limit {
-        let byte = source.as_bytes()[at];
-        if byte == b'%' {
-            at = trivia::skip_until(source, at, limit);
-            continue;
-        }
-        if byte.is_ascii_whitespace() {
-            let stop = at;
-            at += source[at..limit]
-                .bytes()
-                .take_while(u8::is_ascii_whitespace)
-                .count();
-            if source[at..limit].starts_with(rest) {
-                return Some((stop, at + rest.len()));
-            }
-            continue;
-        }
-        let end = argument_end(source, at, limit)?;
-        let word = byte == b'\\'
-            && source[at + 1..end].starts_with(|c: char| c.is_alphabetic() || c == '@');
-        at = if word {
-            trivia::skip_until(source, end, limit)
-        } else {
-            end
-        };
+fn follows_space_or_word(source: &str, cursor: usize) -> bool {
+    let prefix = &source[..cursor];
+    if prefix.ends_with([' ', '\t', '\r', '\n']) {
+        return true;
     }
-    None
+    let word =
+        prefix.trim_end_matches(|ch: char| ch.is_alphabetic() || matches!(ch, '@' | '_' | ':'));
+    word.len() < prefix.len() && word.ends_with('\\') && !super::is_escaped(word, word.len() - 1)
+}
+
+#[derive(Clone, Debug)]
+enum Delimiter {
+    Literal(String),
+    Tokens(Pattern),
+}
+
+impl Delimiter {
+    fn parse(text: &str) -> Self {
+        // Keep single characters and long plain spellings on the literal
+        // search path. Compile the other token sequences once per signature.
+        if !fast_literal(text)
+            && let Some(pattern) = Pattern::delimiter(text)
+        {
+            return Self::Tokens(pattern);
+        }
+        // Document specifications can also contain literal groups or hash
+        // markers that cannot occur in primitive parameter text.
+        Self::Literal(text.to_owned())
+    }
+
+    fn read(&self, source: &str, range: Range<usize>) -> Option<(Range<usize>, usize)> {
+        match self {
+            Self::Tokens(pattern) => pattern.find(&mut Text::new(source, range, false)?),
+            Self::Literal(text) => {
+                let end = literal_end(source, range.start, range.end, text);
+                // Comments can split a long delimiter into non-contiguous fragments.
+                if text.len() >= 16
+                    && fast_literal(text)
+                    && source[range.start..end.unwrap_or(range.end)].contains('%')
+                {
+                    return Pattern::delimiter(text)?.find(&mut Text::new(source, range, false)?);
+                }
+                let end = end?;
+                Some((range.start..end - text.len(), end))
+            }
+        }
+    }
+}
+
+fn fast_literal(text: &str) -> bool {
+    (text.len() == 1 || text.len() >= 16)
+        && !text.contains(['\\', '%', '{', '}', ' ', '\t', '\r', '\n'])
 }
 
 pub(super) fn until_end(
@@ -804,6 +955,17 @@ pub(super) fn until_end(
     limit: usize,
     delimiter: &str,
 ) -> Option<usize> {
+    if fast_literal(delimiter) && delimiter.len() == 1
+        || delimiter.starts_with('\\') && delimiter.len() == 2
+    {
+        return literal_end(source, start, limit, delimiter);
+    }
+    Delimiter::parse(delimiter)
+        .read(source, start..limit)
+        .map(|(_, end)| end)
+}
+
+fn literal_end(source: &str, start: usize, limit: usize, delimiter: &str) -> Option<usize> {
     if delimiter.is_empty() {
         return Some(start);
     }

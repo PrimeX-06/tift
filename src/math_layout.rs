@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 mod line_breaks;
 mod modes;
+pub(crate) use modes::command_signature;
 mod relations;
 mod symbols;
 pub(crate) use symbols::known_command as known_math_command;
@@ -1248,7 +1249,12 @@ impl<'document> Editor<'document> {
         gap_links.resize(atoms.len() - 1, 0);
         keep_gap.extend(atoms.windows(2).map(|pair| {
             let gap = &source[pair[0].range.end..pair[1].range.start];
-            gap.starts_with(' ') && gap.ends_with(' ') && !gap.contains(['\r', '\n'])
+            // A wrapped slash still has a separator on the broken side.
+            if gap.contains(['\r', '\n']) {
+                pair.iter().any(|atom| &source[atom.range.clone()] == "/")
+            } else {
+                gap.starts_with(' ') && gap.ends_with(' ')
+            }
         }));
         delimiters.clear();
         for (index, atom) in atoms.iter().enumerate() {
@@ -1729,6 +1735,42 @@ fn flat_display_width(body: &str) -> usize {
         .sum()
 }
 
+// Reconstruct a compact operator seam from the surviving operand gap.
+pub(crate) fn compact_continuation(line: &str) -> bool {
+    let Some(first) = line.chars().next() else {
+        return false;
+    };
+    let len = if let Some((name, end)) = command_at(line, 0) {
+        if !matches!(
+            symbols::command_info(name).class,
+            MathClass::Bin | MathClass::Rel
+        ) {
+            return false;
+        }
+        end
+    } else if first == '/'
+        || matches!(
+            symbols::character_info(first).class,
+            MathClass::Bin | MathClass::Rel
+        )
+    {
+        first.len_utf8()
+    } else {
+        return false;
+    };
+    len < line.len() && !line[len..].starts_with(char::is_whitespace)
+}
+
+fn compound_operator(source: &str, left: &Atom, right: &Atom) -> bool {
+    right.class == MathClass::Rel
+        && !left.command
+        && !right.command
+        && (left.class == MathClass::Rel || matches!(&source[left.range.clone()], ":" | "!"))
+        && source[left.range.end..right.range.start]
+            .chars()
+            .all(|character| matches!(character, ' ' | '\t'))
+}
+
 fn break_candidates(
     source: &str,
     atoms: &[Atom],
@@ -1743,16 +1785,8 @@ fn break_candidates(
     let mut previous = None;
     for atom in atoms {
         let text = &source[atom.range.clone()];
-        let adjacent_operator_spelling = previous.is_some_and(|left: &Atom| {
-            left.range.end == atom.range.start
-                && !left.command
-                && !atom.command
-                && (left.class == MathClass::Rel && atom.class == MathClass::Rel
-                    || left.class == MathClass::Punct
-                        && &source[left.range.clone()] == ":"
-                        && atom.class == MathClass::Rel
-                    || &source[left.range.clone()] == "!" && atom.class == MathClass::Rel)
-        });
+        let adjacent_operator_spelling =
+            previous.is_some_and(|left| compound_operator(source, left, atom));
         let candidate = !atom.barrier
             && depth == 0
             && (atom.class == MathClass::Bin && !atom.unary
@@ -1778,108 +1812,6 @@ fn break_candidates(
 fn can_break_after(source: &str, atom: &Atom) -> bool {
     let prefix = &source[..atom.range.end];
     !prefix.ends_with("\\ ") && !prefix.ends_with("\\\t")
-}
-
-struct BreakPieces<'layout> {
-    source: &'layout str,
-    atoms: &'layout [Atom],
-    layout: &'layout BreakLayout<'layout>,
-    pieces: &'layout [Range<usize>],
-    first_relation: Option<&'layout Atom>,
-    relation_indent: usize,
-    rhs_indent: usize,
-}
-impl<'layout> BreakPieces<'layout> {
-    fn plan(
-        source: &'layout str,
-        atoms: &'layout [Atom],
-        candidates: &[bool],
-        layout: &'layout BreakLayout<'layout>,
-        pieces: &'layout mut Vec<Range<usize>>,
-    ) -> Option<Self> {
-        let first = atoms.first()?;
-        let last = atoms.last()?;
-        pieces.clear();
-        let mut start = first.range.start;
-        let mut preceding_end = start;
-        let mut first_relation = None;
-        for (index, (atom, &candidate)) in atoms.iter().zip(candidates).enumerate() {
-            if candidate && atom.class == MathClass::Rel && first_relation.is_none() {
-                first_relation = Some(atom);
-            }
-            if candidate && atom.range.start > start && can_break_after(source, &atoms[index - 1]) {
-                pieces.push(start..preceding_end);
-                start = atom.range.start;
-            }
-            preceding_end = atom.range.end;
-        }
-        pieces.push(start..last.range.end);
-        if pieces.len() < 2 {
-            return None;
-        }
-        let rhs_indent = first_relation
-            .and_then(|relation| {
-                flat_piece(source, atoms, &(first.range.start..relation.range.end))
-                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_ref()) + 1)
-            })
-            .unwrap_or(layout.unit_width);
-        let relation_indent = first_relation
-            .and_then(|relation| {
-                flat_piece(source, atoms, &(first.range.start..relation.range.start))
-                    .map(|text| layout.unit_width + UnicodeWidthStr::width(text.as_ref()))
-            })
-            .unwrap_or(layout.unit_width);
-        Some(Self {
-            source,
-            atoms,
-            layout,
-            pieces,
-            first_relation,
-            relation_indent,
-            rhs_indent,
-        })
-    }
-    fn gap_before(&self, index: usize) -> &str {
-        let authored = &self.source[self.pieces[index - 1].end..self.pieces[index].start];
-        if self.layout.spacing || authored.contains(['\r', '\n']) {
-            " "
-        } else {
-            authored
-        }
-    }
-    fn atom_at(&self, index: usize) -> &Atom {
-        let index = self
-            .atoms
-            .partition_point(|atom| atom.range.start < self.pieces[index].start);
-        &self.atoms[index]
-    }
-    fn update_rhs(&self, index: usize, column: usize, text: &str, rhs_indent: &mut usize) {
-        if let Some(relation) = self
-            .first_relation
-            .filter(|rel| rel.range.start == self.pieces[index].start)
-        {
-            let rest = &text[relation.range.len()..];
-            let rhs = text.len() - rest.trim_start().len();
-            *rhs_indent = column + UnicodeWidthStr::width(&text[..rhs]);
-        }
-    }
-    fn indent_at(&self, index: usize, piece_width: usize, rhs_indent: usize) -> usize {
-        let preferred = if self.atom_at(index).class == MathClass::Rel {
-            self.relation_indent
-        } else {
-            rhs_indent
-        };
-        let limit = if index + 1 == self.pieces.len() {
-            self.layout.final_width
-        } else {
-            self.layout.line_width
-        };
-        if preferred + piece_width <= limit {
-            preferred
-        } else {
-            self.layout.unit_width
-        }
-    }
 }
 
 fn break_kind(source: &str, atom: &Atom) -> MathBreakKind {

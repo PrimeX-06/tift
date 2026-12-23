@@ -12,6 +12,59 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum EnvironmentReader {
+    #[default]
+    Ordinary,
+    Data(u16),
+    Verbatim,
+}
+
+/// Sparse overrides for locally declared environment readers. Depth follows
+/// the same groups as the scanner's signature bindings.
+#[derive(Default)]
+pub(super) struct EnvironmentReaders {
+    scopes: Vec<(usize, HashMap<String, EnvironmentReader>)>,
+}
+
+impl EnvironmentReaders {
+    pub(super) fn get(&self, name: &str) -> EnvironmentReader {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|(_, readers)| readers.get(name))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn assign(&mut self, depth: usize, name: &str, reader: EnvironmentReader) {
+        if depth == 0 {
+            for (_, readers) in &mut self.scopes {
+                readers.remove(name);
+            }
+            if reader == EnvironmentReader::Ordinary {
+                return;
+            }
+        } else if self.get(name) == reader {
+            return;
+        }
+        let index = self.scopes.partition_point(|(level, _)| *level < depth);
+        if self
+            .scopes
+            .get(index)
+            .is_none_or(|(level, _)| *level != depth)
+        {
+            self.scopes.insert(index, (depth, HashMap::new()));
+        }
+        self.scopes[index].1.insert(name.to_owned(), reader);
+    }
+
+    pub(super) fn leave(&mut self, depth: usize) {
+        self.scopes
+            .pop_if(|(level, _)| *level == depth && depth != 0);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RedefinedCommands {
     names: HashSet<String>,

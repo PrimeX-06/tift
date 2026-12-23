@@ -5,15 +5,75 @@ use super::{
     cst::{Cst, Kind},
     *,
 };
-use std::collections::HashMap;
+use crate::syntax::arguments::parameters::{Atom, Parameters, Stream, Token};
+use std::{borrow::Cow, collections::HashMap};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Literal(Kind, String);
+struct Leaves<'a> {
+    source: &'a str,
+    cst: &'a Cst,
+    index: usize,
+    limit: usize,
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Parameters {
-    prefix: Vec<Literal>,
-    fields: Vec<Vec<Literal>>,
+impl<'a> Leaves<'a> {
+    fn new(source: &'a str, cst: &'a Cst, range: Range<usize>) -> Self {
+        Self {
+            source,
+            cst,
+            index: cst.index(range.start),
+            limit: range.end,
+        }
+    }
+}
+
+impl<'a> Iterator for Leaves<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.index = self.cst.skip(self.index);
+        let leaf = self.cst.tokens.get(self.index)?;
+        if leaf.range.start >= self.limit {
+            return None;
+        }
+        self.index += 1;
+        let atom = if leaf.range.end > self.limit {
+            Atom::Invalid
+        } else {
+            let text = &self.source[leaf.range.clone()];
+            match leaf.kind {
+                Kind::Word | Kind::Symbol
+                    if matches!(
+                        leaf.control(self.source),
+                        Some("ExplSyntaxOn" | "ExplSyntaxOff")
+                    ) =>
+                {
+                    Atom::Invalid
+                }
+                Kind::Word | Kind::Symbol => Atom::Control(Cow::Borrowed(text)),
+                Kind::Character(code) => Atom::Character(text.chars().next()?, code),
+                Kind::Space => Atom::Space,
+                Kind::Parameter => Atom::Parameter,
+                Kind::Open => Atom::Open,
+                Kind::Verbatim => Atom::Opaque,
+                Kind::Newline => Atom::Control(Cow::Borrowed(r"\par")),
+                _ => Atom::Invalid,
+            }
+        };
+        Some(Token {
+            atom,
+            range: leaf.range.clone(),
+        })
+    }
+}
+
+impl<'a> Stream<'a> for Leaves<'a> {
+    fn operand_end(&mut self, first: &Token<'a>) -> Option<usize> {
+        let end = self
+            .cst
+            .argument_end(self.source.get(..self.limit)?, first.range.start)?;
+        self.index = self.cst.index(end);
+        Some(end)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,57 +101,12 @@ impl Reader {
     }
 
     pub fn parameters(source: &str, cst: &Cst, range: Range<usize>) -> Self {
-        let mut params = Parameters {
-            prefix: Vec::new(),
-            fields: Vec::new(),
-        };
-        let mut i = cst.index(range.start);
-        let mut level = None;
-        while let Some(t) = cst.tokens.get(i).filter(|t| t.range.start < range.end) {
-            i += 1;
-            if t.trivia() {
-                continue;
-            }
-            if t.kind == Kind::Parameter {
-                let first = i - 1;
-                while cst.tokens.get(i).is_some_and(|t| t.kind == Kind::Parameter) {
-                    i += 1;
-                }
-                let count = i - first;
-                i = cst.skip(i);
-                if !count.is_power_of_two()
-                    || *level.get_or_insert(count) != count
-                    || params.fields.len() >= 9
-                    || cst.tokens.get(i).is_none_or(|t| {
-                        t.range.end > range.end
-                            || source.as_bytes()[t.range.start] != b'1' + params.fields.len() as u8
-                    })
-                {
-                    return Self::Unknown;
-                }
-                params.fields.push(Vec::new());
-                i += 1;
-            } else {
-                if matches!(
-                    t.kind,
-                    Kind::Error | Kind::Verbatim | Kind::Open | Kind::Close
-                ) {
-                    return Self::Unknown;
-                }
-                let field = params.fields.last_mut().unwrap_or(&mut params.prefix);
-                field.push(Literal(t.kind, source[t.range.clone()].into()));
-            }
-        }
-        Self::Parameters(params)
+        Parameters::compile(Leaves::new(source, cst, range)).map_or(Self::Unknown, Self::Parameters)
     }
 
     pub fn branches(&self, suffix: &str) -> Self {
         match self {
-            Self::Parameters(params) => {
-                let mut p = params.clone();
-                p.fields.extend((0..suffix.len()).map(|_| Vec::new()));
-                Self::Parameters(p)
-            }
+            Self::Parameters(params) => Self::Parameters(params.with_branches(suffix.len())),
             Self::Builtin(name) => Self::Builtin(format!("{name}{suffix}")),
             _ => Self::Unknown,
         }
@@ -109,24 +124,19 @@ impl Reader {
         let Self::Parameters(params) = self else {
             return None;
         };
-        let last = params.fields.last().filter(|field| !field.is_empty())?;
-        let mut i = cst.index(start);
-        let mut parameter = false;
-        let mut budget = 65536usize;
-        while let Some(t) = cst.tokens.get(i).filter(|t| t.range.end <= limit) {
-            budget = budget.checked_sub(last.len())?;
-            if matches!(t.kind, Kind::Error | Kind::Close | Kind::Verbatim)
-                || matches!(t.control(source), Some("ExplSyntaxOn" | "ExplSyntaxOff"))
-            {
-                break;
+        let delimiter = params.final_delimiter()?;
+        let mut input = Leaves::new(source, cst, start..limit);
+        loop {
+            let token = input.next()?;
+            match token.atom {
+                Atom::Invalid | Atom::Opaque => return None,
+                Atom::Parameter => return delimiter.find(&mut input).map(|(_, end)| end),
+                Atom::Open => {
+                    input.operand_end(&token)?;
+                }
+                _ => {}
             }
-            parameter |= t.kind == Kind::Parameter;
-            if parameter && let Some(end) = match_at(&source[..limit], cst, i, last) {
-                return Some(end);
-            }
-            i = cst.after_group(i).unwrap_or(i + 1);
         }
-        None
     }
 
     pub fn read<'a>(
@@ -166,72 +176,27 @@ impl Reader {
                 })?
             }
             Self::Parameters(params) => {
-                let mut cursor = start;
-                if !params.prefix.is_empty() {
-                    cursor = match_at(text, cst, cst.index(cursor), &params.prefix)?;
-                }
-                let aligned = signature.len() == params.fields.len();
-                for (index, delimiter) in params.fields.iter().enumerate() {
-                    let mut i = cst.skip(cst.index(cursor));
-                    if delimiter.is_empty() {
-                        while cst.tokens.get(i)?.kind == Kind::Space {
-                            i = cst.skip(i + 1);
-                        }
-                    }
-                    let at = cst.tokens.get(i)?.range.start;
-                    if at >= limit {
-                        return None;
-                    }
-                    let (kind, end) = if delimiter.is_empty() {
-                        let end = cst.argument_end(text, at)?;
-                        cursor = end;
-                        let kind = match signature.as_bytes().get(index).filter(|_| aligned) {
+                let aligned = signature.len() == params.count();
+                let mut input = Leaves::new(source, cst, start..limit);
+                params.read(&mut input, start, |index, _, range, delimited| {
+                    let spec = signature.as_bytes().get(index).copied().filter(|_| aligned);
+                    let kind = if delimited {
+                        ArgumentKind::Delimited
+                    } else {
+                        match spec {
                             Some(b'N') => ArgumentKind::Token,
                             Some(b'V') => ArgumentKind::Value,
                             Some(b'T' | b'F') => ArgumentKind::Branch,
                             _ => ArgumentKind::General,
-                        };
-                        (kind, end)
-                    } else {
-                        let mut budget = 65536usize;
-                        let end = loop {
-                            let token = cst.tokens.get(i)?;
-                            budget = budget.checked_sub(delimiter.len())?;
-                            if token.range.end > limit
-                                || matches!(token.kind, Kind::Error | Kind::Close | Kind::Verbatim)
-                                || matches!(
-                                    token.control(source),
-                                    Some("ExplSyntaxOff" | "ExplSyntaxOn")
-                                )
-                            {
-                                return None;
-                            }
-                            if let Some(next) = match_at(text, cst, i, delimiter) {
-                                cursor = next;
-                                let mut end = i;
-                                while end > 0
-                                    && cst.tokens[end - 1].trivia()
-                                    && cst.tokens[end - 1].range.start >= at
-                                {
-                                    end -= 1;
-                                }
-                                break cst.tokens[end].range.start;
-                            }
-                            i = cst.skip(cst.after_group(i).unwrap_or(i + 1));
-                        };
-                        (ArgumentKind::Delimited, end)
+                        }
                     };
                     arguments.push(Argument {
-                        range: at..end,
+                        range,
                         kind,
-                        strategy: if aligned {
-                            Strategy::from_spec(signature.as_bytes()[index])
-                        } else {
-                            Strategy::Literal
-                        },
+                        strategy: spec.map_or(Strategy::Literal, Strategy::from_spec),
                     });
-                }
-                cursor
+                    Some(())
+                })?
             }
         };
         Some(Call {
@@ -239,27 +204,10 @@ impl Reader {
             base,
             signature,
             arguments,
-            fixed_spelling: matches!(self,Self::Parameters(p) if !p.prefix.is_empty()),
+            fixed_spelling: matches!(self, Self::Parameters(p) if p.fixed_prefix()),
             end,
         })
     }
-}
-
-fn match_at(text: &str, cst: &Cst, mut i: usize, delimiter: &[Literal]) -> Option<usize> {
-    let mut end = None;
-    for Literal(kind, spelling) in delimiter {
-        i = cst.skip(i);
-        let t = cst.tokens.get(i)?;
-        if t.range.end > text.len()
-            || t.kind != *kind
-            || (*kind != Kind::Space && text[t.range.clone()] != *spelling)
-        {
-            return None;
-        }
-        end = Some(t.range.end);
-        i += 1;
-    }
-    end
 }
 
 // Only unambiguous forward declarations are eligible for delayed code.

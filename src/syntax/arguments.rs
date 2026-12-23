@@ -3,6 +3,8 @@
 use crate::syntax::{self, xparse};
 use std::ops::Range;
 
+pub(crate) mod parameters;
+
 pub fn mandatory_argument_end(
     source: &str,
     start: usize,
@@ -610,7 +612,7 @@ impl DelimitedReader {
 /// Accept only an uninterrupted sequence of undelimited TeX parameters.
 /// Literal suffixes and spaces after a parameter are delimiters.
 pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
-    let text = parameter_text.trim_start();
+    let text = parameter_text.trim_start_matches([' ', '\t', '\r', '\n']);
     if text.len() > 18 || !text.len().is_multiple_of(2) {
         return None;
     }
@@ -623,107 +625,24 @@ pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
         .then(|| "m".repeat(text.len() / 2))
 }
 
-/// Literal primitive delimiters share the xparse boundary representation.
-/// A one-token prefix can open the first slot; following slots end at their
-/// declared token sequence. A terminal blank alone remains ambiguous in
-/// declarations whose surrounding syntax mode is unavailable here.
+/// Use established xparse spellings when they preserve the primitive reader.
+/// Otherwise keep the original parameter text inside a private signature tag.
 pub fn parameter_signature(parameter_text: &str) -> Option<String> {
-    let uncommented;
-    let parameter_text = if parameter_text.contains('%') {
-        let mut output = String::new();
-        let mut cursor = 0;
-        while cursor < parameter_text.len() {
-            if parameter_text.as_bytes()[cursor] == b'%' {
-                cursor += parameter_text[cursor..]
-                    .find('\n')
-                    .map_or(parameter_text.len() - cursor, |at| at + 1);
-                cursor += parameter_text[cursor..]
-                    .bytes()
-                    .take_while(|b| matches!(b, b' ' | b'\t'))
-                    .count();
-            } else if let Some((_, end)) = syntax::command_at(parameter_text, cursor) {
-                output.push_str(&parameter_text[cursor..end]);
-                cursor = end;
-            } else {
-                let character = parameter_text[cursor..].chars().next()?;
-                output.push(character);
-                cursor += character.len_utf8();
-            }
-        }
-        uncommented = output;
-        &uncommented
-    } else {
-        parameter_text
-    };
+    parameter_signature_and_count(parameter_text).map(|(signature, _)| signature)
+}
+
+/// Count logical parameters, excluding escaped hashes, doubled markers,
+/// comments and the terminal hash that introduces an opening brace.
+pub(crate) fn parameter_signature_and_count(parameter_text: &str) -> Option<(String, usize)> {
     if let Some(signature) = undelimited_signature(parameter_text) {
-        return Some(signature);
+        let count = signature.len();
+        return Some((signature, count));
     }
-    let text = parameter_text.trim_start();
-    let parameters: Vec<_> = text.match_indices('#').map(|(at, _)| at).collect();
-    if parameters.is_empty() || parameters.len() > 9 {
-        return None;
-    }
-    for (&at, digit) in parameters.iter().zip(b'1'..=b'9') {
-        if text.as_bytes().get(at + 1) != Some(&digit) {
-            return None;
-        }
-    }
-    let literal = |text: &str| {
-        !text.is_empty()
-            && !text
-                .chars()
-                .any(|character| character.is_whitespace() || "{}%#".contains(character))
-    };
-    let prefix = &text[..parameters[0]];
-    if !prefix.is_empty()
-        && (!literal(prefix)
-            || syntax::command_at(prefix, 0).map_or_else(
-                || prefix.chars().count() != 1,
-                |(_, end)| end != prefix.len(),
-            ))
-    {
-        return None;
-    }
-    let mut signature = String::new();
-    for (index, &at) in parameters.iter().enumerate() {
-        let delimiter = &text[at + 2..parameters.get(index + 1).copied().unwrap_or(text.len())];
-        if index == 0 && !prefix.is_empty() {
-            if !literal(delimiter)
-                || syntax::command_at(delimiter, 0).map_or_else(
-                    || delimiter.chars().count() != 1,
-                    |(_, end)| end != delimiter.len(),
-                )
-            {
-                return None;
-            }
-            signature.push('r');
-            signature.push_str(prefix);
-            signature.push(' ');
-            signature.push_str(delimiter);
-            signature.push(' ');
-        } else if delimiter.is_empty() {
-            signature.push_str("m ");
-        } else if literal(delimiter)
-            || (index + 1 < parameters.len()
-                && delimiter.starts_with(' ')
-                && !delimiter
-                    .trim_start_matches(' ')
-                    .contains([' ', '\t', '\r', '\n', '{', '}', '#', '%', '\\']))
-        {
-            signature.push_str("u{");
-            if delimiter.starts_with(' ') {
-                signature.push(' ');
-                signature.push_str(delimiter.trim_start_matches(' '));
-            } else {
-                signature.push_str(delimiter);
-            }
-            signature.push_str("} ");
-        } else {
-            return None;
-        }
-    }
-    xparse::Signature::parse(&signature)?;
-    Some(signature.trim_end().to_owned())
+    let parameters = parameters::Parameters::from_text(parameter_text)?;
+    let signature = parameters
+        .signature()
+        .unwrap_or_else(|| format!("tex{{{parameter_text}}}"));
+    Some((signature, parameters.count()))
 }
 
 pub(super) fn configured_signature(rule: &crate::config::CommandRule) -> Option<xparse::Signature> {

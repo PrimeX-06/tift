@@ -22,6 +22,7 @@ use conditions::{
     numeric_test_end,
 };
 use protection_branch::EnvironmentBranch;
+use protection_tape::{EnvironmentReader, EnvironmentReaders};
 
 pub(crate) use crate::block_storage::SharedBlock;
 use crate::block_storage::{BlockName, NamePool, NameStore, OwnedNames, StructuralBlock};
@@ -2160,10 +2161,9 @@ fn xargs_command_signature(source: &str, cursor: &mut usize) -> Option<String> {
                 return None;
             };
             let slot = slots.get_mut(usize::from(position - b'1'))?;
-            let literal = default
-                .trim()
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric());
+            let default = default.trim();
+            let literal =
+                default == r"\empty" || default.bytes().all(|byte| byte.is_ascii_alphanumeric());
             if *slot == 'o' || !literal {
                 return None;
             }
@@ -2237,7 +2237,14 @@ fn context_macro_declaration_with_body(
     // interpreting this declaration's argument specification unnecessary.
     let specification = if configured_signature {
         None
-    } else if matches!(unstarred(command), "newcommandx" | "renewcommandx") {
+    } else if matches!(
+        unstarred(command),
+        "newcommandx"
+            | "renewcommandx"
+            | "providecommandx"
+            | "newenvironmentx"
+            | "renewenvironmentx"
+    ) {
         xargs_command_signature(source, &mut cursor)
     } else if unstarred(command).ends_with('x') {
         None
@@ -7004,6 +7011,25 @@ fn extend_legacy_line_protection(
     Ok(())
 }
 
+fn environment_reader(
+    signature: Option<&str>,
+    body: &str,
+    context: &crate::packages::context::InvocationContext<'_>,
+) -> EnvironmentReader {
+    let Some(shape) = signature.filter(|shape| !shape.is_empty() && !shape.contains('>')) else {
+        return EnvironmentReader::Ordinary;
+    };
+    // Examine both actions: the end code can execute a slot stored by the
+    // begin code. Plain m/o slots have the same discard rules as a macro.
+    let mask = crate::source_model::stored_parameter_mask(body, context)
+        | crate::source_model::discarded_parameter_mask("def", Some(shape), body);
+    if mask == 0 {
+        EnvironmentReader::Ordinary
+    } else {
+        EnvironmentReader::Data(mask)
+    }
+}
+
 fn apply_short_verbatim_declarations(pending: &mut Vec<(char, bool)>, active: &mut HashSet<char>) {
     for (delimiter, enable) in pending.drain(..) {
         if enable {
@@ -7088,6 +7114,7 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut short_verbatim: HashSet<char> =
         config.syntax.entry_short_verbs.iter().copied().collect();
     let mut document_short_verbatim = Vec::new();
+    let mut first_branch_class = None;
     let mut delayed_key_ranges = std::collections::BTreeMap::new();
     let owned_positions = (scan.raw.is_none()
         && crate::source_model::SourceModel::has_anchored_loader_events(config))
@@ -7112,6 +7139,7 @@ fn protected_ranges_with_inferred_environments_inner(
     let mut pending_branches = std::collections::BTreeMap::new();
     let mut branch_ends = std::collections::BinaryHeap::new();
     let mut xparse_bindings = arguments::SignatureBindings::default();
+    let mut environment_readers = EnvironmentReaders::default();
     let mut command_imports =
         crate::source_model::SourceModel::command_imports(source, config, loader_positions)
             .peekable();
@@ -7183,6 +7211,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     .and_then(|rule| rule.signature.as_deref())
                     .and_then(xparse::Signature::parse);
                 xparse_bindings.assign(true, name.clone(), signature, None, false);
+                environment_readers.assign(catcode_scopes.len(), name, EnvironmentReader::Ordinary);
             }
         }
         while let Some((_, environments)) = verbatim_imports.next_if(|(at, _)| *at <= pos) {
@@ -7616,6 +7645,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         }
                     }
                 }
+                let mut common_class = false;
                 if name == "documentclass" {
                     let mut start = skip_trivia(source, end);
                     if source.as_bytes().get(start) == Some(&b'[')
@@ -7623,13 +7653,25 @@ fn protected_ranges_with_inferred_environments_inner(
                     {
                         start = skip_trivia(source, finish);
                     }
-                    if let Some(finish) = balanced_end(source, start, b'{', b'}')
-                        && matches!(
-                            source[start + 1..finish - 1].trim(),
-                            "ltxdoc" | "l3doc" | "ltxguide"
-                        )
-                    {
-                        short_verbatim.insert('|');
+                    if let Some(finish) = balanced_end(source, start, b'{', b'}') {
+                        let class = source[start + 1..finish - 1].trim();
+                        if matches!(class, "ltxdoc" | "l3doc" | "ltxguide") {
+                            short_verbatim.insert('|');
+                        }
+                        // Both arms may choose the same class with different options.
+                        if let [condition] = active_conditions.as_slice()
+                            && condition.meaning == ConditionalMeaning::Other
+                            && condition.branch == 0
+                            && branch_ends.is_empty()
+                            && catcode_scopes.is_empty()
+                            && !class.contains(',')
+                        {
+                            if condition.had_else {
+                                common_class = first_branch_class == Some((condition.start, class));
+                            } else {
+                                first_branch_class = Some((condition.start, class));
+                            }
+                        }
                     }
                 }
                 if foreach_variables
@@ -7697,7 +7739,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     source,
                     name,
                     pos..end,
-                    active_conditions.is_empty() && branch_ends.is_empty(),
+                    common_class || active_conditions.is_empty() && branch_ends.is_empty(),
                     catcode_scopes.is_empty() && config.protect.macro_bodies,
                     original_binding,
                 ) {
@@ -7722,6 +7764,25 @@ fn protected_ranges_with_inferred_environments_inner(
             if let Some((name, begin, finish)) =
                 command.and_then(|(name, end)| env_after_command(source, name, end))
             {
+                // amsldoc.cls makes backslash an ordinary character while
+                // errora reads the message. Braces and comments stay active.
+                if begin
+                    && name == "error"
+                    && package_context.at(pos).has_package("amsldoc")
+                    && !config.syntax.environment_arguments.contains_key(name)
+                    && !xparse_bindings.contains(true, name)
+                    && !xparse_bindings.contains(false, name)
+                    && !xparse_bindings.contains(false, "errora")
+                {
+                    let start = skip_trivia(source, finish);
+                    if source.as_bytes().get(start) == Some(&b'{') {
+                        let codes = HashMap::from([(u32::from(b'\\'), 12)]);
+                        let end = catcode_group_end(source, start, &codes).ok_or_else(|| {
+                            FormatError::Syntax(format!("unclosed error message at byte {start}"))
+                        })?;
+                        delayed_key_ranges.insert(start, end);
+                    }
+                }
                 if begin
                     && (package_context.at(pos).has_package("pgfmanual-en-macros")
                         || (name == "command"
@@ -7744,6 +7805,12 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                 }
                 if begin && name == "document" {
+                    if package_context.at(pos).has_package("amsldoc") {
+                        short_verbatim.insert('|');
+                    }
+                    if package_context.at(pos).has_package("longmath-doc") {
+                        short_verbatim.insert('"');
+                    }
                     apply_short_verbatim_declarations(
                         &mut document_short_verbatim,
                         &mut short_verbatim,
@@ -7859,6 +7926,7 @@ fn protected_ranges_with_inferred_environments_inner(
                     .filter(|_| {
                         !config.syntax.environment_arguments.contains_key(name)
                             && !xparse_bindings.contains(true, name)
+                            && !xparse_bindings.contains(false, name)
                     })
                 } else {
                     None
@@ -7891,6 +7959,8 @@ fn protected_ranges_with_inferred_environments_inner(
                     && (config.protect.environments.iter().any(|n| n == name)
                         || config.protect.file_contents.iter().any(|n| n == name)
                         || package_verbatim.contains_key(name)
+                        || !config.syntax.environment_arguments.contains_key(name)
+                            && environment_readers.get(name) == EnvironmentReader::Verbatim
                         || listing_header.is_some()
                         || crate::packages::code::context_verbatim(name, &package_context.at(pos))
                         || crate::packages::environments::is_source_verbatim_environment_outside(
@@ -7945,6 +8015,31 @@ fn protected_ranges_with_inferred_environments_inner(
                         let arguments = signature.literal_ranges(source, finish..source.len());
                         delayed_key_ranges
                             .extend(arguments.into_iter().map(|range| (range.start, range.end)));
+                        if let EnvironmentReader::Data(mask) = environment_readers.get(name)
+                            && (!config.syntax.environment_arguments.contains_key(name)
+                                || config
+                                    .syntax
+                                    .inferred_environment_arguments
+                                    .contains_key(name))
+                            && let Some(arguments) = signature.masked_ranges(source, finish, mask)
+                        {
+                            for range in arguments {
+                                // Keep header delimiters visible for argument ownership.
+                                let content = match source.as_bytes()[range.start] {
+                                    b'{' | b'[' if range.len() >= 2 => {
+                                        range.start + 1..range.end - 1
+                                    }
+                                    _ => range,
+                                };
+                                // Plain header text needs no shielding. Keeping it visible
+                                // lets layout preserve line breaks between arguments.
+                                if source[content.clone()]
+                                    .contains(['\\', '$', '%', '&', '#', '{', '}', '^', '_', '~'])
+                                {
+                                    delayed_key_ranges.insert(content.start, content.end);
+                                }
+                            }
+                        }
                     }
                 }
                 if begin
@@ -7974,6 +8069,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 } else {
                     conditional_bindings.leave();
                     xparse_bindings.leave();
+                    environment_readers.leave(catcode_scopes.len());
                     visual_overrides.leave();
                     catcode_scopes.pop();
                 }
@@ -8145,13 +8241,14 @@ fn protected_ranges_with_inferred_environments_inner(
                         &package_context.at(pos),
                     )
                 {
+                    scope.2 = pos;
                     xparse_bindings.leave();
+                    environment_readers.leave(catcode_scopes.len());
                     conditional_bindings.leave();
                     visual_overrides.leave();
                     xparse_bindings.enter();
                     conditional_bindings.enter();
                     visual_overrides.enter();
-                    scope.2 = pos;
                     pos = finish;
                     continue;
                 }
@@ -8189,6 +8286,23 @@ fn protected_ranges_with_inferred_environments_inner(
                                 math,
                                 global_catcode,
                             );
+                            let reader = if declaration.environment
+                                && let Some(body) = declaration_body()
+                            {
+                                environment_reader(
+                                    signature,
+                                    &source[body.start + 1..body.end - 1],
+                                    &package_context.at(pos),
+                                )
+                            } else {
+                                EnvironmentReader::Ordinary
+                            };
+                            let depth = if global_catcode {
+                                0
+                            } else {
+                                catcode_scopes.len()
+                            };
+                            environment_readers.assign(depth, &declaration.name, reader);
                             if !uncertain
                                 && !declaration.environment
                                 && let Some(body) = declaration_body()
@@ -8229,8 +8343,18 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                 } else if let Some((target, value, _, global)) = command_copy(source, base, end)
                     && (xparse_bindings.contains(false, target)
+                        || xparse_bindings.contains(true, target)
                         || xparse_bindings.contains(false, value))
                 {
+                    environment_readers.assign(
+                        if global || global_catcode {
+                            0
+                        } else {
+                            catcode_scopes.len()
+                        },
+                        target,
+                        EnvironmentReader::Ordinary,
+                    );
                     let known = !uncertain && !config.syntax.commands.contains_key(value);
                     let restart = known.then(|| xparse_bindings.copy_restart(value)).flatten();
                     let signature = known
@@ -8312,13 +8436,31 @@ fn protected_ranges_with_inferred_environments_inner(
                                 xparse_bindings.literal_slots(name),
                             )
                         });
-                    xparse_bindings.assign(
-                        false,
-                        target.to_owned(),
-                        signature,
-                        math,
-                        global_catcode || matches!(base, "gdef" | "xdef"),
+                    let global = global_catcode || matches!(base, "gdef" | "xdef");
+                    // A traditional verbatim environment installs a command
+                    // that finishes with its own delimited @x<name> reader.
+                    let mut reader = EnvironmentReader::Ordinary;
+                    if !uncertain
+                        && matches!(base, "def" | "gdef")
+                        && let Some(body) = declaration_body()
+                        && skip_trivia(source, target_end) == body.start
+                    {
+                        let code = source[body.start + 1..body.end - 1].trim();
+                        if let Some(("@verbatim", _)) = command_at(code, 0)
+                            && !code.contains('%')
+                            && code
+                                .strip_suffix(target)
+                                .is_some_and(|prefix| prefix.ends_with(r"\@x"))
+                        {
+                            reader = EnvironmentReader::Verbatim;
+                        }
+                    }
+                    environment_readers.assign(
+                        if global { 0 } else { catcode_scopes.len() },
+                        target,
+                        reader,
                     );
+                    xparse_bindings.assign(false, target.to_owned(), signature, math, global);
                     if copied_verb {
                         xparse_bindings.mark_copied_verb(target);
                     }
@@ -8841,6 +8983,7 @@ fn protected_ranges_with_inferred_environments_inner(
                 if matches!(base, "egroup" | "endgroup" | "group_end:") {
                     conditional_bindings.leave();
                     xparse_bindings.leave();
+                    environment_readers.leave(catcode_scopes.len());
                     visual_overrides.leave();
                     catcode_scopes.pop();
                 }
@@ -8909,6 +9052,8 @@ fn protected_ranges_with_inferred_environments_inner(
                 if meaning == ConditionalMeaning::Ordinary
                     && !conditional_bindings.assigned(executed_name)
                     && inferred_condition(executed_name, source, executed_end)
+                    && !(executed_name == "iffdef"
+                        && package_context.at(pos).has_package("rec-thy"))
                 {
                     meaning = ConditionalMeaning::Other;
                 }
@@ -9111,10 +9256,19 @@ fn protected_ranges_with_inferred_environments_inner(
                                             .and_then(xparse::Signature::parse);
                                         xparse_bindings.assign(
                                             true,
-                                            declaration.name,
+                                            declaration.name.clone(),
                                             signature,
                                             None,
                                             global_catcode,
+                                        );
+                                        environment_readers.assign(
+                                            if global_catcode {
+                                                0
+                                            } else {
+                                                catcode_scopes.len()
+                                            },
+                                            &declaration.name,
+                                            EnvironmentReader::Ordinary,
                                         );
                                     }
                                     cursor = declaration.span.end;
@@ -9179,6 +9333,7 @@ fn protected_ranges_with_inferred_environments_inner(
                         conditional_bindings.leave();
                         visual_overrides.leave();
                         xparse_bindings.leave();
+                        environment_readers.leave(catcode_scopes.len());
                         catcode_scopes.pop().map_or(pos, |scope| scope.2)
                     } else {
                         pos
@@ -9228,6 +9383,7 @@ fn protected_ranges_with_inferred_environments_inner(
             if c == b'}' {
                 conditional_bindings.leave();
                 xparse_bindings.leave();
+                environment_readers.leave(catcode_scopes.len());
                 visual_overrides.leave();
                 catcode_scopes.pop();
             }
@@ -10347,7 +10503,9 @@ fn finish_block_spans<N: BlockName>(
                 || blocks[i].parent.map_or(source_len, |p| blocks[p].body.end),
                 |&(_, start)| start,
             );
-            blocks[i].body.start = blocks[i].body.end;
+            // In [heading=\section] a signature reader can take the enclosing
+            // ']' as an unbraced title. The reference has no body past it.
+            blocks[i].body.start = blocks[i].body.end.min(end);
             blocks[i].body.end = end;
             blocks[i].end = end..end;
             headings.push((level, blocks[i].begin.start));
@@ -11391,6 +11549,11 @@ fn parse_blocks_from_tokens<S: NameStore>(
                 };
                 let primitive = !conditional_bindings.assigned(base)
                     && inferred_condition(base, source, token.span.end)
+                    && !(base == "iffdef"
+                        && analysis
+                            .model()
+                            .invocation_context_at(token.span.start)
+                            .has_package("rec-thy"))
                     && !(base == "ifend" && {
                         let context = analysis.model().invocation_context_at(token.span.start);
                         context.environment() == Some("struktogramm")
