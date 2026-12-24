@@ -596,6 +596,72 @@ fn math_end(source: &str, start: usize, limit: usize, protected: &[Range<usize>]
     None
 }
 
+/// Separate literal keys in short graphicx and enumitem arguments.
+pub(crate) fn inline_options(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<crate::edit_plan::RuleEdits, FormatError> {
+    let parsed = parsing.snapshot(source, true, false)?;
+    let analysis = parsed.analysis(&config.config);
+    let mut plan = crate::edit_plan::RuleEdits::default();
+    for token in parsed.tokens.as_deref().expect("command tokens") {
+        if token.kind != syntax::TokenKind::Command {
+            continue;
+        }
+        let Some((name, end)) = syntax::command_at(source, token.span.start) else {
+            continue;
+        };
+        let base = name.trim_end_matches('*');
+        let (package, signature, open) = match base {
+            "includegraphics" => ("graphicx", "som", b'['),
+            "setlist" => ("enumitem", "oom", b'{'),
+            _ => continue,
+        };
+        if analysis.declared_commands().contains(base)
+            || config.config.syntax.commands.contains_key(base)
+            || config.config.arguments.rules.contains_key(base)
+            || config.config.arguments.rules.contains_key(name)
+            || !analysis
+                .model()
+                .invocation_context_at(token.span.start)
+                .has_package(package)
+        {
+            continue;
+        }
+        let mut group = None;
+        let Some(finish) =
+            visit_signature_groups(source, end, signature, &parsed.protected, |range| {
+                if source.as_bytes()[range.start] == open {
+                    group = Some(range);
+                }
+            })
+        else {
+            continue;
+        };
+        let Some(group) = group else { continue };
+        if source[group.clone()].contains(['\n', '\r', '%'])
+            || syntax::overlaps(&group, &parsed.protected)
+        {
+            continue;
+        }
+        let body = group.start + 1..group.end - 1;
+        let Some(parts) = punctuation(source, body.clone(), &[]) else {
+            continue;
+        };
+        plan.reads.push(token.span.start..finish);
+        for (pos, byte) in parts.points {
+            if byte == b','
+                && pos + 1 < body.end
+                && !source.as_bytes()[pos + 1].is_ascii_whitespace()
+            {
+                plan.edits.replace(pos + 1..pos + 1, " ");
+            }
+        }
+    }
+    Ok(plan)
+}
+
 /// Return punctuation owned by this brace body, excluding nested syntax.
 struct Punctuation {
     points: Vec<(usize, u8)>,

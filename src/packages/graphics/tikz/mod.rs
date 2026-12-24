@@ -9,7 +9,10 @@ use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, LayoutToken as Token, TokenKind};
 use crate::{CompiledConfig, tikz_scan, trivia};
 
+mod expressions;
 mod graphs;
+mod spacing;
+pub(crate) use spacing::spacing_edits;
 
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     let double = source.as_bytes().get(start + 1) == Some(&b'$');
@@ -29,7 +32,7 @@ fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
 
 struct Statement {
     end: usize,
-    children: Vec<Range<usize>>,
+    children: Vec<(usize, Range<usize>)>,
     matrix: bool,
 }
 
@@ -67,7 +70,7 @@ fn child_details(
     body: Range<usize>,
     protected: &[Range<usize>],
     text: &mut Vec<Range<usize>>,
-    children: &mut Vec<Range<usize>>,
+    children: &mut Vec<(usize, Range<usize>)>,
     depth: usize,
 ) {
     if depth > 256 {
@@ -95,8 +98,8 @@ fn child_details(
             }
             b'c' if keyword(source, cursor, body.end, "child") => {
                 if let Some(child) = child_scope(source, cursor + 5, body.end, protected) {
+                    children.push((cursor, child.clone()));
                     cursor = child.end + 1;
-                    children.push(child.clone());
                     child_details(source, child, protected, text, children, depth + 1);
                 } else {
                     cursor += 5;
@@ -243,8 +246,8 @@ fn statement(
             }
             b'c' if keyword(source, cursor, limit, "child") => {
                 if let Some(child) = child_scope(source, cursor + 5, limit, protected) {
+                    children.push((cursor, child.clone()));
                     cursor = child.end + 1;
-                    children.push(child.clone());
                     child_details(source, child, protected, text, &mut children, 0);
                 } else {
                     cursor += 5;
@@ -502,7 +505,7 @@ impl<N: BlockName> Scanner<'_, N> {
             }
             first = false;
         }
-        for child in statement.children {
+        for (_, child) in statement.children {
             self.output.push(Block {
                 kind: BlockKind::TikzPath,
                 name: "tikz-child".into(),
@@ -829,9 +832,7 @@ fn circuit_series_breaks<N: BlockName>(
     // Preserve the established absolute-coordinate behavior: it has
     // intentionally never been gated by the configured line width.
     series_components(source, block.begin.end..block.end.start, protected).or_else(|| {
-        source[block.begin.start..block.end.end]
-            .lines()
-            .any(|line| unicode_width::UnicodeWidthStr::width(line) > config.config.wrap.columns)
+        spacing::over_width(source, block, config, protected)
             .then(|| {
                 relative_series_components(source, block.begin.end..block.end.start, protected)
             })
@@ -907,6 +908,32 @@ pub fn boundaries<N: BlockName>(
         {
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }
+        if config.config.whitespace.tikz
+            && matches!(name, "node" | "draw" | "path")
+            && source[block.begin.end..block.end.start].contains("child")
+            && spacing::over_width(source, block, config, protected)
+            && let Some(tree) = statement(
+                source,
+                name,
+                block.begin.end,
+                block.end.end,
+                protected,
+                &mut Vec::new(),
+                |_| {},
+            )
+        {
+            // Children are in preorder. Only branches need a separate closing line.
+            for (index, (start, body)) in tree.children.iter().enumerate() {
+                result.push((*start, BreakMode::Line, true));
+                if tree
+                    .children
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| body.contains(next))
+                {
+                    result.push((body.end, BreakMode::Line, true));
+                }
+            }
+        }
         if config.config.breaks.tikz_paths
             && matches!(
                 name,
@@ -919,12 +946,7 @@ pub fn boundaries<N: BlockName>(
                     | "clip"
                     | "useasboundingbox"
             )
-            && source[block.begin.start..block.end.end]
-                .lines()
-                .any(|line| {
-                    unicode_width::UnicodeWidthStr::width(line.trim_start())
-                        > config.config.wrap.columns
-                })
+            && spacing::over_width(source, block, config, protected)
         {
             statement(
                 source,

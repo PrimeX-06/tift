@@ -15,6 +15,7 @@ package_rules! {
     rule, has_option_list, OptionList;
     "lstdefinestyle" => ("listings", "omom", OptionList { delimiters: b"{{", target: 1, trailing_optional: false }),
     "sisetup" => ("siunitx", "g", OptionList { delimiters: b"{", target: 0, trailing_optional: false }),
+    "smartdiagramset" => ("smartdiagram", "g", OptionList { delimiters: b"{", target: 0, trailing_optional: false }),
     "declaretheorem" => ("thmtools", "ogo", OptionList { delimiters: b"[{", target: 0, trailing_optional: true }),
     "declaretheoremstyle" => ("thmtools", "om", OptionList { delimiters: b"[{", target: 0, trailing_optional: false }),
     "newacronym" => ("glossaries", "oggg", OptionList { delimiters: b"[{{{", target: 0, trailing_optional: false }),
@@ -30,9 +31,10 @@ pub(super) fn signature(name: &str) -> Option<&'static [u8]> {
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     config.config.arguments.split_commas
-        && (config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Expand
-            || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
-        && has_option_list(source)
+        && (source.contains(r"\smartdiagramset")
+            || (config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Expand
+                || config.config.wrap.mode != crate::wrap::WrapMode::Preserve)
+                && has_option_list(source))
 }
 
 fn selected_group<'a>(
@@ -66,14 +68,27 @@ pub(super) fn format(
     let name = &source[at + 1..token.span.end];
     let rule = rule(name)?;
     let settings = &config.config;
+    let custom = settings.arguments.rules.get(name);
+    let mode = custom
+        .and_then(|r| r.mode)
+        .unwrap_or(settings.arguments.mode);
+    if mode == crate::argument_layout::ArgumentsMode::Preserve
+        || custom.is_some_and(|r| {
+            r.split_commas == Some(false)
+                || r.optional_argument.is_some()
+                || r.mandatory_argument.unwrap_or(0) != 0
+        })
+    {
+        return None;
+    }
     let last = groups.last()?;
     let line_start = syntax::line_start(source, at);
     let line = &source[at..syntax::line_end(source, at)];
     let width = |text: &str| super::super::column(text, settings.indent.width);
     if !settings.arguments.split_commas
         || !settings.breaks.enabled
-        || settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
-            && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
+        || mode != crate::argument_layout::ArgumentsMode::Expand
+            && (name != "smartdiagramset" && settings.wrap.mode == crate::wrap::WrapMode::Preserve
                 || width(&source[line_start..last.end]) <= settings.wrap.columns)
         || last.end > at + line.trim_end_matches(['\r', '\n']).len()
         || !super::super::repeated::known_call(
@@ -120,6 +135,15 @@ pub(super) fn format(
         return None;
     }
     let text = super::super::format_key_entries(source, target.clone(), config, newline)?;
+    if name == "smartdiagramset"
+        && custom
+            .and_then(|r| r.align_equals)
+            .unwrap_or(settings.arguments.align_equals)
+        && let Some(aligned) =
+            super::super::align_group_equals(&text, config, Some(settings.wrap.columns), Some(0))
+    {
+        return Some((target.clone(), aligned));
+    }
     Some((target.clone(), text))
 }
 
@@ -152,6 +176,10 @@ fn literal_entries(
             }
             if name == "sisetup" {
                 return siunitx_literal_value(key, value);
+            }
+            if name == "smartdiagramset" {
+                // Color mixes use exclamation marks, including inside set color list.
+                return value.split('!').all(safe_literal_value);
             }
             safe_literal_value(value)
         })
@@ -194,6 +222,25 @@ fn siunitx_literal_value(key: &str, value: &str) -> bool {
 
 fn literal_key(name: &str, key: &str) -> bool {
     match name {
+        "smartdiagramset" => matches!(
+            key,
+            "border color"
+                | "set color list"
+                | "uniform color list"
+                | "back arrow disabled"
+                | "back arrow distance"
+                | "arrow color"
+                | "arrow line width"
+                | "arrow tip"
+                | "module minimum width"
+                | "module minimum height"
+                | "module x sep"
+                | "module y sep"
+                | "module shape"
+                | "text width"
+                | "circular distance"
+                | "descriptive items y sep"
+        ),
         "lstdefinestyle" => {
             super::super::declaration_records::literal_glossary_key(key)
                 && super::simple_listing_option(key)

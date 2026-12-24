@@ -26,7 +26,30 @@ mod equation_labels;
 mod full_span;
 mod row_scanner;
 mod table_cells;
-pub(crate) use equation_labels::annotation_name;
+pub(crate) use equation_labels::{annotation_name, equation_separator_end, flush_markers_enabled};
+
+pub(crate) fn mathtools_display(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('*'),
+        "align"
+            | "alignat"
+            | "flalign"
+            | "xalignat"
+            | "gather"
+            | "aligned"
+            | "alignedat"
+            | "gathered"
+            | "split"
+    )
+}
+
+pub(crate) fn default_longtable_break(config: &CompiledConfig) -> bool {
+    config
+        .alignment
+        .rules
+        .get("longtable")
+        .is_some_and(|rule| rule.settings.row_break == DEFAULT_ROW_BREAK)
+}
 
 pub(crate) fn aligns_annotations(config: &CompiledConfig, name: &str, header: &str) -> bool {
     config.config.alignment.enabled
@@ -1619,24 +1642,9 @@ impl AlignmentDocument<'_> {
                 .get("tikzcd")
                 .is_none_or(|rule| rule.delimiter.is_none()))
         .then(|| {
-            let header = source[block.body.start..content_start].trim();
-            let options = header.strip_prefix('[')?.strip_suffix(']')?;
-            packages::keys::definition_entries(options)
-                .into_iter()
-                .filter_map(|range| options[range].trim_end_matches(',').split_once('='))
-                .filter(|(_, value)| !value.contains('%'))
-                .rfind(|(key, _)| key.trim() == "ampersand replacement")
-                .map(|(_, value)| {
-                    let value = value.trim();
-                    value
-                        .strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or(value)
-                        .trim()
-                })
+            packages::tikz_diagrams::diagram_separator(&source[block.body.start..content_start])
         })
-        .flatten()
-        .filter(|value| syntax::command_at(value, 0).is_some_and(|(_, end)| end == value.len()));
+        .flatten();
         Ok(if let Some(separator) = diagram_separator {
             let mut settings = rule.settings.clone();
             settings.delimiter = regex::escape(separator);
@@ -2087,14 +2095,58 @@ impl AlignmentDocument<'_> {
             .copied()
             .unwrap_or(content_start)
             .clamp(content_start, data_end);
-        let rows = row_scanner::split_rows(
+        let intertext = label_layout.is_some() || self.supports_intertext(block);
+        let builtin = block.environment
+            && !self.declared_default(&block.name)
+            && !config
+                .config
+                .syntax
+                .environment_arguments
+                .contains_key(&block.name);
+        let available = |name: &str| {
+            !self.analysis.declared_commands().contains(name)
+                && !config.config.syntax.commands.contains_key(name)
+        };
+        let mathtools = builtin && mathtools_display(&block.name);
+        let rows = row_scanner::split_with_commands(
             source,
             data_start..data_end,
             rule,
             &opaque,
             if ctable { "ctable" } else { &block.name },
             fold.is_some(),
-            label_layout.is_some() || self.supports_intertext(block),
+            |name| match name {
+                "intertext" | "shortintertext" => intertext,
+                "kill" => {
+                    builtin
+                        && block.name == "longtable"
+                        && rule.settings.row_break == DEFAULT_ROW_BREAK
+                        && available(name)
+                }
+                "shortvdotswithin" | "ArrowBetweenLines" => mathtools && available(name),
+                "Aboxed" => {
+                    builtin
+                        && matches!(block.name.as_str(), "align" | "align*")
+                        && available(name)
+                        && !self.analysis.has_double_caret()
+                        && self
+                            .analysis
+                            .model()
+                            .invocation_context_at(block.begin)
+                            .has_package("mathtools")
+                        && !config
+                            .config
+                            .syntax
+                            .command_import_events
+                            .iter()
+                            .any(|event| event.commands.contains_key(name))
+                        && !config.config.protect.commands.iter().any(|cmd| cmd == name)
+                }
+                "MTFlushSpaceAbove" | "MTFlushSpaceBelow" => {
+                    mathtools && flush_markers_enabled(&self.analysis, config, block.begin)
+                }
+                _ => false,
+            },
         )?;
         children.retain(|(range, _)| range.start >= data_start);
         let formatted = format_rows(
@@ -2783,19 +2835,33 @@ impl MathCells<'_> {
 }
 
 fn data_cells<'a>(
+    source: &'a str,
     rows: &'a [MeasuredRow<'_, '_>],
 ) -> impl Iterator<Item = (usize, usize, Range<usize>)> + 'a {
     let mut row_number = 0;
-    rows.iter()
-        .filter(|row| row.data_row())
-        .flat_map(move |row| {
+    rows.iter().flat_map(move |row| {
+        // Standalone row styles still apply to the next logical data row.
+        let start = trivia::skip_until(source, row.original.start, row.original.end);
+        let style = !row.data_row()
+            && syntax::command_at(source, start)
+                .is_some_and(|(name, _)| matches!(name, "SetRow" | "SetRows"));
+        let prefix = style.then(|| (row_number + 1, 1, row.original.clone()));
+        if row.data_row() {
             row_number += 1;
-            let mut column_number = 0;
-            row.cells.iter().map(move |cell| {
-                column_number += cell.span;
-                (row_number, column_number, cell.source.clone())
-            })
-        })
+        }
+        let mut column_number = 0;
+        prefix
+            .into_iter()
+            .chain(
+                row.cells
+                    .iter()
+                    .filter(move |_| row.data_row())
+                    .map(move |cell| {
+                        column_number += cell.span;
+                        (row_number, column_number, cell.source.clone())
+                    }),
+            )
+    })
 }
 fn merge_spanned_cells(
     row: &mut MeasuredRow,
@@ -2866,7 +2932,7 @@ fn apply_column_spec(
     let (row_count, column_count) = table_dimensions(rows, spec);
     let mut omitted: Vec<(usize, usize, usize, usize)> = Vec::new();
     let body_styles = if spec.is_tabularray() {
-        let cells = data_cells(rows);
+        let cells = data_cells(source, rows);
         let Ok(styles) = column_spec::TableSpec::body_styles(source, opaque, cells) else {
             return;
         };
@@ -3174,6 +3240,17 @@ impl<'source> RowMeasurement<'source, '_> {
                 joined_cells,
             );
             cell_arena.push(measure_cell(text, body_source, rule, context, measure_row)?);
+        }
+        // The implicit break has no visible terminator to align with other rows.
+        if row.tail.is_empty()
+            && !row.standalone
+            && let Some(last) = cell_arena[start..].last_mut()
+            && last.text.starts_with(r"\vdotswithin{")
+            && source[row.full.end..]
+                .trim_start()
+                .starts_with(r"\MTFlushSpaceBelow")
+        {
+            last.measure = false;
         }
         let cells = &cell_arena[start..];
         delimiter_arena.extend(row.delimiters.iter().map(|r| &source[r.clone()]));

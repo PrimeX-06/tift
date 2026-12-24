@@ -33,12 +33,94 @@ pub(super) fn supports_header(name: &str, header: &str) -> bool {
     environment(name)
 }
 
-pub(super) fn intertext_end(source: &str, start: usize, end: usize) -> Option<usize> {
-    let ("intertext" | "shortintertext", after) = syntax::command_at(source, start)? else {
-        return None;
+pub(crate) fn flush_markers_enabled(
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &crate::CompiledConfig,
+    at: usize,
+) -> bool {
+    let settings = &config.config;
+    analysis
+        .model()
+        .invocation_context_at(at)
+        .has_package("mathtools")
+        && !analysis.has_double_caret()
+        && !analysis
+            .model()
+            .conditionals()
+            .iter()
+            .any(|branch| branch.span.contains(&at))
+        && ["MTFlushSpaceAbove", "MTFlushSpaceBelow", "vdotswithin"]
+            .iter()
+            .all(|&name| {
+                !analysis.declared_commands().contains(name)
+                    && !settings.syntax.commands.contains_key(name)
+                    && !settings.breaks.rules.contains_key(name)
+                    && !settings.protect.commands.iter().any(|cmd| cmd == name)
+            })
+}
+
+// Both markers supply a row break. Recognize only a literal dotted row between them.
+fn flush_pair(source: &str, name: &str, after: usize) -> Option<usize> {
+    let above = r"\MTFlushSpaceAbove";
+    let start = if name == "MTFlushSpaceAbove" {
+        after
+    } else {
+        let opening = source[..after].rfind(above)?;
+        if source[syntax::line_start(source, opening)..opening].contains('%') {
+            return None;
+        }
+        opening + above.len()
     };
-    let group = crate::trivia::skip_until(source, after, end);
-    let close = syntax::balanced_end(&source[..end], group, b'{', b'}')?;
+    let mut rest = source[start..].trim_start();
+    let mut dotted = false;
+    loop {
+        if let Some(tail) = rest.strip_prefix('&') {
+            rest = tail.trim_start();
+            continue;
+        }
+        let (command, end) = syntax::command_at(rest, 0)?;
+        if command == "MTFlushSpaceBelow" && dotted {
+            return (name == "MTFlushSpaceAbove" || source.len() - rest.len() + end == after)
+                .then_some(after);
+        }
+        if command != "vdotswithin" {
+            return None;
+        }
+        let arg = rest[end..].trim_start();
+        let close = syntax::balanced_end(arg, 0, b'{', b'}')?;
+        if arg[..close].contains(['%', '#', '\\']) {
+            return None;
+        }
+        dotted = true;
+        rest = arg[close..].trim_start();
+    }
+}
+
+pub(crate) fn equation_separator_end(source: &str, name: &str, after: usize) -> Option<usize> {
+    match name {
+        "MTFlushSpaceAbove" | "MTFlushSpaceBelow" => flush_pair(source, name, after),
+        "ArrowBetweenLines" | "ArrowBetweenLines*" => {
+            syntax::arguments::signature_end(source, after, "o")
+        }
+        "intertext" | "shortintertext" | "shortvdotswithin" | "shortvdotswithin*" => {
+            let group = crate::trivia::skip(source, after);
+            syntax::balanced_end(source, group, b'{', b'}')
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn separator_line_end(
+    source: &str,
+    start: usize,
+    end: usize,
+    enabled: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let (name, after) = syntax::command_at(source, start)?;
+    if !enabled(syntax::unstarred(name)) {
+        return None;
+    }
+    let close = equation_separator_end(&source[..end], name, after)?;
     let line_end = super::line_end(source, close, end);
     let tail = source[close..line_end].trim();
     (tail.is_empty() || tail.starts_with('%')).then_some(line_end)

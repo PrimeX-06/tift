@@ -1,5 +1,6 @@
 mod beamer_notes;
 pub(super) mod command_lists;
+mod examdesign;
 
 use super::{BoundaryIndex, opening_line, table_breaks};
 use crate::config::{BoundaryRules, BreakMode, LineEnding};
@@ -136,6 +137,7 @@ pub(super) fn apply_breaks<'s>(
         layout.block_boundaries(block_index, block, &mut plan);
     }
     beamer_notes::record(&layout, &mut plan);
+    examdesign::record(&layout, &mut plan);
     layout.package_boundaries(&mut plan);
     plan.render(source, protected, ending, local_newlines)
         .resolve_priorities()
@@ -305,6 +307,28 @@ fn braced_record_end(source: &str, cursor: usize, count: usize) -> Option<usize>
     })
 }
 
+fn static_graphics_rule(arguments: &str) -> bool {
+    let mut rest = arguments;
+    for index in 0..3 {
+        let Some((value, tail)) = rest
+            .trim_start()
+            .strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+        else {
+            return false;
+        };
+        if (index < 2 && value.is_empty())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    rest.trim_start() == "{}"
+}
+
 #[derive(Default)]
 struct DeclarationHistory<'s> {
     paired_declaration: Option<(&'s str, usize)>,
@@ -372,6 +396,13 @@ impl BreakLayout<'_, '_> {
             if declared.contains(base)
                 || config.syntax.commands.contains_key(base)
                 || config.breaks.rules.contains_key(base)
+                || base == "DeclareGraphicsRule"
+                    && (config.breaks.categories.contains_key("command")
+                        || config
+                            .protect
+                            .commands
+                            .iter()
+                            .any(|command| command == base))
                 || syntax::is_protected(at, self.protected)
             {
                 continue;
@@ -447,6 +478,11 @@ impl<'s> Declaration<'s, '_> {
             ..
         } = *self;
         let arity = match name {
+            "DeclareGraphicsRule"
+                if self.context.has_package("graphicx") || self.context.has_package("graphics") =>
+            {
+                4
+            }
             "numberwithin" if self.context.has_package("amsmath") => 2,
             "lstalias" if self.context.has_package("listings") => 2,
             "floatname" if self.context.has_package("float") => 2,
@@ -467,8 +503,10 @@ impl<'s> Declaration<'s, '_> {
                 && source[last..at].bytes().all(|b| matches!(b, b' ' | b'\t'))
         });
         if (adjacent || source[line_start..at].trim().is_empty())
-            && (name != "numberwithin" || !source[at..line_end].contains('%'))
+            && (!matches!(name, "numberwithin" | "DeclareGraphicsRule")
+                || !source[at..line_end].contains('%'))
             && let Some(finish) = braced_record_end(&source[..line_end], end, arity)
+            && (name != "DeclareGraphicsRule" || static_graphics_rule(&source[end..finish]))
             && (name != "pgfdeclarelayer" || {
                 let layer = &source[crate::trivia::skip(source, end) + 1..finish - 1];
                 !layer.is_empty()

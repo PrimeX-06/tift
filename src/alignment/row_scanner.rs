@@ -215,13 +215,15 @@ impl RowScanner {
         range: &Range<usize>,
         rule: &CompiledRule,
         environment: &str,
-        intertext: bool,
+        enabled: &impl Fn(&str) -> bool,
     ) -> bool {
         let bytes = source.as_bytes();
-        if intertext
-            && self.depth == 0
-            && bytes[self.cursor] == b'\\'
-            && let Some(end) = equation_labels::intertext_end(source, self.cursor, range.end)
+        if self.depth != 0 || bytes[self.cursor] != b'\\' {
+            return false;
+        }
+        let separator =
+            equation_labels::separator_line_end(source, self.cursor, range.end, enabled);
+        if let Some(end) = separator
             && let Some(newline) = source[self.cell_start..self.cursor].rfind('\n')
             && let boundary = self.cell_start + newline + 1
             && source[boundary..self.cursor].trim().is_empty()
@@ -236,9 +238,7 @@ impl RowScanner {
             self.cursor = end;
             return true;
         }
-        if self.depth == 0
-            && self.rows.at_row_start()
-            && bytes[self.cursor] == b'\\'
+        if self.rows.at_row_start()
             && let Some(end) = standalone_rule_end(
                 source,
                 self.cursor,
@@ -246,13 +246,11 @@ impl RowScanner {
                 environment,
                 self.row_start == range.start,
             )
-            .or_else(|| {
-                intertext
-                    .then(|| equation_labels::intertext_end(source, self.cursor, range.end))
-                    .flatten()
-            })
+            .or(separator)
             && (source[self.row_start..self.cursor].trim().is_empty()
                 || (rule.settings.align_by_section
+                    || packages::tables::is_tabularray(environment)
+                        && source[self.cursor..].starts_with(r"\SetRow")
                     || packages::tables::is_table(environment)
                         && source[self.cursor..].starts_with(r"\cmidrule"))
                     && trivia::skip_until(source, self.row_start, self.cursor) == self.cursor)
@@ -264,8 +262,6 @@ impl RowScanner {
             return true;
         }
         if environment == "tikzcd"
-            && self.depth == 0
-            && bytes[self.cursor] == b'\\'
             && let Some(newline) = source[self.cell_start..self.cursor].rfind('\n')
             && source[self.cell_start + newline + 1..self.cursor]
                 .trim()
@@ -289,6 +285,7 @@ impl RowScanner {
         range: &Range<usize>,
         rule: &CompiledRule,
         candidates: &[DelimiterMatch],
+        kill: bool,
     ) -> bool {
         while candidates
             .get(self.candidate_index)
@@ -296,14 +293,31 @@ impl RowScanner {
         {
             self.candidate_index += 1;
         }
-        if self.depth == 0
-            && let Some(&DelimiterMatch { end, kind, .. }) = candidates
-                .get(self.candidate_index)
-                .filter(|candidate| candidate.start == self.cursor)
-        {
+        if self.depth != 0 {
+            return false;
+        }
+        let candidate = candidates
+            .get(self.candidate_index)
+            .filter(|candidate| candidate.start == self.cursor);
+        let delimiter = candidate.map(|m| (m.end, m.kind)).or_else(|| {
+            if kill
+                && source[self.cursor..].starts_with(r"\kill")
+                && let Some(("kill", end)) = syntax::command_at(source, self.cursor)
+            {
+                Some((end, DelimiterKind::Row))
+            } else {
+                None
+            }
+        });
+        if let Some((end, kind)) = delimiter {
             self.rows.cells.push(self.cell_start..self.cursor);
             if kind == DelimiterKind::Row {
-                let (terminator_end, mut tail_end) = row_suffix_end(source, end, range.end);
+                // Only regular row breaks take a trailing optional spacing argument.
+                let (terminator_end, mut tail_end) = if candidate.is_some() {
+                    row_suffix_end(source, end, range.end)
+                } else {
+                    row_comment_end(source, end, range.end)
+                };
                 if rule.settings.align_content_after_row_break {
                     let physical_end = super::line_end(source, terminator_end, range.end);
                     if !source[terminator_end..physical_end]
@@ -403,6 +417,41 @@ impl RowScanner {
         }
     }
 }
+// A single mathtools box spans both cells. Keep its braces in the source
+// ranges so ordinary column measurement includes the visible command prefix.
+fn aboxed_anchor(source: &str, row: Range<usize>, opaque: &[Range<usize>]) -> Option<usize> {
+    let raw = &source[row.clone()];
+    let text = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    let start = row.start + (raw.len() - text.len()) + r"\Aboxed{".len();
+    let body = text
+        .trim_end()
+        .strip_prefix(r"\Aboxed{")?
+        .strip_suffix('}')?;
+    if body.contains(['\n', '\r', '%', '#', '$'])
+        || body.contains(r"\Aboxed")
+        || syntax::overlaps(&row, opaque)
+    {
+        return None;
+    }
+    let mut anchor = None;
+    let mut at = 0;
+    while at < body.len() {
+        match body.as_bytes()[at] {
+            b'{' => at = syntax::balanced_end(body, at, b'{', b'}')?,
+            b'}' => return None,
+            b'\\' => at = syntax::command_at(body, at)?.1,
+            b'&' => {
+                if anchor.replace(at).is_some() {
+                    return None;
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    anchor.map(|offset| start + offset)
+}
+
 pub(super) fn split_rows(
     source: &str,
     range: Range<usize>,
@@ -412,7 +461,32 @@ pub(super) fn split_rows(
     fold_rows: bool,
     intertext: bool,
 ) -> Result<AlignmentRows, FormatError> {
+    split_with_commands(
+        source,
+        range,
+        rule,
+        opaque,
+        environment,
+        fold_rows,
+        |name| intertext && matches!(name, "intertext" | "shortintertext"),
+    )
+}
+
+pub(super) fn split_with_commands(
+    source: &str,
+    range: Range<usize>,
+    rule: &CompiledRule,
+    opaque: &[Range<usize>],
+    environment: &str,
+    fold_rows: bool,
+    enabled: impl Fn(&str) -> bool,
+) -> Result<AlignmentRows, FormatError> {
     let candidates = row_delimiters(source, &range, rule)?;
+    let kill = enabled("kill");
+    let aboxed = rule.settings.delimiter == "&"
+        && rule.settings.row_break == DEFAULT_ROW_BREAK
+        && source[range.clone()].contains(r"\Aboxed{")
+        && enabled("Aboxed");
     let mut scan = RowScanner {
         cursor: range.start,
         next_syntax: range.start,
@@ -429,8 +503,8 @@ pub(super) fn split_rows(
             scan.cursor = super::line_end(source, scan.cursor, range.end);
             continue;
         }
-        if scan.take_structural_row(source, &range, rule, environment, intertext)
-            || scan.take_delimiter(source, &range, rule, &candidates)
+        if scan.take_structural_row(source, &range, rule, environment, &enabled)
+            || scan.take_delimiter(source, &range, rule, &candidates, kill)
         {
             continue;
         }
@@ -440,6 +514,24 @@ pub(super) fn split_rows(
         scan.rows.cells.push(scan.cell_start..range.end);
         scan.rows
             .finish(scan.row_start..range.end, range.end..range.end, 0, false);
+    }
+    if aboxed {
+        let mut rows = AlignmentRows::default();
+        for row in scan.rows.iter() {
+            if !row.standalone
+                && row.cells.len() == 1
+                && let Some(at) = aboxed_anchor(source, row.cells[0].clone(), opaque)
+            {
+                rows.cells.push(row.cells[0].start..at);
+                rows.delimiters.push(at..at + 1);
+                rows.cells.push(at + 1..row.cells[0].end);
+            } else {
+                rows.cells.extend_from_slice(row.cells);
+                rows.delimiters.extend_from_slice(row.delimiters);
+            }
+            rows.finish(row.full, row.tail, row.terminator_length, row.standalone);
+        }
+        return Ok(rows);
     }
     Ok(scan.rows)
 }
@@ -546,12 +638,16 @@ fn standalone_rule_end(
 }
 
 fn row_suffix_end(source: &str, cursor: usize, end: usize) -> (usize, usize) {
-    let bytes = source.as_bytes();
     // The row regex may have already consumed the star. Only a raw double
     // backslash can still accept one; a second star belongs to the next row.
     let allow_star =
         source[..cursor].ends_with("\\\\") || source[..cursor].ends_with("\\tabularnewline");
-    let mut cursor = layout::row_terminator_end(source, cursor, end, allow_star);
+    let cursor = layout::row_terminator_end(source, cursor, end, allow_star);
+    row_comment_end(source, cursor, end)
+}
+
+fn row_comment_end(source: &str, mut cursor: usize, end: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
     let after_option = cursor;
     while cursor < end && matches!(bytes[cursor], b' ' | b'\t') {
         cursor += 1;

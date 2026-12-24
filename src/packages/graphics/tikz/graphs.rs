@@ -3,11 +3,13 @@
 
 use std::ops::Range;
 
-use crate::CompiledConfig;
 use crate::block_storage::{BlockName, StructuralBlock as Block};
+use crate::edit_plan::RuleEdits;
+use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
 use crate::source_model::{RuleOrigin, SourceModel};
-use crate::syntax::{self, BlockKind};
+use crate::syntax::{self, BlockKind, TokenKind};
+use crate::{CompiledConfig, FormatError, tikz_scan};
 
 struct Graph {
     begin: Range<usize>,
@@ -160,6 +162,179 @@ fn configured_context(config: &CompiledConfig) -> bool {
         || syntax.environment_pattern.is_some()
         || syntax.condition_pattern.is_some()
         || syntax.argument_between.is_some()
+}
+
+fn option_end(source: &str, at: usize) -> Option<usize> {
+    if source.as_bytes().get(at) == Some(&b'[') {
+        tikz_scan::group_end(source, at, source.len(), &[])
+    } else {
+        Some(at)
+    }
+}
+
+fn gap(source: &str, start: usize, edits: &mut RuleEdits) -> usize {
+    let end = space(source, start);
+    let old = &source[start..end];
+    if old != " " && !old.contains(['\r', '\n']) {
+        edits.edits.replace(start..end, " ");
+    }
+    end
+}
+
+// Read a literal set as a sequence of nodes and connectors. Only braces in
+// node position introduce sets. Options and quoted labels have their own grammar.
+fn node_set(source: &str, open: usize, depth: usize, edits: &mut RuleEdits) -> Option<usize> {
+    if depth >= 32 || source.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut at = space(source, open + 1);
+    loop {
+        let mut end = match bytes.get(at)? {
+            b'{' => node_set(source, at, depth + 1, edits)?,
+            b'"' => {
+                let label = source[at + 1..].split_once('"')?.0;
+                if label.contains(['\\', '{', '}', '%']) {
+                    return None;
+                }
+                at + label.len() + 2
+            }
+            _ => {
+                if source[at..].starts_with("subgraph ") {
+                    at = space(source, at + "subgraph".len());
+                }
+                let end = source[at..].find(|c: char| !c.is_alphanumeric() && c != '_')? + at;
+                if end == at {
+                    return None;
+                }
+                end
+            }
+        };
+        at = space(source, end);
+        if bytes.get(at) == Some(&b'[') {
+            gap(source, end, edits);
+            end = option_end(source, at)?;
+            at = space(source, end);
+        }
+        match bytes.get(at)? {
+            b'}' => return Some(at + 1),
+            b',' | b';' => {
+                let next = space(source, at + 1);
+                if bytes.get(next) == Some(&b'}') {
+                    return Some(next + 1);
+                }
+                if bytes[at] == b',' {
+                    gap(source, at + 1, edits);
+                }
+                at = next;
+            }
+            _ => {
+                let edge = ["<->", "->", "<-", "--"]
+                    .into_iter()
+                    .find(|edge| source[at..].starts_with(edge))?;
+                gap(source, end, edits);
+                // Edge options attach directly to the operator, as in ->[red] b.
+                let end = at + edge.len();
+                let options = space(source, end);
+                let after = if bytes.get(options) == Some(&b'[') {
+                    option_end(source, options)?
+                } else {
+                    end
+                };
+                at = gap(source, after, edits);
+            }
+        }
+    }
+}
+
+fn loads_graphs(source: &str, start: usize) -> bool {
+    let Some((names, _)) = source[start..]
+        .strip_prefix('{')
+        .and_then(|s| s.split_once('}'))
+    else {
+        return false;
+    };
+    !names.contains(['{', '%', '\\'])
+        && names
+            .split(',')
+            .any(|s| matches!(s.trim(), "graphs" | "graphs.standard"))
+}
+
+pub(super) fn spacing_edits(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<RuleEdits, FormatError> {
+    let mut plan = RuleEdits::default();
+    if !config.config.whitespace.tikz || !source.contains(r"\graph") || configured_context(config) {
+        return Ok(plan);
+    }
+    let parsed = parsing.snapshot(source, true, true)?;
+    let analysis = parsed.analysis(&config.config);
+    let model = analysis.model();
+    let declared = analysis.declared_commands();
+    if ["graph", "tikz", "usetikzlibrary"]
+        .iter()
+        .any(|name| declared.contains(*name) || config.config.syntax.commands.contains_key(*name))
+    {
+        return Ok(plan);
+    }
+    let mut loaded = false;
+    let mut inline = None;
+    let mut through = 0;
+    for token in parsed.tokens.as_deref().expect("parsed tokens") {
+        let pos = token.span.start;
+        if pos < through
+            || token.kind != TokenKind::Command
+            || syntax::is_protected(pos, &parsed.protected)
+        {
+            continue;
+        }
+        let Some((name, end)) = syntax::command_at(source, pos) else {
+            continue;
+        };
+        let start = space(source, end);
+        match name {
+            "usetikzlibrary" if model.invocation_context_at(pos).has_package("tikz") => {
+                if loads_graphs(source, start)
+                    && !syntax::is_protected(pos, model.stored_argument_ranges())
+                    && !model
+                        .conditionals()
+                        .iter()
+                        .any(|branch| branch.span.contains(&pos))
+                {
+                    loaded = true;
+                }
+            }
+            "tikz" => inline = option_end(source, start).map(|after| space(source, after)),
+            "graph"
+                if loaded
+                    && (inline == Some(pos)
+                        || matches!(
+                            model.invocation_context_at(pos).environment(),
+                            Some("tikzpicture" | "scope")
+                        )) =>
+            {
+                let Some(after) = option_end(source, start) else {
+                    continue;
+                };
+                let open = space(source, after);
+                let checkpoint = plan.edits.len();
+                if let Some(close) = node_set(source, open, 0, &mut plan)
+                    && source.as_bytes().get(space(source, close)) == Some(&b';')
+                    && !syntax::overlaps(&(pos..close), &parsed.protected)
+                    && !syntax::overlaps(&(pos..close), model.stored_argument_ranges())
+                {
+                    through = close;
+                    plan.reads.push(pos..close);
+                } else {
+                    plan.edits.truncate(checkpoint);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(plan)
 }
 
 pub(super) fn add_blocks<N: BlockName>(

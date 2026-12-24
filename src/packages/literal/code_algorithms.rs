@@ -1,4 +1,4 @@
-//! Raw pseudocode bodies from the `algorithms` and `algorithmicx` packages.
+//! Pseudocode bodies from alg, algorithms and algorithmicx.
 
 use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
@@ -284,6 +284,11 @@ fn trailing_comment(
     comment
 }
 
+pub fn needs_indentation(source: &str) -> bool {
+    source.contains("algorithmic")
+        || (source.contains(r"\alg") && (source.contains("algorithm") || source.contains("algtab")))
+}
+
 pub fn indent_lines(
     source: &str,
     config: &CompiledConfig,
@@ -292,6 +297,37 @@ pub fn indent_lines(
     structural_blocks: &[syntax::SharedBlock],
 ) -> BTreeMap<usize, usize> {
     let mut result = BTreeMap::new();
+    if source.contains(r"\alg") {
+        for block in structural_blocks.iter().filter(|block| {
+            block.kind == syntax::BlockKind::Environment
+                && matches!(block.name.as_ref(), "algorithm" | "algtab" | "algtab*")
+        }) {
+            let context = analysis.model().invocation_context_at(block.begin.start);
+            if context.has_package("alg")
+                && !context.possibly_has_package("algorithm2e")
+                && !context.possibly_has_package("algorithm")
+                && !analysis
+                    .declared_environments()
+                    .contains(block.name.as_ref())
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key(block.name.as_ref())
+                && !config
+                    .config
+                    .indent
+                    .rules
+                    .get(block.name.as_ref())
+                    .or_else(|| config.config.indent.categories.get("environment"))
+                    .is_some_and(|rule| !rule.additional)
+                && !syntax::overlaps(&block.body, protected)
+                && let Some(lines) = alg_lines(source, block.body.clone(), config, analysis)
+            {
+                result.extend(lines);
+            }
+        }
+    }
     if config
         .config
         .syntax
@@ -324,6 +360,7 @@ pub fn indent_lines(
             config,
             context.has_package("algpseudocode"),
             classic,
+            context.has_package("algpseudocodex"),
             None,
             analysis,
         ) {
@@ -340,6 +377,114 @@ pub fn indent_lines(
         analysis,
     ));
     result
+}
+
+#[derive(Clone, Copy)]
+enum AlgFrame {
+    If,
+    Switch,
+    Repeat,
+    Block,
+}
+
+// alg.sty:137-191. The enclosing environment already supplies the base indent.
+fn alg_lines(
+    source: &str,
+    body: Range<usize>,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+) -> Option<Vec<(usize, usize)>> {
+    let start = crate::layout::signature_argument_ranges(source, body.clone(), "o".bytes())
+        .last()
+        .map_or(body.start, |arg| arg.end);
+    let text = &source[start..body.end];
+    let math = crate::code_layout::merged(crate::code_layout::math_ranges(text, &[]));
+    let mut ranges = math.iter().peekable();
+    let mut stack = Vec::new();
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    let mut braces = 0usize;
+    for line in text.split_inclusive('\n') {
+        let first = offset + line.len() - line.trim_start_matches([' ', '\t']).len();
+        let end = offset + line.len();
+        let editable = offset != 0 && braces == 0 && !line.trim().is_empty();
+        let mut depth = stack.len();
+        let mut pos = first;
+        while pos < end {
+            while ranges.next_if(|range| range.end <= pos).is_some() {}
+            if let Some(range) = ranges.peek().filter(|range| range.start <= pos) {
+                pos = end.min(range.end);
+                continue;
+            }
+            match text.as_bytes()[pos] {
+                b'%' => break,
+                b'{' => braces += 1,
+                b'}' => braces = braces.checked_sub(1)?,
+                b'\\' => {
+                    let (name, next) = syntax::command_at(text, pos)?;
+                    if braces == 0
+                        && (interrupts_algorithm(name)
+                            || name.starts_with("if")
+                            || matches!(
+                                name,
+                                "def" | "let" | "catcode" | "csname" | "input" | "include"
+                            ))
+                    {
+                        return None;
+                    }
+                    if braces == 0 && name.starts_with("alg") {
+                        if analysis.declared_commands().contains(name)
+                            || config.config.syntax.commands.contains_key(name)
+                        {
+                            return None;
+                        }
+                        match name {
+                            "algif" => stack.push(AlgFrame::If),
+                            "algswitch" => stack.push(AlgFrame::Switch),
+                            "algrepeat" => stack.push(AlgFrame::Repeat),
+                            "algbegin" | "algwhile" | "algforto" | "algforeach" => {
+                                stack.push(AlgFrame::Block)
+                            }
+                            "algend" | "alguntil" => {
+                                if matches!(stack.pop()?, AlgFrame::Repeat) != (name == "alguntil")
+                                {
+                                    return None;
+                                }
+                                if pos == first {
+                                    depth -= 1;
+                                }
+                            }
+                            "algelse" | "algelsif" | "algelseif" | "algcase" | "algdefault" => {
+                                let frame = stack.last_mut()?;
+                                match (name, *frame) {
+                                    ("algelse", AlgFrame::If)
+                                    | ("algdefault", AlgFrame::Switch) => *frame = AlgFrame::Block,
+                                    ("algelsif" | "algelseif", AlgFrame::If)
+                                    | ("algcase", AlgFrame::Switch) => {}
+                                    _ => return None,
+                                }
+                                if pos == first {
+                                    depth -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    pos = next;
+                    continue;
+                }
+                _ => {}
+            }
+            pos = text.ceil_char_boundary(pos + 1);
+        }
+        // A formula opening the statement belongs to this branch. Leave
+        // continuation lines inside an existing formula to the math layout.
+        if editable && depth > 0 && !syntax::is_protected(first.saturating_sub(1), &math) {
+            lines.push((start + first, depth));
+        }
+        offset = end;
+    }
+    (stack.is_empty() && braces == 0).then_some(lines)
 }
 
 // Stored stacks are a separate, transactional path: ordinary algorithm bodies
@@ -818,7 +963,17 @@ pub fn statement_breaks(
         .map_or(block.body.start, |arg| arg.end);
     let body = &source[start..block.body.end];
     let mut cuts = Vec::new();
-    if body_lines(body, config, false, classic, Some(&mut cuts), analysis).is_none() {
+    if body_lines(
+        body,
+        config,
+        false,
+        classic,
+        context.has_package("algpseudocodex"),
+        Some(&mut cuts),
+        analysis,
+    )
+    .is_none()
+    {
         return Vec::new();
     }
     cuts.push(body.len());
@@ -835,6 +990,7 @@ fn body_lines(
     config: &CompiledConfig,
     mut recognized: bool,
     classic: bool,
+    algpseudocodex: bool,
     mut cuts: Option<&mut Vec<usize>>,
     analysis: &SourceAnalysis<'_>,
 ) -> Option<Vec<(usize, usize)>> {
@@ -879,7 +1035,11 @@ fn body_lines(
                             return None;
                         }
                         let canon = if classic { classic_command(name) } else { name };
-                        let role = statement(canon);
+                        let role = match canon {
+                            "BeginBox" if algpseudocodex => Statement::Open("EndBox"),
+                            "EndBox" if algpseudocodex => Statement::Close,
+                            _ => statement(canon),
+                        };
                         if !matches!(role, Statement::Unknown) {
                             if analysis.declared_commands().contains(name)
                                 || config.config.syntax.commands.contains_key(name)
@@ -890,7 +1050,7 @@ fn body_lines(
                             if let Some(cuts) = cuts.as_deref_mut() {
                                 cuts.push(pos);
                             }
-                            if classic {
+                            if classic || name == "BeginBox" {
                                 let after = crate::trivia::skip(body, next);
                                 if body.as_bytes().get(after) == Some(&b'[') {
                                     option_end = syntax::balanced_end(body, after, b'[', b']')?;

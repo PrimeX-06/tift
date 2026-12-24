@@ -1,11 +1,15 @@
-//! Numbered outlines and critical-edition paragraphs share the structural indent pass.
+//! Structural indentation for numbered outlines, Fitch proofs and critical editions.
 use crate::CompiledConfig;
 use crate::parse_context::ParsedText;
 use crate::source_analysis::SourceAnalysis;
 use crate::syntax::{self, BlockKind, SharedBlock as Block};
 use std::ops::Range;
 
-fn custom_command(name: &str, config: &CompiledConfig, analysis: &SourceAnalysis<'_>) -> bool {
+pub(super) fn custom_command(
+    name: &str,
+    config: &CompiledConfig,
+    analysis: &SourceAnalysis<'_>,
+) -> bool {
     analysis.declared_commands().contains(name)
         || config.config.syntax.commands.contains_key(name)
         || config
@@ -95,7 +99,7 @@ pub(super) fn outline_depths(
     blocks: &[Block],
     parsed: &ParsedText,
     config: &CompiledConfig,
-    mut add: impl FnMut(usize, usize),
+    mut add: impl FnMut(usize, usize, usize),
 ) {
     let analysis = parsed.analysis(&config.config);
     if analysis.declared_environments().contains("outline")
@@ -112,15 +116,17 @@ pub(super) fn outline_depths(
     }
     let conditional = conditional_ranges(source, &analysis);
     for block in blocks {
-        let depth = match block.name.as_str() {
-            "2" => 1,
-            "3" => 2,
-            "4" => 3,
+        let level = match block.name.as_str() {
+            "0" if !custom_command("0", config, &analysis) => 0,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
             _ => continue,
         };
-        let Some(owner) = block.parent.map(|i| &blocks[i]) else {
+        let Some(parent) = block.parent else {
             continue;
         };
+        let owner = &blocks[parent];
         if block.kind == BlockKind::Command
             && owner.kind == BlockKind::Environment
             && owner.name == "outline"
@@ -130,7 +136,100 @@ pub(super) fn outline_depths(
             && !syntax::is_protected(block.begin.start, &conditional)
             && definite_package(&analysis, owner.begin.start, "outlines", &conditional)
         {
-            add(block.begin.start, depth);
+            add(block.begin.start, parent, level);
+        }
+    }
+}
+
+pub(super) fn fitchproof_events<'a>(
+    source: &str,
+    blocks: &[Block],
+    parsed: &ParsedText,
+    config: &CompiledConfig,
+    unit: &'a str,
+    events: &mut Vec<super::Event<'a>>,
+) {
+    let analysis = parsed.analysis(&config.config);
+    if source.contains("^^")
+        || analysis.declared_environments().contains("fitchproof")
+        || config
+            .config
+            .syntax
+            .environment_arguments
+            .contains_key("fitchproof")
+        || ["open", "close", "fitchproof", "endfitchproof"]
+            .iter()
+            .any(|name| custom_command(name, config, &analysis))
+    {
+        return;
+    }
+    let conditional = conditional_ranges(source, &analysis);
+    for (owner, proof) in blocks.iter().enumerate() {
+        if proof.kind != BlockKind::Environment
+            || proof.name != "fitchproof"
+            || proof.end.is_empty()
+            || !text_scope(proof.parent, blocks)
+            || !definite_package(&analysis, proof.begin.start, "fitch", &conditional)
+            || syntax::overlaps(&proof.body, &conditional)
+            || syntax::overlaps(&proof.body, &parsed.protected)
+        {
+            continue;
+        }
+        // A later ambiguous marker invalidates even the earlier pairs in this proof.
+        let checkpoint = events.len();
+        let mut stack = Vec::new();
+        let valid = blocks
+            .iter()
+            .enumerate()
+            .skip(owner + 1)
+            .take_while(|(_, block)| block.begin.start < proof.body.end)
+            .all(|(index, block)| {
+                if block.kind == BlockKind::Environment {
+                    return false;
+                }
+                let name = block.name.as_str();
+                if !matches!(name.trim_end_matches('*'), "open" | "close") {
+                    return true;
+                }
+                let at = block.begin.start;
+                let end = block.begin.end;
+                let tail = source[end..syntax::line_end(source, end)].trim();
+                let next = crate::trivia::skip_until(source, end, proof.body.end);
+                if block.kind != BlockKind::Command
+                    || block.parent != Some(owner)
+                    || name.ends_with('*')
+                    || !starts_line(source, at)
+                    || !(tail.is_empty() || tail.starts_with('%'))
+                    || matches!(source.as_bytes().get(next), Some(b'[' | b'{' | b'*'))
+                    || analysis
+                        .model()
+                        .invocation_rule(at)
+                        .is_some_and(|rule| rule.origin != crate::source_model::RuleOrigin::Builtin)
+                {
+                    return false;
+                }
+                if name == "open" {
+                    stack.push(index);
+                    events.push(super::Event {
+                        pos: end,
+                        block: index,
+                        start: true,
+                        unit,
+                    });
+                } else if let Some(open) = stack.pop() {
+                    events.push(super::Event {
+                        pos: at,
+                        block: open,
+                        start: false,
+                        unit: "",
+                    });
+                } else {
+                    return false;
+                }
+                true
+            });
+        if !valid || !stack.is_empty() {
+            events.truncate(checkpoint);
         }
     }
 }

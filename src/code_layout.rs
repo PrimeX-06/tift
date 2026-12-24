@@ -819,6 +819,15 @@ fn code_fragments(
                 },
             );
             let declared = analysis.declared_commands();
+            fragments.retain(|(range, _)| {
+                !syntax::env_at(source, range.start).is_some_and(|(name, _, _)| {
+                    name == "algorithm"
+                        && analysis
+                            .model()
+                            .invocation_context_at(range.start)
+                            .possibly_has_package("alg")
+                })
+            });
             if [
                 "For", "ForEach", "ForAll", "While", "If", "ElseIf", "Else", "eIf", "Repeat",
                 "KwIn", "KwOut",

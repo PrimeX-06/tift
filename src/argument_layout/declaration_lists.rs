@@ -66,8 +66,8 @@ pub(super) fn format<'s>(
                 .commands
                 .iter()
                 .any(|command| command == name || command == raw_name)
-            || options.rules.contains_key(name)
-            || options.rules.contains_key(raw_name)
+            || name != "smartdiagramset"
+                && (options.rules.contains_key(name) || options.rules.contains_key(raw_name))
         {
             continue;
         }

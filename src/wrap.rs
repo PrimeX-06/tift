@@ -509,11 +509,30 @@ pub(crate) fn prose_spacing(
     }
 
     let needs_environments = source.contains("\\begin") || source.contains("\\end");
-    let parsed = parsing.snapshot(source, needs_environments, false)?;
+    let inline_pictures = config.config.whitespace.tikz && source.contains(r"\tikz");
+    let parsed = parsing.snapshot(
+        source,
+        needs_environments || inline_pictures,
+        inline_pictures,
+    )?;
     let analysis = parsed.analysis(&config.config);
     let declared_commands = analysis.declared_commands();
     let declared_environments = analysis.declared_environments();
     let mut opaque = parsed.protected.clone();
+    if inline_pictures {
+        opaque.extend(
+            parsed
+                .blocks
+                .iter()
+                .flatten()
+                .filter(|block| {
+                    block.kind == BlockKind::TikzPath
+                        && matches!(block.name.as_str(), "tikz-inline" | "tikz-scope")
+                        && !block.begin.is_empty()
+                })
+                .map(|block| block.begin.start..block.end.end),
+        );
+    }
     opaque.extend(crate::packages::gb4e::linguex_opaque_ranges(
         source,
         analysis.model(),
@@ -820,7 +839,8 @@ fn paragraph_opaque(
     let needs_environments = config.config.syntax.environment_pattern.is_some()
         || source.contains("\\begin")
         || source.contains("\\end");
-    let inline_paths = (config.config.breaks.tikz_paths
+    let inline_paths = (config.config.whitespace.tikz
+        || config.config.breaks.tikz_paths
         || config.config.breaks.pgfplots_coordinates)
         && source.contains("\\tikz");
     let parsed = parsing.snapshot(source, needs_environments || inline_paths, inline_paths)?;

@@ -8,11 +8,13 @@ use crate::trivia;
 pub fn rule_end(source: &str, start: usize, limit: usize, environment: &str) -> Option<usize> {
     let source = source.get(..limit)?;
     let (name, mut cursor) = syntax::command_at(source, start)?;
+    let nice_tabular = matches!(environment, "NiceTabular" | "NiceTabularX" | "NiceTabular*");
     let tabularray = matches!(
         environment,
         "tblr" | "longtblr" | "talltblr" | "booktabs" | "longtabs" | "talltabs" | "+array"
     );
     let signature = match name {
+        "nopagebreak" if environment == "longtable" => "o",
         "FL" | "ML" | "LL" if environment == "ctable" => "o",
         "NN" if environment == "ctable" => "",
         "cline"
@@ -21,13 +23,21 @@ pub fn rule_end(source: &str, start: usize, limit: usize, environment: &str) -> 
         | "cmidrule" | "cmidrulemore" if tabularray => "om",
         "SetHline"
         | "SetHlines" if tabularray => "omm",
+        "SetRow" | "SetRows" if super::tables::is_tabularray(environment) => "m",
         "hline"
         | "addrowspace" if tabularray => "o",
         "hline" | "morecmidrules" | "endfirsthead" | "endhead" | "endfoot" | "endlastfoot" => "",
+        "firsthline" | "lasthline" | "hiderowcolors" | "showrowcolors"
+            if super::tables::is_table(environment) => "",
+        "Hline" if nice_tabular => "o",
+        "RowStyle" if nice_tabular => "om",
+        "arrayrulecolor" if super::tables::is_table(environment) => "om",
+        // In nicematrix's CodeBefore, rowcolor also takes a mandatory row list.
+        "rowcolor" if !nice_tabular && super::tables::is_table(environment) => "omoo",
         "cline" | "hhline" | "Xhline" | "noalign" => "m",
-        // arydshln.sty: \\hdashline[gap] and \\cdashline{i-j}[gap].
-        "hdashline"
-        | "toprule" | "midrule" | "bottomrule" | "addlinespace" => "o",
+        "toprule" | "midrule" | "bottomrule" | "addlinespace" => "o",
+        // arydshln reads [dash/gap] after the rule or its column range.
+        "hdashline" | "firsthdashline" | "lasthdashline" => "o",
         "cdashline" => "mo",
         "Xcline" => "mm",
         "cmidrule" => "opm",

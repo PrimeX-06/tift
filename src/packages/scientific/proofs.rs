@@ -95,6 +95,22 @@ pub fn proof_statement_break(
                 | "QuinaryInf"
                 | "LeftLabel"
                 | "RightLabel"
+                | "singleLine"
+                | "doubleLine"
+                | "noLine"
+                | "solidLine"
+                | "dottedLine"
+                | "dashedLine"
+                | "alwaysSingleLine"
+                | "alwaysDoubleLine"
+                | "alwaysNoLine"
+                | "alwaysSolidLine"
+                | "alwaysDottedLine"
+                | "alwaysDashedLine"
+                | "rootAtTop"
+                | "rootAtBottom"
+                | "alwaysRootAtTop"
+                | "alwaysRootAtBottom"
         )
     {
         return Some((

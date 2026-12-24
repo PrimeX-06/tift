@@ -662,7 +662,7 @@ fn format_document_impl(
     }
 }
 
-fn preferred_ending<'a>(source: &str, config: &CompiledConfig) -> &'a str {
+pub(crate) fn preferred_ending(source: &str, config: &CompiledConfig) -> &'static str {
     match config.config.output.line_ending {
         LineEnding::Lf => "\n",
         LineEnding::Crlf => "\r\n",
@@ -1052,6 +1052,14 @@ fn source_environment_signature(
     }
     if analysis.declared_environments().contains(name) {
         return None;
+    }
+    if name == "struktogramm"
+        && analysis
+            .model()
+            .invocation_context_at(begin_end)
+            .has_package("struktex")
+    {
+        return Some("po");
     }
     if name == "frame" && analysis.model().document_class() == Some("beamer") {
         return Some("doogg");

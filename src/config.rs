@@ -744,6 +744,8 @@ pub struct IndentConfig {
     pub beamer_onslide: bool,
     /// Indent nested `algpseudocode` statements.
     pub algpseudocode: bool,
+    /// Indent balanced subproofs in the Fitch package's `fitchproof` environment.
+    pub fitchproof: bool,
     /// Optional ceiling on generated indentation width.
     pub maximum: Option<usize>,
     /// Indentation overrides by construct name, ahead of category defaults.
@@ -782,6 +784,7 @@ impl Default for IndentConfig {
             beamer_overprint: true,
             beamer_onslide: true,
             algpseudocode: true,
+            fitchproof: true,
             maximum: None,
             rules,
             categories,
@@ -863,6 +866,8 @@ impl IndentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WhitespaceConfig {
+    /// Normalize whitespace in recognized TikZ syntax.
+    pub tikz: bool,
     /// Use one space after commas in recognized theindex page lists.
     pub index_page_spacing: bool,
     /// Normalize spaces around prose dashes and inside directional quotes.
@@ -899,6 +904,7 @@ impl BlankLines {
 impl Default for WhitespaceConfig {
     fn default() -> Self {
         Self {
+            tikz: true,
             index_page_spacing: false,
             normalize_punctuation: false,
             pangu: false,

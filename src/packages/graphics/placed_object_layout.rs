@@ -74,11 +74,19 @@ pub fn sibling_end(
         }
         (
             "ganttchart",
-            "gantttitle" | "gantttitlelist" | "ganttmilestone" | "ganttlinkedmilestone",
+            "gantttitle"
+            | "gantttitlelist"
+            | "ganttmilestone"
+            | "ganttlinkedmilestone"
+            | "ganttlink",
         ) => ("pgfgantt", "omm"),
         ("ganttchart", "ganttbar" | "ganttlinkedbar" | "ganttgroup" | "ganttlinkedgroup") => {
             ("pgfgantt", "ommm")
         }
+        ("msc", "declinst") => ("msc", "sommm"),
+        ("msc", "declinst*") => ("msc", "ommm"),
+        // schedule.sty:382-398 defines the built-in four-argument appointment.
+        ("schedule", "class") => ("schedule", "mmmm"),
         ("dependency", "deproot") => ("tikz-dependency", "omm"),
         ("dependency", "depedge") => ("tikz-dependency", "ommm"),
         ("dependency", "wordgroup" | "groupedge") => ("tikz-dependency", "ommmm"),
@@ -89,13 +97,19 @@ pub fn sibling_end(
     if !context.has_package(package) {
         return None;
     }
-    object_end(source, end, signature)
+    let finish = object_end(source, end, signature)?;
+    if env == "schedule" && source[end..finish].contains(['\\', '%', '#']) {
+        return None;
+    }
+    Some(finish)
 }
 
 fn object_end(source: &str, end: usize, signature: &str) -> Option<usize> {
     signature.bytes().try_fold(end, |cursor, slot| {
         let start = trivia::header_trivia_end(source, cursor, source.len())?;
         match slot {
+            b's' if source.as_bytes().get(start) == Some(&b'*') => Some(start + 1),
+            b's' => Some(cursor),
             b'o' if source.as_bytes().get(start) == Some(&b'[') => option_end(source, start),
             b'o' => Some(cursor),
             b'c' if source.as_bytes().get(start) == Some(&b'(') => {

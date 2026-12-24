@@ -11,6 +11,171 @@ use crate::trivia;
 
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &["deptext"];
 
+pub(crate) fn diagram_separator(header: &str) -> Option<&str> {
+    let options = header.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (_, value) = crate::packages::keys::definition_entries(options)
+        .into_iter()
+        .filter_map(|range| options[range].trim_end_matches(',').split_once('='))
+        .filter(|(_, value)| !value.contains('%'))
+        .rfind(|(key, _)| key.trim() == "ampersand replacement")?;
+    let value = value.trim();
+    let separator = value
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(value)
+        .trim();
+    let (_, end) = syntax::command_at(separator, 0)?;
+    (end == separator.len()).then_some(separator)
+}
+
+pub(crate) fn option_spacing(
+    source: &str,
+    config: &crate::CompiledConfig,
+    parsing: &mut crate::parse_context::ParseContext<'_>,
+) -> Result<crate::edit_plan::RuleEdits, crate::FormatError> {
+    let mut plan = crate::edit_plan::RuleEdits::default();
+    let rules = &config.config.syntax;
+    if !source.contains("tikzcd") || rules.environment_arguments.contains_key("tikzcd") {
+        return Ok(plan);
+    }
+    let parsed = parsing.snapshot(source, true, true)?;
+    let analysis = parsed.analysis(&config.config);
+    if analysis.declared_environments().contains("tikzcd") {
+        return Ok(plan);
+    }
+    let declared = analysis.declared_commands();
+    let blocks = parsed.blocks.as_deref().expect("diagram blocks");
+    for block in blocks {
+        if block.kind != syntax::BlockKind::Environment || block.name != "tikzcd" {
+            continue;
+        }
+        let text = &source[..block.body.end];
+        let mut cursor = trivia::skip(text, block.body.start);
+        let mut separator = None;
+        if let Some(end) = syntax::balanced_end(text, cursor, b'[', b']') {
+            separator = diagram_separator(&text[cursor..end]);
+            cursor = end;
+        }
+        let mut cell_start = true;
+        while cursor < text.len() {
+            cursor = trivia::skip(text, cursor);
+            if cursor == text.len() {
+                break;
+            }
+            let ranges = &parsed.protected;
+            if let Some(span) = ranges.get(ranges.partition_point(|r| r.end <= cursor))
+                && span.start <= cursor
+            {
+                cursor = span.end;
+                cell_start = false;
+                continue;
+            }
+            let start = cursor;
+            let node = cell_start && text[cursor..].starts_with("|[");
+            cell_start = false;
+            let open = match text.as_bytes()[cursor] {
+                b'&' => {
+                    cell_start = separator.is_none();
+                    cursor += 1;
+                    continue;
+                }
+                b'{' => {
+                    cursor = syntax::balanced_end(text, cursor, b'{', b'}').unwrap_or(text.len());
+                    continue;
+                }
+                b'|' if node => cursor + 1,
+                b'\\' => {
+                    let Some((name, end)) = syntax::command_at(text, cursor) else {
+                        break;
+                    };
+                    cursor = end;
+                    cell_start =
+                        matches!(name, "\\" | "cr") || separator == Some(&text[start..end]);
+                    if name == "begin"
+                        && let Some(nested) = blocks.iter().find(|inner| {
+                            inner.kind == syntax::BlockKind::Environment
+                                && inner.begin.start == start
+                        })
+                    {
+                        cursor = nested.end.end;
+                        continue;
+                    }
+                    if name == "\\" {
+                        let next = trivia::skip(text, end);
+                        cursor = syntax::balanced_end(text, next, b'[', b']').unwrap_or(next);
+                        continue;
+                    }
+                    if !matches!(name, "arrow" | "ar")
+                        || declared.contains(name)
+                        || rules.commands.contains_key(name)
+                    {
+                        continue;
+                    }
+                    trivia::skip(text, end)
+                }
+                _ => {
+                    cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                    continue;
+                }
+            };
+            let Some(end) = syntax::balanced_end(text, open, b'[', b']') else {
+                cursor = open;
+                continue;
+            };
+            cursor = end;
+            if node {
+                if text.as_bytes().get(end) != Some(&b'|') {
+                    continue;
+                }
+                cursor += 1;
+            }
+            if !syntax::overlaps(&(start..cursor), ranges)
+                && let Some(gaps) = diagram_option_gaps(text, open + 1..end - 1)
+            {
+                plan.reads.push(start..cursor);
+                for gap in gaps {
+                    plan.edits.replace(gap, " ");
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+// Collect edits only after the entire list, including quoted labels, balances.
+fn diagram_option_gaps(source: &str, body: Range<usize>) -> Option<Vec<Range<usize>>> {
+    let text = &source[..body.end];
+    let mut cursor = body.start;
+    let mut quoted = false;
+    let mut gaps = Vec::new();
+    while cursor < text.len() {
+        match text.as_bytes()[cursor] {
+            b'\\' => cursor = syntax::command_at(text, cursor)?.1,
+            b'%' => cursor = trivia::skip(text, cursor),
+            b'{' => cursor = syntax::balanced_end(text, cursor, b'{', b'}')?,
+            b'"' => {
+                quoted = !quoted;
+                cursor += 1;
+            }
+            b'[' if !quoted => cursor = syntax::balanced_end(text, cursor, b'[', b']')?,
+            b'(' if !quoted => cursor = syntax::balanced_end(text, cursor, b'(', b')')?,
+            b',' if !quoted => {
+                let start = cursor + 1;
+                let rest = text[start..].trim_start_matches([' ', '\t']);
+                cursor = text.len() - rest.len();
+                if !rest.is_empty()
+                    && !rest.starts_with(['%', '\r', '\n', ','])
+                    && &text[start..cursor] != " "
+                {
+                    gaps.push(start..cursor);
+                }
+            }
+            _ => cursor += text[cursor..].chars().next()?.len_utf8(),
+        }
+    }
+    (!quoted).then_some(gaps)
+}
+
 pub fn format_xy_matrices(
     source: &str,
     config: &crate::CompiledConfig,

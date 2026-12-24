@@ -190,6 +190,111 @@ fn numeric_cell(cell: &str) -> bool {
     digits > 0
 }
 
+// A blank line separates scanlines of a mesh. Measure each independently and
+// keep every original line ending, indent and numeric spelling.
+fn coordinate_columns(source: &str, body: Range<usize>, plan: &mut RuleEdits) -> Option<()> {
+    let mut rows: Vec<(Range<usize>, Vec<&str>)> = Vec::new();
+    let mut widths = Vec::new();
+    let mut offset = body.start;
+    for line in source[body]
+        .split_inclusive('\n')
+        .chain(std::iter::once(""))
+    {
+        let start = offset;
+        offset += line.len();
+        let record = line.trim_matches([' ', '\t', '\r', '\n']);
+        if record.is_empty() {
+            if rows.len() >= 2 {
+                for (range, fields) in &rows {
+                    write_coordinate(source, range, fields, &widths, plan);
+                }
+            }
+            rows.clear();
+            widths.clear();
+            continue;
+        }
+        let point = record.strip_prefix('(')?.strip_suffix(')')?;
+        let fields: Vec<_> = point
+            .split(',')
+            .map(|s| s.trim_matches([' ', '\t']))
+            .collect();
+        if !matches!(fields.len(), 2 | 3) || !fields.iter().all(|s| numeric_cell(s)) {
+            return None;
+        }
+        measure_fields(&mut widths, &fields)?;
+        let begin = start + line.find('(')? + 1;
+        rows.push((begin..begin + point.len(), fields));
+    }
+    Some(())
+}
+
+fn write_coordinate(
+    source: &str,
+    range: &Range<usize>,
+    fields: &[&str],
+    widths: &[usize],
+    plan: &mut RuleEdits,
+) {
+    let mut text = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+            text.extend(std::iter::repeat_n(
+                ' ',
+                widths[i - 1] - fields[i - 1].len() + 1,
+            ));
+        }
+        text.push_str(field);
+    }
+    if source[range.clone()] != text {
+        plan.edits.replace(range.clone(), text);
+    }
+}
+
+pub(crate) fn coordinate_edits(
+    source: &str,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<RuleEdits, FormatError> {
+    let parsed = parsing.snapshot(source, true, true)?;
+    let analysis = parsed.analysis(&config.config);
+    let mut plan = RuleEdits::default();
+    // The TikZ scanner ends the first addplot block body at the opening brace
+    // of a recognized coordinates list. Other plot readers own their data.
+    for block in parsed.blocks.as_deref().expect("plot blocks") {
+        let open = block.body.end;
+        if block.kind != syntax::BlockKind::TikzPath
+            || block.name != "addplot"
+            || block.begin.is_empty()
+            || source.as_bytes().get(open) != Some(&b'{')
+            || crate::packages::circuits_timing::coordinate_list_open(
+                &source[..block.end.start],
+                block.begin.end,
+            ) != Some(open)
+            || !analysis
+                .model()
+                .invocation_context_at(block.begin.start)
+                .has_package("pgfplots")
+        {
+            continue;
+        }
+        let Some(end) =
+            crate::tikz_scan::group_end(source, open, block.end.start, &parsed.protected)
+        else {
+            continue;
+        };
+        if syntax::overlaps(&(open..end), &parsed.protected) || !source[open..end].contains('\n') {
+            continue;
+        }
+        plan.reads.push(block.begin.start..end);
+        let before = plan.edits.len();
+        if coordinate_columns(source, open + 1..end - 1, &mut plan).is_none() {
+            plan.edits.truncate(before);
+        }
+    }
+    Ok(plan)
+}
+
 fn identifier_cell(cell: &str) -> bool {
     let mut bytes = cell.bytes();
     bytes

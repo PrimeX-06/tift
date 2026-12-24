@@ -49,10 +49,20 @@ fn header_list(
     limit: usize,
     protected: &[Range<usize>],
 ) -> Option<Range<usize>> {
-    let (name, mut cursor) = syntax::command_at(source, start)?;
+    let (name, cursor) = syntax::command_at(source, start)?;
     if name != "foreach" {
         return None;
     }
+    Some(path_header(source, cursor, limit, protected)?.1)
+}
+
+/// The path operation and the command share the same pgffor reader.
+pub(crate) fn path_header(
+    source: &str,
+    mut cursor: usize,
+    limit: usize,
+    protected: &[Range<usize>],
+) -> Option<(usize, Range<usize>)> {
     let mut variables = 0;
     while cursor < limit {
         cursor = trivia::skip_until(source, cursor, limit);
@@ -64,7 +74,7 @@ fn header_list(
                 return None;
             }
             let list = trivia::skip_until(source, cursor + 2, limit);
-            return Some(list..token_end(source, list, limit, protected)?);
+            return Some((cursor, list..token_end(source, list, limit, protected)?));
         }
         match source.as_bytes()[cursor] {
             b'[' => cursor = tikz_scan::group_end(source, cursor, limit, protected)?,

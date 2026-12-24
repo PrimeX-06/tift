@@ -8,6 +8,7 @@ use std::ops::Range;
 
 mod numbered;
 mod package_continuations;
+mod struktex;
 
 #[expect(
     clippy::too_many_lines,
@@ -107,6 +108,13 @@ pub(super) fn indent_with_argument_ranges<'s>(
                 });
         }
     }
+    struktex::project(
+        source,
+        config,
+        parsed,
+        original_blocks,
+        &mut projected_blocks,
+    );
     let blocks = projected_blocks.as_ref().unwrap_or(original_blocks);
     let mut events = Vec::new();
     // Validated indentation widths are bounded by 256. Events borrow slices
@@ -115,14 +123,17 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let mut branches = BTreeMap::new();
     let newlines = parsed.document.newlines();
     let indent = &config.config.indent;
-    let algorithm_lines = if indent.algpseudocode && source.contains("algorithmic") {
+    let algorithm_lines = if indent.algpseudocode
+        && crate::packages::code_algorithms::needs_indentation(source)
+    {
         let analysis = parsed.analysis(&config.config);
         crate::packages::code_algorithms::indent_lines(source, config, protected, &analysis, blocks)
     } else {
         BTreeMap::new()
     };
     let algorithm_unit = indent.unit_with_spaces("environment", "algorithmic", &spaces);
-    let environment_depths = structured_depths(source, config, parsed, blocks, &spaces);
+    let environment_depths =
+        structured_depths(source, config, parsed, blocks, &spaces, &mut branches);
     let namespace_ranges = namespace_ranges(source, config, parsed);
     let mut package_splits = Vec::new();
     let mut package_relative = BTreeMap::new();
@@ -147,6 +158,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
     layout.marker_events(parsed, &mut events);
     layout.code_after_events(parsed, &mut events);
     layout.block_events(parsed, newlines, &mut events, &mut branches)?;
+    layout.tcolorbox_branches(parsed, &mut branches);
     events.sort_unstable_by_key(|e| (e.pos, e.start));
     let preamble_end = layout.preamble_end(kind);
     let filecontents = layout.filecontents();
@@ -198,16 +210,22 @@ fn structured_depths<'a>(
     parsed: &ParsedText,
     blocks: &[Block],
     spaces: &'a str,
+    branches: &mut BTreeMap<usize, usize>,
 ) -> BTreeMap<usize, (&'a str, usize)> {
     let protected = &parsed.protected;
     let mut environment_depths = BTreeMap::new();
     if source.contains("outline") {
-        numbered::outline_depths(source, blocks, parsed, config, |at, depth| {
+        numbered::outline_depths(source, blocks, parsed, config, |at, owner, level| {
+            if level == 0 {
+                // A normal paragraph drops only the enclosing outline's indentation.
+                branches.insert(at, owner);
+                return;
+            }
             let unit = config
                 .config
                 .indent
                 .unit_with_spaces("environment", "outline", spaces);
-            environment_depths.insert(at, (unit, depth));
+            environment_depths.insert(at, (unit, level - 1));
         });
     }
     if source.contains("theindex") || source.contains("prooftree") || source.contains("{tabbing}") {
@@ -397,6 +415,42 @@ struct LineScope<'a> {
 }
 
 impl<'a> IndentLayout<'a> {
+    fn tcolorbox_branches(&self, parsed: &ParsedText, branches: &mut BTreeMap<usize, usize>) {
+        let config = &self.config.config;
+        if !self.source.contains(r"\tcblower")
+            || config.syntax.commands.contains_key("tcblower")
+            || config
+                .syntax
+                .environment_arguments
+                .contains_key("tcolorbox")
+        {
+            return;
+        }
+        let analysis = parsed.analysis(config);
+        if analysis.declared_commands().contains("tcblower")
+            || analysis.declared_environments().contains("tcolorbox")
+        {
+            return;
+        }
+        for block in self.blocks {
+            if block.kind != BlockKind::Command || block.name != "tcblower" {
+                continue;
+            }
+            let Some(parent) = block.parent else {
+                continue;
+            };
+            let owner = &self.blocks[parent];
+            if owner.kind != BlockKind::Environment || owner.name != "tcolorbox" {
+                continue;
+            }
+            // Branch lookup already requires the command to be first on its line.
+            let tail = self.source[block.begin.end..].trim_start_matches([' ', '\t']);
+            if tail.is_empty() || tail.starts_with(['%', '\r', '\n']) {
+                branches.insert(block.begin.start, parent);
+            }
+        }
+    }
+
     fn marker_events(&self, parsed: &ParsedText, events: &mut Vec<Event<'a>>) {
         let config = self.config;
         let blocks = self.blocks;
@@ -471,6 +525,13 @@ impl<'a> IndentLayout<'a> {
             }
         }
         self.beamer_onslide_events(parsed, events);
+        if indent.fitchproof && source.contains("fitchproof") && source.contains(r"\open") {
+            let unit = indent.unit_with_spaces("environment", "fitchproof", spaces);
+            if !unit.is_empty() {
+                let original = &blocks[..self.original_count];
+                numbered::fitchproof_events(source, original, parsed, config, unit, events);
+            }
+        }
     }
 
     fn beamer_onslide_events(&self, parsed: &ParsedText, events: &mut Vec<Event<'a>>) {

@@ -6,6 +6,20 @@ pub(super) fn context_specification(
     name: &str,
     context: &InvocationContext<'_>,
 ) -> Option<CommandSpec> {
+    if matches!(name, "shoveleft" | "shoveright") {
+        // Only mathtools' multlined accepts a literal shift before the formula.
+        return match context.environment()? {
+            "multline" | "multline*"
+                if context.has_package("amsmath") || context.has_package("mathtools") =>
+            {
+                Some(CommandSpec::new("m", "M", ""))
+            }
+            "multlined" if context.has_package("mathtools") => {
+                Some(CommandSpec::new("om", "UM", "o"))
+            }
+            _ => None,
+        };
+    }
     // aligned-overset consumes an optional alignment token between its two
     // operands. Keep both mathematical arguments owned by this invocation.
     (matches!(name, "overset" | "underset") && context.has_package("aligned-overset"))

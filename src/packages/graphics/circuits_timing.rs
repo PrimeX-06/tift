@@ -101,6 +101,8 @@ pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
         // pgfgantt.sty:312 and tikz-network.sty:1127.
         "ganttchart" => "omm",
+        // msc.sty:2623--2651 accepts title alignment and drawing options.
+        "msc" => "oom",
         "pgfgosgf" => "om",
         // pgfplots.code.tex:12702--12733; groupplots:460--478. The axis
         // factory used by polar/smithchart retains the same leading option.

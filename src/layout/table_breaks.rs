@@ -253,6 +253,10 @@ impl TableCommand<'_, '_> {
                 | "ganttlinkedgroup"
                 | "ganttmilestone"
                 | "ganttlinkedmilestone"
+                | "ganttlink"
+                | "declinst"
+                | "declinst*"
+                | "class"
                 | "Vertices"
                 | "Edges"
                 | "addlegendentry"
@@ -302,7 +306,7 @@ impl TableCommand<'_, '_> {
                     .iter()
                     .any(|command| command == name)
         };
-        if known(name) {
+        if known(name) && (name != "declinst*" || known("declinst")) {
             let context = index
                 .analysis
                 .model()
@@ -345,7 +349,8 @@ impl TableCommand<'_, '_> {
                 if let Some((parent, last)) = *previous_object
                     && self.owner == parent
                     && (last < token.span.start
-                        || !matches!(block.name.as_str(), "picture" | "ganttchart")
+                        || block.name != "picture"
+                            && (block.name != "ganttchart" || name == "ganttlink")
                             && !matches!(
                                 name,
                                 "Vertices" | "Edges" | "addlegendentry" | "addlegendentryexpanded"
@@ -423,47 +428,60 @@ impl TableCommand<'_, '_> {
         }
     }
 
-    fn intertext(&self, output: &mut Vec<RowBreak>, skip_until: &mut usize) -> bool {
-        let source = self.source;
-        let block = self.block;
-        let token = self.token;
-        let index = self.index;
-        let declared_commands = self.declared_commands;
-        let declared_environments = self.declared_environments;
+    fn structural_row(&self, output: &mut Vec<RowBreak>, skip_until: &mut usize) -> bool {
+        let name = syntax::unstarred(self.name());
+        let environment = self.block.name.as_str();
         let config = self.index.config;
-        if matches!(
-            &source[token.span.clone()],
-            "\\intertext" | "\\shortintertext"
-        ) && matches!(
-            block.name.trim_end_matches('*'),
-            "align" | "alignat" | "flalign" | "xalignat" | "gather"
-        ) && !index.filecontents_ancestors[self.owner]
-            && !declared_environments.contains(block.name.as_str())
-            && !declared_commands.contains(&source[token.span.start + 1..token.span.end])
-            && !config
-                .config
-                .syntax
-                .commands
-                .contains_key(&source[token.span.start + 1..token.span.end])
-            && config
-                .config
-                .breaks
-                .rule("environment", &block.name)
-                .is_some_and(|rule| rule.row == BreakMode::Line)
-        {
-            let start = crate::trivia::skip_until(source, token.span.end, block.body.end);
-            if let Some(end) = syntax::balanced_end(&source[..block.body.end], start, b'{', b'}') {
-                output.push(RowBreak::before(
-                    token.span.start,
-                    BreakMode::Line,
-                    EditOrigin::TableRow,
-                ));
-                output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
-                *skip_until = end;
+        let recognized = match name {
+            "kill" => {
+                environment == "longtable"
+                    && self.name() == "kill"
+                    && crate::alignment::default_longtable_break(config)
             }
-            return true;
+            "intertext" | "shortintertext" => matches!(
+                environment.trim_end_matches('*'),
+                "align" | "alignat" | "flalign" | "xalignat" | "gather"
+            ),
+            "shortvdotswithin" | "ArrowBetweenLines" => {
+                crate::alignment::mathtools_display(environment)
+            }
+            "MTFlushSpaceAbove" | "MTFlushSpaceBelow" => {
+                crate::alignment::mathtools_display(environment)
+                    && crate::alignment::flush_markers_enabled(
+                        self.index.analysis,
+                        config,
+                        self.token.span.start,
+                    )
+            }
+            _ => false,
+        };
+        if !recognized
+            || !self.automatic_row()
+            || self.declared_commands.contains(name)
+            || config.config.syntax.commands.contains_key(name)
+        {
+            return false;
         }
-        false
+        if name == "kill" {
+            output.push(RowBreak::after(
+                self.token.span.end,
+                BreakMode::Line,
+                EditOrigin::TableRow,
+            ));
+        } else if let Some(end) = crate::alignment::equation_separator_end(
+            &self.source[..self.block.body.end],
+            self.name(),
+            self.token.span.end,
+        ) {
+            output.push(RowBreak::before(
+                self.token.span.start,
+                BreakMode::Line,
+                EditOrigin::TableRow,
+            ));
+            output.push(RowBreak::after(end, BreakMode::Line, EditOrigin::TableRow));
+            *skip_until = end;
+        }
+        true
     }
 
     fn horizontal_rule(&self, output: &mut Vec<RowBreak>) -> Option<usize> {
@@ -583,14 +601,14 @@ pub(super) fn table_rule_boundaries(
         match token.kind {
             TokenKind::BeginEnvironment => {
                 if let Some(&i) = environments.get(&token.span.start) {
-                    stack.push((i, depth));
                     skip_until = index.header(i);
+                    stack.push((i, depth, skip_until));
                 }
             }
             TokenKind::EndEnvironment => {
                 if stack
                     .last()
-                    .is_some_and(|&(i, _)| blocks[i].end.start == token.span.start)
+                    .is_some_and(|&(i, _, _)| blocks[i].end.start == token.span.start)
                 {
                     stack.pop();
                 }
@@ -602,7 +620,7 @@ pub(super) fn table_rule_boundaries(
                 super::update_delimiter_depth(&mut depth, token, brackets);
             }
             TokenKind::Command => {
-                let Some(&(owner, baseline)) = stack.last() else {
+                let Some(&mut (owner, baseline, ref mut row_start)) = stack.last_mut() else {
                     continue;
                 };
                 if depth != baseline {
@@ -617,6 +635,22 @@ pub(super) fn table_rule_boundaries(
                     declared_commands,
                     declared_environments,
                 };
+                if matches!(command.name(), "SetRow" | "SetRows")
+                    && crate::trivia::skip_until(source, *row_start, token.span.start)
+                        != token.span.start
+                {
+                    continue;
+                }
+                if matches!(command.name(), "\\" | "tabularnewline" | "tabularnewline*")
+                    && crate::packages::tables::is_tabularray(&blocks[owner].name)
+                {
+                    *row_start = super::row_terminator_end(
+                        source,
+                        token.span.end,
+                        blocks[owner].body.end,
+                        !command.name().ends_with('*'),
+                    );
+                }
                 command.index_marker(&mut output);
                 if command.name() == "bibitem" && blocks[owner].name == "thebibliography" {
                     bibliography_items.remove(&owner);
@@ -638,9 +672,10 @@ pub(super) fn table_rule_boundaries(
                     skip_until = end;
                 }
                 command.proof(&mut output);
-                if !command.intertext(&mut output, &mut skip_until)
+                if !command.structural_row(&mut output, &mut skip_until)
                     && let Some(end) = command.horizontal_rule(&mut output)
                 {
+                    *row_start = end;
                     skip_until = end;
                 }
             }

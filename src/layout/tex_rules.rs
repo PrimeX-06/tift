@@ -34,7 +34,7 @@ macro_rules! tex_rules {
                 }
             }
 
-            const fn bit(self) -> u32 {
+            const fn bit(self) -> u64 {
                 1 << self as u8
             }
 
@@ -47,6 +47,7 @@ macro_rules! tex_rules {
             fn local_edits(
                 self,
                 $source: &str,
+                $kind: FileKind,
                 $config: &CompiledConfig,
                 $parsing: &mut ParseContext<'_>,
                 $joined: &mut bool,
@@ -83,7 +84,7 @@ macro_rules! tex_rules {
             ) -> Result<DocumentInput<'s>, FormatError> {
                 let result = match rule {
                     $(TexRule::$variant => tex_rules!(
-                        @apply (rule, $source, $config, $parsing) $mode($($dispatch)*)
+                        @apply (rule, $source, $kind, $config, $parsing) $mode($($dispatch)*)
                     )),+
                 };
                 result.map(DocumentInput::from)
@@ -98,17 +99,17 @@ macro_rules! tex_rules {
     (@local nonlocal($apply:expr)) => {
         unreachable!("nonlocal rule cannot submit to the local layout batch")
     };
-    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+    (@apply ($rule:ident, $source:ident, $kind:ident, $config:ident, $parsing:ident)
         local($batch:expr, $edits:expr)) => {
         $rule
-            .local_edits($source, $config, $parsing, &mut false, false)?
+            .local_edits($source, $kind, $config, $parsing, &mut false, false)?
             .edits
             .resolve_first_wins()
             .apply_borrowing($source)
     };
-    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+    (@apply ($rule:ident, $source:ident, $kind:ident, $config:ident, $parsing:ident)
         local($batch:expr, $edits:expr, $apply:expr)) => { $apply };
-    (@apply ($rule:ident, $source:ident, $config:ident, $parsing:ident)
+    (@apply ($rule:ident, $source:ident, $kind:ident, $config:ident, $parsing:ident)
         nonlocal($apply:expr)) => { $apply };
 }
 
@@ -121,6 +122,29 @@ tex_rules! {
     Math("math") {
         enabled: crate::math_layout::is_active(source, config),
         dispatch: nonlocal(format_math_rule(source, kind, config, parsing))
+    },
+    TikzWhitespace("tikz-whitespace") {
+        configured: settings.whitespace.tikz
+            && matches!(kind, FileKind::Tex | FileKind::Tikz | FileKind::Style | FileKind::Class),
+        enabled: [
+            r"\tikz", r"\draw", r"\path", r"\fill", r"\filldraw", r"\shade",
+            r"\shadedraw", r"\clip", r"\useasboundingbox", r"\node", r"\coordinate",
+            r"\matrix", r"\pic", r"\pgfmath", "{tikzpicture}", "{scope}",
+        ]
+        .iter()
+        .any(|command| source.contains(command)),
+        dispatch: local(true, crate::tikz::spacing_edits(source, kind, config, parsing))
+    },
+    DiagramOptions("tikzcd-options") {
+        configured: settings.whitespace.tikz,
+        enabled: source.contains("{tikzcd}") && source.contains(','),
+        dispatch: local(true, crate::packages::tikz_diagrams::option_spacing(source, config, parsing))
+    },
+    InlineOptions("inline-options") {
+        configured: settings.arguments.split_commas
+            && settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve,
+        enabled: source.contains(',') && (source.contains(r"\includegraphics") || source.contains(r"\setlist")),
+        dispatch: local(true, crate::argument_layout::inline_options(source, config, parsing))
     },
     Arguments("arguments") {
         enabled: crate::argument_layout::is_active(source, config),
@@ -259,6 +283,11 @@ tex_rules! {
             || settings.trees.dirtree && source.contains(r"\dirtree"),
         dispatch: local(true, crate::tree_layout::tree_edits(source, config, parsing))
     },
+    PlotCoordinates("pgfplots-coordinate-columns") {
+        configured: settings.alignment.enabled,
+        enabled: source.contains(r"\addplot") && source.contains("coordinates"),
+        dispatch: local(true, crate::pgfplots_table::coordinate_edits(source, config, parsing))
+    },
     PlotTables("pgfplots-tables") {
         configured: settings.breaks.enabled
             && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables),
@@ -336,12 +365,12 @@ use TexRule::{
     Alignment, Arguments, Code, Macros, MacrosFinal, Math, TextAfter, TextBefore, TrailingComments,
     WhitespaceAfter, WhitespaceFinal,
 };
-const CLEANUP_INPUTS: u32 =
+const CLEANUP_INPUTS: u64 =
     Math.bit() | Arguments.bit() | TextBefore.bit() | Alignment.bit() | TextAfter.bit();
 
 #[derive(Default)]
 struct RuleState {
-    changed: u32,
+    changed: u64,
     code_activity: Option<crate::code_layout::Activity>,
     math_recheck: bool,
 }
@@ -428,7 +457,8 @@ pub(super) fn format_tex_rules(
         let enabled = configured && state.enabled(rule, text, config);
         if local && enabled {
             let mut joined = false;
-            let proposals = rule.local_edits(text, config, parsing, &mut joined, combine_columns);
+            let proposals =
+                rule.local_edits(text, kind, config, parsing, &mut joined, combine_columns);
             let proposals = if !batch.is_empty()
                 && proposals
                     .as_ref()
@@ -436,7 +466,7 @@ pub(super) fn format_tex_rules(
             {
                 flush_batch(&mut batch, text, parsing)?;
                 joined = false;
-                rule.local_edits(text, config, parsing, &mut joined, combine_columns)?
+                rule.local_edits(text, kind, config, parsing, &mut joined, combine_columns)?
             } else {
                 proposals?
             };

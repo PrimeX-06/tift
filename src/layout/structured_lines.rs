@@ -150,7 +150,10 @@ fn proof_arity(name: &str, arg: &str, ebproof: bool) -> Option<ProofStep> {
         (false, "LeftLabel" | "RightLabel") | (true, "set" | "ebproofset") => None,
         (
             false,
-            "singleLine" | "doubleLine" | "noLine" | "solidLine" | "dottedLine" | "dashedLine",
+            "singleLine" | "doubleLine" | "noLine" | "solidLine" | "dottedLine" | "dashedLine"
+            | "alwaysSingleLine" | "alwaysDoubleLine" | "alwaysNoLine" | "alwaysSolidLine"
+            | "alwaysDottedLine" | "alwaysDashedLine" | "rootAtTop" | "rootAtBottom"
+            | "alwaysRootAtTop" | "alwaysRootAtBottom",
         ) if arg.is_empty() || arg.starts_with('%') => return Some(ProofStep::Annotation),
         _ => return None,
     };

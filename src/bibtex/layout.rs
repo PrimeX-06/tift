@@ -444,11 +444,9 @@ impl PrintedBibliography {
         if config.config.bibtex.compact_strings
             && kind.eq_ignore_ascii_case("string")
             && source[entry.end..]
-                .split('\n')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
+                .chars()
+                .take_while(|&ch| ch != '\n')
+                .all(char::is_whitespace)
             && source[physical_line_start(source, entry_start)..entry_start]
                 .trim_matches([' ', '\t'])
                 .is_empty()
