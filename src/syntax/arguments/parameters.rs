@@ -5,7 +5,7 @@ use crate::syntax;
 use std::{borrow::Cow, collections::VecDeque, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Atom<'a> {
+pub enum Atom<'a> {
     Control(Cow<'a, str>),
     Character(char, u8),
     Space,
@@ -26,17 +26,17 @@ impl Atom<'_> {
     }
 }
 
-pub(crate) struct Token<'a> {
+pub struct Token<'a> {
     pub atom: Atom<'a>,
     pub range: Range<usize>,
 }
 
-pub(crate) trait Stream<'a>: Iterator<Item = Token<'a>> {
+pub trait Stream<'a>: Iterator<Item = Token<'a>> {
     /// Advance over the remainder of a group or a single undelimited operand.
     fn operand_end(&mut self, first: &Token<'a>) -> Option<usize>;
 }
 
-pub(crate) struct Text<'a> {
+pub struct Text<'a> {
     source: &'a str,
     cursor: usize,
     limit: usize,
@@ -150,7 +150,7 @@ impl<'a> Stream<'a> for Text<'a> {
 
 /// Failure links retain overlapping candidates without rescanning the input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Pattern {
+pub struct Pattern {
     atoms: Vec<Atom<'static>>,
     fallback: Vec<usize>,
 }
@@ -250,7 +250,7 @@ fn delimiter_end(token: &Token<'_>) -> usize {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Parameters {
+pub struct Parameters {
     prefix: Pattern,
     fields: Vec<Pattern>,
 }
@@ -278,7 +278,11 @@ impl Parameters {
                 break;
             };
             if params.fields.len() == 9
-                || number.atom != Atom::Character(char::from(b'1' + params.fields.len() as u8), 12)
+                || number.atom
+                    != Atom::Character(
+                        char::from(b'1' + u8::try_from(params.fields.len()).ok()?),
+                        12,
+                    )
             {
                 return None;
             }
@@ -324,11 +328,11 @@ impl Parameters {
         Some(slots.join(" "))
     }
 
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.fields.len()
     }
 
-    pub fn fixed_prefix(&self) -> bool {
+    pub const fn fixed_prefix(&self) -> bool {
         !self.prefix.atoms.is_empty()
     }
 

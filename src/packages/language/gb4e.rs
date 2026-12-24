@@ -265,7 +265,7 @@ fn linguex_block_end(lines: &[&str], count: usize) -> Option<usize> {
     None
 }
 
-pub(crate) fn linguex_opaque_ranges(
+pub fn linguex_opaque_ranges(
     source: &str,
     model: &crate::source_model::SourceModel,
     declared: &std::collections::HashSet<String>,
@@ -273,7 +273,7 @@ pub(crate) fn linguex_opaque_ranges(
 ) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
     let mut offset = 0;
-    let mut lines = source.split_inclusive('\n').peekable();
+    let mut lines = source.split_inclusive('\n');
     while let Some(first) = lines.next() {
         let start = offset;
         offset += first.len();

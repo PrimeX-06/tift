@@ -1,7 +1,7 @@
 use crate::{CompiledConfig, source_analysis::SourceAnalysis, syntax};
 use std::ops::Range;
 
-pub(crate) struct CommandList {
+pub struct CommandList {
     pub name: String,
     pub begin: Range<usize>,
     pub body: Range<usize>,
@@ -9,7 +9,7 @@ pub(crate) struct CommandList {
     pub boundaries: Vec<usize>,
 }
 
-pub(crate) fn environment_item_boundaries(
+pub fn environment_item_boundaries(
     source: &str,
     tokens: &[syntax::LayoutToken],
     config: &CompiledConfig,
@@ -52,7 +52,11 @@ pub(crate) fn environment_item_boundaries(
     result
 }
 
-pub(crate) fn blocks(
+#[expect(
+    clippy::too_many_lines,
+    reason = "List block detection tracks command boundaries in source order."
+)]
+pub fn blocks(
     source: &str,
     tokens: &[syntax::LayoutToken],
     config: &CompiledConfig,

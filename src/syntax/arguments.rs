@@ -3,7 +3,7 @@
 use crate::syntax::{self, xparse};
 use std::ops::Range;
 
-pub(crate) mod parameters;
+pub mod parameters;
 
 pub fn mandatory_argument_end(
     source: &str,
@@ -633,7 +633,7 @@ pub fn parameter_signature(parameter_text: &str) -> Option<String> {
 
 /// Count logical parameters, excluding escaped hashes, doubled markers,
 /// comments and the terminal hash that introduces an opening brace.
-pub(crate) fn parameter_signature_and_count(parameter_text: &str) -> Option<(String, usize)> {
+pub fn parameter_signature_and_count(parameter_text: &str) -> Option<(String, usize)> {
     if let Some(signature) = undelimited_signature(parameter_text) {
         let count = signature.len();
         return Some((signature, count));

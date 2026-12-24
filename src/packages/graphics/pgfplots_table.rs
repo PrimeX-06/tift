@@ -251,7 +251,7 @@ fn write_coordinate(
     }
 }
 
-pub(crate) fn coordinate_edits(
+pub fn coordinate_edits(
     source: &str,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,

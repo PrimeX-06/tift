@@ -270,6 +270,7 @@ impl DocumentEndIndex {
         self.scan_bytes
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) const fn storage_bytes(&self) -> usize {
         self.candidates.capacity() * std::mem::size_of::<(usize, usize)>()
     }
@@ -370,6 +371,10 @@ pub(crate) fn inactive_tail(
 
 /// A document terminator inside a macro, example or verbatim block cannot
 /// close the root environment. Validate the candidate with the normal parser.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Prefix validation preserves candidate order and parser fallback state."
+)]
 fn document_prefix(
     source: &str,
     input: &DocumentInput<'_>,
@@ -1646,6 +1651,10 @@ fn environment_index(blocks: &[Block]) -> BTreeMap<usize, usize> {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Row separators and surrounding trivia share a boundary cursor."
+)]
 fn row_boundaries(
     source: &str,
     tokens: &[syntax::LayoutToken],
@@ -1719,8 +1728,7 @@ fn row_boundaries(
                                         && at < blocks[*env_index].body.end
                                 })
                                 .unwrap_or((usize::MAX, 0));
-                            let env_index =
-                                stack.last().map(|(index, _)| *index).unwrap_or(env_index);
+                            let env_index = stack.last().map_or(env_index, |(index, _)| *index);
                             if previous_end > 0 && env_index != usize::MAX && previous_end <= at {
                                 let gap = &source[previous_end..at];
                                 if gap.bytes().all(|byte| byte.is_ascii_whitespace()) {

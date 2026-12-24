@@ -104,7 +104,7 @@ impl SourceModel {
                         && !block.end.is_empty()
                 })
             })
-            .map_or(self.source().len(), |block| block.end.end);
+            .map_or_else(|| self.source().len(), |block| block.end.end);
         0..end
     }
 
@@ -128,7 +128,7 @@ pub(super) fn read_arguments(
         Some(shape) => shape.as_str(),
         None if args.arguments <= 9 => {
             let first = usize::from(!args.optional_arguments);
-            &"ommmmmmmmm"[first..1 + args.arguments]
+            &"ommmmmmmmm"[first..=args.arguments]
         }
         None => return None,
     };
@@ -156,7 +156,7 @@ fn scan(
                 } else {
                     range.clone()
                 };
-                slots.push(ArgumentSlot { slot, range, body });
+                slots.push(ArgumentSlot { range, body, slot });
             } else if kind == b'm' {
                 return None;
             }
@@ -210,6 +210,10 @@ impl LatexTree {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Syntax node construction preserves source order across token kinds."
+    )]
     fn build(model: &SourceModel) -> Self {
         let source = model.source();
         let mut result = Self {
@@ -402,7 +406,7 @@ impl LatexTree {
                     Resolution::Resolved,
                 ),
                 Kind::Verbatim => {
-                    self.add(NodeKind::Literal, range.clone(), range, Resolution::Opaque)
+                    self.add(NodeKind::Literal, range.clone(), range, Resolution::Opaque);
                 }
                 Kind::Word | Kind::Symbol if at >= declaration_end => {
                     if syntax::is_protected(at, model.protected_ranges()) {
@@ -434,13 +438,14 @@ impl LatexTree {
     ) {
         let source = model.source();
         let at = token.start;
-        let (name, cursor) = if let Some(rule) = rule {
-            (rule.name.as_str(), rule.span.end)
-        } else {
-            let mut spelling = source[token.clone()].chars();
-            spelling.next();
-            (spelling.as_str(), token.end)
-        };
+        let (name, cursor) = rule.map_or_else(
+            || {
+                let mut spelling = source[token.clone()].chars();
+                spelling.next();
+                (spelling.as_str(), token.end)
+            },
+            |rule| (rule.name.as_str(), rule.span.end),
+        );
         let mut end = cursor;
         let mut resolution = Resolution::Resolved;
         let mut operands: Cow<'_, [ArgumentSlot]> = Cow::Borrowed(&[]);
@@ -491,7 +496,7 @@ impl LatexTree {
                     resolution = rule
                         .expansion
                         .as_ref()
-                        .map_or(Resolution::Dynamic, |e| e.resolution)
+                        .map_or(Resolution::Dynamic, |e| e.resolution);
                 }
                 _ => (),
             }
@@ -521,11 +526,10 @@ impl LatexTree {
         }
         self.add(NodeKind::Call, at..end, token, resolution);
         for argument in operands.iter() {
-            let role = argument_role(model, rule, name, argument);
             self.add(
                 NodeKind::Argument {
                     slot: argument.slot,
-                    role,
+                    role: argument_role(model, rule, name, argument),
                 },
                 argument.range.clone(),
                 argument.body.clone(),

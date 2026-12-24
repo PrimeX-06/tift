@@ -132,13 +132,13 @@ pub struct ArgumentSlot {
 
 /// Reuse brace matches when reading calls inside a previously scanned operand.
 /// Matches belong to this spelling only, including its comment and escape rules.
-pub(crate) struct ArgumentReader<'a> {
+pub struct ArgumentReader<'a> {
     pub source: &'a str,
     groups: Vec<(usize, Option<usize>)>,
 }
 
 impl<'a> ArgumentReader<'a> {
-    pub fn new(source: &'a str) -> Self {
+    pub const fn new(source: &'a str) -> Self {
         Self {
             source,
             groups: Vec::new(),
@@ -252,6 +252,10 @@ fn embellishment_tokens(
     Some(tokens)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Extended argument specifiers share one cursor and modifier state."
+)]
 fn parse_extended_slots(source: &str) -> Option<Vec<Slot>> {
     if let Some(text) = source
         .strip_prefix("tex{")
@@ -660,6 +664,10 @@ impl Signature {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Slot readers advance a common argument cursor in signature order."
+    )]
     fn scan_with(
         &self,
         source: &str,

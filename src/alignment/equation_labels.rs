@@ -33,7 +33,7 @@ pub(super) fn supports_header(name: &str, header: &str) -> bool {
     environment(name)
 }
 
-pub(crate) fn flush_markers_enabled(
+pub fn flush_markers_enabled(
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
     config: &crate::CompiledConfig,
     at: usize,
@@ -96,7 +96,7 @@ fn flush_pair(source: &str, name: &str, after: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn equation_separator_end(source: &str, name: &str, after: usize) -> Option<usize> {
+pub fn equation_separator_end(source: &str, name: &str, after: usize) -> Option<usize> {
     match name {
         "MTFlushSpaceAbove" | "MTFlushSpaceBelow" => flush_pair(source, name, after),
         "ArrowBetweenLines" | "ArrowBetweenLines*" => {

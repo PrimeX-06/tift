@@ -3177,6 +3177,10 @@ impl<'source> RowMeasurement<'source, '_> {
             suffix
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Recursive measurement shares column state across alignment node kinds."
+    )]
     fn measure<'arena>(
         &self,
         row: Row<'_>,

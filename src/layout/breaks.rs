@@ -354,6 +354,10 @@ struct Declaration<'s, 'c> {
     context: crate::packages::context::InvocationContext<'c>,
 }
 impl BreakLayout<'_, '_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Declaration break rules share a single ordered edit plan."
+    )]
     fn declaration_lines(&self, kind: FileKind, plan: &mut Boundaries<'_>) {
         let source = self.source;
         let config = &self.index.config.config;

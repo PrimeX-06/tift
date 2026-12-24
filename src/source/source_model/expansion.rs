@@ -197,20 +197,17 @@ impl Expansion {
             } else {
                 None
             };
-            let layout = if let Some(rule) = config.syntax.commands.get(name) {
-                rule.signature.as_deref().map(std::borrow::Cow::Borrowed)
-            } else if let Some(binding) = next {
-                binding.signature.as_ref().and_then(shape)
-            } else {
-                builtin
+            let layout = match (config.syntax.commands.get(name), next) {
+                (Some(rule), _) => rule.signature.as_deref().map(std::borrow::Cow::Borrowed),
+                (None, Some(binding)) => binding.signature.as_ref().and_then(shape),
+                (None, None) => builtin
                     .map(|s| s.shape)
                     .or(match name {
                         "includegraphics" => Some("oom"),
-                        "textcolor" | "colorbox" => Some("omm"),
-                        "href" => Some("omm"),
+                        "textcolor" | "colorbox" | "href" => Some("omm"),
                         _ => None,
                     })
-                    .map(std::borrow::Cow::Borrowed)
+                    .map(std::borrow::Cow::Borrowed),
             };
             let Some(layout) = layout else {
                 evidence.resolution = match next.map(|b| &b.site) {

@@ -272,7 +272,7 @@ fn measure<'a>(
     Some(pieces)
 }
 
-fn limit(layout: &BreakLayout<'_>, end: usize, count: usize) -> usize {
+const fn limit(layout: &BreakLayout<'_>, end: usize, count: usize) -> usize {
     if end == count {
         layout.final_width
     } else {

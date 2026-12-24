@@ -1,7 +1,7 @@
 //! Argument recovery specific to the expl3 reader.
 
 use crate::syntax;
-pub(crate) use crate::tex_cst::{Cst, Kind};
+pub use crate::tex_cst::{Cst, Kind};
 
 impl Cst {
     // A protected span may merge multiple complete arguments. Recover their

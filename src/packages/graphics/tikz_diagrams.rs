@@ -11,7 +11,7 @@ use crate::trivia;
 
 pub const ALIGNMENT_ENVIRONMENTS: &[&str] = &["deptext"];
 
-pub(crate) fn diagram_separator(header: &str) -> Option<&str> {
+pub fn diagram_separator(header: &str) -> Option<&str> {
     let options = header.trim().strip_prefix('[')?.strip_suffix(']')?;
     let (_, value) = crate::packages::keys::definition_entries(options)
         .into_iter()
@@ -28,7 +28,11 @@ pub(crate) fn diagram_separator(header: &str) -> Option<&str> {
     (end == separator.len()).then_some(separator)
 }
 
-pub(crate) fn option_spacing(
+#[expect(
+    clippy::too_many_lines,
+    reason = "Diagram option spacing follows one delimiter-aware scan."
+)]
+pub fn option_spacing(
     source: &str,
     config: &crate::CompiledConfig,
     parsing: &mut crate::parse_context::ParseContext<'_>,

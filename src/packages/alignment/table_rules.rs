@@ -35,9 +35,9 @@ pub fn rule_end(source: &str, start: usize, limit: usize, environment: &str) -> 
         // In nicematrix's CodeBefore, rowcolor also takes a mandatory row list.
         "rowcolor" if !nice_tabular && super::tables::is_table(environment) => "omoo",
         "cline" | "hhline" | "Xhline" | "noalign" => "m",
-        "toprule" | "midrule" | "bottomrule" | "addlinespace" => "o",
+        "toprule" | "midrule" | "bottomrule" | "addlinespace"
         // arydshln reads [dash/gap] after the rule or its column range.
-        "hdashline" | "firsthdashline" | "lasthdashline" => "o",
+        | "hdashline" | "firsthdashline" | "lasthdashline" => "o",
         "cdashline" => "mo",
         "Xcline" => "mm",
         "cmidrule" => "opm",

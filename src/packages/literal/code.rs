@@ -924,7 +924,7 @@ fn braced_or_delimited_code_end(source: &str, cursor: usize) -> Option<usize> {
     delimited_end(source, cursor + delimiter.len_utf8(), delimiter)
 }
 
-pub(crate) fn delimited_end(source: &str, body: usize, delimiter: char) -> Option<usize> {
+pub fn delimited_end(source: &str, body: usize, delimiter: char) -> Option<usize> {
     if delimiter.is_whitespace() {
         return None;
     }

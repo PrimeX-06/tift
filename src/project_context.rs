@@ -3478,11 +3478,15 @@ impl InputFrame {
         if let Some(mut work) = work {
             work.record_call(started.map(|started| started.elapsed()));
             if let Some(metrics) = graph.metrics.as_mut() {
-                metrics.record_document_end(work);
+                metrics.record_document_end(&work);
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Candidate discovery and validation share the incremental reader boundary."
+    )]
     fn find_document_end_inner(
         &mut self,
         limit: usize,

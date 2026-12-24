@@ -1,7 +1,7 @@
 //! Structural parser for expl3 function names and their argument signatures.
 
 mod ast;
-pub(crate) mod cst;
+pub mod cst;
 mod hir;
 mod signature;
 pub(super) use ast::{Program, Role};
@@ -37,7 +37,7 @@ pub(super) enum Strategy {
 }
 
 impl Strategy {
-    fn from_spec(kind: u8) -> Self {
+    const fn from_spec(kind: u8) -> Self {
         match kind {
             b'c' => Self::Construct,
             b'V' => Self::Variable,

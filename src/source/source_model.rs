@@ -837,6 +837,10 @@ impl ProjectExportIndex {
     /// The previous source must remain an exact prefix. Supplied ranges must be
     /// the successful declaration protection for this exact source and
     /// configuration.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Snapshot construction collects related indexes from the same source version."
+    )]
     pub fn snapshot(
         &mut self,
         source: &str,
@@ -1143,8 +1147,8 @@ impl SourceModel {
         compiled: Option<&CompiledConfig>,
         purpose: IndexPurpose<'_>,
     ) -> Self {
-        let source = document.as_str();
-        let mut model = Self::build_active(document.clone(), config, compiled, purpose);
+        let mut model = Self::build_active(document, config, compiled, purpose);
+        let source = model.source();
         // Preserve the full index of package code following a document driver.
         // Recover a verified root only when strict structure analysis failed.
         if matches!(purpose, IndexPurpose::Document)
@@ -1967,6 +1971,10 @@ impl SourceModel {
 
     /// A closed paragraph of builtin printed arguments emits invocation rules
     /// and ordinary reader windows. Neither escapes into the next paragraph.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Printed command projection tracks reader windows in source order."
+    )]
     pub(crate) fn project_printed_commands(
         &self,
         document: SourceDocument,

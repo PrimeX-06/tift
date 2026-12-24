@@ -1157,6 +1157,10 @@ impl DeclarationReader {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declaration inference applies related syntax rules in precedence order."
+)]
 fn infer_declaration_config_impl(
     source: &str,
     config: &Config,

@@ -11549,16 +11549,18 @@ fn parse_blocks_from_tokens<S: NameStore>(
                 };
                 let primitive = !conditional_bindings.assigned(base)
                     && inferred_condition(base, source, token.span.end)
-                    && !(base == "iffdef"
-                        && analysis
+                    && match base {
+                        "iffdef" => !analysis
                             .model()
                             .invocation_context_at(token.span.start)
-                            .has_package("rec-thy"))
-                    && !(base == "ifend" && {
-                        let context = analysis.model().invocation_context_at(token.span.start);
-                        context.environment() == Some("struktogramm")
-                            && context.has_package("struktex")
-                    });
+                            .has_package("rec-thy"),
+                        "ifend" => {
+                            let context = analysis.model().invocation_context_at(token.span.start);
+                            context.environment() != Some("struktogramm")
+                                || !context.has_package("struktex")
+                        }
+                        _ => true,
+                    };
                 // Both datenumber tests leave a primitive \ifnum open for the caller.
                 let date_test = matches!(base, "ifleapyear" | "ifvaliddate")
                     && !conditional_bindings.assigned(base)

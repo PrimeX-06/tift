@@ -110,8 +110,6 @@ pub fn is_package_item(name: &str, environment: &str) -> bool {
 
 fn additional_header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
-        "tabenum" => "oo",
-        "rtabenum" | "rsubtabenum" => "",
         "minsizebox" | "minsizebox*" | "maxsizebox" | "maxsizebox*"
         // changepage.sty: two mandatory left/right margin adjustments.
         | "adjustwidth" | "adjustwidth*" => "mm",
@@ -122,7 +120,7 @@ fn additional_header_signature(name: &str) -> Option<&'static str> {
         | "asparaitem" => "o",
         // framed.sty declares these paragraph wrappers without header arguments.
         "framed" | "shaded" | "shaded*" | "leftbar" | "snugshade" | "snugshade*" | "oframed"
-        | "compactdesc" | "inparadesc" | "inparablank" | "asparadesc" | "asparablank" => "",
+        | "compactdesc" | "inparadesc" | "inparablank" | "asparadesc" | "asparablank" | "rtabenum" | "rsubtabenum" => "",
         // adjustbox/collectbox: keys precede the collected body. Min/max size
         // wrappers take a width and a height, with a starred total-height form.
         "adjustbox"
@@ -136,7 +134,7 @@ fn additional_header_signature(name: &str) -> Option<&'static str> {
         "tasks" => "op",
         // csquotes.sty: quotation citation and punctuation arguments. Language
         // wrappers prepend the language; cquote forms also consume a cite key.
-        "displayquote" => "oo",
+        "displayquote" | "tabenum" => "oo",
         "displaycquote" => "oomo",
         "foreigndisplaycquote" | "hyphendisplaycquote" => "moomo",
         _ => return None,

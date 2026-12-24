@@ -1,9 +1,9 @@
 //! Compile parameter texts into ordered token sequences. Delimiters belong to
 //! the call spelling, never to the corresponding replacement parameter.
 use super::{
-    Argument, ArgumentKind, Call,
+    Argument, ArgumentKind, Call, Range, Strategy,
     cst::{Cst, Kind},
-    *,
+    document_header, expl3_semantics, is_expl3_name, read_builtin, syntax, trivia,
 };
 use crate::syntax::arguments::parameters::{Atom, Parameters, Stream, Token};
 use std::{borrow::Cow, collections::HashMap};
@@ -212,7 +212,7 @@ impl Reader {
 
 // Only unambiguous forward declarations are eligible for delayed code.
 #[derive(Default)]
-pub(crate) struct Shapes(HashMap<String, (usize, Reader)>);
+pub struct Shapes(HashMap<String, (usize, Reader)>);
 
 impl Shapes {
     pub(super) fn from_tokens(source: &str, cst: &Cst) -> Self {
@@ -248,8 +248,7 @@ impl Shapes {
                     shapes
                         .0
                         .get(value)
-                        .map(|(_, reader)| reader.clone())
-                        .unwrap_or_else(|| Reader::named(value)),
+                        .map_or_else(|| Reader::named(value), |(_, reader)| reader.clone()),
                 )
             } else if expl3_semantics::definition_variant(name).is_some_and(|v| v.starts_with("Np"))
                 && let Some((target, finish)) =
@@ -269,7 +268,7 @@ impl Shapes {
                 .entry(target.to_owned())
                 .and_modify(|(_, previous)| {
                     if *previous != reader {
-                        *previous = Reader::Unknown
+                        *previous = Reader::Unknown;
                     }
                 })
                 .or_insert((token.range.start, reader));

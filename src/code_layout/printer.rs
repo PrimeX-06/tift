@@ -432,6 +432,10 @@ impl Printer<'_> {
         end + usize::from(end < source.len())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The printer carries spacing and statement state through one body scan."
+    )]
     fn body(&mut self, source: &str, expl3: bool, statements: bool, depth: usize) {
         if depth >= MAX_DEPTH {
             self.append(source);

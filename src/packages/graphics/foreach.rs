@@ -57,7 +57,7 @@ fn header_list(
 }
 
 /// The path operation and the command share the same pgffor reader.
-pub(crate) fn path_header(
+pub fn path_header(
     source: &str,
     mut cursor: usize,
     limit: usize,

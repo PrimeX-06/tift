@@ -866,7 +866,7 @@ impl IndentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WhitespaceConfig {
-    /// Normalize whitespace in recognized TikZ syntax.
+    /// Normalize whitespace in recognized `TikZ` syntax.
     pub tikz: bool,
     /// Use one space after commas in recognized theindex page lists.
     pub index_page_spacing: bool,

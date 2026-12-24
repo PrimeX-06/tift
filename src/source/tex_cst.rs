@@ -1,5 +1,5 @@
 //! Lossless TeX leaves in source order. Byte ranges refer to the input of
-//! [Cst::lex]; delimiter links and scope boundaries use token indices.
+//! [`Cst::lex`]; delimiter links and scope boundaries use token indices.
 
 use crate::syntax;
 use std::{borrow::Cow, collections::HashMap, ops::Range, rc::Rc};
@@ -58,30 +58,36 @@ pub struct Token {
 
 impl Token {
     /// Catcode of the leading character at read time. Opaque spans have none.
-    pub fn catcode(&self) -> Option<u8> {
+    #[must_use]
+    pub const fn catcode(&self) -> Option<u8> {
         self.code
     }
 
-    pub fn space_role(&self) -> Option<SpaceRole> {
+    #[must_use]
+    pub const fn space_role(&self) -> Option<SpaceRole> {
         self.space
     }
 
-    pub fn mode(&self) -> Mode {
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
         Mode {
             expl3: self.expl3,
             at_letter: self.at_letter,
         }
     }
 
+    #[must_use]
     pub fn text<'s>(&self, source: &'s str) -> &'s str {
         &source[self.range.clone()]
     }
 
+    #[must_use]
     pub fn trivia(&self) -> bool {
         matches!(self.kind, Kind::Ignored | Kind::Comment | Kind::Newline)
             && self.space != Some(SpaceRole::Paragraph)
     }
 
+    #[must_use]
     pub fn control<'s>(&self, source: &'s str) -> Option<&'s str> {
         if !matches!(self.kind, Kind::Word | Kind::Symbol) {
             return None;
@@ -181,6 +187,7 @@ pub struct Cst {
 
 impl Cst {
     /// Find the leaf containing a byte, including a continuation byte of UTF-8.
+    #[must_use]
     pub fn token_at(&self, byte: usize) -> Option<&Token> {
         self.tokens.get(self.index(byte))
     }
@@ -189,20 +196,24 @@ impl Cst {
         self.token_at(byte).map(Token::mode)
     }
 
+    #[must_use]
     pub fn scope_at(&self, byte: usize) -> Option<&Scope> {
         self.scope(self.index(byte))
     }
 
     /// The innermost lexical scope of a token, or None at top level.
+    #[must_use]
     pub fn scope(&self, index: usize) -> Option<&Scope> {
         self.scopes.get(self.tokens.get(index)?.scope)
     }
 
+    #[must_use]
     pub fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
 
     /// Partner of either delimiter of a group or explicit scope.
+    #[must_use]
     pub fn matching(&self, index: usize) -> Option<usize> {
         let scope = self.scope(index)?;
         if scope.open == index {
@@ -216,15 +227,18 @@ impl Cst {
         self.comments.iter().map(|&index| &self.tokens[index])
     }
 
+    #[must_use]
     pub fn errors(&self) -> &[LexError] {
         &self.errors
     }
 
     /// Original spelling including whitespace, comments and malformed leaves.
+    #[must_use]
     pub fn reconstruct(&self, source: &str) -> String {
         self.tokens.iter().map(|token| token.text(source)).collect()
     }
 
+    #[must_use]
     pub fn argument_start(&self, cursor: usize, limit: usize) -> Option<usize> {
         let mut i = self.skip(self.index(cursor));
         while self.tokens.get(i).is_some_and(|t| t.kind == Kind::Space) {
@@ -238,6 +252,7 @@ impl Cst {
     }
 
     /// Exclusive end of a braced argument, in token indices.
+    #[must_use]
     pub fn after_group(&self, open: usize) -> Option<usize> {
         if self.tokens.get(open)?.kind != Kind::Open {
             return None;
@@ -246,6 +261,7 @@ impl Cst {
     }
 
     /// Token containing this byte, or the token count at and beyond EOF.
+    #[must_use]
     pub fn index(&self, at: usize) -> usize {
         self.tokens.partition_point(|t| t.range.end <= at)
     }
@@ -260,6 +276,7 @@ impl Cst {
     /// Tokenize a UTF-8 source with optional initial expl3 syntax. Protected
     /// ranges are opaque and cannot install lexical changes. Unordered or
     /// overlapping ranges are normalized and clipped to whole characters.
+    #[must_use]
     pub fn lex(source: &str, implicit_expl3: bool, protected: &[Range<usize>]) -> Self {
         let protected = protected_ranges(source, protected);
         let mut lexer = Lexer::default();

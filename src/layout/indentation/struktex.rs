@@ -71,6 +71,10 @@ fn header_end(source: &str, mut at: usize, limit: usize, count: usize) -> Option
     Some(at)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Structure commands update the same indentation stack in source order."
+)]
 pub(super) fn project(
     source: &str,
     config: &CompiledConfig,

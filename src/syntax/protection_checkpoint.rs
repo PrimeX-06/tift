@@ -133,7 +133,7 @@ impl AppendPlan<'_> {
         self.scan_bytes
     }
 
-    pub(super) fn suffix(&self) -> &str {
+    pub(super) const fn suffix(&self) -> &str {
         self.suffix
     }
 

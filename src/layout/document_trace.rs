@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// Counts full project-prefix scans in one stage.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DocumentEndScanWork {
+pub struct DocumentEndScanWork {
     pub(crate) calls: usize,
     pub(crate) full_replay_calls: usize,
     pub(crate) full_replay_bytes: usize,
@@ -27,7 +27,7 @@ impl DocumentEndScanWork {
 
 /// Per-call work returned from the project document-end detection path.
 ///
-/// `calls` counts InputFrame checks. `indexed_candidates` counts candidates
+/// `calls` counts `InputFrame` checks. `indexed_candidates` counts candidates
 /// selected from the file-local index. `locally_skipped` counts candidates
 /// rejected as protected before model analysis. `project_fallbacks` counts
 /// candidate batches that needed project-prefix model analysis. Candidate
@@ -35,7 +35,7 @@ impl DocumentEndScanWork {
 /// prefix rather than the file-local index. Full-replay bytes are cumulative
 /// prefix input.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DocumentEndWork {
+pub struct DocumentEndWork {
     pub(crate) calls: usize,
     pub(crate) indexed_candidates: usize,
     pub(crate) locally_skipped: usize,
@@ -53,11 +53,13 @@ pub(crate) struct DocumentEndWork {
 }
 
 impl DocumentEndWork {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn record_call(&mut self, elapsed: Option<Duration>) {
         self.calls += 1;
         add_elapsed(&mut self.elapsed, elapsed);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn record_candidate_scan(
         &mut self,
         index_build_bytes: usize,
@@ -82,11 +84,11 @@ impl DocumentEndWork {
         add_elapsed(&mut self.candidate_rescan_elapsed, elapsed);
     }
 
-    pub(crate) fn record_local_skip(&mut self, candidates: usize) {
+    pub(crate) const fn record_local_skip(&mut self, candidates: usize) {
         self.locally_skipped += candidates;
     }
 
-    pub(crate) fn record_project_fallback(&mut self) {
+    pub(crate) const fn record_project_fallback(&mut self) {
         self.project_fallbacks += 1;
     }
 

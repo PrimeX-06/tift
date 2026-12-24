@@ -1,4 +1,4 @@
-//! Horizontal spacing and continuation columns for literal TikZ paths.
+//! Horizontal spacing and continuation columns for literal `TikZ` paths.
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -50,10 +50,10 @@ impl<'a> Layout<'a> {
     }
 
     fn replace(&mut self, span: Range<usize>, value: String) {
-        if self.source[span.clone()] != value {
-            self.changes.insert(span.start, (span.end, value));
-        } else {
+        if self.source[span.clone()] == value {
             self.changes.remove(&span.start);
+        } else {
+            self.changes.insert(span.start, (span.end, value));
         }
     }
 
@@ -390,6 +390,10 @@ impl<'a> Layout<'a> {
         Some(close + 1)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Path operators share cursor and continuation state throughout the scan."
+    )]
     fn path(&mut self, body: Range<usize>, depth: usize) {
         let mut after_in = None;
         let mut line_operator = None;
@@ -565,8 +569,8 @@ impl<'a> Layout<'a> {
             {
                 self.replace(start..cursor, "    ".into());
                 line_operator = Some(self.column(cursor) - 3);
-            } else if !gap.contains('%')
-                && !(kind == "options" && gap.is_empty() && !matches!(previous, "point" | "text"))
+            } else if !(gap.contains('%')
+                || (kind == "options" && gap.is_empty() && !matches!(previous, "point" | "text")))
             {
                 self.gap(start, cursor, anchor);
             }
@@ -603,7 +607,7 @@ impl<'a> Layout<'a> {
                 ".." if curve.is_none()
                     && source[end..body.end].trim_start().starts_with("controls") =>
                 {
-                    curve = Some(self.column(cursor))
+                    curve = Some(self.column(cursor));
                 }
                 "edge" | "to" if multiline && edge.is_none() => edge = Some(self.column(cursor)),
                 _ => (),
@@ -703,7 +707,7 @@ pub(super) fn over_width<N: BlockName>(
     exceeds(&text)
 }
 
-pub(crate) fn spacing_edits(
+pub fn spacing_edits(
     source: &str,
     kind: FileKind,
     config: &CompiledConfig,

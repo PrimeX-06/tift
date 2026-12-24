@@ -1,15 +1,17 @@
 //! A source-indexed syntax tree. Executable subtrees share the same ranges as
 //! their arguments; operands and literal text cannot install bindings.
 use super::{
+    Argument, ArgumentKind, Call, Range, Reader, Shapes, Strategy,
     cst::{Cst, Kind},
+    document_header, expl3_semantics, hir,
     hir::{Binding, Meaning, Reason, Symbols, contents, operand},
-    *,
+    is_code_argument, is_expl3_name, parse_call, prefix_only, read_builtin, syntax, trivia,
 };
 use crate::source_model::SourceModel;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     Definition,
     Alias,
     Variant,
@@ -66,7 +68,7 @@ impl Role {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Node<'s> {
+pub struct Node<'s> {
     pub role: Role,
     pub call: Option<Call<'s>>,
     pub meaning: Meaning,
@@ -74,7 +76,7 @@ pub(crate) struct Node<'s> {
 }
 
 #[derive(Default)]
-pub(crate) struct Program<'s> {
+pub struct Program<'s> {
     pub nodes: BTreeMap<usize, Node<'s>>,
 }
 
@@ -245,6 +247,10 @@ impl<'s> Parser<'s, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The token walk tracks scope and deferred execution in source order."
+    )]
     fn walk(&mut self, span: Range<usize>, depth: usize, deferred: bool) {
         if depth >= 48 {
             self.note(span, Role::Unknown, Some(Reason::Budget));
@@ -834,6 +840,10 @@ impl<'s> Parser<'s, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Declaration forms update the same scoped definition state."
+    )]
     fn install(&mut self, call: &Call, role: Role, at: usize, global: bool) {
         if !matches!(
             role,
@@ -1113,6 +1123,10 @@ impl<'s> Parser<'s, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Child argument selection follows the role dispatch for a single call."
+    )]
     fn children(
         &mut self,
         call: &Call<'s>,
@@ -1157,8 +1171,8 @@ impl<'s> Parser<'s, '_> {
             let document_group = matches!(arg.strategy, Strategy::Document(_))
                 && source[arg.range.clone()].starts_with(['{', '[']);
             let message = matches!(call.base, "msg_new" | "msg_set") && slot >= 2;
-            let nested = (arg.kind == ArgumentKind::General || document_group)
-                && (body != arg.range || document_group)
+            let nested = (document_group
+                || (arg.kind == ArgumentKind::General && body != arg.range))
                 && source[body.clone()].contains('\\')
                 && (role != Role::Declaration || arg.strategy == Strategy::Construct || message)
                 && (!call.base.starts_with("msg_") || message)

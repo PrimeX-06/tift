@@ -12,7 +12,7 @@ use crate::{CompiledConfig, tikz_scan, trivia};
 mod expressions;
 mod graphs;
 mod spacing;
-pub(crate) use spacing::spacing_edits;
+pub use spacing::spacing_edits;
 
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     let double = source.as_bytes().get(start + 1) == Some(&b'$');
@@ -840,6 +840,10 @@ fn circuit_series_breaks<N: BlockName>(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "TikZ boundary rules share the same block traversal and edit plan."
+)]
 pub fn boundaries<N: BlockName>(
     source: &str,
     blocks: &[Block<N>],

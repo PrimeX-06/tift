@@ -3,7 +3,7 @@ use super::{Call, Range, Reader, cst::Cst, expl3_semantics, syntax, trivia};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason {
+pub enum Reason {
     MissingArgument,
     Dynamic,
     Cycle,
@@ -25,7 +25,7 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub fn new(reader: Reader, at: usize) -> Self {
+    pub const fn new(reader: Reader, at: usize) -> Self {
         Self {
             reader,
             at,
@@ -94,10 +94,10 @@ impl Symbols {
                 {
                     result.reader = a.reader.clone();
                     if a.value == b.value {
-                        result.value = a.value.clone();
+                        result.value.clone_from(&a.value);
                     }
                     if a.body == b.body {
-                        result.body = a.body.clone();
+                        result.body.clone_from(&a.body);
                     }
                 } else {
                     result.conflict = true;
@@ -154,7 +154,7 @@ impl Symbols {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Meaning {
+pub struct Meaning {
     pub binding: Option<usize>,
     pub target: Option<String>,
     pub via: Vec<usize>,
@@ -165,13 +165,13 @@ pub(crate) struct Meaning {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CaseArm {
+pub struct CaseArm {
     pub test: Range<usize>,
     pub body: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Projection {
+pub struct Projection {
     pub parameter: Range<usize>,
     pub index: usize,
 }
@@ -192,6 +192,10 @@ pub(super) fn operand<'s>(source: &'s str, call: &Call, slot: usize) -> Option<&
 }
 
 impl Meaning {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Call resolution applies symbol and argument rules in precedence order."
+    )]
     pub(super) fn resolve(&mut self, source: &str, call: &Call, symbols: &Symbols, cst: &Cst) {
         let mut target = match call.name {
             "use:c" => match symbols.expand(operand(source, call, 0).unwrap_or_default()) {

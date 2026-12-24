@@ -80,7 +80,7 @@ project_metrics! {
 }
 
 impl ProjectMetrics {
-    pub(super) fn record_document_end(&mut self, work: DocumentEndWork) {
+    pub(super) fn record_document_end(&mut self, work: &DocumentEndWork) {
         self.document_end_calls += work.calls;
         self.document_end_indexed_candidates += work.indexed_candidates;
         self.document_end_locally_skipped += work.locally_skipped;
@@ -118,7 +118,7 @@ impl ProjectMetrics {
         );
     }
 
-    pub(super) fn record_export_index(
+    pub(super) const fn record_export_index(
         &mut self,
         index: &crate::source_model::ProjectExportIndex,
         input_bytes: usize,
@@ -127,8 +127,11 @@ impl ProjectMetrics {
         self.export_lexed_bytes += index.last_lexed_bytes();
         self.export_resumed_prefix_bytes += semantic_start;
         self.export_semantic_replay_input_bytes += input_bytes.saturating_sub(semantic_start);
-        self.export_checkpoint_hits += if semantic_start > 0 { 1 } else { 0 };
-        self.export_full_replay_calls += if semantic_start == 0 { 1 } else { 0 };
+        if semantic_start == 0 {
+            self.export_full_replay_calls += 1;
+        } else {
+            self.export_checkpoint_hits += 1;
+        }
     }
 
     fn report(&self, root: &Path) {

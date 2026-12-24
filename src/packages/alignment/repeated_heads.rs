@@ -73,6 +73,10 @@ const MARKERS: [&str; 4] = [
 pub(super) fn candidate(source: &str) -> bool {
     MARKERS.iter().any(|name| source.contains(name))
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Repeated header matching and rendering share the same row offsets."
+)]
 pub(super) fn format(
     source: &str,
     config: &CompiledConfig,

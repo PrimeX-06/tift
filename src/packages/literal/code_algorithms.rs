@@ -314,13 +314,13 @@ pub fn indent_lines(
                     .syntax
                     .environment_arguments
                     .contains_key(block.name.as_ref())
-                && !config
+                && config
                     .config
                     .indent
                     .rules
                     .get(block.name.as_ref())
                     .or_else(|| config.config.indent.categories.get("environment"))
-                    .is_some_and(|rule| !rule.additional)
+                    .is_none_or(|rule| rule.additional)
                 && !syntax::overlaps(&block.body, protected)
                 && let Some(lines) = alg_lines(source, block.body.clone(), config, analysis)
             {
@@ -443,7 +443,7 @@ fn alg_lines(
                             "algswitch" => stack.push(AlgFrame::Switch),
                             "algrepeat" => stack.push(AlgFrame::Repeat),
                             "algbegin" | "algwhile" | "algforto" | "algforeach" => {
-                                stack.push(AlgFrame::Block)
+                                stack.push(AlgFrame::Block);
                             }
                             "algend" | "alguntil" => {
                                 if matches!(stack.pop()?, AlgFrame::Repeat) != (name == "alguntil")
@@ -985,6 +985,10 @@ pub fn statement_breaks(
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Algorithm statements update a shared block stack and line cuts."
+)]
 fn body_lines(
     body: &str,
     config: &CompiledConfig,

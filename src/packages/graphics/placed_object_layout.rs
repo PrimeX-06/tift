@@ -109,9 +109,8 @@ fn object_end(source: &str, end: usize, signature: &str) -> Option<usize> {
         let start = trivia::header_trivia_end(source, cursor, source.len())?;
         match slot {
             b's' if source.as_bytes().get(start) == Some(&b'*') => Some(start + 1),
-            b's' => Some(cursor),
             b'o' if source.as_bytes().get(start) == Some(&b'[') => option_end(source, start),
-            b'o' => Some(cursor),
+            b's' | b'o' => Some(cursor),
             b'c' if source.as_bytes().get(start) == Some(&b'(') => {
                 delimited_end(source, start, b')')
             }

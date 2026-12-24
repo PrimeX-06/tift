@@ -1,5 +1,8 @@
 use super::{BlockKind, Boundaries, BreakLayout, BreakMode, EditOrigin, HashSet, syntax};
 
+const BEGIN_QUESTION: &str = r"\begin{question}";
+const END_QUESTION: &str = r"\end{question}";
+
 pub(super) fn record(layout: &BreakLayout<'_, '_>, plan: &mut Boundaries<'_>) {
     let analysis = layout.index.analysis;
     let config = &layout.index.config.config;
@@ -55,8 +58,8 @@ pub(super) fn record(layout: &BreakLayout<'_, '_>, plan: &mut Boundaries<'_>) {
                 let parent = &layout.blocks[p];
                 parent.kind == BlockKind::Environment && parent.name == "document"
             })
-            && &source[question.begin.clone()] == r"\begin{question}"
-            && &source[question.end.clone()] == r"\end{question}"
+            && &source[question.begin.clone()] == BEGIN_QUESTION
+            && &source[question.end.clone()] == END_QUESTION
             && &source[section.begin.clone()] == r"\begin{multiplechoice}"
             && &source[section.end.clone()] == r"\end{multiplechoice}"
             && block.begin.start >= layout.index.header(q)
