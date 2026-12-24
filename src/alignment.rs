@@ -3421,6 +3421,14 @@ fn format_rows(
     let writer = SectionWriter {
         source,
         settings,
+        single_empty_gap: settings.delimiter == "&"
+            && settings.spaces_before == 1
+            && settings.spaces_after == 1
+            && column_environment.is_some_and(|name| {
+                name != "tikzcd"
+                    && (syntax::math_environment(name)
+                        || DEFAULT_ENVIRONMENTS.contains(&name) && name.contains("Nice"))
+            }),
         header_wrap: wrap_columns.as_ref(),
         opaque,
         declared_column_types,
@@ -3598,6 +3606,7 @@ struct ColumnWidths {
     delimiter_width: usize,
 }
 struct SectionWriter<'source, 'layout> {
+    single_empty_gap: bool,
     header_wrap: Option<&'layout full_span::Layout>,
     opaque: &'layout [Range<usize>],
     declared_column_types: &'layout column_spec::DeclaredTypes,
@@ -3690,6 +3699,7 @@ fn cell_justification(settings: &AlignmentConfig, cell: &MeasuredCell) -> Justif
 }
 
 struct SectionGrid {
+    single_empty_gap: bool,
     sizes: ColumnWidths,
     columns: usize,
     indent: SectionIndent,
@@ -3699,17 +3709,25 @@ struct SectionGrid {
 }
 
 impl SectionGrid {
+    fn saved_spaces(&self, start: usize, end: usize) -> usize {
+        if !self.single_empty_gap || start >= end {
+            return 0;
+        }
+        self.sizes.widths[start..end]
+            .iter()
+            .filter(|&&width| width == 0)
+            .count()
+    }
+
     fn delimiter_spaces(
         &self,
         column: usize,
         row: &MeasuredRow,
         settings: &AlignmentConfig,
     ) -> (usize, usize) {
-        let compact_empty = self.compact_empty;
         let widths = &self.sizes.widths;
         let empty = |index: usize| {
-            compact_empty
-                && index > 0
+            index > 0
                 && widths.get(index) == Some(&0)
                 && row
                     .cells
@@ -3717,12 +3735,15 @@ impl SectionGrid {
                     .is_some_and(|cell| cell.text.is_empty())
         };
         (
-            if empty(column) {
+            if (self.compact_empty || self.single_empty_gap) && empty(column) {
                 0
             } else {
                 settings.spaces_before
             },
-            if empty(column + 1) {
+            if self.compact_empty
+                && empty(column + 1)
+                && !(self.single_empty_gap && column + 2 < self.columns)
+            {
                 0
             } else {
                 settings.spaces_after
@@ -3969,6 +3990,7 @@ impl<'source> SectionWriter<'source, '_> {
                 })
         });
         let mut grid = SectionGrid {
+            single_empty_gap: self.single_empty_gap,
             sizes,
             columns,
             indent,
@@ -3985,6 +4007,7 @@ impl<'source> SectionWriter<'source, '_> {
                     trailing_indent_width(&row.prefix, tab_width)
                         + grid.sizes.widths.iter().sum::<usize>()
                         + gap * columns.saturating_sub(1)
+                        - grid.saved_spaces(1, columns.saturating_sub(1))
                         + settings.spaces_before_row_break
                 })
         });
@@ -4138,8 +4161,9 @@ impl<'source> SectionWriter<'source, '_> {
             output.extend(std::iter::repeat_n(' ', after));
         } else if row.has_row_break() {
             if grid.aligns_break(row, settings) && row.columns < columns {
-                let missing_width =
-                    widths[row.columns..].iter().sum::<usize>() + gap * (columns - row.columns);
+                let missing_width = widths[row.columns..].iter().sum::<usize>()
+                    + gap * (columns - row.columns)
+                    - grid.saved_spaces(row.columns.saturating_sub(1).max(1), columns - 1);
                 output.extend(std::iter::repeat_n(' ', missing_width));
             }
             let before = if preserve_empty_prefix {

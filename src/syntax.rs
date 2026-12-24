@@ -1733,7 +1733,7 @@ pub fn is_condition_command(name: &str, config: &Config) -> bool {
             .any(|condition| condition == name)
 }
 
-fn math_environment(name: &str) -> bool {
+pub(crate) fn math_environment(name: &str) -> bool {
     crate::packages::math::is_math_environment(name)
         || crate::packages::visual_languages::is_display_math(name)
         || crate::packages::environments::is_math(name)
@@ -9073,6 +9073,8 @@ fn protected_ranges_with_inferred_environments_inner(
                 }
                 let mut skip_to = None;
                 let mut preserve_dead = false;
+                let mut case_tail = meaning == ConditionalMeaning::Case;
+                let mut drawing_branch = numeric.is_some() || case_tail;
                 match meaning {
                     ConditionalMeaning::True
                     | ConditionalMeaning::False
@@ -9133,6 +9135,9 @@ fn protected_ranges_with_inferred_environments_inner(
                                     && condition
                                         .selected
                                         .is_some_and(|number| number != condition.branch);
+                                case_tail = condition.meaning == ConditionalMeaning::Case;
+                                drawing_branch =
+                                    case_tail || source[condition.start..].starts_with(r"\ifnum");
                                 if skip_tail || skip_case_branch {
                                     skip_to = inactive_branch_marker(
                                         source,
@@ -9152,7 +9157,12 @@ fn protected_ranges_with_inferred_environments_inner(
                     }
                     _ => (),
                 }
-                if let Some((start, finish)) = skip_to {
+                if let Some((start, finish)) = skip_to
+                    && !(in_drawing
+                        && config.whitespace.tikz
+                        && drawing_branch
+                        && crate::tikz::literal_branch(&source[start..finish], case_tail))
+                {
                     if finish > start
                         && (preserve_dead
                             || dead_branch_needs_protection(

@@ -1,5 +1,5 @@
 //! Horizontal spacing and continuation columns for literal `TikZ` paths.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use super::{Block, BlockName, expressions, statement};
@@ -11,9 +11,17 @@ use crate::{CompiledConfig, FileKind, FormatError, tikz_scan, trivia};
 struct Drawing<'a> {
     command: usize,
     end: usize,
-    point: Range<usize>,
-    operator: &'a str,
-    gap: Range<usize>,
+    name: &'a str,
+    fields: Vec<(&'a str, Range<usize>)>,
+}
+
+impl Drawing<'_> {
+    fn operation(&self) -> Option<&str> {
+        match self.fields.get(1)?.0 {
+            "--" | "-|" | "|-" | "to" | "grid" | "rectangle" => Some("line"),
+            kind => Some(kind),
+        }
+    }
 }
 
 struct Layout<'a> {
@@ -324,27 +332,95 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn align_drawings(&mut self) {
+    fn align_drawings(&mut self, loop_ends: &HashSet<usize>) {
         let drawings = std::mem::take(&mut self.drawings);
         let source = self.source;
-        for group in drawings.chunk_by(|a, b| {
-            a.end <= b.command
-                && source[a.end..b.command].trim().is_empty()
-                && source[a.end..b.command].matches('\n').count() == 1
+        for group in drawings.chunk_by(|first, next| {
+            first.name == next.name
+                && first.operation() == next.operation()
+                && first.end <= next.command
+                && !loop_ends.contains(&first.end)
+                && source[first.end..next.command].trim().is_empty()
+                && source[first.end..next.command].matches('\n').count() == 1
         }) {
-            if group.len() < 2 {
+            self.align_fields(group, 0);
+        }
+    }
+
+    fn align_fields(&mut self, rows: &[Drawing<'a>], index: usize) {
+        if rows.len() < 2 || index >= 32 {
+            return;
+        }
+        let kind = |row: &Drawing<'a>| row.fields.get(index).map(|field| field.0);
+        for group in rows.chunk_by(|left, right| kind(left) == kind(right)) {
+            if group.len() < 2 || kind(&group[0]).is_none() {
                 continue;
             }
-            self.align_rows(
-                &group
-                    .iter()
-                    .map(|row| row.point.clone())
-                    .collect::<Vec<_>>(),
+            let columns: Vec<_> = group
+                .iter()
+                .map(|row| self.column(row.fields[index].1.end))
+                .collect();
+            let target = *columns.iter().max().unwrap();
+            if target - columns.iter().min().unwrap() > 24 {
+                continue;
+            }
+            for (row, column) in group.iter().zip(columns) {
+                self.replace(row.fields[index].1.clone(), " ".repeat(target - column + 1));
+            }
+            self.align_fields(group, index + 1);
+        }
+    }
+
+    fn coordinate(&mut self, body: Range<usize>) {
+        let text = &self.source[body.clone()];
+        if !text.contains(',') || syntax::overlaps(&body, self.protected) {
+            return;
+        }
+        let mut components = text.split(',');
+        if !(2..=3).contains(&components.clone().count())
+            || !components.all(|part| {
+                let value = part.trim_matches([' ', '\t']);
+                let inner = value
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or(value);
+                !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".+-*/\\".contains(&byte))
+            })
+        {
+            return;
+        }
+        for (offset, _) in text.match_indices(',') {
+            let start = body.start + offset + 1;
+            self.gap(
+                start,
+                trivia::skip_until(self.source, start, body.end),
+                None,
             );
-            for rows in group.chunk_by(|a, b| a.operator == b.operator) {
-                if rows.len() > 1 {
-                    self.align_rows(&rows.iter().map(|row| row.gap.clone()).collect::<Vec<_>>());
-                }
+        }
+    }
+
+    fn loop_list(&mut self, list: Range<usize>) {
+        let source = self.source;
+        if !source[list.clone()].starts_with('{')
+            || source[list.clone()].contains(['%', '#'])
+            || syntax::overlaps(&list, self.protected)
+        {
+            return;
+        }
+        let Some(items) = crate::packages::foreach::list_items(
+            source,
+            list.start + 1..list.end - 1,
+            self.protected,
+        ) else {
+            return;
+        };
+        for item in items.into_iter().skip(1) {
+            let value = trivia::skip_until(source, item.start, item.end);
+            if value < item.end && source.as_bytes()[value] != b',' {
+                self.gap(item.start, value, None);
             }
         }
     }
@@ -381,6 +457,7 @@ impl<'a> Layout<'a> {
         self.gap(header, variables, None);
         self.gap(end, in_start, None);
         self.gap(in_start + 2, list.start, None);
+        self.loop_list(list.clone());
         self.gap(list.end, open, None);
         if !source[open + 1..close].trim().is_empty() {
             let paired = self.previous_curve.take();
@@ -418,11 +495,35 @@ impl<'a> Layout<'a> {
         let mut conjunctions = Vec::new();
         let mut endings = Vec::new();
         let mut in_node = false;
+        let mut naming = source[..body.start].ends_with(r"\node")
+            || source[..body.start].ends_with(r"\coordinate");
         let mut second_control = false;
         let multiline = source[body.clone()].contains('\n');
         let track_origin = multiline || source[body.clone()].contains("..");
-        let mut first_point = None;
-        let mut first_operation = None;
+        let drawing =
+            (self.align && depth == 0 && !multiline && !source[body.clone()].contains('%'))
+                .then(|| source[..body.start].rsplit_once('\\'))
+                .flatten()
+                .filter(|(prefix, name)| {
+                    matches!(
+                        *name,
+                        "draw"
+                            | "fill"
+                            | "filldraw"
+                            | "path"
+                            | "shade"
+                            | "shadedraw"
+                            | "clip"
+                            | "node"
+                            | "coordinate"
+                    ) && prefix
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                });
+        let mut fields = Vec::new();
         while cursor < body.end {
             let start = cursor;
             cursor = trivia::skip_until(source, cursor, body.end);
@@ -512,15 +613,11 @@ impl<'a> Layout<'a> {
                 _ => break,
             };
             let gap = &source[start..cursor];
-            if self.align && depth == 0 && !multiline {
-                if kind == "point"
-                    && matches!(previous, "command" | "options")
-                    && first_point.is_none()
-                {
-                    first_point = Some(start..cursor);
-                } else if previous == "point" && first_operation.is_none() {
-                    first_operation = Some((kind, start..cursor));
-                }
+            if kind != "options" && kind != "point" {
+                naming = matches!(kind, "node" | "coordinate");
+            }
+            if drawing.is_some() && kind != "options" && fields.len() < 32 {
+                fields.push((kind, start..cursor));
             }
             if kind == "pic" && multiline && self.align && gap.contains('\n') {
                 pic_start = Some(cursor);
@@ -591,6 +688,11 @@ impl<'a> Layout<'a> {
                 "and" => second_control = true,
                 "options" => self.options(cursor + 1..end - 1, 0),
                 "point" => {
+                    if !naming && !rest.starts_with("($") {
+                        let open = cursor + rest.bytes().take_while(|&byte| byte == b'+').count();
+                        self.coordinate(open + 1..end - 1);
+                    }
+                    naming = false;
                     if multiline && previous == "controls" {
                         control = Some(self.column(cursor));
                     }
@@ -619,37 +721,19 @@ impl<'a> Layout<'a> {
             cursor = end;
         }
         if cursor == body.end
-            && let (Some(point), Some((operator, gap))) = (first_point, first_operation)
-            && !source[body.clone()].contains('%')
-            && let Some(prefix) = source[..body.start]
-                .strip_suffix(r"\draw")
-                .or_else(|| source[..body.start].strip_suffix(r"\node"))
-            && prefix
-                .rsplit('\n')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
+            && let Some((prefix, name)) = drawing
+            && !fields.is_empty()
+            && !self
+                .changes
+                .range(body.clone())
+                .any(|(_, (_, value))| value.contains('\n'))
         {
-            if operator == "at"
-                && source[..body.start].ends_with(r"\node")
-                && point.len() > 1
-                && gap.len() > 1
-            {
-                // Preserve manually aligned node name and placement columns.
-                self.changes.remove(&point.start);
-                self.changes.remove(&gap.start);
-            } else if matches!(operator, "--" | "-|" | "|-" | "to" | "grid" | "rectangle")
-                && source[..body.start].ends_with(r"\draw")
-            {
-                self.drawings.push(Drawing {
-                    command: prefix.len(),
-                    end: body.end + 1,
-                    point,
-                    operator,
-                    gap,
-                });
-            }
+            self.drawings.push(Drawing {
+                command: prefix.len(),
+                end: body.end + 1,
+                name,
+                fields,
+            });
         }
         if depth > 0 && cursor == body.end && !source[body.clone()].ends_with(char::is_whitespace) {
             self.gap(cursor, cursor, None);
@@ -720,8 +804,47 @@ pub fn spacing_edits(
     let envs = analysis.declared_environments();
     let mut layout = Layout::new(source, &parsed.protected, config);
     let mut paths = Vec::new();
-    for block in parsed.blocks.as_deref().expect("parsed structure") {
+    let mut loop_ends = HashSet::new();
+    let blocks = parsed.blocks.as_deref().expect("parsed structure");
+    let mut pictures = Vec::new();
+    if source.contains(r"\foreach") {
+        for block in blocks {
+            let name = block.name.as_str();
+            if block.kind == BlockKind::Environment
+                && tikz_scan::environment(name)
+                && !envs.contains(name)
+                && !config
+                    .config
+                    .syntax
+                    .environment_arguments
+                    .contains_key(name)
+                || block.kind == BlockKind::Command && name == "tikz" && !declared.contains(name)
+            {
+                pictures.push(block.body.clone());
+            }
+        }
+        crate::ranges::merge_ranges(&mut pictures);
+    }
+    for block in blocks {
         let name = block.name.as_str();
+        if block.kind == BlockKind::Loop && name == "foreach" {
+            if block.end.is_empty() {
+                loop_ends.insert(block.body.end);
+            }
+            if (kind == FileKind::Tikz || syntax::is_protected(block.begin.start, &pictures))
+                && let Some((_, list)) = crate::packages::foreach::path_header(
+                    source,
+                    block.begin.start + r"\foreach".len(),
+                    block.begin.end,
+                    &parsed.protected,
+                )
+            {
+                layout.loop_list(list.clone());
+                if !block.end.is_empty() && !source[list.end..block.body.start - 1].contains('%') {
+                    layout.gap(list.end, block.body.start - 1, None);
+                }
+            }
+        }
         if block.kind == BlockKind::Environment
             && matches!(name, "tikzpicture" | "scope")
             && !envs.contains(name)
@@ -785,7 +908,7 @@ pub fn spacing_edits(
             layout.path(end..through - 1, 0);
         }
     }
-    layout.align_drawings();
+    layout.align_drawings(&loop_ends);
     for (start, (end, value)) in layout.changes {
         plan.edits.replace(start..end, value);
     }

@@ -381,6 +381,30 @@ fn format_math_rule<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<std::borrow::Cow<'s, str>, FormatError> {
+    let formatted = format_math_and_stacks(source, kind, config, parsing)?;
+    if config.config.breaks.enabled
+        && config.config.breaks.tikz_paths
+        && formatted.contains('$')
+        && (formatted.contains("\\draw")
+            || formatted.contains("\\path")
+            || formatted.contains("\\fill")
+            || formatted.contains("\\shade")
+            || formatted.contains("\\clip"))
+        && let std::borrow::Cow::Owned(text) = &formatted
+        && let std::borrow::Cow::Owned(output) =
+            super::breaks::recheck_tikz_paths(text, kind, config, parsing)?
+    {
+        return Ok(std::borrow::Cow::Owned(output));
+    }
+    Ok(formatted)
+}
+
+fn format_math_and_stacks<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     if config.config.breaks.enabled
         && config.config.math.wrap == crate::math_layout::MathWrap::Break
         && source.contains("substack")

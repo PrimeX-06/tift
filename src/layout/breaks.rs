@@ -202,6 +202,34 @@ pub(super) fn break_substacks<'s>(
             }
         }
     }
+    render_late_breaks(source, kind, config, parsing, plan)
+}
+
+pub(super) fn recheck_tikz_paths<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+) -> Result<Cow<'s, str>, FormatError> {
+    let parsed = parsing.snapshot(source, true, true)?;
+    let blocks = parsed.blocks.as_deref().expect("TikZ blocks");
+    let mut plan = Boundaries::default();
+    for (pos, mode, before) in
+        crate::tikz::boundaries(source, blocks, config, &parsed.protected, true)
+    {
+        plan.record(pos, mode, before, EditOrigin::TikzPath);
+    }
+    render_late_breaks(source, kind, config, parsing, plan)
+}
+
+fn render_late_breaks<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+    plan: Boundaries<'s>,
+) -> Result<Cow<'s, str>, FormatError> {
+    let parsed = parsing.snapshot(source, true, true)?;
     let local_newlines = (config.config.output.line_ending == LineEnding::Preserve
         && source.contains("\r\n"))
     .then(|| parsed.document.newlines());
@@ -1522,7 +1550,8 @@ impl BreakLayout<'_, '_> {
                 request.origin,
             );
         }
-        for (pos, mode, before) in crate::tikz::boundaries(source, blocks, config, protected) {
+        for (pos, mode, before) in crate::tikz::boundaries(source, blocks, config, protected, false)
+        {
             // Only automatic path boundaries yield to an explicit environment
             // body preserve rule. Explicit path rules are recorded above.
             if before && plan.preserved_path_begins.contains(&pos) {

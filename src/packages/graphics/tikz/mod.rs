@@ -14,6 +14,115 @@ mod graphs;
 mod spacing;
 pub use spacing::spacing_edits;
 
+pub(crate) fn literal_branch(source: &str, case_tail: bool) -> bool {
+    if source.contains(['#', '^'])
+        || source.lines().any(|line| {
+            line.split_once('%')
+                .is_some_and(|(_, comment)| !comment.is_empty())
+        })
+    {
+        return false;
+    }
+    let mut cursor = 0;
+    let mut branches = Vec::new();
+    let mut drawing = false;
+    while cursor < source.len() {
+        cursor = trivia::skip(source, cursor);
+        if cursor == source.len() {
+            break;
+        }
+        let Some((name, end)) = syntax::command_at(source, cursor) else {
+            return false;
+        };
+        match name {
+            "relax" if !drawing => cursor = end,
+            "ifnum" => {
+                let line = source[end..].lines().next().unwrap_or_default();
+                let Some((left, right)) = line.split_once(['=', '<', '>']) else {
+                    return false;
+                };
+                if left.trim().parse::<i32>().is_err()
+                    || right
+                        .trim()
+                        .trim_end_matches(r"\relax")
+                        .trim()
+                        .parse::<i32>()
+                        .is_err()
+                {
+                    return false;
+                }
+                branches.push(false);
+                cursor = end + line.len();
+            }
+            "else" if branches.last() == Some(&false) => {
+                *branches.last_mut().unwrap() = true;
+                cursor = end;
+            }
+            "fi" if branches.pop().is_some() => cursor = end,
+            "or" | "else" if case_tail && branches.is_empty() => cursor = end,
+            _ => {
+                let Some(finish) = literal_drawing(source, name, end) else {
+                    return false;
+                };
+                drawing = true;
+                cursor = finish;
+            }
+        }
+    }
+    drawing && branches.is_empty()
+}
+
+fn literal_drawing(source: &str, name: &str, end: usize) -> Option<usize> {
+    if name == "foreach" {
+        let mut group_end = None;
+        let (_, list) = crate::packages::foreach::path_header(source, end, source.len(), &[])?;
+        let mut body = trivia::skip(source, list.end);
+        if source[body..].starts_with('{') {
+            group_end = Some(tikz_scan::group_end(source, body, source.len(), &[])?);
+            body = trivia::skip(source, body + 1);
+        }
+        let command = syntax::command_at(source, body)?;
+        return literal_path(source, command.0, command.1, end, group_end);
+    }
+    literal_path(source, name, end, end, None)
+}
+
+fn literal_path(
+    source: &str,
+    name: &str,
+    start: usize,
+    header: usize,
+    group_end: Option<usize>,
+) -> Option<usize> {
+    if !matches!(
+        name,
+        "draw" | "fill" | "filldraw" | "path" | "node" | "coordinate" | "clip"
+    ) {
+        return None;
+    }
+    let limit = group_end.map_or(source.len(), |end| end - 1);
+    if start > limit {
+        return None;
+    }
+    let path = statement(source, name, start, limit, &[], &mut Vec::new(), |_| {})?;
+    let body = &source[header..path.end];
+    if !body.matches('$').count().is_multiple_of(2)
+        || !body.match_indices('\\').all(|(pos, _)| {
+            syntax::command_at(body, pos).is_some_and(|(command, _)| {
+                command == name
+                    || matches!(command, "name" | "frac" | "bm" | "sqrt" | "mathrm")
+                    || command.len() == 1 && command.as_bytes()[0].is_ascii_alphabetic()
+            })
+        })
+    {
+        return None;
+    }
+    if let Some(close) = group_end {
+        return (trivia::skip_until(source, path.end, limit) == limit).then_some(close);
+    }
+    Some(path.end)
+}
+
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
     let double = source.as_bytes().get(start + 1) == Some(&b'$');
     let mut cursor = start + 1 + usize::from(double);
@@ -849,16 +958,19 @@ pub fn boundaries<N: BlockName>(
     blocks: &[Block<N>],
     config: &CompiledConfig,
     protected: &[Range<usize>],
+    interior_only: bool,
 ) -> Vec<(usize, BreakMode, bool)> {
     let mut result = Vec::new();
     if !config.config.breaks.enabled {
         return result;
     }
-    result.extend(
-        graphs::boundaries(source, blocks)
-            .into_iter()
-            .map(|pos| (pos, BreakMode::Line, true)),
-    );
+    if !interior_only {
+        result.extend(
+            graphs::boundaries(source, blocks)
+                .into_iter()
+                .map(|pos| (pos, BreakMode::Line, true)),
+        );
+    }
     let matrix_regions = matrix_regions(blocks);
     for block in blocks.iter().filter(|block| {
         block.kind == BlockKind::TikzPath
@@ -872,7 +984,7 @@ pub fn boundaries<N: BlockName>(
             && !syntax::is_protected(block.begin.start, &matrix_regions)
     }) {
         let inline = block.name == "tikz-inline";
-        if !inline {
+        if !inline && !interior_only {
             let before = if block.begin.start > 0
                 && !source.as_bytes()[block.begin.start - 1].is_ascii_whitespace()
             {
@@ -959,7 +1071,13 @@ pub fn boundaries<N: BlockName>(
                 block.end.end,
                 protected,
                 &mut Vec::new(),
-                |pos| result.push((pos, BreakMode::Line, true)),
+                |pos| {
+                    if !source[pos..].starts_with("node")
+                        || !source[block.begin.end..pos].trim_end().ends_with("--")
+                    {
+                        result.push((pos, BreakMode::Line, true));
+                    }
+                },
             );
         }
     }

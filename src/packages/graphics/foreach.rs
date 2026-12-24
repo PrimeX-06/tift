@@ -218,7 +218,7 @@ fn list_boundary(output: &mut String, gap: &str, newline: &str, indent: &str) {
     output.push_str(indent);
 }
 
-fn list_items(
+pub(crate) fn list_items(
     source: &str,
     body: Range<usize>,
     protected: &[Range<usize>],
