@@ -4,19 +4,32 @@
 use crate::syntax;
 use std::{borrow::Cow, collections::HashMap, ops::Range, rc::Rc};
 
+/// Lexical category of a TeX source leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// Control sequence whose name consists of letters.
     Word,
+    /// Control sequence formed by escaping a single nonletter.
     Symbol,
+    /// Opening group delimiter.
     Open,
+    /// Closing group delimiter.
     Close,
+    /// Macro parameter marker.
     Parameter,
+    /// Character with its numeric category code.
     Character(u8),
+    /// Whitespace that supplies a space token.
     Space,
+    /// Source text skipped by the input processor.
     Ignored,
+    /// Physical line ending retained as a separate leaf.
     Newline,
+    /// Comment including its leading marker.
     Comment,
+    /// Opaque text preserved as a single leaf.
     Verbatim,
+    /// Malformed input retained for reconstruction.
     Error,
 }
 
@@ -39,16 +52,23 @@ pub enum SpaceRole {
     CommentEnd,
 }
 
+/// Syntax switches in effect when a leaf was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mode {
+    /// Whether expl3 syntax was active.
     pub expl3: bool,
+    /// Whether `@` was a letter in control words.
     pub at_letter: bool,
 }
 
+/// One leaf of the original input, including its lexical context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
+    /// Half-open byte range in the original source.
     pub range: Range<usize>,
+    /// Lexical category assigned by the reader.
     pub kind: Kind,
+    /// Whether expl3 syntax was active at the start of this leaf.
     pub expl3: bool,
     at_letter: bool,
     code: Option<u8>,
@@ -63,11 +83,13 @@ impl Token {
         self.code
     }
 
+    /// Returns the whitespace interpretation, if any.
     #[must_use]
     pub const fn space_role(&self) -> Option<SpaceRole> {
         self.space
     }
 
+    /// Returns the syntax switches used to read this leaf.
     #[must_use]
     pub const fn mode(&self) -> Mode {
         Mode {
@@ -76,17 +98,20 @@ impl Token {
         }
     }
 
+    /// Slices the original spelling from the source used to build the tree.
     #[must_use]
     pub fn text<'s>(&self, source: &'s str) -> &'s str {
         &source[self.range.clone()]
     }
 
+    /// Returns whether the reader can skip this leaf as trivia.
     #[must_use]
     pub fn trivia(&self) -> bool {
         matches!(self.kind, Kind::Ignored | Kind::Comment | Kind::Newline)
             && self.space != Some(SpaceRole::Paragraph)
     }
 
+    /// Returns the control sequence name without its escape character.
     #[must_use]
     pub fn control<'s>(&self, source: &'s str) -> Option<&'s str> {
         if !matches!(self.kind, Kind::Word | Kind::Symbol) {
@@ -98,34 +123,51 @@ impl Token {
     }
 }
 
+/// Delimiter family that establishes a lexical scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
+    /// Group delimited by characters with category codes 1 and 2.
     Group,
+    /// Group opened by a command such as `\begingroup`.
     Explicit,
 }
 
 /// A lexical group, including its delimiters. Parent points to the outer opener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
+    /// Delimiter family of this scope.
     pub kind: ScopeKind,
+    /// Token index of the opening delimiter.
     pub open: usize,
+    /// Token index of the matching closer, if present.
     pub close: Option<usize>,
+    /// Opening token index of the enclosing scope, if any.
     pub parent: Option<usize>,
 }
 
+/// Reason the lexer recorded a diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
+    /// Escape character at the end of input.
     DanglingEscape,
+    /// Character with the invalid category code.
     InvalidCharacter,
+    /// Closer without a matching opener of this kind.
     UnexpectedClose(ScopeKind),
+    /// Opener without a matching closer of this kind.
     Unclosed(ScopeKind),
+    /// Verbatim input with no closing delimiter.
     UnterminatedVerbatim,
 }
 
+/// Lexical diagnostic tied to a source leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LexError {
+    /// Token index associated with the diagnostic.
     pub index: usize,
+    /// Half-open byte range of the affected source.
     pub range: Range<usize>,
+    /// Reason for the diagnostic.
     pub kind: ErrorKind,
 }
 
@@ -177,8 +219,10 @@ impl Codes {
     }
 }
 
+/// Lossless TeX syntax tree with lexical scopes and diagnostics.
 #[derive(Debug, Default, Clone)]
 pub struct Cst {
+    /// Source leaves in input order, including trivia and malformed text.
     pub tokens: Vec<Token>,
     scopes: Vec<Scope>,
     comments: Vec<usize>,
@@ -192,10 +236,12 @@ impl Cst {
         self.tokens.get(self.index(byte))
     }
 
+    /// Returns the syntax switches for the leaf containing this byte.
     pub fn mode_at(&self, byte: usize) -> Option<Mode> {
         self.token_at(byte).map(Token::mode)
     }
 
+    /// Returns the innermost lexical scope at this byte, if any.
     #[must_use]
     pub fn scope_at(&self, byte: usize) -> Option<&Scope> {
         self.scope(self.index(byte))
@@ -207,6 +253,7 @@ impl Cst {
         self.scopes.get(self.tokens.get(index)?.scope)
     }
 
+    /// Returns lexical scopes in opening order.
     #[must_use]
     pub fn scopes(&self) -> &[Scope] {
         &self.scopes
@@ -223,10 +270,12 @@ impl Cst {
         }
     }
 
+    /// Iterates over comment leaves in source order.
     pub fn comments(&self) -> impl ExactSizeIterator<Item = &Token> {
         self.comments.iter().map(|&index| &self.tokens[index])
     }
 
+    /// Returns the diagnostics collected while lexing.
     #[must_use]
     pub fn errors(&self) -> &[LexError] {
         &self.errors
@@ -238,6 +287,7 @@ impl Cst {
         self.tokens.iter().map(|token| token.text(source)).collect()
     }
 
+    /// Skips trivia and spaces from a byte cursor, capping the result at the byte limit.
     #[must_use]
     pub fn argument_start(&self, cursor: usize, limit: usize) -> Option<usize> {
         let mut i = self.skip(self.index(cursor));
@@ -266,6 +316,7 @@ impl Cst {
         self.tokens.partition_point(|t| t.range.end <= at)
     }
 
+    /// Advances a token index past consecutive trivia leaves.
     pub fn skip(&self, mut i: usize) -> usize {
         while self.tokens.get(i).is_some_and(Token::trivia) {
             i += 1;

@@ -32,20 +32,40 @@ pub enum ArgumentRole {
 /// the corresponding declaration slice of the same source model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
+    /// Root of the document snapshot.
     Document,
+    /// Source preceding the document body.
     Preamble,
+    /// Source outside the active document range.
     Inactive,
+    /// Command definition indexed in the model's declarations.
     Definition(usize),
+    /// Environment definition indexed in the model's declarations.
     EnvironmentDefinition(usize),
+    /// Replacement text stored by a definition.
     Replacement,
+    /// Control sequence binding such as `\let`.
     Binding,
+    /// Structural block classified by its delimiters.
     Structure(BlockKind),
+    /// Indexed branch of a structural block.
     Branch(usize),
+    /// Invocation of a control sequence.
     Call,
-    Argument { slot: usize, role: ArgumentRole },
+    /// Operand of a command or environment.
+    Argument {
+        /// Position in the argument signature.
+        slot: usize,
+        /// Interpretation established by the reader.
+        role: ArgumentRole,
+    },
+    /// Group delimited by TeX grouping characters.
     Group,
+    /// Comment preserved in the source tree.
     Comment,
+    /// Opaque content retained verbatim.
     Literal,
+    /// Malformed region recorded during parsing.
     Error,
 }
 
