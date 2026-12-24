@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- Expand LaTeX3 parsing for structured code, including user-defined commands, xparse signatures, aliases, variants, conditionals, loops, mappings, callbacks, projections, and nested executable bodies. Preserve literal arguments and recover safely when a call cannot be resolved.
-- Improve LaTeX3 formatting of structured code bodies and share the same code-body handling with algorithmic environments. Add `code.body-style` with `latex3`, `inline`, `newline`, and `preserve` modes; the default keeps short bodies inline and moves longer bodies to a new line.
-- Improve project-aware formatting by reusing document-end candidates, declaration protection checkpoints, exported semantic state, and source models across incremental file updates. Handle appended constructed readers and loader boundaries more safely while reducing repeated project scans.
-- Improve syntax handling for xparse space-delimited arguments, constructed commands, temporary catcodes, and verbatim environment declarations. Speed up lookup of special protected ranges in large documents and retain more source context when declarations or readers are incomplete.
+- **Breaking changes:** remove support for `tex-fmt:` directives in TeX and BibTeX. Add `body_style` to Rust's `CodeConfig`, `tikz` to `WhitespaceConfig`, and `fitchproof` to `IndentConfig`.
+- Expand LaTeX3 parsing and formatting for user-defined commands, xparse signatures, variants, nested conditionals, loops, callbacks, and structured code bodies. Add `code.body-style` for LaTeX3 and algorithm2e.
+- Improve mathematical layout with nesting-aware line breaks, operator priorities, aligned formulas, mathtools constructs, and equation alignment inside `\Aboxed`.
+- Expand package-aware layout for tables, proofs, pseudocode, diagrams, lists, and graphics, including longtable, tabularray, nicematrix, struktex, Fitch proofs, PGFPlots, and TikZ.
+- Enable `whitespace.tikz` by default. Normalize TikZ and PGF expression spacing, align path elements, and wrap long paths and option lists.
+- Improve project updates and source analysis by reusing syntax trees and source models, reducing repeated scans, and handling incomplete declarations and constructed commands more safely.
+- Expose TeX and LaTeX syntax trees and macro forwarding in the Rust API.
 
 ## 0.4.0
 

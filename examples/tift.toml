@@ -9,6 +9,7 @@ bibliography-items = true # Indent existing text lines after a standalone \bibit
 beamer-overprint = true # Indent overlay declarations inside overprint.
 beamer-onslide = true # Indent declarative \onslide content in ordinary flat frames.
 algpseudocode = true # Indent matched control flow inside algorithmic environments.
+fitchproof = true # Indent nested Fitch subproofs between paired \open and \close commands.
 
 [indent.rules.document]
 additional = false
@@ -103,6 +104,7 @@ indent = ""
 [whitespace]
 index-page-spacing = false # Use one space after commas in theindex page lists.
 pangu = false # Separate Han characters from adjacent Unicode letters and digits in prose and inline math.
+tikz = true # Normalize spacing in TikZ paths, options and PGF expressions.
 normalize-punctuation = false # Close up prose dashes and directional quotes. Remove one-sided hyphen spacing.
 remove-trailing = true
 before-processing = false

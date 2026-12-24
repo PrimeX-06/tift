@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "tift"
-version = "0.4.2-dev"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "clap",
