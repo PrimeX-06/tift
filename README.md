@@ -45,11 +45,42 @@ You can also pass a bibliography (`references.bib`) or a BibTeX style file (`jou
 
 ## Performance
 
-The [benchmark](https://github.com/PrimeX-06/tift/blob/v0.6.0/performance/authored_works.py) checks 85 files across 18 workloads from 17 pinned repositories. It runs each workload with one worker, includes CLI startup and measures 12 passes after a warm-up. [Results and methodology](https://github.com/PrimeX-06/tift/wiki/Performance)
+tift 0.6.0 checked 85 files from 17 repositories in **4.932 s** per pass across 18 workloads. Single-threaded median times on Windows 11 were **25 ms** for the *Web Scraping with R* slides, **218 ms** for *Think Python* and **814 ms** for ten files from *Roots of Language*.
+
+<details>
+<summary>All 18 results and how to reproduce them</summary>
+
+| LaTeX project | Input files | Median (ms) | Range (ms) |
+| --- | ---: | ---: | ---: |
+| [emcee](https://github.com/dfm/emcee/tree/ff3dc94006167397e4ee2814fea9cb9532caeecc/document) | 1 | 76 | 64–98 |
+| [Lomb–Scargle](https://github.com/jakevdp/PracticalLombScargle/tree/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e) | 1 | 120 | 108–159 |
+| [Tidy Data](https://github.com/hadley/tidy-data/tree/5623c7a302977e8c88f623a08556d5c08e940d8c) | 1 | 186 | 149–212 |
+| [Think Python](https://github.com/AllenDowney/ThinkPython2/tree/cf3d99c002933e1829e4aa89109d2e1dae809de0/book) | 1 | 218 | 196–273 |
+| [lshort-zh-cn](https://github.com/CTeX-org/lshort-zh-cn/tree/3b6fbb2f88f81eb12a405db0988e53702cac10ee/src) | 17 | 870 | 744–1205 |
+| [Roots of Language](https://github.com/langsci/91/tree/bca083ed2f5f30dd4c2d6587366e8e0f649285c3) | 10 | 814 | 696–929 |
+| [Lung tomography thesis](https://github.com/habi/PhD-Thesis/tree/2453f652da5d90887e494d01727e8c3cc474f567) | 10 | 555 | 459–591 |
+| [Web Scraping with R](https://github.com/eduardszoecs/talk_webscrapingr/tree/61587ea5dca920edf0d71ddfc12c9c4bda77b53c) | 1 | 25 | 22–36 |
+| [TeXConf 2022 slides](https://github.com/t-tk/upmendex-package/tree/6850a15281169e1976a2e9dd20fea7fe331052c9/doc/present/src) | 1 | 46 | 36–56 |
+| [Résumé](https://github.com/billryan/resume/tree/eadc3955cf006254dc8f2419e971fbe3f5bab413) | 1 | 52 | 48–61 |
+| [Statistical cookbook](https://github.com/mavam/stat-cookbook/tree/09bd804a5251911088d55f8ce787a991b8b4ba15) | 2 | 261 | 239–350 |
+| [biblatex](https://github.com/plk/biblatex/tree/2fb895dc79f512f88c5febff996c3bae72b9eeb3) | 3 | 728 | 652–1201 |
+| [LaTeX Notes](https://github.com/huangxg/lnotes/tree/9f03c8404663ffa3b5ed4bd9fddafadfc722c8b6/src) | 28 | 731 | 680–923 |
+| [ModernCV](https://github.com/moderncv/moderncv/tree/10c5a416718489d486fe6276b332d48755a98d29) | 3 | 92 | 79–123 |
+| [Better Poster](https://github.com/rafaelbailo/betterposter-latex-template/tree/30baa8ea30da2a75fbcd69b3772071ea87e52648) | 2 | 22 | 19–32 |
+
+| BibTeX bibliography | Input files | Median (ms) | Range (ms) |
+| --- | ---: | ---: | ---: |
+| [Lomb–Scargle references](https://github.com/jakevdp/PracticalLombScargle/blob/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e/PracticalLombScargle.bib) | 1 | 11 | 9–23 |
+| [Grammatical Theory references](https://github.com/langsci/25/blob/59eec1d2f610ef92a57aee8dddba66df82047677/gt.bib) | 1 | 16 | 14–19 |
+| [WALS Online](https://github.com/cldf-datasets/wals/blob/81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd/cldf/sources.bib) | 1 | 34 | 28–41 |
+
+Each row measures one `tift --check --no-cache --no-config --threads 1` invocation in the source project on a Core i9-14900HX. After one warm-up, the script runs 12 passes in varying order. The ranges show the fastest and slowest checks. The total is the median of the 12 per-pass sums. Timings include CLI startup and exclude downloading and unpacking sources.
 
 ```sh
 python performance/authored_works.py --mode formal --tift path/to/tift
 ```
+
+</details>
 
 ## Configuration
 
