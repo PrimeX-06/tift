@@ -38,10 +38,10 @@ pub(super) fn call_mode(source: &str, input: &Input) -> Option<bool> {
     image_mode(&source[start + 1..end - 1])
 }
 
-pub(super) fn setting(source: &str, input: &Input, command: &str) -> Option<bool> {
+pub(super) fn setting(source: &str, input: &Input, command: &str, names: &str) -> Option<bool> {
     match command {
         "usepackage" | "RequirePackage"
-            if input.name.split(',').any(|name| name == "standalone.sty") =>
+            if names.split(',').any(|name| name == "standalone.sty") =>
         {
             call_mode(source, input)
         }

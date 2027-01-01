@@ -2,8 +2,33 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::authoring::Ifdraft;
+
+pub struct PackageLoad<'a> {
+    pub(crate) names: &'a str,
+    pub(crate) options: &'a str,
+    pub(crate) finish: usize,
+}
+
+impl<'a> PackageLoad<'a> {
+    pub(crate) fn read(source: &'a str, end: usize) -> Option<Self> {
+        let mut cursor = crate::trivia::skip(source, end);
+        let mut options = "";
+        if source.as_bytes().get(cursor) == Some(&b'[') {
+            let finish = crate::syntax::balanced_end(source, cursor, b'[', b']')?;
+            options = &source[cursor + 1..finish - 1];
+            cursor = crate::trivia::skip(source, finish);
+        }
+        let finish = crate::syntax::balanced_end(source, cursor, b'{', b'}')?;
+        Some(Self {
+            names: &source[cursor + 1..finish - 1],
+            options,
+            finish,
+        })
+    }
+}
 
 /// Recognizes a package filename after an input command and returns the
 /// package name and the byte offset immediately after the filename.
@@ -18,7 +43,8 @@ pub fn input_package_at(source: &str, end: usize) -> Option<(&'static str, usize
 /// Records the package loads and enclosing environments visible at source offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContextIndex {
-    packages: HashMap<String, Vec<PackageState>>,
+    packages: Option<Arc<HashMap<String, Vec<PackageState>>>>,
+    repeated_loads: bool,
     package_filter: crate::name_filter::NameFilter,
     environments: Vec<EnvironmentChange>,
     stack: Vec<String>,
@@ -56,7 +82,7 @@ impl InvocationContext<'_> {
         if !self.index.package_filter.may_contain(name) {
             return None;
         }
-        let events = self.index.packages.get(name)?;
+        let events = self.index.packages.as_ref()?.get(name)?;
         if let Some(last) = events.last().filter(|last| last.at <= self.at) {
             return last.definite;
         }
@@ -69,7 +95,8 @@ impl InvocationContext<'_> {
             && self
                 .index
                 .packages
-                .get(name)
+                .as_ref()
+                .and_then(|packages| packages.get(name))
                 .is_some_and(|events| events.first().is_some_and(|event| event.at <= self.at))
     }
 
@@ -92,6 +119,43 @@ impl InvocationContext<'_> {
 }
 
 impl ContextIndex {
+    pub(crate) fn forward_snapshot(&self) -> Self {
+        Self {
+            packages: if self.repeated_loads {
+                self.packages.as_ref().map(|packages| {
+                    Arc::new(
+                        packages
+                            .iter()
+                            .map(|(name, events)| {
+                                (name.clone(), events.last().cloned().into_iter().collect())
+                            })
+                            .collect(),
+                    )
+                })
+            } else {
+                self.packages.clone()
+            },
+            repeated_loads: false,
+            package_filter: self.package_filter.clone(),
+            environments: self.environments.last().cloned().into_iter().collect(),
+            stack: self.stack.clone(),
+            imports: self.imports.clone(),
+            todonotes_disabled: self.todonotes_disabled,
+            ifdraft: self.ifdraft.clone(),
+            local_loader_seen: self.local_loader_seen,
+        }
+    }
+
+    pub(crate) fn into_forward_snapshot(mut self) -> Self {
+        if self.repeated_loads {
+            return self.forward_snapshot();
+        }
+        if self.environments.len() > 1 {
+            self.environments = self.environments.pop().into_iter().collect();
+        }
+        self
+    }
+
     fn record_environment(&mut self, at: usize) {
         self.environments.push(EnvironmentChange {
             at,
@@ -121,7 +185,11 @@ impl ContextIndex {
     }
 
     pub(crate) fn project_positions(&mut self, change: &crate::source_document::SourceChange) {
-        for events in self.packages.values_mut() {
+        for events in self
+            .packages
+            .iter_mut()
+            .flat_map(|packages| Arc::make_mut(packages).values_mut())
+        {
             for event in events {
                 event.at = change.position(event.at);
                 event.definite = event.definite.map(|at| change.position(at));
@@ -168,6 +236,7 @@ impl ContextIndex {
     pub(crate) fn export_packages(&self) -> BTreeMap<String, bool> {
         self.packages
             .iter()
+            .flat_map(|packages| packages.iter())
             .filter_map(|(name, events)| {
                 events
                     .last()
@@ -183,11 +252,15 @@ impl ContextIndex {
     }
 
     fn load(&mut self, name: &str, at: usize, certain: bool) {
-        if name == "tex-live-zh-cn" {
-            self.load("tex-live", at, certain);
+        match name {
+            "tex-live-zh-cn" => self.load("tex-live", at, certain),
+            "xurl" => self.load("url", at, certain),
+            _ => {}
         }
         self.package_filter.insert(name);
-        let events = self.packages.entry(name.into()).or_default();
+        let packages = self.packages.get_or_insert_with(Arc::default);
+        let events = Arc::make_mut(packages).entry(name.into()).or_default();
+        self.repeated_loads |= !events.is_empty();
         let definite = if certain {
             Some(at)
         } else {
@@ -274,21 +347,21 @@ impl ContextIndex {
                 | "LoadClass"
                 | "LoadClassWithOptions"
         ) {
-            let mut cursor = crate::trivia::skip(source, end);
-            let mut options = "";
-            if source.as_bytes().get(cursor) == Some(&b'[') {
-                let finish = crate::syntax::balanced_end(source, cursor, b'[', b']')?;
-                options = &source[cursor + 1..finish - 1];
-                cursor = crate::trivia::skip(source, finish);
-            }
-            let finish = crate::syntax::balanced_end(source, cursor, b'{', b'}')?;
-            let package = source[cursor + 1..finish - 1].trim_ascii();
+            let PackageLoad {
+                names,
+                options,
+                finish,
+            } = PackageLoad::read(source, end)?;
+            let package = names.trim_ascii();
             if certain
                 && top_level
                 && !local_loader
                 && matches!(name, "usepackage" | "RequirePackage")
                 && matches!(package, "ifdraft" | "todonotes")
-                && !self.packages.contains_key(package)
+                && self
+                    .packages
+                    .as_ref()
+                    .is_none_or(|packages| !packages.contains_key(package))
                 && original_binding()
             {
                 if package == "ifdraft"
@@ -303,7 +376,7 @@ impl ContextIndex {
                         && !source[..start].contains("\\csname");
                 }
             }
-            for package in source[cursor + 1..finish - 1].split(',').map(str::trim) {
+            for package in names.split(',').map(str::trim) {
                 if !package.is_empty()
                     && package
                         .bytes()

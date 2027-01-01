@@ -17,7 +17,6 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
                     | crate::wrap::WrapMode::Rewrap
             ))
         && (source.contains(r"\institute") || source.contains(r"\epigraph"))
-        && !source.contains("^^")
 }
 
 #[expect(
@@ -31,6 +30,9 @@ pub(super) fn format<'s>(
 ) -> Result<Cow<'s, str>, FormatError> {
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(Cow::Borrowed(source));
+    }
     let model = analysis.model();
     let tokens = model.tokens();
     let overridden = |name: &str| {
@@ -40,16 +42,17 @@ pub(super) fn format<'s>(
             || config.config.arguments.rules.contains_key(name)
     };
     let mut edits = EditPlan::new();
-    let mut depth = 0usize;
-    for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            SourceTokenKind::OpenGroup => depth += 1,
-            SourceTokenKind::CloseGroup => depth = depth.saturating_sub(1),
-            _ => (),
-        }
-        let Some((name @ ("epigraph" | "institute"), end)) = token.control(source) else {
+    for crate::parse_context::Control {
+        token,
+        name,
+        end,
+        depth,
+        index,
+    } in parsed.controls(&analysis)
+    {
+        if !matches!(name, "epigraph" | "institute") {
             continue;
-        };
+        }
         let at = token.span.start;
         let institute = name == "institute";
         let package = if institute { "llncs" } else { "epigraph" };
@@ -115,7 +118,7 @@ pub(super) fn format<'s>(
             || (!multiline
                 && config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && column(&source[at - base.len()..last.end], indent.width)
-                    <= config.config.wrap.columns)
+                    <= config.config.layout.columns)
         {
             continue;
         }

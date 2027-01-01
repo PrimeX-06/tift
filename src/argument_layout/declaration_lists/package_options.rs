@@ -89,7 +89,7 @@ pub(super) fn format(
         || !settings.breaks.enabled
         || mode != crate::argument_layout::ArgumentsMode::Expand
             && (name != "smartdiagramset" && settings.wrap.mode == crate::wrap::WrapMode::Preserve
-                || width(&source[line_start..last.end]) <= settings.wrap.columns)
+                || width(&source[line_start..last.end]) <= settings.layout.columns)
         || last.end > at + line.trim_end_matches(['\r', '\n']).len()
         || !super::super::repeated::known_call(
             source,
@@ -136,11 +136,12 @@ pub(super) fn format(
     }
     let text = super::super::format_key_entries(source, target.clone(), config, newline)?;
     if name == "smartdiagramset"
+        && settings.alignment.enabled
         && custom
             .and_then(|r| r.align_equals)
-            .unwrap_or(settings.arguments.align_equals)
+            .unwrap_or_else(|| settings.align_equals())
         && let Some(aligned) =
-            super::super::align_group_equals(&text, config, Some(settings.wrap.columns), Some(0))
+            super::super::align_group_equals(&text, config, Some(settings.layout.columns), Some(0))
     {
         return Some((target.clone(), aligned));
     }

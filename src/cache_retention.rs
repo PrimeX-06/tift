@@ -6,8 +6,6 @@ use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fs2::FileExt;
-
 const LIMIT: u64 = 1 << 30;
 const DAY: u64 = 86400;
 const STATE: &str = ".tift-retention-v1";
@@ -98,10 +96,10 @@ pub enum LockMode {
 pub fn lock(path: &Path, mode: LockMode) -> io::Result<File> {
     let file = control(path)?;
     match mode {
-        LockMode::Shared => FileExt::lock_shared(&file)?,
-        LockMode::TryShared => FileExt::try_lock_shared(&file)?,
-        LockMode::Exclusive => FileExt::lock_exclusive(&file)?,
-        LockMode::TryExclusive => FileExt::try_lock_exclusive(&file)?,
+        LockMode::Shared => file.lock_shared()?,
+        LockMode::TryShared => file.try_lock_shared()?,
+        LockMode::Exclusive => file.lock()?,
+        LockMode::TryExclusive => file.try_lock()?,
     }
     Ok(file)
 }
@@ -308,9 +306,9 @@ fn remove(
     report: &mut Report,
     clear: bool,
 ) -> io::Result<()> {
-    FileExt::lock_exclusive(gate)?;
+    gate.lock()?;
     let result = remove_locked(key, candidate, report, clear);
-    FileExt::unlock(gate)?;
+    gate.unlock()?;
     result
 }
 
@@ -335,7 +333,7 @@ fn remove_locked(
         }
         match lock(&path, LockMode::TryExclusive) {
             Ok(file) => guards.push(file),
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 report.active += 1;
                 return Ok(());
             }

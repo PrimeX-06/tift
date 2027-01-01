@@ -1,7 +1,7 @@
 //! Prefer boundaries between complete relations to breaks inside either
 //! relation.
 
-use super::{Atom, BreakLayout, DelimiterRole, MathClass};
+use super::{Atom, BreakLayout, DelimiterRole, MathClass, MathSkip};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
@@ -201,6 +201,17 @@ pub(super) fn layout(
         return None;
     }
     let parts = top_level(source, atoms)?;
+    let mut previous_skip = false;
+    for part in &parts {
+        let spacing = atoms[part.atom].spacing;
+        let skip = spacing != MathSkip::None;
+        if skip && (previous_skip || spacing.wide() && !part.separator())
+            || !skip && matches!(part.text, "\\quad" | "\\qquad")
+        {
+            return None;
+        }
+        previous_skip = skip;
+    }
     let relations = parts
         .iter()
         .enumerate()
@@ -241,7 +252,7 @@ pub(super) fn layout(
     for (end, hard_break, suffix) in cuts {
         let clause = &atoms[start..end];
         let range = clause[0].range.start..clause.last()?.range.end;
-        let flat = super::flat_piece(source, clause, &range)?;
+        let flat = super::flat_piece(source, clause, &range, layout)?;
         let size = UnicodeWidthStr::width(flat.as_ref());
         let seam = if start == 0 {
             ""

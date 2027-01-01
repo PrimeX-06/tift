@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::code_layout::{self, Opaque};
+use crate::code_layout::{self, Expl3Mode, Opaque};
 use crate::config::{FinalNewline, SpecialRule};
 use crate::source_model::SourceModel;
 use crate::wrap::{self, Stage};
@@ -14,8 +14,8 @@ pub fn format_docstrip(
     config: &CompiledConfig,
 ) -> Result<FormatOutput, FormatError> {
     let mut protection = config.config.fragment_settings(Vec::new());
-    if config.config.code.expl3 {
-        protection.protect.expl3 = false;
+    if config.config.code.expl3 == Expl3Mode::Format {
+        protection.code.expl3 = Expl3Mode::Normal;
     }
     let (mut ranges, diagnostics) = if kind == FileKind::Dtx {
         dtx_protection(source, &protection, config)?
@@ -36,14 +36,15 @@ pub fn format_docstrip(
     // file. Only the enclosing document can apply its final-newline policy.
     settings.output.final_newline = FinalNewline::Preserve;
     settings.code.algorithm2e = false;
-    settings.code.expl3 = false;
+    if config.config.code.expl3.protected() {
+        settings.code.expl3 = Expl3Mode::Preserve;
+    }
     // Size documentation alignment columns after applying the requested math spacing.
     settings.math.enabled = kind == FileKind::Dtx && config.config.math.enabled;
     settings.math.wrap = crate::math_layout::MathWrap::Preserve;
     settings.wrap.mode = crate::wrap::WrapMode::Preserve;
-    settings.wrap.collapse_spaces = false;
+    settings.whitespace.collapse_spaces = false;
     settings.sentences.enabled = false;
-    settings.protect.expl3 = true;
     settings.replacements.clear();
     settings
         .syntax
@@ -548,7 +549,7 @@ pub fn format_documentation(source: &str, config: &CompiledConfig) -> Result<Str
     }
     let (merged, _) = dtx_protection(source, &config.config, config)?;
     let mut prose_config = config.config.clone();
-    prose_config.wrap.columns = prose_config.wrap.columns.saturating_sub(2).max(1);
+    prose_config.layout.columns = prose_config.layout.columns.saturating_sub(2).max(1);
     // Only the display-column budget differs; validated patterns remain shared.
     let prose_config = CompiledConfig {
         config: prose_config,

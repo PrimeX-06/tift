@@ -101,7 +101,7 @@ pub fn context_command_data_ranges(
 
 /// Record changed visual/science environment and command bindings, preserving
 /// TeX scope recovery. The built-in command and environment names are disjoint.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Overrides {
     active: HashSet<String>,
     scopes: Vec<Vec<(String, bool)>>,

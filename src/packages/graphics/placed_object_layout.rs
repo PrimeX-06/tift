@@ -42,6 +42,12 @@ fn coordinate_end(source: &str, start: usize) -> Option<usize> {
     Some(source.len() - tail.len())
 }
 
+pub fn put_body(source: &str, end: usize) -> Option<std::ops::Range<usize>> {
+    let after_coordinates = object_end(source, end, "c")?;
+    let start = trivia::header_trivia_end(source, after_coordinates, source.len())?;
+    Some(start..syntax::balanced_end(source, start, b'{', b'}')?)
+}
+
 pub fn sibling_end(
     source: &str,
     _at: usize,

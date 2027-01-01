@@ -1,13 +1,28 @@
-//! Source alignment for the labelled items of each description environment.
+//! Source alignment for explicit item labels in recognized lists.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::edit_plan::{EditPlan, RuleEdits};
+use crate::edit_plan::{EditPlan, LayoutBatch, RuleEdits};
 use crate::parse_context::ParseContext;
 use crate::syntax::{self, BlockKind, SharedBlock};
 use crate::wrap::{self, LabelMode};
 use crate::{CompiledConfig, FormatError};
+
+const NEXT_LINE: &str = "style=nextline";
+
+pub fn list_candidates(source: &str, config: &CompiledConfig, batch: &LayoutBatch) -> bool {
+    let lists = &config.config.lists;
+    source.contains(r"\item")
+        && source.contains('[')
+        && (lists.labels != LabelMode::Inline
+            || lists
+                .rules
+                .values()
+                .any(|rule| rule.labels.is_some_and(|mode| mode != LabelMode::Inline))
+            || source.contains(NEXT_LINE)
+            || batch.may_form_word(source))
+}
 
 struct Item<'a> {
     indent: &'a str,
@@ -57,23 +72,24 @@ pub fn list_edits(
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
     let parsed = parsing.snapshot(source, false, true)?;
-    let blocks = parsed.blocks.as_deref().expect("description list blocks");
+    let blocks = parsed.blocks.as_deref().expect("list item blocks");
     let tab_width = config.config.indent.width;
     let mut lists = BTreeMap::<usize, (Vec<Item<'_>>, bool)>::new();
     let mut plan = RuleEdits::default();
     let mut opaque = parsed.protected.clone();
     let analysis = parsed.analysis(&config.config);
-    let supported = |block: &SharedBlock| supported_list(block, &analysis, config);
-    for (block_index, block) in blocks.iter().enumerate() {
-        if block.kind == BlockKind::Environment && supported(block) {
-            let start = source[..block.begin.start]
-                .rfind('\n')
-                .map_or(0, |at| at + 1);
-            plan.reads.push(start..block.end.end);
-            if enumitem_nextline(source, block, &analysis) {
-                lists.entry(block_index).or_default().1 = true;
-            }
-        }
+    if analysis.declared_commands().contains("item")
+        || config.config.syntax.commands.contains_key("item")
+        || config
+            .config
+            .protect
+            .commands
+            .iter()
+            .any(|name| name == "item")
+    {
+        return Ok(plan);
+    }
+    for block in blocks {
         if matches!(
             block.kind,
             BlockKind::Group
@@ -85,14 +101,21 @@ pub fn list_edits(
         {
             opaque.push(block.begin.start..block.end.end);
         }
+        // The structural parser already resolves built-in, configured and inferred lists.
         if block.kind == BlockKind::Item
             && block.name == "item"
             && let Some(parent) = block.parent
             && blocks[parent].kind == BlockKind::Environment
-            && supported(&blocks[parent])
             && let Some(item) = item(source, block, tab_width)
+            && !syntax::overlaps(&(block.begin.start..item.gap.end), &parsed.protected)
         {
-            lists.entry(parent).or_default().0.push(item);
+            let list = lists.entry(parent).or_insert_with(|| {
+                let env = &blocks[parent];
+                let start = syntax::line_start(source, env.begin.start);
+                plan.reads.push(start..env.end.end);
+                (Vec::new(), enumitem_nextline(source, env, &analysis))
+            });
+            list.0.push(item);
         }
     }
     let opaque = crate::code_layout::merged(opaque);
@@ -102,15 +125,23 @@ pub fn list_edits(
         "\n"
     };
     let unit = config.config.indent.unit("item", "item");
-    let mode = config.config.wrap.description_mode;
+    let settings = &config.config.lists;
     let edits = &mut plan.edits;
-    let columns = config.config.wrap.columns;
-    for (items, nextline) in lists.values() {
+    let columns = config.config.layout.columns;
+    for (parent, (items, nextline)) in lists {
+        let mode = settings
+            .rules
+            .get(blocks[parent].name.as_str())
+            .and_then(|rule| rule.labels)
+            .unwrap_or(settings.labels);
+        if mode == LabelMode::Inline && !nextline {
+            continue;
+        }
         let fits = |item: &Item<'_>| {
             let indent = wrap::display_width(item.indent, 0, tab_width);
             item.label_width < columns.saturating_sub(indent) / 2
         };
-        let common = (mode == LabelMode::Auto)
+        let common = (mode == LabelMode::Auto && config.config.alignment.enabled)
             .then(|| {
                 items
                     .iter()
@@ -119,16 +150,19 @@ pub fn list_edits(
                     .max()
             })
             .flatten();
-        if mode == LabelMode::Inline && !nextline {
-            continue;
-        }
-        for item in items {
-            let mut hanging = common.map_or_else(
+        for item in &items {
+            let original_gap = &source[item.gap.clone()];
+            let mut inline_width = (mode == LabelMode::Auto
+                && !nextline
+                && !original_gap.contains('\n')
+                && fits(item))
+            .then_some(common.unwrap_or(item.label_width + 1));
+            let body_width = common.or(inline_width);
+            let mut hanging = body_width.map_or_else(
                 || format!("{}{}", item.indent, unit),
                 |width| format!("{}{}", item.indent, " ".repeat(width)),
             );
-            let mut inline_width = common.filter(|_| fits(item));
-            if mode == LabelMode::Auto
+            if body_width.is_some()
                 && let Some(word) = source[item.gap.end..item.body_end]
                     .split_ascii_whitespace()
                     .next()
@@ -139,18 +173,10 @@ pub fn list_edits(
                     inline_width = None;
                 }
             }
-            let original_gap = &source[item.gap.clone()];
-            let gap = if *nextline {
-                format!("{newline}{hanging}")
-            } else {
-                match (mode, inline_width) {
-                    (LabelMode::Inline, _) => " ".to_owned(),
-                    (LabelMode::Auto, Some(width)) if !original_gap.contains('\n') => {
-                        " ".repeat(width - item.label_width)
-                    }
-                    (LabelMode::Hanging | LabelMode::Auto, _) => format!("{newline}{hanging}"),
-                }
-            };
+            let gap = inline_width.map_or_else(
+                || format!("{newline}{hanging}"),
+                |width| " ".repeat(width - item.label_width),
+            );
             if gap != original_gap {
                 edits.replace(item.gap.clone(), gap);
             }
@@ -184,7 +210,7 @@ fn enumitem_nextline(
             return false;
         };
         let options = &header[start + 1..end - 1];
-        if top_level_options(options).any(|option| option.trim() == "style=nextline") {
+        if top_level_options(options).any(|option| option.trim() == NEXT_LINE) {
             return true;
         }
         cursor = end;
@@ -210,27 +236,6 @@ fn top_level_options(options: &str) -> impl Iterator<Item = &str> {
     }
     parts.push(&options[start..]);
     parts.into_iter()
-}
-
-fn supported_list(
-    block: &SharedBlock,
-    analysis: &crate::source_analysis::SourceAnalysis<'_>,
-    config: &CompiledConfig,
-) -> bool {
-    block.name == "description"
-        || (matches!(block.name.as_str(), "compactdesc" | "asparadesc")
-            && !analysis
-                .declared_environments()
-                .contains(block.name.as_str())
-            && !config
-                .config
-                .syntax
-                .environment_arguments
-                .contains_key(block.name.as_str())
-            && analysis
-                .model()
-                .invocation_context_at(block.begin.start)
-                .has_package("paralist"))
 }
 
 fn indent_body(

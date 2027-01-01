@@ -1,7 +1,7 @@
 //! Scoped conditional meanings, numeric operands and inactive-branch
 //! boundaries.
 
-use std::collections::HashMap;
+use super::reader_state::BindingPages;
 use std::ops::Range;
 
 use crate::Config;
@@ -57,7 +57,7 @@ pub(super) enum ConditionalMeaning {
     Ordinary,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ConditionalBindings {
     scopes: Vec<ConditionalBindingScope>,
     names: crate::name_filter::NameFilter,
@@ -65,9 +65,27 @@ pub(super) struct ConditionalBindings {
     global: bool,
 }
 
+#[derive(Clone)]
 struct ConditionalBindingScope {
     depth: usize,
-    values: HashMap<String, ConditionalMeaning>,
+    values: BindingPages<ConditionalBinding>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConditionalBinding {
+    Meaning(ConditionalMeaning),
+    Switch,
+}
+
+pub fn switch_name(name: &str) -> bool {
+    name.strip_prefix("if").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem.len() <= 128
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || byte == b'@')
+            && !syntax::builtin_condition_command(name)
+    })
 }
 
 impl ConditionalBindings {
@@ -77,15 +95,24 @@ impl ConditionalBindings {
 
     pub(super) fn meaning(&self, name: &str, config: &Config) -> ConditionalMeaning {
         let name = canonical_condition_control(name);
-        if self.names.may_contain(name)
-            && let Some(meaning) = self
-                .scopes
-                .iter()
-                .rev()
-                .find_map(|scope| scope.values.get(name))
-        {
-            return *meaning;
+        match self.binding(name) {
+            Some((ConditionalBinding::Meaning(meaning), _)) => meaning,
+            Some((ConditionalBinding::Switch, _)) => ConditionalMeaning::Other,
+            None => Self::builtin_meaning(name, config),
         }
+    }
+
+    fn binding(&self, name: &str) -> Option<(ConditionalBinding, usize)> {
+        if !self.names.may_contain(name) {
+            return None;
+        }
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.values.get(name).map(|value| (*value, scope.depth)))
+    }
+
+    fn builtin_meaning(name: &str, config: &Config) -> ConditionalMeaning {
         match name {
             "iffalse" | "if_false:" => ConditionalMeaning::False,
             "iftrue" | "if_true:" => ConditionalMeaning::True,
@@ -100,12 +127,64 @@ impl ConditionalBindings {
     }
 
     pub(super) fn assigned(&self, name: &str) -> bool {
-        self.names.may_contain(name)
-            && self
-                .scopes
-                .iter()
-                .rev()
-                .any(|scope| scope.values.contains_key(name))
+        self.binding(name).is_some()
+    }
+
+    pub(super) fn declare_switch(&mut self, name: &str) {
+        self.bind(name, ConditionalBinding::Switch, false);
+    }
+
+    fn is_switch(&self, name: &str) -> bool {
+        name.starts_with("if")
+            && matches!(self.binding(name), Some((ConditionalBinding::Switch, _)))
+    }
+
+    pub(super) fn proven_switch_read(
+        &self,
+        source: &str,
+        name: &str,
+        end: usize,
+        visible: impl Fn(&str) -> bool,
+    ) -> bool {
+        if self.is_switch(name) {
+            return !self.global && visible(name);
+        }
+        let (setter, global) = if name == "global" {
+            if self.global || self.assigned(name) || !visible(name) {
+                return false;
+            }
+            let Some((setter, _)) = syntax::command_at(source, syntax::skip_space(source, end))
+            else {
+                return false;
+            };
+            (setter, true)
+        } else {
+            (name, self.global)
+        };
+        if !self.switch_assignment(setter, global) {
+            return false;
+        }
+        let value = if setter.ends_with("true") {
+            "iftrue"
+        } else {
+            "iffalse"
+        };
+        [setter, "let", value]
+            .into_iter()
+            .all(|key| !self.assigned(key) && visible(key))
+    }
+
+    fn switch_assignment(&self, name: &str, global: bool) -> bool {
+        let Some(stem) = name
+            .strip_suffix("true")
+            .or_else(|| name.strip_suffix("false"))
+        else {
+            return false;
+        };
+        if stem.is_empty() || stem.len() > 128 || stem.starts_with("if") {
+            return false;
+        }
+        matches!(self.binding(&format!("if{stem}")), Some((ConditionalBinding::Switch, depth)) if !global || depth == 0)
     }
 
     pub(super) const fn enter(&mut self) {
@@ -124,6 +203,10 @@ impl ConditionalBindings {
     }
 
     pub(super) fn assign(&mut self, name: &str, meaning: ConditionalMeaning, global: bool) {
+        self.bind(name, ConditionalBinding::Meaning(meaning), global);
+    }
+
+    fn bind(&mut self, name: &str, meaning: ConditionalBinding, global: bool) {
         self.names.insert(name);
         let depth = if global { 0 } else { self.depth };
         let scope = if global {
@@ -137,7 +220,7 @@ impl ConditionalBindings {
                     0,
                     ConditionalBindingScope {
                         depth,
-                        values: HashMap::new(),
+                        values: BindingPages::default(),
                     },
                 );
             }
@@ -146,15 +229,13 @@ impl ConditionalBindings {
             if self.scopes.last().is_none_or(|scope| scope.depth != depth) {
                 self.scopes.push(ConditionalBindingScope {
                     depth,
-                    values: HashMap::new(),
+                    values: BindingPages::default(),
                 });
             }
             &mut self.scopes.last_mut().expect("binding scope").values
         };
-        if let Some(value) = scope.get_mut(name) {
-            *value = meaning;
-        } else {
-            scope.insert(name.into(), meaning);
+        if scope.get(name) != Some(&meaning) {
+            *scope.get_or_insert(name, meaning) = meaning;
         }
     }
 
@@ -266,6 +347,82 @@ pub(super) fn canonical_condition_control(name: &str) -> &str {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Default)]
+pub struct LoaderBranches {
+    stack: Vec<Option<bool>>,
+    inherited: usize,
+    unless: Option<(usize, bool)>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl LoaderBranches {
+    pub(crate) fn restore(&mut self, stack: &[Option<bool>]) {
+        stack.clone_into(&mut self.stack);
+        self.inherited = self.stack.len();
+    }
+
+    pub(crate) fn control(command: &str, config: &Config) -> bool {
+        ConditionalBindings::builtin_meaning(canonical_condition_control(command), config)
+            != ConditionalMeaning::Ordinary
+    }
+
+    pub(crate) fn observe(&mut self, source: &str, command: &str, end: usize, config: &Config) {
+        let name = canonical_condition_control(command);
+        let meaning = ConditionalBindings::builtin_meaning(name, config);
+        let unless = self
+            .unless
+            .take()
+            .filter(|(at, _)| *at == end - command.len() - 1);
+        if meaning == ConditionalMeaning::Ordinary {
+            return;
+        }
+        let rebound = config.syntax.commands.contains_key(name)
+            || (name != command && config.syntax.commands.contains_key(command));
+        match meaning {
+            ConditionalMeaning::Unless => {
+                self.unless = Some((syntax::skip_trivia(source, end), rebound));
+            }
+            ConditionalMeaning::Fi if !rebound => {
+                self.stack.pop();
+                self.inherited = self.inherited.min(self.stack.len());
+            }
+            ConditionalMeaning::Else | ConditionalMeaning::Fi | ConditionalMeaning::Or => {
+                if let Some(active) = self.stack.last_mut() {
+                    *active = active.and_then(|value| {
+                        (!rebound && meaning == ConditionalMeaning::Else).then_some(!value)
+                    });
+                }
+            }
+            ConditionalMeaning::True | ConditionalMeaning::False => {
+                let known = !rebound && !unless.is_some_and(|(_, changed)| changed);
+                self.stack.push(
+                    known.then_some((meaning == ConditionalMeaning::True) != unless.is_some()),
+                );
+            }
+            ConditionalMeaning::Case | ConditionalMeaning::Other => self.stack.push(None),
+            ConditionalMeaning::Ordinary => (),
+        }
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        self.stack.len() == self.inherited && self.stack.iter().all(|branch| *branch == Some(true))
+    }
+
+    pub(crate) const fn inherited(&self) -> usize {
+        self.inherited
+    }
+
+    pub(crate) fn copy_stack(&self, target: &mut Vec<Option<bool>>) {
+        target.clone_from(&self.stack);
+    }
+
+    pub(crate) fn finish(self) -> Vec<Option<bool>> {
+        self.stack
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ActiveCondition {
     pub(super) start: usize,
     pub(super) meaning: ConditionalMeaning,
@@ -290,24 +447,14 @@ pub(super) fn literal_integer(source: &str, start: usize) -> Option<(i64, usize)
         let escaped = source.as_bytes().get(cursor) == Some(&b'\\');
         let character = cursor + usize::from(escaped);
         let value = if source.get(character..)?.starts_with("^^") {
-            let first = *source.as_bytes().get(character + 2)?;
-            let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-            let (value, finish) = if hex(first)
-                && source
-                    .as_bytes()
-                    .get(character + 3)
-                    .copied()
-                    .is_some_and(hex)
-            {
-                (
-                    u8::from_str_radix(&source[character + 2..character + 4], 16).ok()?,
-                    character + 4,
-                )
-            } else if first.is_ascii() && !matches!(first, b'\r' | b'\n' | b'^') {
-                (first ^ 64, character + 3)
-            } else {
-                return None;
-            };
+            let (value, finish) = crate::source::character_reader::read_sequence(
+                source,
+                character,
+                source.len(),
+                crate::config::EngineProfile::Common,
+                || None,
+            )
+            .ok()?;
             if escaped
                 && value.is_ascii_alphabetic()
                 && source
@@ -318,7 +465,7 @@ pub(super) fn literal_integer(source: &str, start: usize) -> Option<(i64, usize)
                 return None;
             }
             cursor = finish;
-            i64::from(value)
+            i64::from(u32::from(value))
         } else if escaped {
             let (name, end) = syntax::command_at(source, cursor)?;
             if name.chars().count() != 1 {
@@ -707,15 +854,13 @@ pub(super) fn dead_branch_needs_protection(
                     return true;
                 }
             }
-            TokenKind::BeginEnvironment => {
-                let (name, _, _) =
-                    syntax::env_at(text, token.span.start).expect("environment token");
-                stack.push(Scope::Environment(name));
-            }
-            TokenKind::EndEnvironment => {
-                let (name, _, _) =
-                    syntax::env_at(text, token.span.start).expect("environment token");
-                if stack.pop() != Some(Scope::Environment(name)) {
+            TokenKind::BeginEnvironment | TokenKind::EndEnvironment => {
+                let Some((name, begin, _)) = token.environment_at(text) else {
+                    return true;
+                };
+                if begin {
+                    stack.push(Scope::Environment(name));
+                } else if stack.pop() != Some(Scope::Environment(name)) {
                     return true;
                 }
             }

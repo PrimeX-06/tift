@@ -8,6 +8,7 @@ use std::ops::Range;
 
 mod numbered;
 mod package_continuations;
+mod preamble;
 mod struktex;
 
 #[expect(
@@ -25,16 +26,9 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let parsed = parsing.snapshot(source, true, true)?;
     let protected = &parsed.protected;
     let argument_literals = if arguments.is_empty() {
-        Vec::new()
+        &[][..]
     } else {
-        let analysis = parsed.analysis(&config.config);
-        crate::argument_layout::literal_argument_ranges(
-            source,
-            config,
-            protected,
-            analysis.declared_commands(),
-            analysis.model().tokens(),
-        )
+        parsed.literal_arguments(config)
     };
     let original_blocks = parsed.blocks.as_ref().expect("parsed structure");
     let (mut projected_blocks, configuration_ranges) =
@@ -164,7 +158,7 @@ pub(super) fn indent_with_argument_ranges<'s>(
     let filecontents = layout.filecontents();
     let scope = LineScope {
         arguments,
-        argument_literals: &argument_literals,
+        argument_literals,
         preamble_end,
         filecontents: &filecontents,
         algorithm_lines: &algorithm_lines,
@@ -195,10 +189,7 @@ fn namespace_ranges(
     }
     let analysis = parsed.analysis(&config.config);
     let mut ranges = crate::argument_layout::namespace::namespace_indent_ranges(
-        source,
-        config,
-        &parsed.protected,
-        &analysis,
+        source, config, parsed, &analysis,
     );
     crate::ranges::merge_ranges(&mut ranges);
     ranges
@@ -459,7 +450,7 @@ impl<'a> IndentLayout<'a> {
         let spaces = self.spaces;
         let markers = [
             (
-                indent.beamer_columns && source.contains(r"\column"),
+                config.config.beamer.indent_for("columns") && source.contains(r"\column"),
                 IndentMarker {
                     command: "column",
                     environment: "columns",
@@ -468,7 +459,9 @@ impl<'a> IndentLayout<'a> {
                 },
             ),
             (
-                indent.pgfplots_panels && source.contains(r"\nextgroupplot"),
+                config.config.tikz.enabled
+                    && config.config.tikz.pgfplots.indent_panels
+                    && source.contains(r"\nextgroupplot"),
                 IndentMarker {
                     command: "nextgroupplot",
                     environment: "groupplot",
@@ -486,7 +479,7 @@ impl<'a> IndentLayout<'a> {
                 },
             ),
             (
-                indent.beamer_overprint && source.contains(r"\onslide"),
+                config.config.beamer.indent_for("overprint") && source.contains(r"\onslide"),
                 IndentMarker {
                     command: "onslide",
                     environment: "overprint",
@@ -540,10 +533,10 @@ impl<'a> IndentLayout<'a> {
         let blocks = self.blocks;
         let indent = &config.config.indent;
         let spaces = self.spaces;
-        if indent.beamer_onslide && source.contains(r"\onslide") {
+        if config.config.beamer.indent_for("onslide") && source.contains(r"\onslide") {
             let analysis = parsed.analysis(&config.config);
             if analysis.model().document_class() == Some("beamer")
-                && !source.contains("^^")
+                && !analysis.has_translation_risk()
                 && ["onslide", "frame", "endframe"].iter().all(|name| {
                     !analysis.declared_commands().contains(*name)
                         && !config.config.syntax.commands.contains_key(*name)
@@ -647,7 +640,26 @@ impl<'a> IndentLayout<'a> {
     ) -> Result<(), FormatError> {
         let blocks = self.blocks;
         let configuration_ranges = self.configuration_ranges;
+        // An unnamed TikZ matrix can also be parsed as a mandatory argument.
+        let matrix_arguments = std::cell::LazyCell::new(|| {
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.kind == BlockKind::MandatoryArgument
+                        && matches!(block.name.as_str(), "matrix" | "node")
+                })
+                .map(|block| &block.body)
+                .collect::<std::collections::HashSet<_>>()
+        });
         for (i, block) in blocks.iter().enumerate() {
+            if block.kind == BlockKind::TikzPath
+                && block.name == "tikz-matrix-body"
+                && self.config.config.tikz_spacing()
+                && self.config.config.breaks.enabled
+                && matrix_arguments.contains(&block.body)
+            {
+                continue;
+            }
             if i < self.original_count
                 && configuration_ranges
                     .get(
@@ -725,7 +737,7 @@ impl<'a> IndentLayout<'a> {
     fn preamble_end(&self, kind: FileKind) -> Option<usize> {
         let blocks = self.blocks;
         let config = self.config;
-        if matches!(kind, FileKind::Tex | FileKind::Tikz) && !config.config.indent.preamble {
+        if matches!(kind, FileKind::Tex | FileKind::Tikz) && !config.config.preamble.indent {
             blocks
                 .iter()
                 .filter(|b| {
@@ -760,6 +772,48 @@ impl<'a> IndentLayout<'a> {
         filecontents
     }
 
+    fn preserve_line(
+        &self,
+        scope: &LineScope<'_>,
+        cursor: &IndentCursor<'_>,
+        offset: usize,
+        first: usize,
+        line: &str,
+        algorithm_depth: Option<usize>,
+    ) -> bool {
+        let protected = self.protected;
+        let in_protected = protected
+            .get(protected.partition_point(|range| range.end <= offset))
+            .filter(|range| {
+                range.start <= offset
+                    || range.start == first
+                        && syntax::env_at(self.source, first).is_some_and(|(_, begin, _)| begin)
+            })
+            .is_some_and(|range| range.start < offset || self.source[range.clone()].contains('\n'));
+        let literals = scope.argument_literals;
+        let in_argument_literal = literals
+            .get(literals.partition_point(|range| range.end <= offset))
+            .is_some_and(|range| range.start < offset);
+        let configuration = self.configuration_ranges;
+        let in_configuration = configuration
+            .get(configuration.partition_point(|range| range.end <= first))
+            .is_some_and(|range| range.contains(&first));
+        in_protected && !in_configuration && algorithm_depth.is_none()
+            || in_argument_literal
+            || line.contains('\u{3000}')
+                && line.split('&').any(|cell| {
+                    let text = cell.trim_ascii();
+                    text.starts_with('\u{3000}') || text.ends_with('\u{3000}')
+                })
+                && cursor.active.keys().any(|&index| {
+                    self.blocks.get(index).is_some_and(|block| {
+                        block.kind == BlockKind::Environment
+                            && crate::packages::tables::is_table(&block.name)
+                    })
+                })
+            || in_configuration && line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+    }
+
     fn line_edits(
         &self,
         parsed: &ParsedText,
@@ -768,58 +822,46 @@ impl<'a> IndentLayout<'a> {
     ) -> EditPlan<'static> {
         let source = self.source;
         let protected = self.protected;
-        let configuration_ranges = self.configuration_ranges;
         let config = self.config;
         let arguments = scope.arguments;
-        let argument_literals = scope.argument_literals;
-        let preamble_end = scope.preamble_end;
-        let filecontents = scope.filecontents;
-        let algorithm_lines = scope.algorithm_lines;
         let mut edits = crate::edit_plan::EditPlan::new();
+        let preamble_lines = if arguments.is_empty() {
+            preamble::normalized_lines(source, config, parsed)
+        } else {
+            BTreeMap::new()
+        };
         for (range, replacement) in scope.package_splits {
             edits.replace(range.clone(), replacement.clone());
         }
         let mut cursor = IndentCursor::default();
         let mut blanks = 0usize;
         let mut resolved_package_columns = BTreeMap::new();
+        let page_styles = preamble::page_style_bodies(
+            source,
+            &config.config,
+            parsed,
+            scope.preamble_end.unwrap_or_default(),
+        );
         for (offset, line) in parsed.document.lines() {
             let start = line.len() - line.trim_start_matches([' ', '\t']).len();
             let first = offset + start;
             cursor.advance(first, events);
-            // Argument expansion owns only its changed groups. Other lines may
-            // already carry mathematical continuation or alignment indentation.
-            if !arguments.is_empty()
-                && arguments
-                    .get(arguments.partition_point(|argument| argument.end <= first))
-                    .is_none_or(|argument| first < argument.start)
-            {
+            if let Some(replacement) = preamble_lines.get(&offset) {
+                if line != replacement {
+                    edits.replace(offset..offset + line.len(), replacement.clone());
+                }
                 continue;
             }
-            let protected_index = protected.partition_point(|r| r.end <= offset);
-            let in_protected = protected
-                .get(protected_index)
-                .filter(|r| r.start <= offset)
-                .is_some_and(|r| r.start < offset || source[r.clone()].contains('\n'));
-            let in_argument_literal = argument_literals
-                .get(argument_literals.partition_point(|r| r.end <= offset))
-                .is_some_and(|r| r.start < offset);
-            let in_preamble = preamble_end.is_some_and(|end| first < end)
-                && !syntax::is_protected(first, filecontents);
-            let preamble_argument = in_preamble
-                .then(|| {
-                    arguments
-                        .get(arguments.partition_point(|argument| argument.end <= first))
-                        .filter(|argument| argument.contains(&first))
-                })
-                .flatten();
-            let in_configuration = configuration_ranges
-                .get(configuration_ranges.partition_point(|range| range.end <= first))
-                .is_some_and(|range| range.contains(&first));
-            let algorithm_depth = algorithm_lines.get(&first).copied();
-            if in_protected && !in_configuration && algorithm_depth.is_none()
-                || in_argument_literal
-                || in_configuration && line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
-            {
+            // Argument expansion owns only its changed groups. Other lines may
+            // already carry mathematical continuation or alignment indentation.
+            let argument = arguments
+                .get(arguments.partition_point(|argument| argument.end <= first))
+                .filter(|argument| argument.contains(&first));
+            if !arguments.is_empty() && argument.is_none() {
+                continue;
+            }
+            let algorithm_depth = scope.algorithm_lines.get(&first).copied();
+            if self.preserve_line(scope, &cursor, offset, first, line, algorithm_depth) {
                 blanks = 0;
                 continue;
             }
@@ -834,7 +876,31 @@ impl<'a> IndentLayout<'a> {
                 continue;
             }
             blanks = 0;
+            let in_preamble = scope.preamble_end.is_some_and(|end| first < end)
+                && !syntax::is_protected(first, scope.filecontents);
+            let preamble_argument = argument
+                .or_else(|| {
+                    page_styles
+                        .get(page_styles.partition_point(|range| range.end <= first))
+                        .filter(|range| range.contains(&first))
+                })
+                .filter(|_| in_preamble);
             if in_preamble && preamble_argument.is_none() {
+                content.edit_trailing(&mut edits);
+                continue;
+            }
+            if line[start..].starts_with(r"\item")
+                && syntax::command_at(source, first).is_some_and(|(name, _)| name == "item")
+                && let Some(list) = cursor.active.keys().rev().find_map(|&index| {
+                    self.blocks
+                        .get(index)
+                        .filter(|block| block.kind == BlockKind::Environment)
+                })
+                && parsed
+                    .analysis(&config.config)
+                    .model()
+                    .list_has_spaced_end(list.begin.start)
+            {
                 content.edit_trailing(&mut edits);
                 continue;
             }
@@ -1071,7 +1137,7 @@ fn flat_onslide_frame(
 fn literal_overlay(spec: &str) -> bool {
     !spec.is_empty()
         && spec.split(',').all(|item| {
-            let mut bounds = item.split('-');
+            let mut bounds = item.trim_ascii().split('-');
             let first = bounds.next().unwrap_or("");
             let second = bounds.next();
             bounds.next().is_none()

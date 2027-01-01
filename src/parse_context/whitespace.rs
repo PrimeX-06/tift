@@ -1,12 +1,11 @@
 //! Carry a settled snapshot through edits that only resize whitespace runs.
-use super::{
-    AnalysisMemo, ParseContext, ParsedText, SourceDocument, position_independent_grammar, syntax,
-};
 #[cfg(debug_assertions)]
-use super::{Block, CompiledConfig, SourceAnalysis};
+use super::{AnalysisMemo, Block, CompiledConfig, SourceAnalysis};
+use super::{ParseContext, ParsedText, SourceDocument, position_independent_grammar, syntax};
 use crate::lexical_index::SourceTokenKind;
 use crate::source_document::WhitespaceEdits;
 use std::ops::Range;
+#[cfg(debug_assertions)]
 use std::rc::Rc;
 
 /// Line ends in a whitespace run. Two or more end a paragraph.
@@ -48,64 +47,74 @@ impl Intervals {
     }
 }
 
-fn whitespace_keeps_reader_boundaries(
+enum WhitespaceReuse {
+    Rescan,
+    Readers,
+    ReadersAndBlocks,
+}
+
+fn same_line_structure(before: &[u8], after: &[u8]) -> bool {
+    // Reader windows follow the line structure beyond the edited run,
+    // so a run keeps its role: inline space, line break or paragraph.
+    // Inserted or deleted runs are therefore horizontal.
+    if line_ends(before).min(2) != line_ends(after).min(2) {
+        return false;
+    }
+    // A comment consumes its line ending. Adding or removing horizontal
+    // space after that ending can create or drop a reader window.
+    if before
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map(|i| i + 1 == before.len())
+        != after
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map(|i| i + 1 == after.len())
+    {
+        return false;
+    }
+    true
+}
+
+fn whitespace_reuse(
     parsed: &ParsedText,
     model: &crate::source_model::SourceModel,
     old: &str,
     new: &str,
     edits: &WhitespaceEdits,
-) -> bool {
+) -> WhitespaceReuse {
+    let mut reuse = WhitespaceReuse::ReadersAndBlocks;
     let tokens = model.tokens();
     let lexical = Intervals::new(model.lexical_protection());
     let protected = Intervals::new(&parsed.protected);
-    let delimiters = Intervals::new(
-        parsed
-            .blocks
-            .iter()
-            .flatten()
-            .flat_map(|block| [&block.begin, &block.end]),
-    );
     let windows = model.reader_windows();
     for (from, to) in &edits.runs {
         let (before, after) = (&old.as_bytes()[from.clone()], &new.as_bytes()[to.clone()]);
-        // Reader windows follow the line structure beyond the edited run,
-        // so a run keeps its role: inline space, line break or paragraph.
-        // Inserted or deleted runs are therefore horizontal.
-        if line_ends(before).min(2) != line_ends(after).min(2) {
-            return false;
-        }
-        // A comment consumes its line ending. Adding or removing horizontal
-        // space after that ending can create or drop a reader window.
-        if before
-            .iter()
-            .rposition(|&b| b == b'\n' || b == b'\r')
-            .map(|i| i + 1 == before.len())
-            != after
-                .iter()
-                .rposition(|&b| b == b'\n' || b == b'\r')
-                .map(|i| i + 1 == after.len())
-        {
-            return false;
+        if !same_line_structure(before, after) {
+            return WhitespaceReuse::Rescan;
         }
         // Space directly after a backslash spells a control space.
         if syntax::is_escaped(old, from.start) {
-            return false;
+            return WhitespaceReuse::Rescan;
         }
         // Whitespace inside reader-protected text is literal, and an
         // environment name may contain it. Text that only a semantic reader
         // protects, such as a definition body, is lexed as usual, but an
         // inserted or deleted run stays clear of every protected edge.
         let joins = before.is_empty() || after.is_empty();
+        if after.is_empty()
+            && new.as_bytes().get(to.start) == Some(&b'^')
+            && new[..to.start].ends_with('^')
+        {
+            return WhitespaceReuse::Rescan;
+        }
         let reach = if joins {
             from.start.saturating_sub(1)..from.end + 1
         } else {
             from.clone()
         };
-        if lexical.overlaps(&reach)
-            || delimiters.overlaps(from)
-            || joins && protected.overlaps(&reach)
-        {
-            return false;
+        if lexical.overlaps(&reach) || joins && protected.overlaps(&reach) {
+            return WhitespaceReuse::Rescan;
         }
         // A run lies between tokens. New space may split ordinary text,
         // but not a control word. A comment may only end in the run, at
@@ -121,7 +130,7 @@ fn whitespace_keeps_reader_boundaries(
                 _ => true,
             })
         {
-            return false;
+            return WhitespaceReuse::Rescan;
         }
         // Space before an argument, a star or a script decides whether the
         // reader attaches it to the preceding token. Removing space can
@@ -137,17 +146,25 @@ fn whitespace_keeps_reader_boundaries(
                     || after_control
                         && (c == '@' || !c.is_ascii_punctuation() && !c.is_ascii_digit())
             }) {
-                return false;
+                return WhitespaceReuse::Rescan;
             }
-            // The scanner reads the space after a control word as its own
-            // reader window. Inserted or deleted space therefore stays
-            // strictly inside one window, which keeps both edges.
-            let i = windows.partition_point(|w| w.span.end <= from.start);
-            if !windows
+            let i = windows.partition_point(|w| w.span.end < from.start);
+            let Some(window) = windows
                 .get(i)
-                .is_some_and(|w| w.span.start < from.start && from.end < w.span.end)
-            {
-                return false;
+                .filter(|window| window.span.start < from.start)
+            else {
+                return WhitespaceReuse::Rescan;
+            };
+            if window.drawing {
+                reuse = WhitespaceReuse::Readers;
+                if !before.is_empty()
+                    || old.as_bytes()[from.start - 1] != b','
+                    || from.end == window.span.end && next != Some('\\')
+                {
+                    return WhitespaceReuse::Rescan;
+                }
+            } else if from.end >= window.span.end {
+                return WhitespaceReuse::Rescan;
             }
         }
         let window = windows.partition_point(|w| w.span.end < from.start);
@@ -157,10 +174,43 @@ fn whitespace_keeps_reader_boundaries(
             .take_while(|w| w.span.start <= from.end)
             .any(|w| !w.accepts(text(before)) || !w.accepts(text(after)))
         {
-            return false;
+            return WhitespaceReuse::Rescan;
         }
     }
-    true
+    check_block_delimiters(parsed, model, edits, reuse)
+}
+
+fn check_block_delimiters(
+    parsed: &ParsedText,
+    model: &crate::source_model::SourceModel,
+    edits: &WhitespaceEdits,
+    reuse: WhitespaceReuse,
+) -> WhitespaceReuse {
+    let windows = model.reader_windows();
+    for delimiter in parsed
+        .blocks
+        .iter()
+        .flatten()
+        .flat_map(|block| [&block.begin, &block.end])
+        .filter(|delimiter| !delimiter.is_empty())
+    {
+        let first = edits
+            .runs
+            .partition_point(|(from, _)| from.end <= delimiter.start);
+        for (from, _) in edits.runs[first..]
+            .iter()
+            .take_while(|(from, _)| from.start < delimiter.end)
+        {
+            if !from.is_empty() || !matches!(reuse, WhitespaceReuse::Readers) {
+                return WhitespaceReuse::Rescan;
+            }
+            let index = windows.partition_point(|window| window.span.end < from.start);
+            if !windows[index].drawing {
+                return WhitespaceReuse::Rescan;
+            }
+        }
+    }
+    reuse
 }
 
 impl ParseContext<'_> {
@@ -191,7 +241,7 @@ impl ParseContext<'_> {
         };
         let old = parsed.document.as_str();
         let new = document.as_str();
-        if model.has_errors() || old.contains("^^") {
+        if model.has_errors() {
             return false;
         }
         let Some(edits) = known.map_or_else(
@@ -203,10 +253,11 @@ impl ParseContext<'_> {
         if edits.runs.is_empty() {
             return false;
         }
-        if !whitespace_keeps_reader_boundaries(parsed, model, old, new, &edits) {
-            return false;
-        }
-        let mut blocks = parsed.blocks.clone();
+        let mut blocks = match whitespace_reuse(parsed, model, old, new, &edits) {
+            WhitespaceReuse::Rescan => return false,
+            WhitespaceReuse::Readers => None,
+            WhitespaceReuse::ReadersAndBlocks => parsed.blocks.clone(),
+        };
         for block in blocks.iter_mut().flatten() {
             for range in [&mut block.begin, &mut block.body, &mut block.end] {
                 edits.project_tokens(range);
@@ -223,10 +274,9 @@ impl ParseContext<'_> {
         };
         #[cfg(debug_assertions)]
         verify_projection(self.config, old, document, blocks.is_some());
-        let mut parsed = ParsedText::from_analysis(Rc::new(AnalysisMemo::with_model(updated)));
-        parsed.document = document.clone();
+        let parsed = self.parsed.as_mut().expect("validated whitespace snapshot");
         parsed.blocks = blocks;
-        self.parsed = Some(parsed);
+        parsed.publish_model(document.clone(), updated, super::Projection::RemappedBlocks);
         true
     }
 }

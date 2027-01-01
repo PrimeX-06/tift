@@ -1,11 +1,13 @@
 //! Persistent declaration state and checkpoint inference for project
 //! preparation.
 
+use crate::source_model::{ProjectEvents, ProjectExportIndex, ProjectReadIndex};
 use crate::syntax::{self, CompiledSyntax, ContextDeclaration, DeclarationReuseBoundary};
 
-use crate::config::{CommandRule, EnvironmentArguments, ProtectConfig, SyntaxConfig};
+use crate::config::{CommandRule, EnvironmentArguments, SyntaxConfig};
+use crate::source::dependencies::{ReaderSettings, SourceRevision};
 use crate::{Config, FormatError};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,8 +25,14 @@ use std::sync::Arc;
 /// Propagates syntax compilation and protection-scanning errors encountered
 /// while locating declarations.
 pub fn infer_declaration_config(source: &str, config: &Config) -> Result<Config, FormatError> {
-    infer_declaration_config_impl(source, config, false, false, None, None)
-        .map(|(config, _, _)| config)
+    infer_declaration_config_impl(
+        source,
+        config,
+        InferenceMode::Options,
+        &mut DeclarationIndex::default(),
+        None,
+    )
+    .map(|(config, _, _)| config)
 }
 
 /// Infer project declarations and retain a completed scanner boundary for an
@@ -36,8 +44,14 @@ pub fn infer_declaration_config_with_continuation(
     source: &str,
     config: &Config,
 ) -> Result<(Config, bool), FormatError> {
-    infer_declaration_config_impl(source, config, true, false, None, None)
-        .map(|(config, safe, _)| (config, safe))
+    infer_declaration_config_impl(
+        source,
+        config,
+        InferenceMode::Continuation,
+        &mut DeclarationIndex::default(),
+        None,
+    )
+    .map(|(config, safe, _)| (config, safe))
 }
 
 /// Share protection analysis between declaration inference and its reuse gate.
@@ -46,45 +60,147 @@ pub fn infer_declaration_config_with_reuse(
     source: &str,
     config: &Config,
 ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-    infer_declaration_config_impl(source, config, true, true, None, None)
+    infer_declaration_config_indexed(source, config, &mut DeclarationIndex::default())
 }
 
-/// Append-only declaration analysis for one immutable base configuration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InferenceMode {
+    Options,
+    Continuation,
+    Reuse,
+}
+
+mod bindings;
+mod history;
+
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct DeclarationIndex {
-    compiled: Option<Arc<CompiledSyntax>>,
-    protection_config: Option<Arc<ProtectionConfig>>,
-    source_len: usize,
-    protection: Option<ProtectionSnapshot>,
+    offered_prefix: Option<SourceRevision>,
+    loader_cut: Option<usize>,
+    history: history::ReaderHistory,
+    input: Option<Arc<ProjectExportIndex>>,
     supplied: Option<Arc<SuppliedProtection>>,
-    markers: Arc<super::protection_tape::MarkerCursor>,
-    state: Arc<DeclarationScanState>,
-    output: Option<Arc<InferredSettings>>,
-    aliases_match_base: bool,
-    reusable: bool,
-    last_scan_bytes: usize,
-    last_incremental: bool,
-    last_protection_scan_bytes: usize,
+    work: DeclarationWork,
 }
 
-#[derive(Clone)]
-struct ProtectionSnapshot {
-    end: usize,
-    ranges: Arc<Vec<Range<usize>>>,
-    checkpoint: super::protection_checkpoint::ProtectionCheckpoint,
+#[derive(Clone, Copy, Default)]
+struct DeclarationWork {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    bindings: std::time::Duration,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    materialize: std::time::Duration,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    hashed: usize,
+    boundary_input: usize,
+    scan_bytes: usize,
+    decision: ReaderDecision,
+    protection_bytes: usize,
+    published: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ReaderDecision {
+    #[default]
+    Initial,
+    Replaced,
+    Settings,
+    NoDeclarations,
+    Exact,
+    Unsettled,
+    ReaderEvents,
+    ProtectionChanged,
+    Resumed,
+    ResumedDeclarations,
+    ResumedEvent,
+    ProtectionError,
+    InferenceError,
+}
+
+#[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Declaration and validation flags are independent for both the settled prefix and open tail."
+)]
+struct DeclarationProbe {
+    restart: usize,
+    present: bool,
+    validation: bool,
+    tail_declaration: bool,
+    tail_validation: bool,
+}
+
+impl DeclarationProbe {
+    fn extend(mut self, source: &str, config: &Config) -> Self {
+        if self.present {
+            return self;
+        }
+        let from = self.restart;
+        self.restart = source.len();
+        self.tail_declaration = false;
+        self.tail_validation = false;
+        for (offset, _) in source[from..].match_indices('\\') {
+            let start = from + offset;
+            let Some((command, end)) = syntax::command_at(source, start) else {
+                self.restart = self.restart.min(start);
+                continue;
+            };
+            let declaration = syntax::context_declaration_command(command);
+            if end == source.len() {
+                self.restart = self.restart.min(start);
+                self.tail_declaration |= declaration;
+                self.tail_validation |=
+                    !self.validation && syntax::declaration_protection_control(command, config);
+            } else if declaration {
+                self.present = true;
+                break;
+            } else if !self.validation {
+                self.validation = syntax::declaration_protection_control(command, config);
+            }
+        }
+        self
+    }
+}
+
+struct DeclarationCheckpoint {
+    parent: Option<SourceRevision>,
+    boundary_resume: bool,
+    declarations: DeclarationProbe,
+    protection: super::protection_checkpoint::ProtectionCheckpoint,
+    compiled: Option<Arc<CompiledSyntax>>,
+    reader: Option<ReaderCheckpoint>,
+    restart: Option<Arc<ReaderRestart>>,
+}
+
+struct ReaderRestart {
+    offset: usize,
+    reader: ReaderCheckpoint,
+}
+
+struct ReaderCheckpoint {
+    state: DeclarationScanState,
+    output: Option<Arc<InferredSettings>>,
+    aliases_match_base: bool,
+    readiness: Readiness,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Complete,
+    Indented,
+    DeclarationsOnly,
+    Pending,
 }
 
 struct SuppliedProtection {
-    end: usize,
-    digest: blake3::Hash,
-    config: Arc<ProtectionConfig>,
+    revision: SourceRevision,
+    config: Arc<ReaderSettings>,
     ranges: Arc<Vec<Range<usize>>>,
 }
 
-impl ProtectionSnapshot {
+impl super::protection_checkpoint::ProtectionCheckpoint {
     fn reader_prefix_matches(&self, source: &str, ranges: &[Range<usize>]) -> bool {
-        let prefix = &ranges[..ranges.partition_point(|range| range.start < self.end)];
+        let prefix = &ranges[..ranges.partition_point(|range| range.start < self.end())];
         if prefix == self.ranges.as_slice() {
             return true;
         }
@@ -94,19 +210,18 @@ impl ProtectionSnapshot {
         let Some((tail, preceding)) = prefix.split_last() else {
             return false;
         };
-        old_tail.end == self.end
+        old_tail.end == self.end()
             && tail.start == old_tail.start
-            && tail.end > self.end
+            && tail.end > self.end()
             && preceding == old_prefix
-            && !syntax::context_factory_range(&source[..self.end], old_tail)
-            && !syntax::token_data_range(&source[..self.end], old_tail)
+            && !syntax::context_factory_range(&source[..self.end()], old_tail)
+            && !syntax::token_data_range(&source[..self.end()], old_tail)
             && !syntax::context_factory_range(source, tail)
             && !syntax::token_data_range(source, tail)
     }
 }
 
 struct InferredSettings {
-    commands: BTreeMap<String, CommandRule>,
     arguments: BTreeMap<String, EnvironmentArguments>,
     inferred_arguments: BTreeMap<String, EnvironmentArguments>,
     lists: Vec<String>,
@@ -126,7 +241,6 @@ impl InferredSettings {
                 .collect()
         }
         Self {
-            commands: changed(&base.syntax.commands, &output.syntax.commands),
             arguments: changed(
                 &base.syntax.environment_arguments,
                 &output.syntax.environment_arguments,
@@ -140,9 +254,7 @@ impl InferredSettings {
         }
     }
 
-    fn apply(&self, base: &Config) -> Config {
-        let mut output = base.clone();
-        output.syntax.commands.extend(self.commands.clone());
+    fn apply(&self, output: &mut Config) {
         output
             .syntax
             .environment_arguments
@@ -156,7 +268,6 @@ impl InferredSettings {
             .list_environments
             .extend_from_slice(&self.lists);
         output.protect.environments.extend_from_slice(&self.raw);
-        output
     }
 }
 
@@ -171,6 +282,7 @@ pub(super) fn checkpoint_config_supported(config: &Config) -> bool {
         && config.syntax.command_import_events.is_empty()
         && config.syntax.column_import_events.is_empty()
         && config.syntax.entry_short_verbs.is_empty()
+        && config.syntax.verb_reader_events.is_empty()
         && config.syntax.special.is_empty()
 }
 
@@ -178,68 +290,15 @@ const fn has_reader_events(syntax: &SyntaxConfig) -> bool {
     !syntax.verbatim_environment_events.is_empty()
         || !syntax.package_load_events.is_empty()
         || !syntax.command_import_events.is_empty()
+        || !syntax.verb_reader_events.is_empty()
         || !syntax.environment_alias_events.is_empty()
         || !syntax.environment_argument_events.is_empty()
 }
 
-pub(super) struct ProtectionConfig {
-    syntax: SyntaxConfig,
-    protect: ProtectConfig,
-    switches: ProtectionSwitches,
-}
-
-#[derive(PartialEq, Eq)]
-struct ProtectionSwitches {
-    algorithm2e: bool,
-    expl3: bool,
-    breaks: BreakProtection,
-    align_consecutive: bool,
-}
-
-#[derive(PartialEq, Eq)]
-struct BreakProtection {
-    enabled: bool,
-    pgfplots_tables: bool,
-    pgfplots_named_tables: bool,
-}
-
-impl From<&Config> for ProtectionSwitches {
-    fn from(config: &Config) -> Self {
-        Self {
-            algorithm2e: config.code.algorithm2e,
-            expl3: config.code.expl3,
-            breaks: BreakProtection {
-                enabled: config.breaks.enabled,
-                pgfplots_tables: config.breaks.pgfplots_tables,
-                pgfplots_named_tables: config.breaks.pgfplots_named_tables,
-            },
-            align_consecutive: config.arguments.align_consecutive,
-        }
-    }
-}
-
-impl ProtectionConfig {
-    pub(super) fn matches(&self, config: &Config) -> bool {
-        self.syntax == config.syntax
-            && self.protect == config.protect
-            && self.switches == ProtectionSwitches::from(config)
-    }
-}
-
-impl From<&Config> for ProtectionConfig {
-    fn from(config: &Config) -> Self {
-        Self {
-            syntax: config.syntax.clone(),
-            protect: config.protect.clone(),
-            switches: config.into(),
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 struct DeclarationScanState {
-    selected: HashMap<(bool, String), ContextDeclaration>,
-    ambiguous: HashSet<(bool, String)>,
+    commands: bindings::CommandBindings,
+    environments: Arc<BTreeMap<String, Option<ContextDeclaration>>>,
     depth: usize,
     conditional_depth: usize,
     environment_depth: usize,
@@ -251,94 +310,74 @@ struct DeclarationScanState {
 }
 
 impl DeclarationIndex {
-    /// Project loader membership at an exactly validated cut. `None` requires the
-    /// full preview.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn literal_loader_shadowed(
-        &self,
-        source: &str,
-        config: &Config,
-        loader: &str,
-    ) -> Option<bool> {
-        let configured = config.syntax.commands.contains_key(loader);
-        let previous = self.protection.as_ref().filter(|_| {
-            self.protection_config
-                .as_ref()
-                .is_some_and(|base| base.matches(config))
-        });
-        let previous_shadow = || {
-            configured
-                || self
-                    .output
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) const fn mark_loader(&mut self, offset: usize) {
+        self.loader_cut = Some(offset);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn advances_reader(&self, offset: usize) -> bool {
+        self.published().is_some_and(|saved| {
+            saved.protection.end() > offset
+                && (saved
+                    .reader
                     .as_ref()
-                    .is_some_and(|output| output.commands.contains_key(loader))
-        };
-        if let Some(previous) = previous
-            && previous.checkpoint.is_exact(source, config)
-        {
-            return Some(previous_shadow());
-        }
-        let offer = self.supplied.as_ref()?;
-        if offer.end != source.len()
-            || !offer.config.matches(config)
-            || offer.digest != blake3::hash(source.as_bytes())
-        {
-            return None;
-        }
-        let (text, shadowed) = if let Some(previous) = previous
-            && self.reusable
-            && self.source_len == previous.end
-            && self.can_extend_reader(source, config)
-            && self
-                .state
-                .selected
-                .keys()
-                .all(|(environment, _)| !environment)
-            && previous
-                .checkpoint
-                .validate_append(source, previous.end, config)
-                .is_some()
-            && previous.reader_prefix_matches(source, &offer.ranges)
-        {
-            (&source[previous.end..], previous_shadow())
-        } else {
-            (source, configured)
-        };
-        for start in memchr::memchr_iter(b'\\', text.as_bytes()) {
-            let Some((command, end)) = syntax::command_at(text, start) else {
-                continue;
-            };
-            if !syntax::context_declaration_command(command) {
-                continue;
-            }
-            let base = super::unstarred(command);
-            let mut target = syntax::skip_trivia(text, end);
-            if super::classic_command_definition(base) {
-                if text.as_bytes().get(target) == Some(&b'{') {
-                    target = syntax::skip_trivia(text, target + 1);
-                }
-            } else if !matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet") {
-                return None;
-            }
-            let (name, _) = syntax::command_at(text, target)?;
-            if name == loader || name == "csname" {
-                return None;
-            }
-        }
-        Some(shadowed)
+                    .is_some_and(|reader| reader.readiness != Readiness::Pending)
+                    || saved
+                        .restart
+                        .as_ref()
+                        .is_some_and(|restart| restart.offset > offset))
+        })
     }
 
-    fn begin_scan(&mut self) -> bool {
-        self.last_scan_bytes = 0;
-        self.last_incremental = false;
-        std::mem::take(&mut self.reusable)
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) const fn offer_prefix(&mut self, revision: Option<SourceRevision>) {
+        self.offered_prefix = revision;
     }
 
-    fn can_extend_reader(&self, source: &str, config: &Config) -> bool {
-        self.source_len < source.len()
-            && syntax::declaration_reuse_config_supported(config)
-            && !has_reader_events(&config.syntax)
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn published_revision(&self) -> Option<SourceRevision> {
+        self.published().map(|saved| saved.protection.revision())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn sealed_for_segments(&self, revision: SourceRevision, config: &Config) -> bool {
+        let Some(saved) = self.published() else {
+            return false;
+        };
+        if saved.protection.revision() != revision
+            || !saved.protection.config.matches(config)
+            || !saved.boundary_resume
+        {
+            return false;
+        }
+        let Some(reader) = &saved.reader else {
+            return !saved.declarations.present && !saved.declarations.tail_declaration;
+        };
+        let state = &reader.state;
+        reader.readiness == Readiness::Complete
+            && state.depth == 0
+            && state.environment_depth == 0
+            && state.continuation_groups.is_empty()
+            && state.continuation_operand_end <= revision.end
+            && state.accepts_independent_append(revision.end, &saved.protection.ranges)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) const fn revision_work(&self) -> (usize, usize) {
+        (self.work.hashed, self.work.boundary_input)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) const fn reader_times(&self) -> (std::time::Duration, std::time::Duration) {
+        (self.work.bindings, self.work.materialize)
+    }
+
+    fn published(&self) -> Option<&DeclarationCheckpoint> {
+        self.history
+            .as_ref()
+            .map(Arc::as_ref)
+            .filter(|_| self.work.published)
     }
 
     /// Offer the successful declaration protection for these exact source bytes and
@@ -352,15 +391,35 @@ impl DeclarationIndex {
         config: &Config,
         ranges: Arc<Vec<Range<usize>>>,
     ) {
-        let config = self
-            .protection_config
+        if !crate::source::dependencies::valid_protection(source, &ranges) {
+            self.supplied = None;
+            return;
+        }
+        self.supply_revision(SourceRevision::new(source), config, ranges);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn has_offer(&self, revision: SourceRevision, config: &Config) -> bool {
+        self.supplied
             .as_ref()
+            .is_some_and(|offer| offer.revision == revision && offer.config.matches(config))
+    }
+
+    pub(crate) fn supply_revision(
+        &mut self,
+        revision: SourceRevision,
+        config: &Config,
+        ranges: Arc<Vec<Range<usize>>>,
+    ) {
+        let config = self
+            .history
+            .as_ref()
+            .map(|saved| &saved.protection.config)
             .filter(|base| base.matches(config))
             .cloned()
             .unwrap_or_else(|| Arc::new(config.into()));
         self.supplied = Some(Arc::new(SuppliedProtection {
-            end: source.len(),
-            digest: blake3::hash(source.as_bytes()),
+            revision,
             config,
             ranges,
         }));
@@ -372,13 +431,21 @@ impl DeclarationIndex {
         source: &str,
         config: &Config,
     ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
+        self.infer_file_options(source, config, None)
+    }
+
+    pub(crate) fn infer_file_options(
+        &mut self,
+        source: &str,
+        config: &Config,
+        reader: Option<&mut crate::source_model::ProjectExportIndex>,
+    ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
         infer_declaration_config_impl(
             source,
             config,
-            true,
-            true,
-            Some(self),
-            Some(ExportRequest::FileOptions),
+            InferenceMode::Reuse,
+            self,
+            Some(ExportRequest::FileOptions(reader)),
         )
     }
 
@@ -390,15 +457,57 @@ impl DeclarationIndex {
         exports: &mut crate::source_model::ProjectExportIndex,
         snapshot: &mut Option<crate::source_model::ProjectExports>,
     ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-        *snapshot = None;
-        infer_declaration_config_impl(
+        let mut staged = None;
+        let result = infer_declaration_config_impl(
             source,
             config,
-            true,
-            true,
-            Some(self),
-            Some(ExportRequest::All(exports, snapshot)),
-        )
+            InferenceMode::Reuse,
+            self,
+            Some(ExportRequest::All(exports, &mut staged)),
+        )?;
+        *snapshot = staged;
+        Ok(result)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn execute_snapshot(
+        &mut self,
+        source: &str,
+        config: &Config,
+        exports: &mut crate::source_model::ProjectExportIndex,
+        versions: (Option<SourceRevision>, SourceRevision),
+        ranges: Option<&[Range<usize>]>,
+    ) -> (crate::source_model::ProjectExports, Option<Config>) {
+        let (prefix, revision) = versions;
+        if let Some(ranges) = ranges {
+            let events = exports
+                .input
+                .prepare_validated_events(source, config, prefix, revision);
+            return (
+                exports.project_events(source, config, events.protected(ranges)),
+                None,
+            );
+        }
+        let mut snapshot = None;
+        let result = infer_declaration_config_impl(
+            source,
+            config,
+            InferenceMode::Reuse,
+            self,
+            Some(ExportRequest::All(exports, &mut snapshot)),
+        );
+        debug_assert!(
+            result.is_err()
+                || self
+                    .published_revision()
+                    .is_none_or(|current| current == revision)
+        );
+        let exports =
+            snapshot.expect("a project read publishes either exports or a failed document");
+        let options = result.ok().and_then(|(options, _, boundary)| {
+            (boundary == DeclarationReuseBoundary::Safe).then_some(options)
+        });
+        (exports, options)
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -411,40 +520,52 @@ impl DeclarationIndex {
         infer_declaration_config_impl(
             source,
             config,
-            true,
-            true,
-            Some(self),
+            InferenceMode::Reuse,
+            self,
             Some(ExportRequest::Known(exports)),
-        )
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn infer_with_alias_index(
-        &mut self,
-        source: &str,
-        config: &Config,
-        aliases: &mut crate::source_model::ProjectAliasIndex,
-    ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-        infer_declaration_config_impl(
-            source,
-            config,
-            true,
-            true,
-            Some(self),
-            Some(ExportRequest::Aliases(aliases)),
         )
     }
 
     #[doc(hidden)]
     #[must_use]
-    pub const fn reader_settled(&self) -> bool {
-        self.reusable
+    pub fn reader_settled(&self) -> bool {
+        self.published()
+            .and_then(|saved| saved.reader.as_ref())
+            .is_some_and(|reader| reader.readiness == Readiness::Complete)
     }
 
     #[doc(hidden)]
     #[must_use]
     pub const fn scan_work(&self) -> (usize, bool) {
-        (self.last_scan_bytes, self.last_incremental)
+        (
+            self.work.scan_bytes,
+            matches!(
+                self.work.decision,
+                ReaderDecision::Resumed
+                    | ReaderDecision::ResumedDeclarations
+                    | ReaderDecision::ResumedEvent
+            ),
+        )
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn replay_reason(&self) -> &'static str {
+        match self.work.decision {
+            ReaderDecision::Initial => "initial",
+            ReaderDecision::Replaced => "source-replaced",
+            ReaderDecision::Settings => "settings-changed",
+            ReaderDecision::NoDeclarations => "no-declarations",
+            ReaderDecision::Exact => "exact",
+            ReaderDecision::Unsettled => "unsettled",
+            ReaderDecision::ReaderEvents => "reader-events",
+            ReaderDecision::ProtectionChanged => "protection-changed",
+            ReaderDecision::Resumed => "resumed",
+            ReaderDecision::ResumedDeclarations => "resumed-declarations",
+            ReaderDecision::ResumedEvent => "resumed-event",
+            ReaderDecision::ProtectionError => "protection-error",
+            ReaderDecision::InferenceError => "inference-error",
+        }
     }
 
     /// Bytes submitted to a full protection scan by the most recent call.
@@ -452,7 +573,72 @@ impl DeclarationIndex {
     #[doc(hidden)]
     #[must_use]
     pub const fn protection_scan_bytes(&self) -> usize {
-        self.last_protection_scan_bytes
+        self.work.protection_bytes
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn protected_revision(
+        &self,
+        revision: SourceRevision,
+        config: &Config,
+    ) -> Option<Arc<Vec<Range<usize>>>> {
+        let snapshot = &self.published()?.protection;
+        (snapshot.revision() == revision && snapshot.config.matches(config))
+            .then(|| Arc::clone(&snapshot.ranges))
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn allows_whitespace_append(&self) -> bool {
+        self.published()
+            .is_some_and(|snapshot| snapshot.protection.accepts_whitespace())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn preview_literal_commands(
+        &self,
+        source: &str,
+        options: &Config,
+        expected: usize,
+        is_target: impl Fn(&str) -> bool,
+    ) -> Option<Config> {
+        let saved = self.published()?;
+        if !saved.protection.accepts_whitespace() {
+            return None;
+        }
+        let events = literal_bindings(source, 0, options, |name| {
+            !is_target(name)
+                || saved.reader.as_ref().is_some_and(|reader| {
+                    reader.state.commands.contains(name) || !reader.state.environments.is_empty()
+                })
+        })?;
+        if events.len() != expected || events.is_empty() {
+            return None;
+        }
+        let mut reader = DeclarationReader {
+            state: DeclarationScanState::default(),
+            changed: false,
+            readiness: Readiness::Complete,
+        };
+        for event in events {
+            let cursor = event.span.start;
+            let finish = event.span.end;
+            let (command, end) = syntax::command_at(source, cursor)?;
+            let site = DeclarationCommand {
+                source,
+                command,
+                cursor,
+                end,
+            };
+            if reader.command(site, options, Some(event)) != finish
+                || reader.readiness != Readiness::Complete
+                || reader.state.scope() != DeclarationScope::TopLevel
+            {
+                return None;
+            }
+        }
+        let mut output = options.clone();
+        reader.state.commands.apply(&mut output.syntax.commands);
+        Some(output)
     }
 
     /// Borrow original-byte protection for the same append-only source and base
@@ -460,246 +646,272 @@ impl DeclarationIndex {
     #[doc(hidden)]
     #[must_use]
     pub fn protected_prefix(&self, source: &str, config: &Config) -> Option<&[Range<usize>]> {
-        let snapshot = self.protection.as_ref()?;
-        (snapshot.checkpoint.config.matches(config)
-            && snapshot.checkpoint.resumes_whitespace(source))
-        .then_some(snapshot.checkpoint.ranges.as_slice())
+        let snapshot = &self.published()?.protection;
+        (snapshot.config.matches(config) && snapshot.resumes_whitespace(source))
+            .then_some(snapshot.ranges.as_slice())
     }
 }
 
-/// The source must retain its existing prefix; changed base settings invalidate
-/// cached state.
 #[doc(hidden)]
 pub fn infer_declaration_config_indexed(
     source: &str,
     config: &Config,
     index: &mut DeclarationIndex,
 ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-    infer_declaration_config_impl(source, config, true, true, Some(index), None)
+    infer_declaration_config_impl(source, config, InferenceMode::Reuse, index, None)
 }
 
 enum ExportRequest<'a> {
-    FileOptions,
+    FileOptions(Option<&'a mut crate::source_model::ProjectExportIndex>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     Known(&'a crate::source_model::ProjectExports),
     All(
         &'a mut crate::source_model::ProjectExportIndex,
         &'a mut Option<crate::source_model::ProjectExports>,
     ),
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    Aliases(&'a mut crate::source_model::ProjectAliasIndex),
 }
 
-struct DeclarationProtection<'a> {
-    source: &'a str,
-    config: &'a Config,
-    digest: Option<blake3::Hash>,
-    hasher: Option<blake3::Hasher>,
-    previous: Option<ProtectionSnapshot>,
-    supplied: Option<Arc<SuppliedProtection>>,
+impl DeclarationCheckpoint {
+    fn guarded_restart(&self, ranges: &[Range<usize>]) -> Option<&ReaderRestart> {
+        let restart = self.restart.as_deref()?;
+        let prefix = |range: &Range<usize>| range.start < restart.offset;
+        let prior = &self.protection.ranges;
+        let old = &prior[..prior.partition_point(prefix)];
+        let new = &ranges[..ranges.partition_point(prefix)];
+        (old == new && old.last().is_none_or(|range| range.end <= restart.offset))
+            .then_some(restart)
+    }
+
+    fn resumable(
+        &self,
+        source: &str,
+        config: &Config,
+    ) -> Result<&ReaderCheckpoint, ReaderDecision> {
+        if self.protection.end() == source.len() {
+            return Err(ReaderDecision::Exact);
+        }
+        if self.protection.end() > source.len() {
+            return Err(ReaderDecision::Replaced);
+        }
+        if !syntax::declaration_reuse_config_supported(config) || has_reader_events(&config.syntax)
+        {
+            return Err(ReaderDecision::ReaderEvents);
+        }
+        self.reader
+            .as_ref()
+            .filter(|reader| reader.readiness != Readiness::Pending)
+            .ok_or(ReaderDecision::Unsettled)
+    }
+}
+
+struct DeclarationUpdate<'a> {
+    loader_cut: Option<usize>,
+    restart: Option<Arc<ReaderRestart>>,
+    boundary_resume: bool,
+    declarations: DeclarationProbe,
+    previous: Option<Arc<DeclarationCheckpoint>>,
+    settings: Arc<ReaderSettings>,
     compiled: Option<Arc<CompiledSyntax>>,
-    incremental: bool,
-    append_plan: Option<super::protection_checkpoint::AppendPlan<'a>>,
+    input: Option<Arc<ProjectExportIndex>>,
+    events: Option<ProjectEvents>,
+    protection: super::protection_checkpoint::ProtectionUpdate<'a>,
+    supplied: Option<Arc<Vec<Range<usize>>>>,
+    reader: Option<ReaderCheckpoint>,
+    work: DeclarationWork,
 }
 
-impl<'a> DeclarationProtection<'a> {
-    fn prepare(
-        source: &'a str,
-        config: &'a Config,
-        mut index: Option<&mut DeclarationIndex>,
-    ) -> Self {
-        let supplied = index.as_mut().and_then(|index| index.supplied.take());
-        if let Some(index) = index.as_mut()
-            && index
-                .protection_config
-                .as_ref()
-                .is_none_or(|base| !base.matches(config))
-        {
-            **index = DeclarationIndex {
-                protection_config: Some(Arc::new(config.into())),
-                ..Default::default()
-            };
-        }
-        let compiled = if let Some(index) = index.as_mut() {
-            if index.compiled.is_none() && memchr::memchr2(b'\\', b'%', source.as_bytes()).is_some()
-            {
-                index.compiled = syntax::compile(&config.syntax).ok().map(Arc::new);
+impl<'a> DeclarationUpdate<'a> {
+    fn reader_input<'borrow>(
+        &'borrow self,
+        exports: Option<&'borrow ExportRequest<'_>>,
+    ) -> Option<&'borrow ProjectReadIndex> {
+        match exports {
+            Some(ExportRequest::All(index, _) | ExportRequest::FileOptions(Some(index))) => {
+                Some(&index.input)
             }
-            index.compiled.clone()
-        } else {
-            None
-        };
-        let mut previous = index.as_mut().and_then(|index| index.protection.take());
-        let mut append_plan = None;
-        let mut hasher = None;
-        let digest = index.as_ref().map(|_| {
-            if let Some(snapshot) = &previous
-                && let Some(validated) =
-                    snapshot
-                        .checkpoint
-                        .validate_append(source, snapshot.end, config)
-            {
-                let digest = validated.digest();
-                hasher = Some(validated.hasher());
-                append_plan = validated.plan(config);
-                digest
-            } else {
-                previous = None;
-                let mut hash = blake3::Hasher::new();
-                hash.update(source.as_bytes());
-                let digest = hash.finalize();
-                hasher = Some(hash);
-                digest
-            }
-        });
-        if previous.is_none()
-            && let Some(index) = index.as_mut()
-        {
-            index.markers = Arc::default();
+            _ => self.input.as_deref().map(|index| &index.input),
         }
-        let protection_incremental = append_plan.is_some();
-        let supplied = supplied.filter(|offer| {
-            offer.end == source.len()
-                && Some(offer.digest) == digest
-                && offer.config.matches(config)
-        });
+    }
 
-        Self {
-            source,
-            config,
-            digest,
-            hasher,
-            previous,
-            supplied,
-            compiled,
-            incremental: protection_incremental,
-            append_plan,
+    fn local_index(slot: &mut Option<Arc<ProjectExportIndex>>) -> &mut ProjectExportIndex {
+        let index = slot.get_or_insert_default();
+        if Arc::get_mut(index).is_none() {
+            *index = Arc::default();
         }
+        Arc::get_mut(index).expect("private declaration transaction")
+    }
+
+    fn prepare(source: &'a str, config: &Config, index: &mut DeclarationIndex) -> Self {
+        let mut hashed = 0;
+        let (previous, prefix_hash) =
+            index
+                .history
+                .select(source, config, index.offered_prefix.take(), &mut hashed);
+        let decision = match index.history.as_ref() {
+            None => ReaderDecision::Initial,
+            Some(saved) if !saved.protection.config.matches(config) => ReaderDecision::Settings,
+            Some(_) => ReaderDecision::Replaced,
+        };
+        let compatible = previous.as_ref().or_else(|| {
+            index
+                .history
+                .as_ref()
+                .filter(|entry| entry.protection.config.matches(config))
+        });
+        let settings = compatible.map_or_else(
+            || Arc::new(config.into()),
+            |saved| Arc::clone(&saved.protection.config),
+        );
+        let compiled = compatible
+            .and_then(|saved| saved.compiled.clone())
+            .or_else(|| {
+                memchr::memchr2(b'\\', b'%', source.as_bytes())?;
+                syntax::compile(&config.syntax).ok().map(Arc::new)
+            });
+        let offer = index
+            .supplied
+            .take()
+            .filter(|offer| offer.config.matches(config));
+        let commands = previous
+            .as_ref()
+            .and_then(|saved| saved.reader.as_ref())
+            .map(|reader| &reader.state.commands);
+        let protection = super::protection_checkpoint::ProtectionUpdate::prepare(
+            source,
+            previous.as_ref().map(|entry| &entry.protection),
+            prefix_hash,
+            config,
+            |name| commands.is_some_and(|table| table.contains(name)),
+            |revision| {
+                offer
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.revision != revision)
+                    && previous
+                        .as_ref()
+                        .is_none_or(|saved| saved.protection.end() != source.len())
+            },
+        );
+        let input = index.input.take().filter(|_| {
+            previous
+                .as_ref()
+                .zip(index.history.as_ref())
+                .is_some_and(|(saved, committed)| Arc::ptr_eq(saved, committed))
+        });
+        let supplied = offer
+            .filter(|candidate| candidate.revision == protection.revision)
+            .map(|candidate| Arc::clone(&candidate.ranges))
+            .or_else(|| {
+                let saved = &previous.as_ref()?.protection;
+                (saved.end() == source.len()).then(|| Arc::clone(&saved.ranges))
+            });
+        let declarations = previous
+            .as_ref()
+            .map_or_else(DeclarationProbe::default, |saved| saved.declarations)
+            .extend(source, config);
+        Self {
+            loader_cut: index.loader_cut.take(),
+            restart: None,
+            declarations,
+            boundary_resume: false,
+            previous,
+            settings,
+            compiled,
+            input,
+            events: None,
+            protection,
+            supplied,
+            reader: None,
+            work: DeclarationWork {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                hashed,
+                decision,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn export_events<'cursor>(
+        &'cursor mut self,
+        source: &str,
+        config: &Config,
+        external: Option<&'cursor mut ProjectExportIndex>,
+    ) -> (&'cursor mut ProjectExportIndex, ProjectEvents) {
+        let cursor = external.unwrap_or_else(|| Self::local_index(&mut self.input));
+        let events = self.events.take().unwrap_or_else(|| {
+            let prefix = self
+                .previous
+                .as_ref()
+                .map(|saved| saved.protection.revision());
+            cursor
+                .input
+                .prepare_validated_events(source, config, prefix, self.protection.revision)
+        });
+        (cursor, events)
     }
 
     fn ranges(
-        &self,
-        index: Option<&mut DeclarationIndex>,
+        &mut self,
+        source: &str,
+        config: &Config,
+        exports: &mut Option<ExportRequest<'_>>,
     ) -> Result<Arc<Vec<Range<usize>>>, FormatError> {
-        let source = self.source;
-        let config = self.config;
         if let Some(offer) = &self.supplied {
-            Ok(Arc::clone(&offer.ranges))
-        } else if let Some(plan) = &self.append_plan {
-            let suffix = plan.suffix();
-            let previous = self
-                .previous
-                .as_ref()
-                .expect("append plans require a prior checkpoint");
-            if plan.scan_bytes() == 0 {
-                return Ok(Arc::clone(&previous.ranges));
-            }
-            super::protected_ranges_indexed(
-                suffix,
-                config,
-                self.compiled.as_deref(),
-                Some(&mut Vec::new()),
-                super::ReaderScan::default(),
-                None,
-            )
-            .map(|suffix_ranges| plan.ranges(&previous.ranges, &suffix_ranges))
-        } else if let Some(index) = index {
-            if source.len() < 32 * 1024 {
-                return syntax::declaration_export_protection(
-                    source,
-                    config,
-                    self.compiled.as_deref(),
-                )
-                .map(Arc::new);
-            }
-            let markers = Arc::make_mut(&mut index.markers)
-                .update(source, self.previous.as_ref().map(|snapshot| snapshot.end));
-            super::protected_ranges_indexed(
-                source,
-                config,
-                self.compiled.as_deref(),
-                Some(&mut Vec::new()),
-                super::ReaderScan::default(),
-                markers,
-            )
-            .map(Arc::new)
-        } else {
-            syntax::protected_ranges(source, config).map(Arc::new)
+            return Ok(Arc::clone(offer));
         }
-    }
-
-    fn snapshot(&mut self, ranges: Arc<Vec<Range<usize>>>) -> ProtectionSnapshot {
-        let source = self.source;
-        let digest = self.digest.expect("only indexed scans publish protection");
-        let settings = self
+        if let Some(plan) = &self.protection.append {
+            self.work.protection_bytes = plan.scan_bytes();
+            let previous = &self.previous.as_ref().expect("verified prefix").protection;
+            return plan.scan(&previous.ranges, config, self.compiled.as_deref());
+        }
+        self.work.protection_bytes = source.len();
+        let compiled = self.compiled.as_deref();
+        let prefix = self
             .previous
             .as_ref()
-            .map(|previous| Arc::clone(&previous.checkpoint.config))
-            .filter(|settings| settings.matches(self.config))
-            .unwrap_or_else(|| Arc::new(self.config.into()));
-        let checkpoint = self.append_plan.take().map_or_else(
-            || {
-                super::protection_checkpoint::ProtectionCheckpoint::scanned(
-                    source,
-                    digest,
-                    self.config,
-                    Arc::clone(&settings),
-                    Arc::clone(&ranges),
-                    self.hasher
-                        .take()
-                        .expect("only indexed scans publish protection"),
-                )
-            },
-            |plan| plan.finish(Arc::clone(&settings), Arc::clone(&ranges)),
-        );
-        ProtectionSnapshot {
-            end: source.len(),
-            ranges,
-            checkpoint,
-        }
+            .map(|saved| saved.protection.revision());
+        let revision = self.protection.revision;
+        let cursor = match exports {
+            Some(ExportRequest::All(index, _) | ExportRequest::FileOptions(Some(index))) => {
+                &mut **index
+            }
+            _ => Self::local_index(&mut self.input),
+        };
+        let input = &mut cursor.input;
+        let events = self
+            .events
+            .insert(input.prepare_validated_events(source, config, prefix, revision));
+        input.read_protection(source, events, config, compiled)
     }
 
-    fn without_declarations(
-        &mut self,
-        reuse: bool,
-        mut index: Option<&mut DeclarationIndex>,
-    ) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-        let source = self.source;
-        let config = self.config;
-        let validate_protection = syntax::declaration_protection_validation_needed(source, config);
-        if let Some(index) = index.as_mut() {
-            index.last_protection_scan_bytes =
-                if self.supplied.is_some() || !(validate_protection || reuse) {
-                    0
-                } else if self.incremental {
-                    self.append_plan
-                        .as_ref()
-                        .map_or(0, super::protection_checkpoint::AppendPlan::scan_bytes)
-                } else {
-                    source.len()
-                };
-        }
-        // The original no-declaration inference only validates protection
-        // when requested by its established gate. Conservative false metadata
-        // needs no extra reader/protection scan and cannot conceal an error.
-        let protected = if validate_protection {
-            Some(self.ranges(index.as_deref_mut())?)
-        } else if reuse {
-            self.ranges(index.as_deref_mut()).ok()
-        } else {
-            None
-        };
-        let boundary = protected
+    fn finish(
+        self,
+        source: &str,
+        config: &Config,
+        ranges: Arc<Vec<Range<usize>>>,
+        prefix: Option<&DeclarationCheckpoint>,
+    ) -> DeclarationCheckpoint {
+        debug_assert!(self.settings.matches(config));
+        let count = self
+            .reader
             .as_ref()
-            .filter(|_| reuse)
-            .map_or(DeclarationReuseBoundary::Pending, |ranges| {
-                syntax::declaration_reuse_boundary_with_ranges(source, config, ranges)
-            });
-        if let Some(index) = index {
-            index.protection = protected.map(|ranges| self.snapshot(ranges));
-            index.output = None;
+            .map_or(0, |reader| reader.state.commands.len());
+        let protection = self.protection.finish(source, self.settings, ranges, count);
+        let parent = prefix.or(self.previous.as_deref()).and_then(|saved| {
+            if saved.protection.end() == protection.end() {
+                saved.parent
+            } else {
+                Some(saved.protection.revision())
+            }
+        });
+        DeclarationCheckpoint {
+            parent,
+            declarations: self.declarations,
+            boundary_resume: self.boundary_resume,
+            protection,
+            compiled: self.compiled,
+            reader: self.reader,
+            restart: self.restart,
         }
-        Ok((config.clone(), false, boundary))
     }
 }
 
@@ -709,6 +921,142 @@ struct DeclarationCommand<'a> {
     command: &'a str,
     cursor: usize,
     end: usize,
+}
+
+pub(super) fn literal_bindings(
+    source: &str,
+    mut cursor: usize,
+    config: &Config,
+    is_bound: impl Fn(&str) -> bool,
+) -> Option<Vec<ContextDeclaration>> {
+    if !checkpoint_config_supported(config) {
+        return None;
+    }
+
+    let mut added = HashSet::new();
+    let mut events = Vec::new();
+    while cursor < source.len() {
+        if source.as_bytes()[cursor] == b'\\' {
+            let (command, command_end) = syntax::command_at(source, cursor)?;
+            let base = command.trim_end_matches('*');
+            if !matches!(
+                base,
+                "newcommand" | "renewcommand" | "providecommand" | "def" | "gdef" | "edef" | "xdef"
+            ) {
+                return None;
+            }
+            if config.syntax.commands.contains_key(base)
+                || config.protect.commands.iter().any(|name| name == base)
+            {
+                return None;
+            }
+            let event = syntax::DeclarationEvent::read(source, cursor, base, command_end)?;
+            let primitive = matches!(base, "def" | "gdef" | "edef" | "xdef");
+            let parsed = event.declaration;
+            let body = parsed.body;
+            let declaration = ContextDeclaration {
+                name: parsed.name,
+                environment: false,
+                span: parsed.span,
+                arguments: if primitive { None } else { parsed.signature },
+                raw: false,
+            };
+            if declaration.name.is_empty()
+                || !declaration
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphabetic())
+                || !syntax::declaration_ordinary_binding_name(&declaration.name)
+                || is_bound(&declaration.name)
+                || !added.insert(event.name)
+                || config.syntax.commands.contains_key(&declaration.name)
+                || config
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|name| name == &declaration.name)
+            {
+                return None;
+            }
+            let finish = declaration.span.end;
+            if finish <= cursor
+                || finish > source.len()
+                || body.end.checked_add(1)? != finish
+                || !literal_macro_body(source.get(body)?)
+                || !definition_spelling_is_literal(
+                    source,
+                    cursor,
+                    finish,
+                    command_end,
+                    &declaration.name,
+                )
+            {
+                return None;
+            }
+            events.push(declaration);
+            cursor = finish;
+            continue;
+        }
+
+        let character = source[cursor..].chars().next()?;
+        if !is_inert_text(character) {
+            return None;
+        }
+        cursor += character.len_utf8();
+    }
+    Some(events)
+}
+
+fn definition_spelling_is_literal(
+    source: &str,
+    start: usize,
+    end: usize,
+    command_end: usize,
+    target: &str,
+) -> bool {
+    let definition = &source[start..end];
+    if definition.contains(['%', '^', '$', '&', '~', '_', '`']) {
+        return false;
+    }
+    let mut slashes = memchr::memchr_iter(b'\\', definition.as_bytes());
+    if slashes.next() != Some(0) {
+        return false;
+    }
+    let Some(target_start) = slashes.next().map(|offset| start + offset) else {
+        return false;
+    };
+    if target_start < command_end || slashes.next().is_some() {
+        return false;
+    }
+    syntax::command_at(source, target_start)
+        .is_some_and(|(name, finish)| name == target && finish <= end)
+}
+
+fn is_inert_text(character: char) -> bool {
+    character.is_alphanumeric()
+        || character.is_whitespace()
+        || matches!(character, '.' | ',' | ';' | ':' | '-' | '(' | ')' | '/')
+}
+
+fn literal_macro_body(source: &str) -> bool {
+    let mut cursor = 0;
+    while cursor < source.len() {
+        let character = source[cursor..].chars().next().unwrap();
+        if character == '#' {
+            let Some(next) = source.as_bytes().get(cursor + 1) else {
+                return false;
+            };
+            if !matches!(next, b'#' | b'1'..=b'9') {
+                return false;
+            }
+            cursor += 2;
+        } else if is_inert_text(character) {
+            cursor += character.len_utf8();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 impl DeclarationCommand<'_> {
@@ -738,6 +1086,7 @@ impl DeclarationCommand<'_> {
         state: &DeclarationScanState,
         config: &Config,
         visible: bool,
+        event: Option<ContextDeclaration>,
     ) -> (usize, Vec<ContextDeclaration>) {
         let Self {
             source,
@@ -760,31 +1109,34 @@ impl DeclarationCommand<'_> {
                 raw: false,
             });
         } else if syntax::latex_macro_definition(base) {
-            if let Some(declaration) = syntax::context_macro_declaration_with_config(
-                source,
-                cursor,
-                base,
-                end,
-                Some(config),
-            ) {
+            if let Some(declaration) = event.or_else(|| {
+                syntax::context_macro_declaration_with_config(
+                    source,
+                    cursor,
+                    base,
+                    end,
+                    Some(config),
+                )
+            }) {
                 finish = declaration.span.end;
                 declarations.push(declaration);
             }
         } else if matches!(base, "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet") {
-            if let Some(declaration) =
-                syntax::context_primitive_declaration(source, cursor, base, end)
+            if let Some(declaration) = event
+                .or_else(|| syntax::context_primitive_declaration(source, cursor, base, end, None))
             {
                 finish = declaration.span.end;
                 if state
-                    .selected
-                    .contains_key(&(true, declaration.name.clone()))
+                    .environments
+                    .get(&declaration.name)
+                    .is_some_and(Option::is_some)
                 {
                     let mut environment = declaration.clone();
                     environment.environment = true;
                     declarations.push(environment);
                 }
                 if let Some(name) = declaration.name.strip_prefix("end")
-                    && state.selected.contains_key(&(true, name.to_owned()))
+                    && state.environments.get(name).is_some_and(Option::is_some)
                 {
                     let mut environment = declaration.clone();
                     environment.environment = true;
@@ -796,8 +1148,7 @@ impl DeclarationCommand<'_> {
         } else if visible
             && syntax::context_declaration_command(base)
             && !config.syntax.commands.contains_key(base)
-            && !state.selected.contains_key(&(false, base.to_owned()))
-            && !state.ambiguous.contains(&(false, base.to_owned()))
+            && !state.commands.contains(base)
         {
             if base == "newtheorem" {
                 if let Some(declaration) =
@@ -817,6 +1168,12 @@ impl DeclarationCommand<'_> {
                 finish = declaration.end;
                 if declaration.terminator
                     == crate::packages::environments::VerbatimTerminator::AnyPosition
+                    || matches!(
+                        base,
+                        "DefineVerbatimEnvironment"
+                            | "CustomVerbatimEnvironment"
+                            | "RecustomVerbatimEnvironment"
+                    )
                 {
                     for name in declaration.names {
                         declarations.push(ContextDeclaration {
@@ -837,6 +1194,49 @@ impl DeclarationCommand<'_> {
         }
 
         (finish, declarations)
+    }
+
+    fn fixed_operand_failure(self) -> bool {
+        let Self {
+            source,
+            command,
+            end,
+            ..
+        } = self;
+        let source = &source[..source.floor_char_boundary(end.saturating_add(256))];
+        let base = command.trim_end_matches('*');
+        let start = syntax::skip_trivia(source, end);
+        let parameter = |at: usize| {
+            source.as_bytes().get(at) == Some(&b'#')
+                && matches!(source.as_bytes().get(at + 1), Some(b'1'..=b'9'))
+        };
+        match base {
+            "ifcase" | "ifvoid" | "ifhbox" | "ifvbox" | "ifeof" => {
+                parameter(start) || syntax::command_at(source, start).is_some()
+            }
+            "ifnum" | "ifdim" | "ifabsnum" | "ifabsdim" | "ifpdfabsnum" | "ifpdfabsdim"
+            | "ifodd" => {
+                if parameter(start) {
+                    return true;
+                }
+                let Some(left) =
+                    syntax::conditions::numeric_operand_end(source, start, base.contains("dim"))
+                else {
+                    return false;
+                };
+                let relation = syntax::skip_trivia(source, left);
+                match source.as_bytes().get(relation) {
+                    Some(b'<' | b'=' | b'>') => {
+                        parameter(syntax::skip_trivia(source, relation + 1))
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+            "csname" | "ifcsname" => syntax::csname_end(source, end, syntax::command_at)
+                .is_some_and(|finish| finish < source.len()),
+            _ => false,
+        }
     }
 
     fn complete_for_append(self) -> bool {
@@ -867,7 +1267,7 @@ impl DeclarationCommand<'_> {
 struct DeclarationReader {
     state: DeclarationScanState,
     changed: bool,
-    complete: bool,
+    readiness: Readiness,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -955,45 +1355,47 @@ impl DeclarationReader {
         declarations: Vec<ContextDeclaration>,
         scope: DeclarationScope,
     ) {
-        if scope == DeclarationScope::TopLevel {
-            let provide = base.starts_with("provide") || base.starts_with("Provide");
-            for declaration in declarations {
-                let key = (declaration.environment, declaration.name.clone());
-                let configured = if declaration.environment {
-                    config
-                        .syntax
-                        .environment_arguments
-                        .contains_key(&declaration.name)
-                        || config.protect.environments.contains(&declaration.name)
-                        || config.syntax.list_environments.contains(&declaration.name)
-                        || crate::layout::environment_signature(&declaration.name).is_some()
-                } else {
-                    config.syntax.commands.contains_key(&declaration.name)
-                        || config.syntax.headings.contains_key(&declaration.name)
-                        || config.protect.commands.contains(&declaration.name)
-                        || syntax::context_builtin_command(&declaration.name)
-                };
-                if !provide
-                    || !configured
-                        && !self.state.selected.contains_key(&key)
-                        && !self.state.ambiguous.contains(&key)
+        if scope == DeclarationScope::Local {
+            return;
+        }
+        let conditional = scope == DeclarationScope::Conditional;
+        let provide = !conditional && (base.starts_with("provide") || base.starts_with("Provide"));
+        for declaration in declarations {
+            let name = &declaration.name;
+            if declaration.environment {
+                if provide
+                    && (self.state.environments.contains_key(name)
+                        || config.syntax.environment_arguments.contains_key(name)
+                        || config.protect.environments.contains(name)
+                        || config.syntax.list_environments.contains(name)
+                        || crate::layout::environment_signature(name).is_some())
                 {
-                    self.state.ambiguous.remove(&key);
-                    self.state.selected.insert(key, declaration);
+                    continue;
                 }
+                Arc::make_mut(&mut self.state.environments)
+                    .insert(name.clone(), (!conditional).then_some(declaration));
+            } else {
+                if provide
+                    && (self.state.commands.contains(name)
+                        || config.syntax.commands.contains_key(name)
+                        || config.syntax.headings.contains_key(name)
+                        || config.protect.commands.contains(name)
+                        || syntax::context_builtin_command(name))
+                {
+                    continue;
+                }
+                self.state.commands.record(declaration, conditional, config);
             }
-        } else if scope == DeclarationScope::Conditional {
-            // An unevaluated branch can replace prior syntax. Dropping that
-            // inference keeps later calls conservative without executing TeX.
-            for declaration in declarations {
-                let key = (declaration.environment, declaration.name);
-                self.state.selected.remove(&key);
-                self.state.ambiguous.insert(key);
-            }
+            self.changed = true;
         }
     }
 
-    fn command(&mut self, site: DeclarationCommand<'_>, config: &Config, indexed: bool) -> usize {
+    fn command(
+        &mut self,
+        site: DeclarationCommand<'_>,
+        config: &Config,
+        event: Option<ContextDeclaration>,
+    ) -> usize {
         let DeclarationCommand {
             source,
             command,
@@ -1001,15 +1403,21 @@ impl DeclarationReader {
             end,
         } = site;
         let base = command.trim_end_matches('*');
-        let complete = !(indexed || self.state.append_safe)
-            || syntax::declaration_reader_complete(source, command, cursor, end);
-        if indexed {
-            self.complete &= complete
-                && !(matches!(base, "string" | "noexpand")
-                    && syntax::skip_trivia(source, end) == source.len())
-                && !(syntax::inferred_condition(base, source, end)
-                    && !syntax::primitive_condition(base)
-                    && syntax::skip_trivia(source, end) == source.len());
+        let complete = syntax::declaration_reader_complete(source, command, cursor, end);
+        if self.readiness != Readiness::Pending {
+            if !complete {
+                self.readiness = if site.fixed_operand_failure() {
+                    Readiness::DeclarationsOnly
+                } else {
+                    Readiness::Pending
+                };
+            } else if (matches!(base, "string" | "noexpand")
+                || syntax::inferred_condition(base, source, end)
+                    && !syntax::primitive_condition(base))
+                && syntax::skip_trivia(source, end) == source.len()
+            {
+                self.readiness = Readiness::Pending;
+            }
         }
         self.state.append_safe &= complete;
         if self.state.append_safe && cursor >= self.state.continuation_operand_end {
@@ -1047,33 +1455,47 @@ impl DeclarationReader {
         }
         let scope = self.state.scope();
         let visible = scope != DeclarationScope::Local;
-        let (finish, declarations) = site.parsed(&self.state, config, visible);
+        let (finish, declarations) = site.parsed(&self.state, config, visible, event);
         if self.state.append_safe && finish == end && syntax::context_declaration_command(command) {
             self.state.append_safe = site.complete_for_append();
         }
-        self.changed |= visible && !declarations.is_empty();
-        if indexed && finish == end && syntax::context_declaration_command(command) {
-            self.complete &=
-                declaration_context_reader_complete(source, command, cursor, end, complete);
+        if finish == end
+            && syntax::context_declaration_command(command)
+            && !declaration_context_reader_complete(source, command, cursor, end, complete)
+        {
+            self.readiness = Readiness::Pending;
         }
 
         self.record(config, base, declarations, scope);
         finish
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The ordered declaration scan advances the token, protection and loader cursors together."
+    )]
     fn scan(
         &mut self,
         source: &str,
         config: &Config,
         protected: &[Range<usize>],
-        mut cursor: usize,
-        indexed: bool,
-    ) {
-        let reader_start = cursor;
-        let mut reader_positions =
-            crate::source_model::SourceModel::reader_positions(&source[reader_start..])
-                .map(|at| at + reader_start)
-                .peekable();
+        (mut cursor, loader_cut): (usize, Option<usize>),
+        events: Vec<ContextDeclaration>,
+        input: Option<(&ProjectReadIndex, SourceRevision)>,
+    ) -> Option<Arc<ReaderRestart>> {
+        let mut restart = None;
+        let mut target = loader_cut
+            .and_then(|cut| source.get(cursor..cut))
+            .and_then(|chunk| chunk.rfind('\n'))
+            .map_or(usize::MAX, |newline| cursor + newline + 1);
+        let raw = input.and_then(|(index, revision)| index.raw_for(revision));
+        let bodies = input.and_then(|(index, revision)| {
+            index
+                .protection_reader()
+                .declaration_bodies(revision, config)
+        });
+        let mut events = events.into_iter().peekable();
+        let mut reader_positions = crate::lexical_index::ReaderPositions::new(source, cursor, raw);
         let mut protected_index = if cursor > 0 {
             protected.partition_point(|range| range.end <= cursor)
         } else {
@@ -1089,6 +1511,23 @@ impl DeclarationReader {
             let range = protected
                 .get(protected_index)
                 .filter(|range| range.start <= cursor);
+            if cursor >= target {
+                target = usize::MAX;
+                if self.readiness != Readiness::Pending
+                    && range.is_none_or(|range| range.start == cursor)
+                    && self.state.continuation_operand_end <= cursor
+                {
+                    restart = Some(Arc::new(ReaderRestart {
+                        offset: cursor,
+                        reader: ReaderCheckpoint {
+                            state: self.state.clone(),
+                            output: None,
+                            aliases_match_base: false,
+                            readiness: self.readiness,
+                        },
+                    }));
+                }
+            }
             if let Some(range) = range.filter(|range| range.start == cursor)
                 && (syntax::context_factory_range(source, range)
                     || syntax::token_data_range(source, range))
@@ -1106,6 +1545,31 @@ impl DeclarationReader {
                 continue;
             }
             if let Some((command, end)) = syntax::command_at(source, cursor) {
+                while events.next_if(|event| event.span.start < cursor).is_some() {}
+                let event = events
+                    .next_if(|event| event.span.start == cursor)
+                    .or_else(|| {
+                        let body = bodies?.get(cursor, end)?;
+                        let base = command.trim_end_matches('*');
+                        if matches!(base, "def" | "gdef" | "edef" | "xdef") {
+                            syntax::context_primitive_declaration(
+                                source,
+                                cursor,
+                                base,
+                                end,
+                                Some(body),
+                            )
+                        } else {
+                            syntax::context_macro_declaration_with_body(
+                                source,
+                                cursor,
+                                base,
+                                end,
+                                Some(config),
+                                body,
+                            )
+                        }
+                    });
                 cursor = self.command(
                     DeclarationCommand {
                         source,
@@ -1114,7 +1578,7 @@ impl DeclarationReader {
                         end,
                     },
                     config,
-                    indexed,
+                    event,
                 );
                 continue;
             }
@@ -1133,7 +1597,7 @@ impl DeclarationReader {
                 }
                 b'\\' => {
                     self.state.append_safe = false;
-                    self.complete = false;
+                    self.readiness = Readiness::Pending;
                 }
                 _ => (),
             }
@@ -1149,213 +1613,333 @@ impl DeclarationReader {
                 .iter()
                 .find(|range| range.start >= cursor)
                 .map_or(source.len(), |range| range.start);
-            while reader_positions.next_if(|&at| at < cursor).is_some() {}
             cursor = reader_positions
-                .peek()
-                .map_or(next_range, |&at| at.min(next_range));
+                .next_before(cursor, next_range)
+                .unwrap_or(next_range);
         }
+        restart
     }
+}
+
+fn infer_declaration_config_impl(
+    source: &str,
+    config: &Config,
+    mode: InferenceMode,
+    index: &mut DeclarationIndex,
+    mut exports: Option<ExportRequest<'_>>,
+) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
+    let mut pending = DeclarationUpdate::prepare(source, config, index);
+    let probe = pending.declarations;
+    let declarations = probe.present || probe.tail_declaration;
+    let required = declarations
+        || probe.validation
+        || probe.tail_validation
+        || config.syntax.special.iter().any(|rule| rule.verbatim);
+    if mode != InferenceMode::Reuse && !required {
+        return Ok((config.clone(), false, DeclarationReuseBoundary::Pending));
+    }
+    let result = pending.ranges(source, config, &mut exports);
+    if let Some(ExportRequest::All(cursor, snapshot)) = &mut exports {
+        let (cursor, events) = pending.export_events(source, config, Some(cursor));
+        **snapshot = Some(cursor.project_events(source, config, events.finish(&result)));
+    }
+    let protected = match result {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            index.work = pending.work;
+            index.work.decision = ReaderDecision::ProtectionError;
+            return if required {
+                Err(error)
+            } else {
+                Ok((config.clone(), false, DeclarationReuseBoundary::Pending))
+            };
+        }
+    };
+    let prior = pending.previous.clone();
+    let prefix = prior.as_deref().and_then(|saved| {
+        if pending.protection.append.is_some()
+            || Arc::ptr_eq(&saved.protection.ranges, &protected)
+            || pending
+                .reader_input(exports.as_ref())
+                .is_some_and(|cursor| {
+                    cursor.extends_protection(
+                        saved.protection.end(),
+                        &saved.protection.ranges,
+                        &protected,
+                    )
+                })
+            || saved.protection.reader_prefix_matches(source, &protected)
+        {
+            Some(saved)
+        } else {
+            pending.work.decision = ReaderDecision::ProtectionChanged;
+            index.history.recover(saved, source, config, &protected)
+        }
+    });
+    let boundary = if mode == InferenceMode::Reuse {
+        let resume = prefix
+            .filter(|saved| saved.boundary_resume)
+            .map_or(0, |saved| saved.protection.end());
+        pending.work.boundary_input = source.len() - resume;
+        let bodies = pending.reader_input(exports.as_ref()).and_then(|input| {
+            input
+                .protection_reader()
+                .declaration_bodies(pending.protection.revision, config)
+        });
+        let (boundary, reusable) =
+            syntax::declaration_boundary_with_bodies(source, config, &protected, resume, bodies);
+        pending.boundary_resume = reusable;
+        boundary
+    } else {
+        DeclarationReuseBoundary::Pending
+    };
+    let result = if declarations {
+        infer_reader(
+            source,
+            config,
+            mode,
+            &protected,
+            prefix,
+            &mut pending,
+            exports,
+        )
+    } else {
+        Ok((config.clone(), false))
+    };
+
+    index.work = pending.work;
+    if result.is_ok() {
+        index.input = pending.input.take();
+        let checkpoint = pending.finish(source, config, protected, prefix);
+        if let (Some(saved), Some(resumed)) = (prior.as_ref(), prefix)
+            && resumed.protection.end() < saved.protection.end()
+            && index
+                .history
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(saved, active))
+        {
+            index.history.rewind();
+        }
+        index.history.publish(checkpoint);
+        index.work.published = true;
+        if !declarations {
+            index.work.decision = ReaderDecision::NoDeclarations;
+        }
+    } else {
+        index.work.decision = ReaderDecision::InferenceError;
+    }
+    result.map(|(options, independent)| (options, independent, boundary))
+}
+
+fn resume_reader<'a>(
+    prefix: Option<&'a DeclarationCheckpoint>,
+    source: &str,
+    config: &Config,
+    decision: &mut ReaderDecision,
+) -> Option<(usize, &'a ReaderCheckpoint)> {
+    prefix
+        .map(|saved| {
+            if saved.protection.end() == source.len() {
+                return saved
+                    .reader
+                    .as_ref()
+                    .map(|reader| (source.len(), reader))
+                    .ok_or(ReaderDecision::ProtectionChanged);
+            }
+            let reader = saved.resumable(source, config)?;
+            Ok((saved.protection.end(), reader))
+        })
+        .and_then(|resume| match resume {
+            Ok(checkpoint) => {
+                *decision = if checkpoint.0 == source.len() {
+                    ReaderDecision::Exact
+                } else if checkpoint.1.readiness == Readiness::DeclarationsOnly {
+                    ReaderDecision::ResumedDeclarations
+                } else {
+                    ReaderDecision::Resumed
+                };
+                Some(checkpoint)
+            }
+            Err(reason) => {
+                *decision = reason;
+                None
+            }
+        })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Declaration inference applies related syntax rules in precedence order."
+    reason = "Reader recovery, inference and checkpoint publication form one declaration transaction."
 )]
-fn infer_declaration_config_impl(
+fn infer_reader(
     source: &str,
     config: &Config,
-    continuation: bool,
-    reuse: bool,
-    mut index: Option<&mut DeclarationIndex>,
+    mode: InferenceMode,
+    protected: &[Range<usize>],
+    prefix: Option<&DeclarationCheckpoint>,
+    pending: &mut DeclarationUpdate<'_>,
     exports: Option<ExportRequest<'_>>,
-) -> Result<(Config, bool, DeclarationReuseBoundary), FormatError> {
-    let mut protection = DeclarationProtection::prepare(source, config, index.as_deref_mut());
-    let indexed = index.is_some();
-    let was_reusable = index
-        .as_deref_mut()
-        .is_some_and(DeclarationIndex::begin_scan);
-    if !syntax::has_context_declaration(source) {
-        return protection.without_declarations(reuse, index);
-    }
-    if let Some(index) = index.as_mut() {
-        index.last_protection_scan_bytes = if protection.supplied.is_some() {
-            0
-        } else if protection.incremental {
-            protection
-                .append_plan
-                .as_ref()
-                .map_or(0, super::protection_checkpoint::AppendPlan::scan_bytes)
-        } else {
-            source.len()
-        };
-    }
-    let protected = protection.ranges(index.as_deref_mut())?;
-    let boundary = if reuse {
-        syntax::declaration_reuse_boundary_with_ranges(source, config, &protected)
-    } else {
-        DeclarationReuseBoundary::Pending
+) -> Result<(Config, bool), FormatError> {
+    let events = std::mem::take(&mut pending.protection.events);
+    let line_boundary = source.is_empty() || source.ends_with('\n');
+    let indented = !line_boundary && {
+        let head = source.trim_end_matches([' ', '\t']);
+        head.ends_with('\n') && protected.last().is_none_or(|range| range.end < head.len())
     };
-    let initial_append_safe = continuation
-        && syntax::declaration_reuse_config_supported(config)
-        && (source.is_empty() || source.ends_with('\n'));
-    let cached_output = if protection.previous.is_some() {
-        index.as_mut().and_then(|index| index.output.take())
-    } else {
-        None
-    };
-    let resumed = index.as_deref_mut().filter(|index| {
-        was_reusable
-            && protection.previous.as_ref().is_some_and(|snapshot| {
-                index.can_extend_reader(source, config)
-                    && (protection.incremental
-                        || snapshot.reader_prefix_matches(source, &protected))
-            })
-    });
-    let incremental = resumed.is_some();
+    let supported =
+        mode != InferenceMode::Options && syntax::declaration_reuse_config_supported(config);
+    let guarded = supported && !has_reader_events(&config.syntax);
+    let track_append = supported && (line_boundary || indented || pending.loader_cut.is_some());
+    let mut decision = pending.work.decision;
+    let mut resumed = resume_reader(prefix, source, config, &mut decision);
+    if guarded && let Some(previous) = &pending.previous {
+        let start = resumed.map_or(0, |(cursor, _)| cursor);
+        if start == source.len() {
+            pending.restart.clone_from(&previous.restart);
+        } else if previous
+            .restart
+            .as_ref()
+            .is_some_and(|point| point.offset > start)
+            && let Some(point) = previous.guarded_restart(protected)
+        {
+            resumed = Some((point.offset, &point.reader));
+            decision = ReaderDecision::ResumedEvent;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let started = std::time::Instant::now();
     let (cursor, state) = resumed.map_or_else(
         || {
             (
                 0,
                 DeclarationScanState {
-                    append_safe: initial_append_safe,
+                    append_safe: track_append,
                     ..Default::default()
                 },
             )
         },
-        |index| {
-            (
-                index.source_len,
-                Arc::unwrap_or_clone(std::mem::take(&mut index.state)),
-            )
-        },
+        |(start, reader)| (start, reader.state.clone()),
     );
-    if let Some(index) = index.as_mut() {
-        index.reusable = false;
-        index.last_scan_bytes = source.len() - cursor;
-        index.last_incremental = incremental;
-    }
     let mut reader = DeclarationReader {
         state,
-        changed: !incremental,
-        complete: source.is_empty() || source.ends_with('\n'),
-    };
-    reader.scan(source, config, &protected, cursor, indexed);
-    let state = reader.state;
-    let independent_append_safe =
-        initial_append_safe && state.accepts_independent_append(source.len(), &protected);
-    let cached_output = cached_output.filter(|_| {
-        !reader.changed
-            || !incremental
-                && index.as_ref().is_some_and(|index| {
-                    index.state.selected == state.selected
-                        && index.state.ambiguous == state.ambiguous
-                })
-    });
-    let mut output = if let Some(cached) = &cached_output {
-        cached.apply(config)
-    } else {
-        declaration_config_from_state(source, config, &state.selected, &state.ambiguous)?
-    };
-    let file_options = matches!(exports, Some(ExportRequest::FileOptions));
-    let reuse_base_aliases = incremental
-        && protection.incremental
-        && index.as_ref().is_some_and(|index| index.aliases_match_base);
-    if !reuse_base_aliases {
-        apply_declaration_aliases(source, config, &protected, indexed, exports, &mut output);
-    }
-    if let Some(index) = index {
-        index.source_len = source.len();
-        index.protection = Some(protection.snapshot(protected));
-        index.state = Arc::new(state);
-        index.aliases_match_base = !file_options
-            && output.syntax.inferred_environment_aliases
-                == config.syntax.inferred_environment_aliases;
-        index.output = cached_output;
-        index
-            .output
-            .get_or_insert_with(|| Arc::new(InferredSettings::between(config, &output)));
-        index.reusable = reader.complete;
-    }
-    Ok((output, independent_append_safe, boundary))
-}
-
-fn apply_declaration(output: &mut Config, config: &Config, declaration: &ContextDeclaration) {
-    if declaration.environment {
-        if declaration.raw && !output.protect.environments.contains(&declaration.name) {
-            output.protect.environments.push(declaration.name.clone());
-        }
-        if let Some(arguments) = &declaration.arguments {
-            if !config
-                .syntax
-                .environment_arguments
-                .contains_key(&declaration.name)
-                || config
-                    .syntax
-                    .inferred_environment_arguments
-                    .contains_key(&declaration.name)
-            {
-                output
-                    .syntax
-                    .inferred_environment_arguments
-                    .insert(declaration.name.clone(), arguments.clone());
-            }
-            output
-                .syntax
-                .environment_arguments
-                .entry(declaration.name.clone())
-                .or_insert_with(|| arguments.clone());
-        }
-    } else if declaration.name != "pie" && !output.syntax.commands.contains_key(&declaration.name) {
-        // TikZ installs its picture-local pie alias on every picture entry.
-        // A source binding outside that scope cannot become a global
-        // formatting rule. Explicit user syntax is retained in the clone.
-        let rule = declaration
-            .arguments
-            .as_ref()
-            .and_then(|arguments| {
-                let signature = arguments.signature.as_deref()?;
-                let required = signature.strip_prefix('o').unwrap_or(signature);
-                Some(if required.bytes().all(|slot| slot == b'm') {
-                    crate::config::CommandRule {
-                        arguments: Some(required.len()),
-                        optional_arguments: signature.starts_with('o'),
-                        ..Default::default()
-                    }
-                } else {
-                    crate::config::CommandRule {
-                        signature: Some(signature.to_owned()),
-                        ..Default::default()
-                    }
-                })
+        changed: resumed.is_none(),
+        readiness: if line_boundary || indented || pending.loader_cut.is_some() {
+            resumed.map_or(Readiness::Complete, |(_, saved)| match saved.readiness {
+                Readiness::Indented => Readiness::Complete,
+                readiness => readiness,
             })
-            .or_else(|| {
-                syntax::context_builtin_command(&declaration.name).then(|| {
-                    crate::config::CommandRule {
-                        // The original built-in grammar is unavailable. This generic
-                        // rule retains ordinary argument grouping and disables package
-                        // or project-loader assumptions about the overwritten command.
-                        optional_arguments: true,
-                        ..Default::default()
-                    }
-                })
-            });
-        if let Some(rule) = rule {
+        } else {
+            Readiness::Pending
+        },
+    };
+    if cursor < source.len() {
+        let input = pending.reader_input(exports.as_ref());
+        pending.restart = reader.scan(
+            source,
+            config,
+            protected,
+            (cursor, pending.loader_cut.filter(|_| guarded)),
+            events,
+            input.map(|index| (index, pending.protection.revision)),
+        );
+    }
+    let state = reader.state;
+    let independent =
+        line_boundary && track_append && state.accepts_independent_append(source.len(), protected);
+    let cached = resumed
+        .filter(|_| !reader.changed)
+        .and_then(|(_, saved)| saved.output.clone())
+        .or_else(|| {
+            let saved = pending.previous.as_ref()?.reader.as_ref()?;
+            let output = saved.output.as_ref()?;
+            (state.environments == saved.state.environments
+                && state.commands == saved.state.commands)
+                .then(|| Arc::clone(output))
+        });
+    let reuse_base_aliases = pending.protection.append.is_some()
+        && resumed.is_some_and(|(_, saved)| saved.aliases_match_base);
+    pending.work.scan_bytes = source.len() - cursor;
+    pending.work.decision = decision;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let materialize = {
+        let now = std::time::Instant::now();
+        pending.work.bindings = now.duration_since(started);
+        now
+    };
+    let mut output = config.clone();
+    state.commands.apply(&mut output.syntax.commands);
+    if let Some(cached) = &cached {
+        cached.apply(&mut output);
+    } else if !state.environments.is_empty() {
+        apply_environments(source, config, &state, &mut output)?;
+    }
+    let file_options = matches!(exports, Some(ExportRequest::FileOptions(_)));
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        pending.work.materialize = materialize.elapsed();
+    }
+    if !reuse_base_aliases {
+        apply_declaration_aliases(source, config, protected, exports, pending, &mut output);
+    }
+
+    let inferred = cached.or_else(|| {
+        (!state.environments.is_empty())
+            .then(|| Arc::new(InferredSettings::between(config, &output)))
+    });
+    pending.reader = Some(ReaderCheckpoint {
+        state,
+        output: inferred,
+        aliases_match_base: !file_options
+            && output.syntax.inferred_environment_aliases
+                == config.syntax.inferred_environment_aliases,
+        readiness: if !line_boundary && !indented {
+            Readiness::Pending
+        } else if indented {
+            match reader.readiness {
+                Readiness::Complete => Readiness::Indented,
+                _ => Readiness::Pending,
+            }
+        } else {
+            reader.readiness
+        },
+    });
+    Ok((output, independent))
+}
+
+fn apply_environment(output: &mut Config, config: &Config, declaration: &ContextDeclaration) {
+    if declaration.raw && !output.protect.environments.contains(&declaration.name) {
+        output.protect.environments.push(declaration.name.clone());
+    }
+    if let Some(arguments) = &declaration.arguments {
+        if !config
+            .syntax
+            .environment_arguments
+            .contains_key(&declaration.name)
+            || config
+                .syntax
+                .inferred_environment_arguments
+                .contains_key(&declaration.name)
+        {
             output
                 .syntax
-                .commands
-                .entry(declaration.name.clone())
-                .or_insert(rule);
+                .inferred_environment_arguments
+                .insert(declaration.name.clone(), arguments.clone());
         }
+        output
+            .syntax
+            .environment_arguments
+            .entry(declaration.name.clone())
+            .or_insert_with(|| arguments.clone());
     }
 }
 
-fn declaration_config_from_state(
+fn apply_environments(
     source: &str,
     config: &Config,
-    selected: &HashMap<(bool, String), ContextDeclaration>,
-    ambiguous: &HashSet<(bool, String)>,
-) -> Result<Config, FormatError> {
-    let mut declarations: Vec<_> = selected.values().collect();
+    state: &DeclarationScanState,
+    output: &mut Config,
+) -> Result<(), FormatError> {
+    let mut declarations: Vec<_> = state.environments.values().flatten().collect();
     declarations.sort_by(|left, right| {
         (left.span.start, left.environment, &left.name).cmp(&(
             right.span.start,
@@ -1375,29 +1959,26 @@ fn declaration_config_from_state(
             && !declaration.raw
             && !config.protect.environments.contains(&declaration.name)
     });
-    let need_declaration_source = infer_lists || infer_raw;
     let mut declaration_source = String::new();
-    let mut last_span = None;
-    let mut output = config.clone();
-    for declaration in &declarations {
-        if need_declaration_source && last_span.as_ref() != Some(&declaration.span) {
-            declaration_source.push_str(&source[declaration.span.clone()]);
+    if infer_lists || infer_raw {
+        let mut spans: Vec<_> = state
+            .commands
+            .spans()
+            .chain(
+                declarations
+                    .iter()
+                    .map(|declaration| (&declaration.span, true, declaration.name.as_str())),
+            )
+            .collect();
+        spans.sort_unstable_by_key(|(span, environment, name)| (span.start, *environment, *name));
+        spans.dedup_by(|left, right| left.0 == right.0);
+        for (span, _, _) in spans {
+            declaration_source.push_str(&source[span.clone()]);
             declaration_source.push('\n');
-            last_span = Some(declaration.span.clone());
         }
-        apply_declaration(&mut output, config, declaration);
     }
-    for (environment, name) in ambiguous {
-        if !*environment && syntax::context_builtin_command(name) {
-            output
-                .syntax
-                .commands
-                .entry(name.clone())
-                .or_insert_with(|| crate::config::CommandRule {
-                    optional_arguments: true,
-                    ..Default::default()
-                });
-        }
+    for declaration in declarations {
+        apply_environment(output, config, declaration);
     }
     if infer_lists {
         output
@@ -1410,56 +1991,50 @@ fn declaration_config_from_state(
             ));
     }
     if infer_raw {
-        let declaration_ranges = syntax::protected_ranges(&declaration_source, &output)?;
+        let mut index = ProjectReadIndex::default();
+        let batch = index.read_literal(
+            &declaration_source,
+            output,
+            None,
+            None,
+            SourceRevision::new(&declaration_source),
+        )?;
         for name in syntax::inferred_protected_environments(
             &declaration_source,
-            &output,
-            &declaration_ranges,
+            output,
+            &batch.output.ranges,
         ) {
             if !output.protect.environments.contains(&name) {
                 output.protect.environments.push(name);
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn apply_declaration_aliases(
     source: &str,
     config: &Config,
     ranges: &[Range<usize>],
-    indexed: bool,
     exports: Option<ExportRequest<'_>>,
+    pending: &mut DeclarationUpdate<'_>,
     output: &mut Config,
 ) {
-    // The same source-ordered binding index supplies aliases to imported files.
-    // Explicit configuration wins over source declarations.
-    let aliases = match exports {
-        Some(ExportRequest::FileOptions) => return,
-        Some(ExportRequest::All(index, snapshot)) => {
-            let exports = snapshot.insert(index.snapshot(source, config, Some(ranges)));
-            apply_exported_aliases(exports, output);
-            return;
-        }
+    let local;
+    let snapshot = match exports {
+        Some(ExportRequest::FileOptions(_)) => return,
+        Some(ExportRequest::All(_, snapshot)) => snapshot
+            .as_ref()
+            .expect("project events already dispatched"),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        Some(ExportRequest::Known(exports)) => {
-            apply_exported_aliases(exports, output);
-            return;
+        Some(ExportRequest::Known(exports)) => exports,
+        None => {
+            let (cursor, events) = pending.export_events(source, config, None);
+            local = cursor.project_events(source, config, events.protected(ranges));
+            &local
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        Some(ExportRequest::Aliases(index)) => index.aliases(source, config, ranges),
-        None if indexed => {
-            crate::source_model::SourceModel::indexed_aliases_with_ranges(source, config, ranges)
-        }
-        None => crate::source_model::SourceModel::aliases_with_ranges(source, config, ranges),
     };
-    for (name, alias) in aliases {
-        output
-            .syntax
-            .inferred_environment_aliases
-            .entry(name)
-            .or_insert(alias);
-    }
+    apply_exported_aliases(snapshot, output);
 }
 
 fn apply_exported_aliases(exports: &crate::source_model::ProjectExports, output: &mut Config) {

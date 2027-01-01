@@ -32,6 +32,10 @@ pub struct Token<'a> {
 }
 
 pub trait Stream<'a>: Iterator<Item = Token<'a>> {
+    fn next_delimiter(&mut self, _expected: &Atom<'_>) -> Option<Token<'a>> {
+        self.next()
+    }
+
     /// Advance over the remainder of a group or a single undelimited operand.
     fn operand_end(&mut self, first: &Token<'a>) -> Option<usize>;
 }
@@ -130,6 +134,31 @@ impl<'a> Iterator for Text<'a> {
 }
 
 impl<'a> Stream<'a> for Text<'a> {
+    fn next_delimiter(&mut self, expected: &Atom<'_>) -> Option<Token<'a>> {
+        let mut token = self.next()?;
+        if let (Atom::Control(word), Atom::Control(actual)) = (expected, &token.atom)
+            && actual
+                .strip_prefix(word.as_ref())
+                .is_some_and(|rest| rest.starts_with(':'))
+            && word[1..].chars().all(char::is_alphabetic)
+        {
+            let prefix = &self.source[..token.range.start];
+            let catcode = &crate::source::character_reader::CATCODE;
+            if !prefix.contains(r"\ExplSyntaxOn")
+                && !prefix.contains(r"\ProvidesExpl")
+                && !catcode.find_iter(prefix.as_bytes()).any(|at| {
+                    syntax::literal_catcode_assignment(prefix, at + catcode.needle().len(), false)
+                        .is_some_and(|(value, code, _)| value == u32::from(b':') && code != 12)
+                })
+            {
+                self.cursor = token.range.start + word.len();
+                token.range.end = self.cursor;
+                token.atom = Atom::Control(Cow::Borrowed(&self.source[token.range.clone()]));
+            }
+        }
+        Some(token)
+    }
+
     fn operand_end(&mut self, first: &Token<'a>) -> Option<usize> {
         match first.atom {
             Atom::Open => {
@@ -194,7 +223,7 @@ impl Pattern {
         let mut first = None;
         let mut end = 0;
         for atom in &self.atoms {
-            let token = input.next()?;
+            let token = input.next_delimiter(atom)?;
             if token.atom != *atom {
                 return None;
             }
@@ -211,7 +240,7 @@ impl Pattern {
         let mut first = None;
         let mut previous = None;
         loop {
-            let token = input.next()?;
+            let token = input.next_delimiter(&self.atoms[starts.len()])?;
             let at = *first.get_or_insert(token.range.start);
             if matches!(token.atom, Atom::Invalid | Atom::Opaque) {
                 return None;

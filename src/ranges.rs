@@ -70,7 +70,7 @@ impl LineRanges {
         }
         let old = lines(original);
         let new = lines(current);
-        let included = similar::capture_diff_slices(Algorithm::Myers, &old, &new)
+        let included = similar::capture_diff_slices(Algorithm::RawMyers, &old, &new)
             .into_iter()
             .filter_map(|op| {
                 let (tag, _, range) = op.as_tag_tuple();
@@ -397,7 +397,8 @@ fn project_selection(
         text: String::with_capacity(source.len().max(formatted.text.len())),
         diagnostics: &mut formatted.diagnostics,
     };
-    for operation in similar::capture_diff(Algorithm::Myers, &old, 0..old.len(), &new, 0..new.len())
+    for operation in
+        similar::capture_diff(Algorithm::RawMyers, &old, 0..old.len(), &new, 0..new.len())
     {
         let (tag, old_range, new_range) = operation.as_tag_tuple();
         if tag == DiffTag::Equal {
@@ -719,7 +720,10 @@ fn local_fragment(fragment: &str, config: &CompiledConfig) -> bool {
         std::sync::LazyLock::new(Default::default);
     static PROTECT: std::sync::LazyLock<crate::config::ProtectConfig> =
         std::sync::LazyLock::new(Default::default);
-    if config.config.syntax != *SYNTAX || config.config.protect != *PROTECT {
+    if config.config.project.engine != crate::config::EngineProfile::Auto
+        || config.config.syntax != *SYNTAX
+        || config.config.protect != *PROTECT
+    {
         return false;
     }
     let mut text = fragment;

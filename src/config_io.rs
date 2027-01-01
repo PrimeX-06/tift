@@ -4,8 +4,45 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config;
-use crate::{CompiledConfig, Config};
+use crate::{CompiledConfig, Config, ConfigError};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+pub fn minimal_toml() -> Result<String, ConfigError> {
+    let defaults = Config::default().document()?;
+    let mut output =
+        String::from("# tift configuration. Unspecified settings use built-in defaults.\n\n");
+    for (section, keys) in [
+        ("layout", &["columns"][..]),
+        ("indent", &["style", "width"]),
+        ("wrap", &["mode"]),
+        ("whitespace", &["trim-trailing", "max-blank-lines", "pangu"]),
+        ("breaks", &["enabled"]),
+        ("preamble", &["indent", "groups"]),
+        ("alignment", &["enabled", "consecutive"]),
+        ("arguments", &["mode"]),
+        ("lists", &["labels"]),
+        ("comments", &["wrap"]),
+        ("math", &["enabled"]),
+        ("tikz", &["enabled", "spacing", "alignment"]),
+        ("beamer", &["enabled", "alignment"]),
+        ("bibtex", &["align-fields"]),
+        ("output", &["line-ending", "final-newline"]),
+        ("cache", &["enabled"]),
+    ] {
+        let mut fields = toml::Table::new();
+        for &key in keys {
+            let default = defaults
+                .get(section)
+                .and_then(|table| table.get(key))
+                .ok_or_else(|| ConfigError(format!("missing default for {section}.{key}")))?;
+            fields.insert(key.into(), default.clone());
+        }
+        let table = toml::Table::from_iter([(section.into(), toml::Value::Table(fields))]);
+        output.push_str(&toml::to_string_pretty(&table).map_err(|e| ConfigError(e.to_string()))?);
+        output.push('\n');
+    }
+    Ok(output)
+}
 
 struct Document {
     value: toml::Value,
@@ -34,6 +71,55 @@ pub struct EffectiveConfig {
     pub excluded: bool,
     pub sources: Vec<PathBuf>,
     pub matched_overrides: usize,
+}
+
+impl EffectiveConfig {
+    pub fn warnings(&self) -> Vec<&'static str> {
+        use crate::alignment::{BeamerLayout, Consecutive};
+        use config::{CommentAlignment, PreambleGroups};
+
+        let config = &self.config.config;
+        let mut warnings = Vec::new();
+        if !config.tikz.enabled && config.tikz.alignment {
+            warnings.push("tikz.alignment is inactive because tikz.enabled is false");
+        }
+        if !config.beamer.enabled && config.beamer.alignment != BeamerLayout::Preserve {
+            warnings.push("beamer.alignment is inactive because beamer.enabled is false");
+        }
+        if !config.alignment.enabled {
+            if config.tikz.enabled && config.tikz.alignment {
+                warnings.push("tikz.alignment is inactive because alignment.enabled is false");
+            }
+            if config.beamer.enabled && config.beamer.alignment != BeamerLayout::Preserve {
+                warnings.push("beamer.alignment is inactive because alignment.enabled is false");
+            }
+            if config.comments.alignment != CommentAlignment::Preserve {
+                warnings.push("comments.alignment is inactive because alignment.enabled is false");
+            }
+            if config.alignment.consecutive != Consecutive::Preserve {
+                warnings
+                    .push("alignment.consecutive is inactive because alignment.enabled is false");
+            }
+        }
+        if !config.breaks.enabled && config.beamer.enabled && config.beamer.breaks {
+            warnings.push("beamer.breaks is inactive because breaks.enabled is false");
+        }
+        if config.preamble.groups != PreambleGroups::Preserve {
+            if !config.breaks.enabled {
+                warnings.push("preamble.groups is inactive because breaks.enabled is false");
+            } else if config.breaks.categories.contains_key("command") {
+                warnings.push("breaks.categories.command overrides preamble.groups");
+            }
+            if config.whitespace.blank_lines.limit() == Some(0) {
+                warnings.push(if config.preamble.groups == PreambleGroups::Separate {
+                    "preamble.groups = \"separate\" is inactive because whitespace.max-blank-lines is 0"
+                } else {
+                    "preamble.groups = \"compact\" uses single line breaks because whitespace.max-blank-lines is 0"
+                });
+            }
+        }
+        warnings
+    }
 }
 
 /// Resolve configs before dispatching files to worker threads. The compiled
@@ -554,7 +640,11 @@ fn normalize_project(table: &mut toml::Table, root: &Path) -> Result<(), String>
             return Err(format!("project.encodings: duplicate path {key:?}"));
         }
     }
-    *value = toml::Value::try_from(project).map_err(|error| error.to_string())?;
+    let mut normalized = toml::Value::try_from(project).map_err(|error| error.to_string())?;
+    if let Some(fields) = normalized.as_table_mut() {
+        fields.retain(|key, _| value.get(key).is_some());
+    }
+    *value = normalized;
     Ok(())
 }
 

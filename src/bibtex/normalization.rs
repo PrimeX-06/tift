@@ -1,7 +1,7 @@
 //! Normalization and ordering reuse the value lexer to preserve expression
 //! syntax.
 
-use super::{BibtexConfig, cleanup, layout};
+use super::{BibtexConfig, WrapList, cleanup, layout};
 use crate::{Diagnostic, FormatError, Severity};
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -759,16 +759,20 @@ pub(super) fn format_parsed_fields(
         output.push_str(" = ");
         let printed_start = output.len();
         write_value(output, &field.value, field.name, config);
-        if config.wrap_name_lists
+        if config.wrap_lists.contains(&WrapList::Names)
             && (field.name.eq_ignore_ascii_case("author")
                 || field.name.eq_ignore_ascii_case("editor"))
         {
             wrap_literal_list(output, printed_start, indent, newline, columns, false);
         }
-        if field.name.eq_ignore_ascii_case("keywords") && config.wrap_keyword_lists {
+        if field.name.eq_ignore_ascii_case("keywords")
+            && config.wrap_lists.contains(&WrapList::Keywords)
+        {
             wrap_literal_list(output, printed_start, indent, newline, columns, true);
         }
-        if field.name.eq_ignore_ascii_case("related") && config.wrap_related_lists {
+        if field.name.eq_ignore_ascii_case("related")
+            && config.wrap_lists.contains(&WrapList::Related)
+        {
             wrap_related(output, printed_start, base, indent, newline, columns);
         }
         if config.wrap_values {

@@ -224,6 +224,7 @@ fn append_mains(source: &str, mains: &[PathBuf], root: &Path) -> Result<String, 
 fn persist(path: &Path, original: Option<&str>, text: &str) -> Result<(), String> {
     use std::io::Write;
 
+    let _lock = super::lock_output(path)?;
     if let Some(original) = original {
         return super::atomic_write(path, original.as_bytes(), text.as_bytes());
     }

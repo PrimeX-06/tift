@@ -77,7 +77,7 @@ impl PackageCalls<'_, '_> {
             .trim_matches([' ', '\t'])
             .is_empty()
             && super::protected_at(at, self.protected).is_none()
-            && !self.analysis.has_double_caret()
+            && !self.analysis.has_translation_risk()
             && self.builtin(at, name, package)
             && !self.conditional(at)
     }

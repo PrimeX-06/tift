@@ -1,8 +1,3 @@
-//! BibTeX layout with a dedicated value lexer.
-//!
-//! Defaults align assignments and collapse repeated spaces in ordinary literal
-//! field values while preserving name case, field order and expression syntax.
-
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -20,12 +15,9 @@ pub(crate) use layout::{format_embedded_filecontents, protected_ranges};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NameCase {
-    /// Keep the source spelling.
     #[default]
     Preserve,
-    /// Convert names to lowercase.
     Lower,
-    /// Convert names to uppercase.
     Upper,
 }
 
@@ -33,13 +25,20 @@ pub enum NameCase {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ValueDelimiters {
-    /// Keep the source delimiters.
     #[default]
     Preserve,
-    /// Use braces around safe literal pieces.
     Braces,
-    /// Use quotes around safe literal pieces.
     Quotes,
+}
+
+/// Literal lists eligible for wrapping in BibTeX fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WrapList {
+    /// Author and editor names separated by `and`.
+    Names,
+    Keywords,
+    Related,
 }
 
 /// BibTeX layout and sorting, with optional data edits in `cleanup`.
@@ -52,27 +51,19 @@ pub enum ValueDelimiters {
 pub struct BibtexConfig {
     /// Normalize assignment layout. Field alignment also requires `align_fields`.
     pub normalize: bool,
-    /// `preserve`, `lower`, or `upper` for entry types and regular field names.
     pub name_case: NameCase,
-    /// Align regular field assignments while normalizing.
     pub align_fields: bool,
     /// Separate regular entries with a blank line when blank lines are allowed.
     pub separate_entries: bool,
     /// Keep short, single-literal string definitions on one line.
     pub compact_strings: bool,
-    /// Wrap literal author and editor lists at `wrap.columns`.
-    pub wrap_name_lists: bool,
-    /// Wrap literal keyword lists at `wrap.columns`.
-    pub wrap_keyword_lists: bool,
-    /// Wrap literal related-key lists at `wrap.columns`.
-    pub wrap_related_lists: bool,
-    /// Wrap long literal values at `wrap.columns`.
+    /// Override `layout.columns` for wrapping and compact string definitions.
+    pub columns: Option<usize>,
+    pub wrap_lists: Vec<WrapList>,
     pub wrap_values: bool,
-    /// `preserve`, `braces`, or `quotes`; applies only to safe literal value
-    /// pieces.
+    /// Delimiters for safe literal values.
     pub value_delimiters: ValueDelimiters,
-    /// Empty preserves order; `canonical`, `alphabetical`, or a list of field
-    /// names.
+    /// Empty preserves order; otherwise use `canonical`, `alphabetical`, or field names.
     pub field_order: Vec<String>,
     /// Split literal Chinese personal names into family and given names.
     pub normalize_chinese_names: bool,
@@ -82,9 +73,7 @@ pub struct BibtexConfig {
     pub sort: bool,
     /// Citation `key` or field names; a leading `-` reverses that criterion.
     pub sort_by: Vec<String>,
-    /// Compare bibliography sort values case sensitively when sorting is enabled.
     pub case_sensitive: bool,
-    /// Optional data transformations, disabled by default.
     pub cleanup: CleanupConfig,
 }
 
@@ -96,9 +85,8 @@ impl Default for BibtexConfig {
             align_fields: true,
             separate_entries: true,
             compact_strings: true,
-            wrap_name_lists: false,
-            wrap_keyword_lists: false,
-            wrap_related_lists: false,
+            columns: None,
+            wrap_lists: Vec::new(),
             wrap_values: false,
             value_delimiters: ValueDelimiters::Preserve,
             field_order: Vec::new(),
@@ -128,6 +116,11 @@ impl BibtexConfig {
 /// Returns a description of the first invalid setting, such as an unknown
 /// delimiter mode, a repeated field-order name, or a zero author limit.
 pub fn validate(config: &BibtexConfig) -> Result<(), String> {
+    if let Some(columns) = config.columns
+        && !(1..=1_000_000).contains(&columns)
+    {
+        return Err("bibtex.columns must be between 1 and 1000000".into());
+    }
     normalization::validate(config)?;
     cleanup::validate(&config.cleanup)
 }

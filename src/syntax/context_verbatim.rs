@@ -1,10 +1,64 @@
 //! `ConTeXt` verbatim input uses literal delimiters and line-oriented buffers.
 use crate::syntax;
 
-pub(super) fn document(source: &str) -> bool {
-    let start = syntax::skip_trivia(source, 0);
-    syntax::command_at(source, start).is_some_and(|(name, _)| {
-        matches!(
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DocumentProbe {
+    #[default]
+    Leading,
+    Comment,
+    Command(usize),
+    Environment,
+    Settled(bool),
+}
+
+impl DocumentProbe {
+    pub(super) fn append(&mut self, source: &str, start: usize) -> bool {
+        let mut cursor = start;
+        let command = match *self {
+            Self::Settled(found) => return found,
+            Self::Environment => {
+                let tail = &source[source.floor_char_boundary(start.saturating_sub(14))..];
+                if Self::marker(tail) {
+                    *self = Self::Settled(true);
+                    return true;
+                }
+                return false;
+            }
+            Self::Command(at) => at,
+            Self::Leading | Self::Comment => {
+                if matches!(*self, Self::Comment) {
+                    cursor = syntax::line_end(source, start);
+                    if cursor == source.len() && !source.ends_with('\n') {
+                        return false;
+                    }
+                    *self = Self::Leading;
+                }
+                loop {
+                    cursor = syntax::skip_space(source, cursor);
+                    if cursor == source.len() {
+                        return false;
+                    }
+                    if source.as_bytes()[cursor] != b'%' {
+                        break;
+                    }
+                    cursor = syntax::line_end(source, cursor);
+                    if cursor == source.len() && !source.ends_with('\n') {
+                        *self = Self::Comment;
+                        return false;
+                    }
+                }
+                cursor
+            }
+        };
+        let Some((name, end)) = syntax::command_at(source, command) else {
+            *self = if source.as_bytes()[command] == b'\\' {
+                Self::Command(command)
+            } else {
+                Self::Settled(false)
+            };
+            return false;
+        };
+        let found = matches!(
             name,
             "startcomponent"
                 | "startdocument"
@@ -15,10 +69,27 @@ pub(super) fn document(source: &str) -> bool {
                 | "usemodule"
                 | "useMPlibrary"
                 | "setupbodyfont"
-        ) || name == "environment"
-            && (source.contains(r"\startcomponent") || source.contains(r"\startdocument"))
-    })
+        ) || name == "environment" && Self::marker(source);
+        *self = if end == source.len() && name.len() <= "startenvironment".len() {
+            Self::Command(command)
+        } else if name == "environment" && !found {
+            Self::Environment
+        } else {
+            Self::Settled(found)
+        };
+        found
+    }
+
+    fn marker(source: &str) -> bool {
+        source.contains(r"\startcomponent") || source.contains(r"\startdocument")
+    }
 }
+
+pub(super) fn document(source: &str) -> bool {
+    DocumentProbe::default().append(source, 0)
+}
+
+pub(super) const MP_GRAPHIC: &str = "startuseMPgraphic";
 
 pub(super) fn reader_end(source: &str, name: &str, end: usize) -> Option<usize> {
     if name == "discretionary" {
@@ -68,7 +139,7 @@ pub(super) fn literal_reader_end(source: &str, name: &str, end: usize) -> Option
             None
         }
         "startbuffer" | "starttyping" | "startluacode" | "startMPcode" | "startMPdefinitions"
-        | "startMPinclusions" => {
+        | "startMPinclusions" | MP_GRAPHIC => {
             let suffix = &name["start".len()..];
             let mut depth = 1;
             for (offset, _) in source[end..].match_indices('\\') {

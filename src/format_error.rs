@@ -28,6 +28,33 @@ pub enum FormatError {
 
 const BYTE_OFFSET_PREFIX: &str = " at byte ";
 
+pub(crate) fn line_position(prefix: &str) -> (usize, usize) {
+    let prefix = prefix.strip_prefix('\u{feff}').unwrap_or(prefix);
+    let line = memchr::memchr_iter(b'\n', prefix.as_bytes()).count() + 1;
+    let tail = prefix.rsplit('\n').next().unwrap_or_default();
+    let column = tail.chars().count() + 1;
+    (line, column)
+}
+
+pub(crate) fn source_location(source: &str, at: usize) -> String {
+    let at = source.floor_char_boundary(at.min(source.len()));
+    let prefix = &source[..at];
+    let (line, column) = line_position(prefix);
+    let before = prefix.rsplit('\n').next().unwrap_or_default();
+    let start = before
+        .char_indices()
+        .rev()
+        .nth(39)
+        .map_or(0, |(offset, _)| offset);
+    let after = source[at..].split(['\r', '\n']).next().unwrap_or_default();
+    let end = after
+        .char_indices()
+        .nth(80)
+        .map_or(after.len(), |(offset, _)| offset);
+    let excerpt = format!("{}{}", &before[start..], &after[..end]);
+    format!("line {line}, column {column}: {excerpt:?}")
+}
+
 fn leading_offset(text: &str) -> Option<(usize, &str)> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     let (number, suffix) = text.split_at(digits);

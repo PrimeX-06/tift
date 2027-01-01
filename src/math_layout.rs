@@ -5,6 +5,7 @@ use crate::edit_plan::EditPlan;
 use crate::parse_context::ParseContext;
 use crate::source_model::SourceModel;
 use crate::{CompiledConfig, FileKind, FormatError, code_layout, docstrip, syntax, trivia};
+use line_breaks::MathSkip;
 use modes::MathModes;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -16,14 +17,41 @@ use unicode_width::UnicodeWidthStr;
 mod line_breaks;
 mod modes;
 pub(crate) use modes::command_signature;
+pub(crate) use modes::is_math_environment;
 mod relations;
 mod symbols;
-pub(crate) use symbols::known_command as known_math_command;
+pub(crate) use symbols::{greek_letter, known_command as known_math_command};
 
+pub(crate) fn passive_math_command(name: &str) -> bool {
+    crate::packages::math::is_sized_delimiter(name)
+        || matches!(name, "quad" | "qquad")
+        || modes::core_command_signature(name)
+            .is_some_and(|signature| signature.domains.contains(['M', 'I']))
+        || known_math_command(name)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MathAlignment {
+    pub labels: bool,
+    pub conditions: bool,
+    pub condition_separators: Vec<String>,
+}
+impl Default for MathAlignment {
+    fn default() -> Self {
+        Self {
+            labels: true,
+            conditions: true,
+            condition_separators: vec!["quad".into(), "qquad".into()],
+        }
+    }
+}
 /// Whitespace and line-breaking policy for recognized mathematical regions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MathConfig {
+    pub columns: Option<usize>,
+    pub alignment: MathAlignment,
     /// Master switch for mathematical whitespace and display layout.
     pub enabled: bool,
     /// Normalize horizontal whitespace inside recognized mathematics.
@@ -65,6 +93,8 @@ pub enum MathWrap {
 impl Default for MathConfig {
     fn default() -> Self {
         Self {
+            columns: None,
+            alignment: MathAlignment::default(),
             enabled: true,
             spacing: true,
             wrap: MathWrap::Break,
@@ -128,8 +158,8 @@ pub(crate) fn format_math_with_context<'s>(
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
     let formatted_bodies = if config.config.math.enabled
-        && config.config.code.expl3
-        && config.config.protect.format_macro_bodies
+        && config.config.code.expl3 == code_layout::Expl3Mode::Format
+        && config.config.code.macro_bodies == code_layout::MacroMode::Safe
         && matches!(kind, FileKind::Tex | FileKind::Style | FileKind::Class)
         && crate::code_layout::has_expl3_marker(source)
     {
@@ -338,7 +368,8 @@ fn math_protection(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Vec<Range<usize>>, FormatError> {
-    let mut protected = if config.config.code.expl3 && crate::code_layout::has_expl3_marker(source)
+    let mut protected = if config.config.code.expl3 == code_layout::Expl3Mode::Format
+        && code_layout::has_expl3_marker(source)
     {
         parsing.expl3_protected_ranges(source)
     } else {
@@ -346,8 +377,8 @@ fn math_protection(
     }?;
     // Ordinary math documents need neither the expl3 declaration reader nor
     // the SVN metadata reader. Both readers operate on literal commands.
-    let definitions = config.config.protect.macro_bodies
-        && config.config.code.expl3
+    let definitions = config.config.code.macro_bodies.protected()
+        && config.config.code.expl3 == code_layout::Expl3Mode::Format
         && (source.contains(r"\cs_") || source.contains(r"\prg_"));
     let metadata = source.contains("SVN") || source.contains(r"\GetIdInfo");
     if !definitions && !metadata {
@@ -429,6 +460,7 @@ struct Atom {
     class: MathClass,
     delimiter: Option<DelimiterRole>,
     command: bool,
+    spacing: MathSkip,
     unary: bool,
     barrier: bool,
 }
@@ -473,6 +505,34 @@ const fn skip_space(source: &str, mut cursor: usize, end: usize) -> usize {
         cursor += 1;
     }
     cursor
+}
+
+fn math_overlay_end(source: &str, name: &str, after: usize) -> Option<usize> {
+    if !matches!(
+        name,
+        "only"
+            | "visible"
+            | "invisible"
+            | "uncover"
+            | "alert"
+            | "action"
+            | "structure"
+            | "alt"
+            | "temporal"
+            | "onslide"
+    ) {
+        return None;
+    }
+    let mut start = trivia::skip(source, after);
+    if name == "onslide" && source.as_bytes().get(start) == Some(&b'+') {
+        start = trivia::skip(source, start + 1);
+    }
+    let finish = syntax::balanced_end(source, start, b'<', b'>')?;
+    if source[start + 1..finish - 1].trim().is_empty() {
+        return None;
+    }
+    // Only onslide can introduce an unbraced declaration.
+    (name == "onslide" || source[trivia::skip(source, finish)..].starts_with('{')).then_some(finish)
 }
 
 fn contains_math_comment(body: &str) -> bool {
@@ -562,7 +622,9 @@ pub(crate) fn stack_exclusions(
                     .map(|arg| arg.range),
                 );
             }
-        } else if overridden || !symbols::known_command(name) {
+        } else if overridden
+            || (!crate::packages::math::is_sized_delimiter(name) && !symbols::known_command(name))
+        {
             excluded.extend(opaque_arguments(source, end, source.len()));
         }
     }
@@ -652,8 +714,10 @@ fn valid_sized_delimiters(source: &str, range: &Range<usize>, modes: &MathModes)
                         literal.insert(argument.range.start, argument.range.end);
                     }
                 }
-            } else if (overridden || !symbols::known_command(name.trim_end_matches('*')))
-                && !matches!(name, "left" | "right" | "middle")
+            } else if !matches!(name, "left" | "right" | "middle")
+                && (overridden
+                    || (!crate::packages::math::is_sized_delimiter(name)
+                        && !symbols::known_command(name.trim_end_matches('*'))))
             {
                 for argument in opaque_arguments(source, end, range.end) {
                     literal.insert(argument.start, argument.end);
@@ -715,6 +779,7 @@ struct Editor<'document> {
     source: &'document str,
     config: &'document CompiledConfig,
     modes: &'document MathModes,
+    cell_declarations: Option<&'document HashSet<String>>,
     protected: &'document [Range<usize>],
     edits: EditPlan<'static>,
     visited: HashSet<(usize, usize)>,
@@ -734,6 +799,7 @@ impl<'document> Editor<'document> {
             source,
             config,
             modes,
+            cell_declarations: None,
             protected,
             edits: EditPlan::new(),
             atom_pool: Vec::new(),
@@ -860,6 +926,7 @@ impl<'document> Editor<'document> {
                 class: MathClass::Ord,
                 delimiter: None,
                 command: false,
+                spacing: MathSkip::None,
                 unary: false,
                 barrier: true,
             };
@@ -900,6 +967,7 @@ impl<'document> Editor<'document> {
         let mut range = cursor..cursor + character.len_utf8();
         let mut info = symbols::character_info(character);
         let mut command = false;
+        let mut spacing = MathSkip::None;
         let mut barrier = matches!(character, '%' | '&');
         let protected_index = self.protected.partition_point(|entry| entry.end <= cursor);
         if let Some(protected) = self
@@ -913,6 +981,8 @@ impl<'document> Editor<'document> {
             range.end = self.source[cursor..end]
                 .find('\n')
                 .map_or(end, |offset| cursor + offset);
+        } else if matches!(character, '^' | '_') && skip_space(self.source, range.end, end) < end {
+            range.end = cursor;
         } else if character == '{' {
             if let Some(closing) = syntax::balanced_end(self.source, cursor, b'{', b'}')
                 .filter(|closing| *closing <= end)
@@ -928,6 +998,7 @@ impl<'document> Editor<'document> {
                     class: info.class,
                     delimiter: None,
                     command: true,
+                    spacing: MathSkip::None,
                     unary: false,
                     barrier: true,
                 };
@@ -954,29 +1025,49 @@ impl<'document> Editor<'document> {
                 range.end = environment_end;
                 self.sequence(region.body.clone(), script, Some(region));
                 info.class = MathClass::Inner;
-            } else if is_sized_delimiter(name) {
+            } else if crate::packages::math::is_sized_delimiter(name)
+                && (matches!(name, "left" | "right" | "middle")
+                    || (!self.modes.is_overridden(name, cursor)
+                        && !self.config.config.syntax.commands.contains_key(name)))
+            {
                 if !self.read_sized_delimiter(name, command_end, end, &mut range, &mut info) {
                     return Atom {
                         range: cursor..end,
                         class: info.class,
                         delimiter: None,
                         command: true,
+                        spacing: MathSkip::None,
                         unary: false,
                         barrier: true,
                     };
                 }
             } else {
                 self.read_command_operands(name, command_end, end, script, &mut range, &mut info);
+                spacing = MathSkip::command(name, &self.source[command_end..range.end]);
+                if spacing != MathSkip::None
+                    && (self.modes.is_overridden(name, cursor)
+                        || self
+                            .cell_declarations
+                            .is_some_and(|names| names.contains(name))
+                        || self.config.config.syntax.commands.contains_key(name))
+                {
+                    spacing = MathSkip::None;
+                }
             }
         }
         if !barrier {
+            let end_before_scripts = range.end;
             self.read_scripts(&mut range, end);
+            if range.end != end_before_scripts {
+                spacing = MathSkip::None;
+            }
         }
         Atom {
             range,
             class: info.class,
             delimiter: info.delimiter,
             command,
+            spacing,
             unary: false,
             barrier,
         }
@@ -1018,6 +1109,12 @@ impl<'document> Editor<'document> {
         {
             range.end = finish;
             self.opaque.insert(cursor, finish);
+        } else if self.modes.beamer
+            && !overridden
+            && let Some(finish) = math_overlay_end(input, name, command_end)
+        {
+            // Leave the following groups to the normal recursive math scanner.
+            range.end = finish;
         } else if let Some(signature) = signature {
             let modes = self.modes;
             for argument in modes
@@ -1087,6 +1184,8 @@ impl<'document> Editor<'document> {
                 MathClass::Open
             } else if name.ends_with('r') || name == "right" {
                 MathClass::Close
+            } else if name.ends_with('m') {
+                MathClass::Rel
             } else if matches!(name, "big" | "Big" | "bigg" | "Bigg") {
                 let token = &self.source[delimiter_start..delimiter_end];
                 if matches!(
@@ -1113,28 +1212,43 @@ impl<'document> Editor<'document> {
         }
         true
     }
-    fn merge_negated_relations(&self, atoms: &mut Vec<Atom>) {
+    fn merge_relations(&self, atoms: &mut Vec<Atom>) {
         let mut read = 0;
         let mut write = 0;
         while read < atoms.len() {
+            let mut last = read;
             if read + 1 < atoms.len()
                 && &self.source[atoms[read].range.clone()] == "\\not"
                 && atoms[read + 1].class == MathClass::Rel
                 && whitespace(&self.source[atoms[read].range.end..atoms[read + 1].range.start])
             {
-                atoms[read].range.end = atoms[read + 1].range.end;
+                last += 1;
+            } else if !atoms[read].barrier
+                && matches!(
+                    &self.source[atoms[read].range.clone()],
+                    "<" | ">" | "=" | ":"
+                )
+            {
+                while last + 1 < atoms.len()
+                    && atoms[last].range.end == atoms[last + 1].range.start
+                    && !atoms[last + 1].barrier
+                    && matches!(
+                        &self.source[atoms[read].range.start..atoms[last + 1].range.end],
+                        "<=" | ">=" | ":=" | "=:" | "=>" | "<=>" | "=="
+                    )
+                {
+                    last += 1;
+                }
+            }
+            if last != read {
+                atoms[read].range.end = atoms[last].range.end;
                 atoms[read].class = MathClass::Rel;
                 atoms[read].delimiter = None;
-                if write != read {
-                    atoms.swap(write, read);
-                }
-                read += 2;
-            } else {
-                if write != read {
-                    atoms.swap(write, read);
-                }
-                read += 1;
             }
+            if write != read {
+                atoms.swap(write, read);
+            }
+            read = last + 1;
             write += 1;
         }
         atoms.truncate(write);
@@ -1168,7 +1282,7 @@ impl<'document> Editor<'document> {
             }
             atoms.push(current);
         }
-        self.merge_negated_relations(&mut atoms);
+        self.merge_relations(&mut atoms);
         let mut previous = MathClass::Rel;
         let mut opener = false;
         let mut previous_end = range.start;
@@ -1477,6 +1591,7 @@ struct BreakLayout<'layout> {
 pub(crate) fn break_alignment_cell(
     text: &str,
     config: &CompiledConfig,
+    declared: &HashSet<String>,
     column: usize,
     columns: usize,
     tail: usize,
@@ -1488,6 +1603,7 @@ pub(crate) fn break_alignment_cell(
         return None;
     }
     let mut editor = Editor::new(text, config, &modes, &[]);
+    editor.cell_declarations = Some(declared);
     let atoms = editor.atoms(range, false, false);
     if editor.limit_hit {
         return None;
@@ -1532,81 +1648,6 @@ fn break_displays<'s>(
     layout_displays(source, config, &modes, &protected)
 }
 
-fn is_sized_delimiter(name: &str) -> bool {
-    matches!(
-        name,
-        "left"
-            | "right"
-            | "middle"
-            | "big"
-            | "Big"
-            | "bigg"
-            | "Bigg"
-            | "bigm"
-            | "Bigm"
-            | "biggm"
-            | "Biggm"
-            | "bigl"
-            | "bigr"
-            | "Bigl"
-            | "Bigr"
-            | "biggl"
-            | "biggr"
-            | "Biggl"
-            | "Biggr"
-    )
-}
-fn single_line_display(
-    source: &str,
-    region: &modes::MathRegion,
-    layout: &BreakLayout,
-    editor: &mut Editor,
-) -> Option<String> {
-    if !valid_sized_delimiters(source, &region.body, editor.modes) {
-        return None;
-    }
-    let atoms = editor.atoms(region.body.clone(), false, false);
-    if std::mem::take(&mut editor.limit_hit) {
-        editor.recycle_atoms(atoms);
-        return None;
-    }
-    let replacement = single_line_replacement(source, region, layout, &atoms);
-    editor.recycle_atoms(atoms);
-    replacement
-}
-
-fn single_line_replacement(
-    source: &str,
-    region: &modes::MathRegion,
-    layout: &BreakLayout,
-    atoms: &[Atom],
-) -> Option<String> {
-    if let Some((first, last)) = atoms.first().zip(atoms.last())
-        && let Some(flat) = flat_piece(source, atoms, &(first.range.start..last.range.end))
-    {
-        let leading = &source[region.body.start..first.range.start];
-        let trailing = &source[last.range.end..region.body.end];
-        let mut replacement = String::new();
-        if leading.contains('\n') {
-            replacement.push_str(layout.ending);
-            replacement.push_str(layout.prefix);
-            replacement.push_str(layout.unit);
-        } else {
-            replacement.push_str(leading);
-        }
-        replacement.push_str(&flat);
-        if trailing.contains('\n') {
-            replacement.push_str(layout.ending);
-            replacement.push_str(layout.prefix);
-        } else {
-            replacement.push_str(trailing);
-        }
-        if replacement != source[region.body.clone()] {
-            return Some(replacement);
-        }
-    }
-    None
-}
 fn display_overflows(body: &str, first_prefix: &str, columns: usize) -> bool {
     body.lines().enumerate().any(|(index, line)| {
         UnicodeWidthStr::width(line)
@@ -1657,7 +1698,7 @@ fn layout_displays<'s>(
             continue;
         }
         let prefix_width = indent_width(prefix, config.config.indent.width);
-        let columns = config.config.wrap.columns;
+        let columns = config.config.math_columns();
         let line_width = columns.saturating_sub(prefix_width).max(1);
         let category = if matches!(opening.name, "$$" | "displayMath") {
             "special"
@@ -1676,14 +1717,13 @@ fn layout_displays<'s>(
             spacing: config.config.math.spacing,
             priority: &config.config.math.break_priority,
         };
-        if config.config.math.wrap == MathWrap::SingleLine {
-            if let Some(replacement) = single_line_display(source, region, &layout, &mut editor) {
-                replacements.push((region.body.clone(), replacement));
-            }
-            continue;
-        }
-        let overflows = display_overflows(body, &source[line_start..region.body.start], columns);
-        if !overflows && flat_display_width(body) + unit_width <= line_width {
+        let single = config.config.math.wrap == MathWrap::SingleLine;
+        let formula = body.trim_ascii();
+        let multiline = formula.contains('\n');
+        let nested = formula.contains(r"\begin{");
+        if (!multiline || nested)
+            && (single || !display_overflows(body, &source[line_start..region.body.start], columns))
+        {
             continue;
         }
         if !valid_sized_delimiters(source, &region.body, modes) {
@@ -1694,11 +1734,34 @@ fn layout_displays<'s>(
             editor.recycle_atoms(atoms);
             continue;
         }
+        if multiline && !nested {
+            let compact = !single && !layout.spacing;
+            let Some(flat) = crate::math_join::flatten(formula, compact) else {
+                editor.recycle_atoms(atoms);
+                continue;
+            };
+            let start = region.body.start + body.len() - body.trim_ascii_start().len();
+            let range = start..start + formula.len();
+            let flat = if layout.spacing && atoms.iter().any(|atom| atom.delimiter.is_some()) {
+                flat_piece(source, &atoms, &range, &layout).map_or(flat, Cow::into_owned)
+            } else {
+                flat
+            };
+            if single || flat.width() + unit_width <= line_width {
+                replacements.push((range, flat));
+                editor.recycle_atoms(atoms);
+                continue;
+            }
+        }
         let relations = break_candidates(source, &atoms, layout.priority, &mut candidates);
-        let lines = (relations >= 2)
-            .then(|| relations::layout(source, &atoms, &candidates, &layout, &mut scratch))
-            .flatten()
-            .or_else(|| line_breaks::layout(source, &atoms, &candidates, &layout, &mut scratch));
+        let lines = if nested {
+            line_breaks::conservative(source, &atoms, &candidates, &layout, false)
+        } else {
+            (relations >= 2)
+                .then(|| relations::layout(source, &atoms, &candidates, &layout, &mut scratch))
+                .flatten()
+                .or_else(|| line_breaks::layout(source, &atoms, &candidates, &layout, &mut scratch))
+        };
         editor.recycle_atoms(atoms);
         if candidates.capacity() > SCRATCH_BYTES {
             candidates = Vec::new();
@@ -1725,13 +1788,6 @@ fn layout_displays<'s>(
 fn indent_width(text: &str, tab_width: usize) -> usize {
     text.chars()
         .map(|character| if character == '\t' { tab_width } else { 1 })
-        .sum()
-}
-
-fn flat_display_width(body: &str) -> usize {
-    body.lines()
-        .enumerate()
-        .map(|(index, line)| UnicodeWidthStr::width(line.trim()) + usize::from(index > 0))
         .sum()
 }
 
@@ -1828,7 +1884,12 @@ fn break_kind(source: &str, atom: &Atom) -> MathBreakKind {
     }
 }
 
-fn flat_piece<'s>(source: &'s str, atoms: &[Atom], range: &Range<usize>) -> Option<Cow<'s, str>> {
+fn flat_piece<'s>(
+    source: &'s str,
+    atoms: &[Atom],
+    range: &Range<usize>,
+    layout: &BreakLayout,
+) -> Option<Cow<'s, str>> {
     let authored = &source[range.clone()];
     if !authored.contains(['\r', '\n']) {
         return Some(Cow::Borrowed(authored));
@@ -1843,9 +1904,6 @@ fn flat_piece<'s>(source: &'s str, atoms: &[Atom], range: &Range<usize>) -> Opti
         .filter(|atom| atom.range.end <= range.end)
     {
         let text = &source[atom.range.clone()];
-        if text.contains(['\r', '\n']) {
-            return None;
-        }
         let gap = &source[cursor..atom.range.start];
         if gap.contains(['\r', '\n']) {
             let delimiter_gap = atom.delimiter == Some(DelimiterRole::Close)
@@ -1863,7 +1921,15 @@ fn flat_piece<'s>(source: &'s str, atoms: &[Atom], range: &Range<usize>) -> Opti
         } else {
             output.push_str(gap);
         }
-        output.push_str(text);
+        if text.contains('\n') {
+            let joined = crate::math_join::flatten(text, !layout.spacing)?;
+            if joined.width() + layout.unit_width > layout.line_width {
+                return None;
+            }
+            output.push_str(&joined);
+        } else {
+            output.push_str(text);
+        }
         cursor = atom.range.end;
         previous = Some(atom);
     }

@@ -163,9 +163,73 @@ pub fn definition_entries(source: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+fn top_level_controls(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    use crate::lexical_index::{SourceTokenKind, SourceTokens};
+
+    let mut depth = 0usize;
+    SourceTokens::new(text, &[]).filter_map(move |token| {
+        match token.kind {
+            SourceTokenKind::OpenGroup => depth += 1,
+            SourceTokenKind::CloseGroup => depth = depth.saturating_sub(1),
+            SourceTokenKind::Control if depth == 0 => return token.control(text),
+            _ => {}
+        }
+        None
+    })
+}
+
+fn closes_group_in_hook(branch: &str) -> bool {
+    if !branch.contains(r"\bgroup") || !branch.contains(r"\egroup") {
+        return false;
+    }
+    let mut groups = 0isize;
+    let mut deferred = 0isize;
+    let mut skip_to = 0;
+    for (name, end) in top_level_controls(branch) {
+        if end <= skip_to {
+            continue;
+        }
+        match name {
+            "bgroup" => groups += 1,
+            "egroup" if groups == 0 => return false,
+            "egroup" => groups -= 1,
+            "preto" | "appto" => {
+                let Some(args) = arguments(branch, end, "mm") else {
+                    return false;
+                };
+                skip_to = args[1].end;
+                let hook = &branch[args[1].clone()];
+                let body = hook
+                    .strip_prefix('{')
+                    .and_then(|text| text.strip_suffix('}'));
+                for (control, _) in top_level_controls(body.unwrap_or(hook)) {
+                    match control {
+                        "egroup" => deferred += 1,
+                        "bgroup" => deferred -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    groups > 0 && groups == deferred
+}
+
 /// Literal property values are delayed definition data. Their braces are
 /// included so arbitrary TeX bodies cannot alter the surrounding parser scope.
 pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>> {
+    if matches!(name, "ifthenelse" | "ifboolexpr") {
+        return arguments(source, end, "mmm")
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .filter(|range| {
+                source.as_bytes()[range.start] == b'{'
+                    && closes_group_in_hook(&source[range.start + 1..range.end - 1])
+            })
+            .collect();
+    }
     // PGF stores the function body for later expansion. Its group can be
     // closed by a helper when the function runs. TikZ graph activations
     // likewise register literal tokens, including raw math shifts.
@@ -221,9 +285,13 @@ pub fn delayed_ranges(source: &str, name: &str, end: usize) -> Vec<Range<usize>>
         }
         return ranges;
     }
-    if name != "keys_define:nn" {
-        return Vec::new();
+    if name == "keys_define:nn" {
+        return l3keys_definition_values(source, end);
     }
+    Vec::new()
+}
+
+fn l3keys_definition_values(source: &str, end: usize) -> Vec<Range<usize>> {
     let Some(args) = arguments(source, end, "mm") else {
         return Vec::new();
     };

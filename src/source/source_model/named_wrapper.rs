@@ -16,7 +16,7 @@ const BODY_LIMIT: usize = 4096;
 const CALL_LIMIT: usize = 512;
 const DEPTH_LIMIT: usize = 16;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedWrapper {
     arity: usize,
     default: Option<u16>,

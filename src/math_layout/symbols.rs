@@ -44,8 +44,15 @@ pub fn known_command(name: &str) -> bool {
         .is_ok()
         || command_info(name) != MathAtomInfo::default()
         || matches!(
-            name,
-            "alpha"
+            super::MathSkip::command(name, ""),
+            super::MathSkip::Width(_)
+        )
+        || greek_letter(name)
+        || matches!(name, "dots" | "ldots" | "dotsb" | "dotsc" | "dotsi" | "dotso" | "infty" | "not")
+}
+
+pub(crate) fn greek_letter(name: &str) -> bool {
+    matches!(name, "alpha"
                 | "Gamma"
                 | "Delta"
                 | "Theta"
@@ -85,14 +92,6 @@ pub fn known_command(name: &str) -> bool {
                 | "chi"
                 | "psi"
                 | "omega"
-                | "dots"
-                | "ldots"
-                | "dotsb"
-                | "dotsc"
-                | "dotsi"
-                | "dotso"
-                | "infty"
-                | "not"
         )
 }
 

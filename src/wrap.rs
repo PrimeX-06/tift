@@ -49,7 +49,7 @@ pub enum Stage {
     After,
 }
 
-/// Layout of the text following a description label or paragraph heading.
+/// Layout of the text following an explicit item label or paragraph heading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LabelMode {
@@ -98,16 +98,13 @@ pub enum LongWordsMode {
     reason = "Each switch controls an independently configurable prose behavior."
 )]
 pub struct WrapConfig {
-    /// Layout mode for description labels. `auto` keeps short labels inline.
-    pub description_mode: LabelMode,
     /// Layout mode for paragraph and subparagraph titles.
+    #[serde(rename = "paragraph-headings")]
     pub paragraph_mode: LabelMode,
     /// `preserve`, `wrap`, `stable`, `unwrap`, or `rewrap` (join then wrap).
     pub mode: WrapMode,
     /// Breakpoint selection in wrap, stable and rewrap modes.
     pub strategy: WrapStrategy,
-    /// Target display width; tabs and Unicode graphemes count by column, not byte.
-    pub columns: usize,
     /// Prefer nearby sentence endings, then Chinese clause punctuation, on
     /// overflow.
     pub prefer_sentence_ends: bool,
@@ -128,8 +125,6 @@ pub struct WrapConfig {
     pub text_commands: Option<Vec<String>>,
     /// Additional plain-text characters after which wrapping may break.
     pub break_chars: Vec<char>,
-    /// Collapse repeated spaces in prose, including when preserving line breaks.
-    pub collapse_spaces: bool,
     /// Regex matching the beginning of an eligible prose block.
     pub begin_pattern: Option<String>,
     /// Regex before which a prose block ends; the remaining source line is kept.
@@ -146,11 +141,9 @@ pub struct WrapConfig {
 impl Default for WrapConfig {
     fn default() -> Self {
         Self {
-            description_mode: LabelMode::Inline,
             paragraph_mode: LabelMode::Inline,
             mode: WrapMode::Preserve,
             strategy: WrapStrategy::Greedy,
-            columns: 88,
             prefer_sentence_ends: true,
             keep_reference_names: true,
             keep_number_units: true,
@@ -159,7 +152,6 @@ impl Default for WrapConfig {
             prose_commands: Vec::new(),
             text_commands: None,
             break_chars: Vec::new(),
-            collapse_spaces: true,
             begin_pattern: None,
             end_before_pattern: None,
             follow_pattern: None,
@@ -340,9 +332,6 @@ fn optional_pattern(
 ///
 /// Returns an error when a configured pattern or boundary is invalid.
 pub fn compile(wrap: &WrapConfig, sentences: &SentenceConfig) -> Result<CompiledText, String> {
-    if wrap.columns == 0 || wrap.columns > 1_000_000 {
-        return Err("wrap.columns must be between 1 and 1000000".into());
-    }
     let (prose_commands, text_commands) = compile_wrap_commands(wrap)?;
     if wrap.break_chars.iter().any(|character| {
         character.is_whitespace()
@@ -509,7 +498,7 @@ pub(crate) fn prose_spacing(
     }
 
     let needs_environments = source.contains("\\begin") || source.contains("\\end");
-    let inline_pictures = config.config.whitespace.tikz && source.contains(r"\tikz");
+    let inline_pictures = config.config.tikz_spacing() && source.contains(r"\tikz");
     let parsed = parsing.snapshot(
         source,
         needs_environments || inline_pictures,
@@ -616,13 +605,18 @@ pub(crate) fn prose_spacing(
             reads: std::iter::once(0..source.len()).collect(),
         });
     }
-    let candidates = prose_space_candidates(source, body, &opaque);
-    if candidates.is_empty() {
+    let mut candidates = prose_space_candidates(source, body.clone(), &opaque);
+    let command_candidates =
+        command_text_space_candidates(source, body, &parsed.protected, declared_commands);
+    candidates.sort_by_key(|(_, spaces)| spaces.start);
+    candidates.dedup_by(|left, right| left.1 == right.1);
+    if candidates.is_empty() && command_candidates.is_empty() {
         return Ok(RuleEdits::default());
     }
     add_inline_atoms_to_merged(source, &mut opaque, &config.config, declared_commands, true);
 
     let mut edits = EditPlan::new();
+    let mut replacements = Vec::new();
     for line in candidates.chunk_by(|left, right| left.0 == right.0) {
         let Some((line_start, last_spaces)) = line.last() else {
             continue;
@@ -634,9 +628,17 @@ pub(crate) fn prose_spacing(
             .take_while(|(_, spaces)| spaces.end <= end_prose)
         {
             if !intersects(spaces.clone(), &opaque) {
-                edits.replace(spaces.start + 1..spaces.end, "");
+                replacements.push(spaces.clone());
             }
         }
+    }
+    for (_, spaces) in command_candidates {
+        replacements.push(spaces);
+    }
+    replacements.sort_by_key(|range| range.start);
+    replacements.dedup();
+    for spaces in replacements {
+        edits.replace(spaces.start + 1..spaces.end, "");
     }
     if !edits.is_empty() && has_deferred_space_setter(source, &parsed.protected) {
         return Ok(RuleEdits::default());
@@ -697,6 +699,110 @@ fn prose_space_candidates(
             .peekable();
         if spaces.peek().is_some() && !contains_definition(content) {
             candidates.extend(spaces.map(|range| (start_content, range)));
+        }
+    }
+    candidates
+}
+
+fn command_text_space_candidates(
+    source: &str,
+    body: Range<usize>,
+    protected: &[Range<usize>],
+    declared_commands: &std::collections::HashSet<String>,
+) -> Vec<(usize, Range<usize>)> {
+    let mut candidates = Vec::new();
+    let mut search = body.start;
+    while let Some(relative) = source[search..body.end].find('\\') {
+        let command_start = search + relative;
+        if let Some(range) = containing(command_start, protected) {
+            search = range.end;
+            continue;
+        }
+        let Some((name, command_end)) = crate::syntax::command_at(source, command_start) else {
+            search = command_start + 1;
+            continue;
+        };
+        search = command_end;
+        if declared_commands.contains(name) || crate::syntax::is_escaped(source, command_start) {
+            continue;
+        }
+        let select_last = match name.trim_end_matches('*') {
+            "makecell" | "thead" | "rotcell" | "rothead" | "makecellbox" | "gape" | "multirow"
+            | "multirowcell" | "multirowthead" => true,
+            "diagbox" | "slashbox" | "backslashbox" => false,
+            _ => continue,
+        };
+        let Some(signature) = crate::packages::command_signature(source, name, command_end) else {
+            continue;
+        };
+        let mut cursor = command_end;
+        let mut arguments = Vec::new();
+        let mut valid = true;
+        for slot in signature.bytes() {
+            cursor = crate::trivia::skip(source, cursor);
+            match slot {
+                b'o' => {
+                    if source.as_bytes().get(cursor) == Some(&b'[') {
+                        let Some(end) = crate::syntax::balanced_end(source, cursor, b'[', b']')
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        cursor = end;
+                    }
+                }
+                b'm' => {
+                    let Some(end) =
+                        crate::syntax::arguments::simple_mandatory_end(source, cursor, &[])
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    arguments.push(if source.as_bytes().get(cursor) == Some(&b'{') {
+                        cursor + 1..end - 1
+                    } else {
+                        cursor..end
+                    });
+                    cursor = end;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || arguments.is_empty() {
+            continue;
+        }
+        let selected_indices: Vec<usize> = if select_last {
+            vec![arguments.len() - 1]
+        } else {
+            (0..arguments.len()).collect()
+        };
+        for index in selected_indices {
+            let Some(argument) = arguments.get(index) else {
+                continue;
+            };
+            let text = &source[argument.clone()];
+            if contains_definition(text)
+                || text.contains('$')
+                || text.contains(r"\(")
+                || text.contains(r"\[")
+            {
+                continue;
+            }
+            let line_start = source[..argument.start]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            candidates.extend(
+                crate::trivia::repeated_spaces(text)
+                    .map(|range| argument.start + range.start..argument.start + range.end)
+                    .filter(|range| !intersects(range.clone(), protected))
+                    .filter(|range| {
+                        comment_start(source, line_start..range.end, protected).is_none()
+                    })
+                    .map(|range| (line_start, range)),
+            );
         }
     }
     candidates
@@ -839,9 +945,11 @@ fn paragraph_opaque(
     let needs_environments = config.config.syntax.environment_pattern.is_some()
         || source.contains("\\begin")
         || source.contains("\\end");
-    let inline_paths = (config.config.whitespace.tikz
-        || config.config.breaks.tikz_paths
-        || config.config.breaks.pgfplots_coordinates)
+    let inline_paths = (config.config.tikz_spacing()
+        || config.config.tikz.enabled
+            && (config.config.tikz.paths != crate::argument_layout::ArgumentsMode::Preserve
+                || config.config.tikz.pgfplots.coordinates
+                    != crate::argument_layout::ArgumentsMode::Preserve))
         && source.contains("\\tikz");
     let parsed = parsing.snapshot(source, needs_environments || inline_paths, inline_paths)?;
     let mut opaque = parsed.protected.clone();
@@ -1168,7 +1276,7 @@ impl<'a> ParagraphPass<'a, '_> {
                 crate::wrap::WrapMode::Unwrap | crate::wrap::WrapMode::Rewrap
             ) || continues
                 || display_width(content, 0, config.config.indent.width)
-                    > config.config.wrap.columns)
+                    > config.config.layout.columns)
         {
             self.flush()?;
             let list_marker = comment_list_marker(&source[text_start..content_end]);
@@ -1455,7 +1563,7 @@ fn blocked_continuation(
         source,
         &regions,
         opaque,
-        config.config.wrap.collapse_spaces,
+        config.config.whitespace.collapse_spaces,
     );
     let excluded = config
         .text
@@ -1599,7 +1707,7 @@ fn safe_text_body(
                 let base = name.trim_end_matches('*');
                 if declared.contains(base)
                     || config.config.syntax.commands.contains_key(base)
-                    || command_rules::legacy_command(name)
+                    || command_rules::custom_body_command(name)
                 {
                     return false;
                 }
@@ -1983,7 +2091,7 @@ fn format_heading_arguments(
         let title_width = display_width(&source[body.clone()], 0, config.config.indent.width);
         if config.config.wrap.paragraph_mode == LabelMode::Auto
             && !source[body.clone()].contains('\n')
-            && header_width.saturating_add(title_width) <= config.config.wrap.columns
+            && header_width.saturating_add(title_width) <= config.config.layout.columns
         {
             continue;
         }
@@ -2034,7 +2142,7 @@ fn argument_continuation(
         .map(|block| block.begin.start)
         .min();
     let mut prefix = String::new();
-    if !config.config.indent.preamble && preamble_end.is_some_and(|end| position < end) {
+    if !config.config.preamble.indent && preamble_end.is_some_and(|end| position < end) {
         let start = source[..position]
             .rfind('\n')
             .map_or(0, |offset| offset + 1);
@@ -2118,7 +2226,7 @@ fn protect_short_prepositional_phrases(
             .find_iter(&canonical.text)
             .filter(|phrase| {
                 indent + display_width(phrase.as_str(), indent, tab_width)
-                    <= config.config.wrap.columns
+                    <= config.config.layout.columns
             })
             .map(|phrase| phrase.range()),
     );
@@ -2478,7 +2586,7 @@ fn rewrap_text_argument(
             original,
             &regions,
             atoms,
-            config.config.wrap.collapse_spaces,
+            config.config.whitespace.collapse_spaces,
         );
         protect_argument_words(canonical);
         protect_package_phrases(canonical, name, continuation, config);
@@ -2548,7 +2656,7 @@ fn emit_argument_layout(
             display_width(value, width + separator_width, config.config.indent.width);
         if has_text
             && !separator.is_empty()
-            && width + separator_width + value_width > config.config.wrap.columns
+            && width + separator_width + value_width > config.config.layout.columns
         {
             output.push_str(newline);
             output.push_str(continuation);
@@ -2576,7 +2684,7 @@ impl ParagraphPass<'_, '_> {
             self.source,
             &paragraph.regions,
             &self.opaque,
-            config.config.wrap.collapse_spaces,
+            config.config.whitespace.collapse_spaces,
         );
         canonical.cjk_newlines = !paragraph.comment
             && self.cjk_text.contains(&paragraph.span.start)
@@ -2786,7 +2894,8 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledC
         for reference in REFERENCE.find_iter(&text.text) {
             if containing(reference.start(), &text.opaque).is_none()
                 && !text.text[..reference.start()].ends_with('\\')
-                && indent + display_width(reference.as_str(), indent, tab_width) <= wrap.columns
+                && indent + display_width(reference.as_str(), indent, tab_width)
+                    <= config.config.layout.columns
             {
                 pairs.push(reference.range());
             }
@@ -2811,7 +2920,7 @@ fn keep_prose_pairs(text: &mut Canonical, continuation: &str, config: &CompiledC
             if !intersects(pair.clone(), &text.opaque)
                 && !intersects(pair.clone(), &text.quantities)
                 && indent + display_width(&text.text[pair.clone()], indent, tab_width)
-                    <= wrap.columns
+                    <= config.config.layout.columns
             {
                 pairs.push(pair);
             }
@@ -2840,7 +2949,7 @@ fn keep_initial_names(
             if !text.text[..range.start].ends_with(['\\', '.'])
                 && !intersects(range.clone(), &text.opaque)
                 && indent + display_width(candidate.as_str(), indent, tab_width)
-                    <= config.config.wrap.columns
+                    <= config.config.layout.columns
             {
                 pairs.push(range);
                 break;
@@ -3479,7 +3588,7 @@ fn emit_layout(
     {
         return Ok(carry);
     }
-    let columns = config.config.wrap.columns;
+    let columns = config.config.layout.columns;
     let tab_width = config.config.indent.width;
     let width = display_width(prefix, 0, tab_width);
     let source = &text.text[sentence.clone()];
@@ -3946,30 +4055,10 @@ fn is_non_prose_environment(name: &str, config: &CompiledConfig) -> bool {
         || crate::packages::circuits_timing::is_non_prose(name)
         || crate::packages::tikz_diagrams::is_non_prose(name)
         || crate::tikz_scan::environment(name)
+        || crate::packages::math::core_environment(name)
         || matches!(
             name.trim_end_matches('*'),
-            "math"
-                | "displaymath"
-                | "IPA"
-                | "equation"
-                | "align"
-                | "alignat"
-                | "aligned"
-                | "alignedat"
-                | "flalign"
-                | "gather"
-                | "gathered"
-                | "multline"
-                | "split"
-                | "array"
-                | "matrix"
-                | "pmatrix"
-                | "bmatrix"
-                | "Bmatrix"
-                | "vmatrix"
-                | "Vmatrix"
-                | "smallmatrix"
-                | "cases"
+            "IPA"
                 | "tabular"
                 | "tabularx"
                 | "tabularray"
@@ -4044,16 +4133,17 @@ pub(crate) fn comment_edits(
         let width = display_width(&projected, 0, config.config.indent.width);
         groups.push((line, next_line, indent, gap, width));
     }
-    collect_comment_edits(source, &groups, &mut plan.edits);
+    collect_comment_edits(source, &groups, &mut plan.edits, &config.config.comments);
     Ok(plan)
 }
 
 pub(crate) fn align_comment_groups(
+    config: &CompiledConfig,
     source: &str,
     groups: &[(usize, usize, &str, Range<usize>, usize)],
 ) -> Result<String, FormatError> {
     let mut edits = EditPlan::new();
-    collect_comment_edits(source, groups, &mut edits);
+    collect_comment_edits(source, groups, &mut edits, &config.config.comments);
     edits.apply_ordered(source)
 }
 
@@ -4061,20 +4151,26 @@ fn collect_comment_edits(
     source: &str,
     groups: &[(usize, usize, &str, Range<usize>, usize)],
     edits: &mut EditPlan<'_>,
+    options: &crate::config::CommentConfig,
 ) {
     for group in groups.chunk_by(|(_, next_line, indent, ..), (line, _, next_indent, ..)| {
         next_line == line && indent == next_indent
     }) {
-        let [first, second, remaining @ ..] = group else {
+        let column = options.alignment == crate::config::CommentAlignment::Column;
+        if !column && group.len() < 2 {
             continue;
+        }
+        let target = if column {
+            options.column - 1
+        } else {
+            group.iter().map(|row| row.4).max().unwrap_or(0) + 1
         };
-        let widest = remaining
-            .iter()
-            .map(|(_, _, _, _, width)| *width)
-            .fold(first.4.max(second.4), usize::max);
-        let target = widest + 1;
         for (_, _, _, gap, width) in group {
-            let pad = target - width;
+            let pad = if column {
+                target.saturating_sub(*width).max(options.minimum_gap)
+            } else {
+                target - width
+            };
             if gap.len() != pad || source[gap.clone()].contains('\t') {
                 edits.replace_from(EditOrigin::TrailingComment, gap.clone(), " ".repeat(pad));
             }

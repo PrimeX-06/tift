@@ -123,7 +123,9 @@ fn wrap_math(
                 let start = cursor;
                 cursor +=
                     text[cursor..].len() - text[cursor..].trim_start_matches([' ', '\t']).len();
-                gaps.push(start..cursor);
+                if !text[..start].ends_with(['[', '(']) && !text[cursor..].starts_with([']', ')']) {
+                    gaps.push(start..cursor);
+                }
             }
             _ => cursor += text[cursor..].chars().next()?.len_utf8(),
         }

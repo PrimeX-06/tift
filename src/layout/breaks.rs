@@ -1,6 +1,8 @@
 mod beamer_notes;
+mod beamer_overlays;
 pub(super) mod command_lists;
 mod examdesign;
+mod preamble_groups;
 
 use super::{BoundaryIndex, opening_line, table_breaks};
 use crate::config::{BoundaryRules, BreakMode, LineEnding};
@@ -47,16 +49,11 @@ struct BreakLayout<'a, 's> {
     protected: &'a [Range<usize>],
     index: BoundaryIndex<'a, 's>,
     paragraph_ends: HashSet<usize>,
+    foreach_path_breaks: HashSet<usize>,
 }
 
-pub(super) fn apply_breaks<'s>(
-    source: &'s str,
-    kind: FileKind,
-    config: &CompiledConfig,
-    parsing: &mut ParseContext<'_>,
-    history: Option<&mut crate::edit_plan::EditHistory>,
-) -> Result<Cow<'s, str>, FormatError> {
-    if config.config.breaks.rules.is_empty()
+fn can_skip_breaks(source: &str, config: &CompiledConfig) -> bool {
+    config.config.breaks.rules.is_empty()
         && config.config.breaks.categories.is_empty()
         && !source.contains("\\begin")
         && !source.contains("\\foreach")
@@ -66,7 +63,16 @@ pub(super) fn apply_breaks<'s>(
         && config.config.syntax.environment_aliases.is_empty()
         && config.config.syntax.inferred_environment_aliases.is_empty()
         && config.config.syntax.environment_alias_events.is_empty()
-    {
+}
+
+pub(super) fn apply_breaks<'s>(
+    source: &'s str,
+    kind: FileKind,
+    config: &CompiledConfig,
+    parsing: &mut ParseContext<'_>,
+    history: Option<&mut crate::edit_plan::EditHistory>,
+) -> Result<Cow<'s, str>, FormatError> {
+    if can_skip_breaks(source, config) {
         return Ok(source.into());
     }
     let parsed = parsing.snapshot(source, true, true)?;
@@ -108,12 +114,20 @@ pub(super) fn apply_breaks<'s>(
         protected,
         index: boundary_index,
         paragraph_ends,
+        foreach_path_breaks: crate::tikz::foreach_path_breaks(
+            source, &blocks, config, protected, analysis,
+        ),
     };
     let mut plan = Boundaries::default();
     if has_adjacent_declaration_candidates(source)
         || source.contains(r"\switchcolumn")
         || source.contains(r"\listof")
         || source.contains(r"\tableofcontents")
+        || source.contains(r"\pagenumbering")
+        || source.contains(r"\clearpage")
+        || source.contains(r"\cleardoublepage")
+        || source.contains(r"\pagestyle")
+        || source.contains(r"\thispagestyle")
         || source.contains(r"\frontmatter")
         || source.contains(r"\mainmatter")
         || source.contains(r"\backmatter")
@@ -133,12 +147,30 @@ pub(super) fn apply_breaks<'s>(
             }
         }
     }
+    let hooks = crate::argument_layout::enumitem_keys::layout(
+        source,
+        config,
+        parsed,
+        analysis,
+        &mut plan.edits,
+    );
     for (block_index, block) in blocks.iter().enumerate() {
+        if block.kind == BlockKind::Environment && hooks.contains(&block.begin.start) {
+            continue;
+        }
         layout.block_boundaries(block_index, block, &mut plan);
     }
-    beamer_notes::record(&layout, &mut plan);
+    if config.config.beamer.breaks_for("note") {
+        beamer_notes::record(&layout, &mut plan);
+    }
     examdesign::record(&layout, &mut plan);
     layout.package_boundaries(&mut plan);
+    beamer_overlays::record(&layout, &mut plan, ending);
+    if kind == FileKind::Tex
+        && config.config.preamble.groups != crate::config::PreambleGroups::Preserve
+    {
+        preamble_groups::record(&layout, &mut plan);
+    }
     plan.render(source, protected, ending, local_newlines)
         .resolve_priorities()
         .apply_borrowing_recorded(source, history)
@@ -335,6 +367,39 @@ fn braced_record_end(source: &str, cursor: usize, count: usize) -> Option<usize>
     })
 }
 
+fn package_record_end<'a>(
+    line: &'a str,
+    name: &str,
+    cursor: usize,
+    colors: bool,
+    series: &mut Option<&'a str>,
+) -> Option<usize> {
+    let signature = match (colors, name, *series) {
+        (false, "DeclareInputText" | "DeclareInputMath", _) => "mm",
+        (true, "definecolorseries", None) => "mmmomom",
+        (true, "resetcolorseries", Some(_)) => "om",
+        (true, "definecolor", None) => "ommm",
+        _ => return None,
+    };
+    let finish = syntax::arguments::braced_reader_end(line, cursor, signature)?;
+    let args = &line[cursor..finish];
+    let key = args.split_once('{')?.1.split_once('}')?.0;
+    if !colors {
+        return (key.bytes().all(|b| b.is_ascii_digit()) && key.parse::<u8>().is_ok())
+            .then_some(finish);
+    }
+    if key.is_empty() || key.contains('{') || args.contains('\\') {
+        return None;
+    }
+    match name {
+        "definecolorseries" => *series = Some(key),
+        "resetcolorseries" if *series == Some(key) => *series = None,
+        "resetcolorseries" => return None,
+        _ => {}
+    }
+    Some(finish)
+}
+
 fn static_graphics_rule(arguments: &str) -> bool {
     let mut rest = arguments;
     for index in 0..3 {
@@ -379,9 +444,198 @@ struct Declaration<'s, 'c> {
     preamble: bool,
     kind: FileKind,
     class: Option<&'c str>,
+    beamer_breaks: bool,
     context: crate::packages::context::InvocationContext<'c>,
 }
 impl BreakLayout<'_, '_> {
+    fn standard_float_or_keywords(&self, block: &Block) -> bool {
+        let name = block.name.as_str();
+        let analysis = self.index.analysis;
+        let model = analysis.model();
+        let at = block.begin.start;
+        let syntax = &self.index.config.config.syntax;
+        let known = match name {
+            "sidewaystable" | "sidewaystable*" | "sidewaysfigure" | "sidewaysfigure*" => {
+                model.invocation_context_at(at).has_package("rotating")
+            }
+            "keywords" => {
+                let argument = self.source[block.body.clone()].trim_ascii();
+                matches!(
+                    model.document_class(),
+                    Some("revtex4" | "revtex4-1" | "revtex4-2")
+                ) && syntax::balanced_end(argument, 0, b'{', b'}') == Some(argument.len())
+            }
+            _ => return false,
+        };
+        known
+            && !analysis.declared_environments().contains(name)
+            && !syntax.environment_arguments.contains_key(name)
+            && !analysis.declared_commands().contains(name)
+            && !analysis.declared_commands().contains(&format!("end{name}"))
+            && !syntax.commands.contains_key(name)
+            && !syntax.commands.contains_key(&format!("end{name}"))
+            && syntax::command_at(self.source, at).is_some_and(|(command, _)| command == "begin")
+            && !syntax::is_protected(at, model.stored_argument_ranges())
+    }
+
+    fn page_commands(&self, first: &Declaration<'_, '_>, plan: &mut Boundaries<'_>) {
+        let source = self.source;
+        let mut cursor = first.at;
+        if !matches!(
+            first.name,
+            "clearpage"
+                | "cleardoublepage"
+                | "pagenumbering"
+                | "begingroup"
+                | "pagestyle"
+                | "thispagestyle"
+                | "tableofcontents"
+                | "listoffigures"
+                | "listoftables"
+        ) || first.context.environment() != Some("document")
+            || !source[syntax::line_start(source, cursor)..cursor]
+                .trim()
+                .is_empty()
+            || !matches!(
+                first.class,
+                Some("article" | "report" | "book" | "ctexart" | "ctexrep" | "ctexbook")
+            )
+        {
+            return;
+        }
+        let line = source[..syntax::line_end(source, cursor)].trim_end_matches(['\r', '\n']);
+        let mut boundaries = Vec::new();
+        let mut depth = 0usize;
+        let settings = &self.index.config.config;
+        let declared = self.index.analysis.declared_commands();
+        if self
+            .index
+            .analysis
+            .declared_environments()
+            .contains("document")
+            || settings
+                .syntax
+                .environment_arguments
+                .contains_key("document")
+        {
+            return;
+        }
+        while cursor < line.len() && !line[cursor..].starts_with('%') {
+            let Some((name, end)) = syntax::command_at(line, cursor) else {
+                return;
+            };
+            if declared.contains(name)
+                || settings.syntax.commands.contains_key(name)
+                || settings.breaks.rules.contains_key(name)
+                || settings
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|command| command == name)
+                || syntax::is_protected(cursor, self.protected)
+            {
+                return;
+            }
+            let count = match name {
+                "clearpage" | "cleardoublepage" | "tableofcontents" | "listoffigures"
+                | "listoftables" => 0,
+                "begingroup" => {
+                    depth += 1;
+                    0
+                }
+                "endgroup" if depth > 0 => {
+                    depth -= 1;
+                    0
+                }
+                "pagenumbering" | "pagestyle" | "thispagestyle" => 1,
+                "setcounter" if line[end..].trim_start().starts_with("{page}") => 2,
+                _ => return,
+            };
+            let Some(finish) = braced_record_end(line, end, count) else {
+                return;
+            };
+            if cursor != first.at {
+                boundaries.push(cursor);
+            }
+            cursor = line.len() - line[finish..].trim_start_matches([' ', '\t']).len();
+        }
+        if depth == 0 {
+            for position in boundaries {
+                plan.record(position, BreakMode::Line, true, EditOrigin::Layout);
+            }
+        }
+    }
+
+    fn package_declarations(&self, first: &Declaration<'_, '_>, plan: &mut Boundaries<'_>) {
+        let package = match first.name {
+            "definecolorseries" => "xcolor",
+            "DeclareInputText" | "DeclareInputMath" => "inputenc",
+            "floatstyle" => "float",
+            _ => return,
+        };
+        if !first.context.has_package(package) {
+            return;
+        }
+        let config = &self.index.config.config;
+        let prefix = self.source[..first.at].trim_end_matches([' ', '\t']);
+        if !prefix.is_empty() && !prefix.ends_with('\n') {
+            return;
+        }
+        let start = prefix.len();
+        let end = syntax::line_end(self.source, first.at);
+        let line = &self.source[start..end];
+        if line.contains(['%', '#', '^'])
+            || config.breaks.categories.contains_key("command")
+            || package != "float"
+                && crate::wrap::display_width(line.trim_end(), 0, config.indent.width.max(1))
+                    <= config.layout.columns
+        {
+            return;
+        }
+        let mut pos = first.at - start;
+        let mut series = None;
+        let mut awaiting_float = false;
+        let mut breaks = Vec::new();
+        // Validate the entire line before scheduling any breaks in the group.
+        while pos < line.len() {
+            let Some((name, cursor)) = syntax::command_at(line, pos) else {
+                return;
+            };
+            if self.index.analysis.declared_commands().contains(name)
+                || config.syntax.commands.contains_key(name)
+                || config.arguments.rules.contains_key(name)
+                || config.breaks.rules.contains_key(name)
+                || config.protect.commands.iter().any(|cmd| cmd == name)
+                || syntax::is_protected(start + pos, self.protected)
+            {
+                return;
+            }
+            let finish = if package == "float" {
+                let signature = match (awaiting_float, name) {
+                    (false, "floatstyle") | (true, "restylefloat") => "m",
+                    (true, "newfloat") => "mmmo",
+                    _ => return,
+                };
+                awaiting_float = !awaiting_float;
+                syntax::arguments::braced_reader_end(line, cursor, signature)
+            } else {
+                package_record_end(line, name, cursor, package == "xcolor", &mut series)
+            };
+            let Some(finish) = finish else {
+                return;
+            };
+            if start + pos != first.at {
+                breaks.push(start + pos);
+            }
+            pos = crate::trivia::skip(line, finish);
+        }
+        if series.is_none() && !awaiting_float {
+            for at in breaks {
+                plan.record(at, BreakMode::Line, true, EditOrigin::Layout);
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Declaration break rules share a single ordered edit plan."
@@ -425,7 +679,8 @@ impl BreakLayout<'_, '_> {
                 continue;
             };
             let base = name.trim_end_matches('*');
-            if declared.contains(base)
+            if base == "pgfdeclarelayer" && !config.tikz.enabled
+                || declared.contains(base)
                 || config.syntax.commands.contains_key(base)
                 || config.breaks.rules.contains_key(base)
                 || base == "DeclareGraphicsRule"
@@ -448,8 +703,13 @@ impl BreakLayout<'_, '_> {
                 preamble: at < preamble_end,
                 kind,
                 class: self.index.analysis.model().document_class(),
+                beamer_breaks: self.index.config.config.beamer.breaks_for(name),
                 context,
             };
+            if command.preamble && context.environment().is_none() {
+                self.package_declarations(&command, plan);
+            }
+            self.page_commands(&command, plan);
             command.paired_commands(&mut history, plan);
             if name == "appendix"
                 && context.environment() == Some("document")
@@ -800,7 +1060,7 @@ impl<'s> Declaration<'s, '_> {
             | "usefonttheme"
             | "useinnertheme"
             | "useoutertheme"
-                if self.class == Some("beamer") =>
+                if self.class == Some("beamer") && self.beamer_breaks =>
             {
                 let family = if name.starts_with("use") {
                     "beamer themes"
@@ -1162,9 +1422,47 @@ struct BlockRule<'a> {
     origin: EditOrigin,
     split_outer: bool,
     preserve_adjacency: bool,
+    standard_theorem: bool,
 }
 
 impl BreakLayout<'_, '_> {
+    fn standard_theorem(&self, block: &Block) -> bool {
+        let name = block.name.as_str();
+        let analysis = self.index.analysis;
+        let model = analysis.model();
+        let at = block.begin.start;
+        let theorem = model.standard_theorem_at(at);
+        if !theorem && name != "proof" {
+            return false;
+        }
+        let settings = &self.index.config.config.syntax;
+        let context = model.invocation_context_at(at);
+        let commands = analysis.declared_commands();
+        (theorem
+            || context.has_package("amsthm")
+            || matches!(
+                model.document_class(),
+                Some("amsart" | "amsbook" | "amsproc")
+            ))
+            && !["ntheorem", "theorem", "thmtools", "thmbox"]
+                .iter()
+                .any(|package| context.possibly_has_package(package))
+            && (theorem || !analysis.declared_environments().contains(name))
+            && !commands.contains(name)
+            && !commands.contains(&format!("end{name}"))
+            && !commands.contains("newtheorem")
+            && !settings.commands.contains_key(name)
+            && !settings.commands.contains_key("newtheorem")
+            && (!settings.environment_arguments.contains_key(name)
+                || settings.inferred_environment_arguments.contains_key(name))
+            && (syntax::command_at(self.source, at).is_some_and(|(command, _)| command == "begin")
+                || theorem
+                    && model
+                        .boundary_at(at)
+                        .is_some_and(|alias| alias.begin && alias.environment == name))
+            && !syntax::is_protected(at, model.stored_argument_ranges())
+    }
+
     fn block_boundaries(&self, block_index: usize, block: &Block, plan: &mut Boundaries<'_>) {
         let config = self.index.config;
         let blocks = self.blocks;
@@ -1219,9 +1517,15 @@ impl BreakLayout<'_, '_> {
                     config,
                     declared_environments,
                 );
+            let standard_theorem = block.kind == BlockKind::Environment
+                && !explicit_rule
+                && self.standard_theorem(block);
             let preserve_adjacency = !explicit_rule
                 && (block.kind == BlockKind::Loop
+                    && !self.foreach_path_breaks.contains(&block.body.start)
                     || block.kind == BlockKind::Environment
+                        && !standard_theorem
+                        && !self.standard_float_or_keywords(block)
                         && (super::source_environment_signature(
                             &block.name,
                             analysis,
@@ -1237,6 +1541,7 @@ impl BreakLayout<'_, '_> {
                 origin,
                 split_outer,
                 preserve_adjacency,
+                standard_theorem,
             };
             self.open_block(block_index, block, &policy, plan);
             self.close_block(block, &policy, plan);
@@ -1298,7 +1603,9 @@ impl BreakLayout<'_, '_> {
             begin_mode
         };
         plan.record(block.begin.start, begin_mode, true, policy.origin);
-        let body_start = self.body_start(block_index, block, policy, &mut plan.edits);
+        let Some(body_start) = self.body_start(block_index, block, policy, plan) else {
+            return;
+        };
         if block.kind == BlockKind::Environment && explicit_rule && rule.body == BreakMode::Preserve
         {
             plan.preserved_path_begins.insert(crate::trivia::skip_until(
@@ -1326,8 +1633,8 @@ impl BreakLayout<'_, '_> {
         block_index: usize,
         block: &Block,
         policy: &BlockRule<'_>,
-        edits: &mut EditPlan<'_>,
-    ) -> usize {
+        plan: &mut Boundaries<'_>,
+    ) -> Option<usize> {
         let source = self.source;
         let rule = policy.rule;
         let config = self.index.config;
@@ -1336,31 +1643,86 @@ impl BreakLayout<'_, '_> {
         if block.kind == BlockKind::Environment {
             let header = self.index.header(block_index);
             let name = block.name.as_str();
-            if policy.origin.priority() == 0
-                && rule.body == BreakMode::Line
-                && let Some(end) = opening_line::label_end(&source[..block.body.end], header)
+            if policy.origin.priority() != 0 || rule.body != BreakMode::Line {
+                return Some(header);
+            }
+            let signature = super::environment_signature(name);
+            let variable = !policy.standard_theorem
+                && (name != "keywords" || policy.preserve_adjacency)
+                && (signature.is_none() || crate::packages::classes::preserves_opening_line(name));
+            let settings = &config.config.syntax;
+            let configured = settings.environment_arguments.contains_key(name)
+                && !settings.inferred_environment_arguments.contains_key(name);
+            let infer = variable
+                && !configured
+                && analysis.box_arguments_at(name, block.body.start).is_none();
+            if variable
+                && !infer
+                && !configured
+                && header > block.body.start
+                && header < block.body.end
+                && source[header..block.body.end].starts_with('[')
+                && let Some(end) =
+                    syntax::balanced_end(&source[..block.body.end], header, b'[', b']')
+                && let Some(label) = opening_line::label_end(&source[..block.body.end], end)
+                && !syntax::overlaps(&(header..label), protected)
+                && !source[header..label].contains(['\n', '\r', '%'])
+                && source[label..block.body.end]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with(['\n', '\r'])
+            {
+                return Some(label);
+            }
+            if (policy.standard_theorem || variable && !infer) && header > block.body.start {
+                let mode = if policy.standard_theorem {
+                    BreakMode::Line
+                } else {
+                    BreakMode::CommentLine
+                };
+                opening_line::wrap_arguments(
+                    source,
+                    block,
+                    header,
+                    &config.config,
+                    protected,
+                    |at| plan.record(at, mode, true, policy.origin),
+                );
+            }
+            if let Some(end) = opening_line::label_end(&source[..block.body.end], header)
                 && !syntax::overlaps(&(header..end), protected)
             {
-                return end;
+                return Some(end);
             }
-            if policy.origin.priority() == 0
-                && rule.body == BreakMode::Line
-                && (super::environment_signature(name).is_none()
-                    || crate::packages::classes::preserves_opening_line(name))
-            {
-                let syntax = &config.config.syntax;
-                let configured = syntax.environment_arguments.contains_key(name)
-                    && !syntax.inferred_environment_arguments.contains_key(name);
-                let infer = !configured
-                    && analysis
-                        .box_arguments_at(name, block.body.start)
-                        .is_none_or(|rule| rule.slots().all(|slot| slot == b'o'));
-                opening_line::boundary(source, block.body.clone(), header, infer, protected, edits)
+            if variable {
+                if infer
+                    && header == block.body.start
+                    && !analysis.declared_environments().contains(name)
+                    && matches!(signature, None | Some("o"))
+                    && let Some(end) = opening_line::inline_groups(
+                        source,
+                        block.body.clone(),
+                        protected,
+                        signature.is_some(),
+                    )
+                {
+                    let next = crate::trivia::skip_until(source, end, block.body.end);
+                    return syntax::env_at(source, next)
+                        .is_some_and(|(_, begin, _)| begin)
+                        .then_some(end);
+                }
+                Some(opening_line::boundary(
+                    source,
+                    block.body.clone(),
+                    header,
+                    infer,
+                    protected,
+                    &mut plan.edits,
+                ))
             } else {
-                header
+                Some(header)
             }
         } else {
-            block.begin.end
+            Some(block.begin.end)
         }
     }
 
@@ -1532,6 +1894,7 @@ impl BreakLayout<'_, '_> {
             declared_environments,
             &self.index,
             protected,
+            &mut plan.edits,
         ) {
             plan.record(pos, mode, false, origin);
         }
@@ -1557,6 +1920,12 @@ impl BreakLayout<'_, '_> {
             if before && plan.preserved_path_begins.contains(&pos) {
                 continue;
             }
+            let mode = if mode == BreakMode::CommentLine && self.foreach_path_breaks.contains(&pos)
+            {
+                BreakMode::Line
+            } else {
+                mode
+            };
             plan.record(pos, mode, before, EditOrigin::TikzPath);
         }
     }

@@ -116,7 +116,7 @@ pub(super) fn format<'s>(
                 || source[target.end..line_end].trim().starts_with('%'))
             || settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && super::column(&source[line_start..line_end], settings.indent.width)
-                    <= settings.wrap.columns
+                    <= settings.layout.columns
         {
             continue;
         }

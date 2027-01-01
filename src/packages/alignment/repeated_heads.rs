@@ -120,7 +120,9 @@ pub(super) fn format(
         let Some((name, header, rule)) = supertabular_rule(source, table, config, &analysis) else {
             continue;
         };
-        if xtab != name.contains("xtabular") {
+        if xtab != name.contains("xtabular")
+            || analysis.model().document().translation_in(start..end)
+        {
             continue;
         }
         let Some((spec, preamble_end)) = simple_preamble(source, header, name) else {
@@ -161,7 +163,13 @@ pub(super) fn format(
             rule,
             &[],
             &[],
-            RowLayoutContext {
+            &mut RowLayoutContext {
+                layout_columns: config.config.layout.columns,
+                bracket_columns: None,
+                characters: None,
+                numeric_matrix: false,
+                condition_limit: None,
+                multirow: None,
                 selected: None,
                 nested_alignment: false,
                 math_cells: None,

@@ -248,7 +248,7 @@ impl RowScanner {
             )
             .or(separator)
             && (source[self.row_start..self.cursor].trim().is_empty()
-                || (rule.settings.align_by_section
+                || (rule.settings.by_section
                     || packages::tables::is_tabularray(environment)
                         && source[self.cursor..].starts_with(r"\SetRow")
                     || packages::tables::is_table(environment)
@@ -266,7 +266,12 @@ impl RowScanner {
             && source[self.cell_start + newline + 1..self.cursor]
                 .trim()
                 .is_empty()
-            && trailing_diagram_arrows(source, self.cursor, range.end, rule.settings.tikzcd_arrows)
+            && trailing_diagram_arrows(
+                source,
+                self.cursor,
+                range.end,
+                rule.features.diagram_arrows != crate::argument_layout::ArgumentsMode::Preserve,
+            )
         {
             let end = self.cell_start + newline + 1;
             self.rows.cells.push(self.cell_start..end);
@@ -286,6 +291,7 @@ impl RowScanner {
         rule: &CompiledRule,
         candidates: &[DelimiterMatch],
         kill: bool,
+        group_breaks: bool,
     ) -> bool {
         while candidates
             .get(self.candidate_index)
@@ -313,12 +319,21 @@ impl RowScanner {
             self.rows.cells.push(self.cell_start..self.cursor);
             if kind == DelimiterKind::Row {
                 // Only regular row breaks take a trailing optional spacing argument.
-                let (terminator_end, mut tail_end) = if candidate.is_some() {
+                let (mut terminator_end, mut tail_end) = if candidate.is_some() {
                     row_suffix_end(source, end, range.end)
                 } else {
                     row_comment_end(source, end, range.end)
                 };
-                if rule.settings.align_content_after_row_break {
+                if group_breaks && terminator_end == end && &source[self.cursor..end] == r"\\" {
+                    while tail_end == terminator_end
+                        && source[tail_end..range.end].starts_with(r" \\")
+                        && let Some(next) =
+                            layout::next_plain_row_break(source, tail_end, range.end)
+                    {
+                        (terminator_end, tail_end) = row_comment_end(source, next + 2, range.end);
+                    }
+                }
+                if rule.settings.row_terminators == super::RowTerminators::WithContent {
                     let physical_end = super::line_end(source, terminator_end, range.end);
                     if !source[terminator_end..physical_end]
                         .trim_matches([' ', '\t', '\r', '\n'])
@@ -483,6 +498,8 @@ pub(super) fn split_with_commands(
 ) -> Result<AlignmentRows, FormatError> {
     let candidates = row_delimiters(source, &range, rule)?;
     let kill = enabled("kill");
+    let group_breaks =
+        rule.settings.row_break == DEFAULT_ROW_BREAK && super::is_tabular_environment(environment);
     let aboxed = rule.settings.delimiter == "&"
         && rule.settings.row_break == DEFAULT_ROW_BREAK
         && source[range.clone()].contains(r"\Aboxed{")
@@ -504,7 +521,7 @@ pub(super) fn split_with_commands(
             continue;
         }
         if scan.take_structural_row(source, &range, rule, environment, &enabled)
-            || scan.take_delimiter(source, &range, rule, &candidates, kill)
+            || scan.take_delimiter(source, &range, rule, &candidates, kill, group_breaks)
         {
             continue;
         }
@@ -618,6 +635,9 @@ fn standalone_rule_end(
             caption_end
         };
         let row_break = trivia::skip_until(source, after, end);
+        if row_break == end {
+            return Some(end);
+        }
         if let Some((r"\" | "tabularnewline", after)) = syntax::command_at(source, row_break) {
             return Some(row_suffix_end(source, after, end).1);
         }

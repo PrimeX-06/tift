@@ -18,8 +18,31 @@ pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
                 | crate::wrap::WrapMode::Stable
                 | crate::wrap::WrapMode::Rewrap
         )
-        && !source.contains("^^")
         && source.contains(r"\csvreader")
+}
+
+fn known_reader(
+    source: &str,
+    at: usize,
+    config: &CompiledConfig,
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    protected: &[Range<usize>],
+) -> bool {
+    let context = analysis.model().invocation_context_at(at);
+    ["csvsimple", "csvsimple-l3", "csvsimple-legacy"]
+        .iter()
+        .any(|package| {
+            context.has_package(package)
+                && super::repeated::known_call(
+                    source,
+                    at,
+                    "csvreader",
+                    package,
+                    config,
+                    analysis,
+                    protected,
+                )
+        })
 }
 
 pub(super) fn format<'s>(
@@ -29,33 +52,27 @@ pub(super) fn format<'s>(
 ) -> Result<Cow<'s, str>, FormatError> {
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(Cow::Borrowed(source));
+    }
     let mut edits = EditPlan::new();
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    for token in analysis.model().tokens() {
-        let Some(("csvreader", command_end)) = token.control(source) else {
+    for crate::parse_context::Control {
+        token,
+        name,
+        end: command_end,
+        ..
+    } in parsed.controls(&analysis)
+    {
+        if name != "csvreader" {
             continue;
-        };
+        }
         let at = token.span.start;
-        let context = analysis.model().invocation_context_at(at);
-        if !["csvsimple", "csvsimple-l3", "csvsimple-legacy"]
-            .iter()
-            .any(|package| {
-                context.has_package(package)
-                    && super::repeated::known_call(
-                        source,
-                        at,
-                        "csvreader",
-                        package,
-                        config,
-                        &analysis,
-                        &parsed.protected,
-                    )
-            })
-        {
+        if !known_reader(source, at, config, &analysis, &parsed.protected) {
             continue;
         }
         let groups = crate::layout::signature_argument_ranges(
@@ -78,7 +95,7 @@ pub(super) fn format<'s>(
         let prefix = &source[line_start..at];
         if !source[at..row.end].contains(['\n', '\r'])
             && super::column(&source[line_start..row.end], config.config.indent.width)
-                <= config.config.wrap.columns
+                <= config.config.layout.columns
         {
             continue;
         }

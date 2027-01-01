@@ -9,13 +9,15 @@ use crate::{CompiledConfig, Diagnostic, FileKind, FormatOutput, Severity};
 use clap::Parser;
 use ignore::WalkBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use similar::TextDiff;
+use similar::{Algorithm, TextDiff};
 
 use crate::{
     cache_retention, config_io, git_changes, persistent_cache, project_context, source_encoding,
 };
 
 mod init;
+mod output_lock;
+use output_lock::lock_output;
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -26,6 +28,12 @@ mod init;
     name = "tift",
     version,
     args_conflicts_with_subcommands = true,
+    group(clap::ArgGroup::new("inspect_config")
+        .args(["show_config", "check_config"])
+        .conflicts_with_all([
+            "check", "diff", "print", "output", "backup", "fail_on_change", "trace",
+            "trace_detail", "lines", "changed_since", "clear_cache", "pangu_only",
+        ])),
     about = "Format LaTeX source files",
     after_help = "Examples:\n  tift main.tex chapters/\n  tift --check .\n  tift --diff \
         main.tex\n  tift - --stdin-filename main.tex < main.tex"
@@ -96,30 +104,27 @@ struct Args {
     #[arg(
         long,
         value_name = "REV",
-        conflicts_with_all = ["lines", "show_config"],
-        help_heading = "Input and output",
+        conflicts_with = "lines",
+        help_heading = "Input and output"
     )]
     changed_since: Option<String>,
-    /// Print the built-in configuration as editable TOML.
-    #[arg(long, exclusive = true, help_heading = "Configuration")]
-    dump_config: bool,
-    /// Print effective configuration for one input without reading or formatting
-    /// it.
+    /// Print built-in settings as editable TOML (default: full).
     #[arg(
         long,
-        conflicts_with_all = [
-            "check",
-            "diff",
-            "print",
-            "output",
-            "backup",
-            "fail_on_change",
-            "trace",
-            "trace_detail",
-            "lines",
-        ],
+        exclusive = true,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "full",
         help_heading = "Configuration",
     )]
+    dump_config: Option<DumpConfig>,
+    /// Validate configuration for one input and report inactive settings.
+    #[arg(long, help_heading = "Configuration")]
+    check_config: bool,
+    /// Print effective configuration for one input without reading or formatting
+    /// it.
+    #[arg(long, help_heading = "Configuration")]
     show_config: bool,
     /// Generate shell completions to stdout.
     #[arg(
@@ -167,7 +172,6 @@ struct Args {
             "trace_detail",
             "lines",
             "changed_since",
-            "show_config",
             "stdin_filename",
             "indent_width",
             "tabs",
@@ -220,7 +224,7 @@ struct Args {
     /// Preserve prose line breaks.
     #[arg(long, conflicts_with = "rewrap", help_heading = "Layout overrides")]
     no_wrap: bool,
-    /// Target column width for prose wrapping.
+    /// Set the global layout width in display columns.
     #[arg(long, value_parser = parse_positive, value_name = "N", help_heading = "Layout overrides")]
     wrap_width: Option<usize>,
     /// Enable configured structural line-break rules.
@@ -244,6 +248,12 @@ struct Args {
     /// Suppress summaries and warnings; errors remain visible.
     #[arg(long, short = 'q', help_heading = "Performance and diagnostics")]
     quiet: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum DumpConfig {
+    Minimal,
+    Full,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -336,11 +346,17 @@ impl Args {
         if self.no_wrap {
             wrap.insert("mode".into(), toml::Value::String("preserve".into()));
         }
-        if let Some(width) = self.wrap_width {
-            wrap.insert("columns".into(), integer("--wrap-width", width)?);
-        }
         if !wrap.is_empty() {
             value.insert("wrap".into(), toml::Value::Table(wrap));
+        }
+        if let Some(width) = self.wrap_width {
+            value.insert(
+                "layout".into(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "columns".into(),
+                    integer("--wrap-width", width)?,
+                )])),
+            );
         }
         if self.modify_line_breaks {
             value.insert(
@@ -669,7 +685,7 @@ impl Work {
     fn finish(&mut self, job: &Job, args: &Args) -> Result<(), String> {
         let encoded = job
             .input
-            .encode(&self.formatted.text)
+            .encode_with_config(&self.formatted.text, &job.config.config)
             .map_err(|error| format!("{}: {error}", job.path.display()))?;
         if !job.input.is_utf8()
             && !args.diff
@@ -741,7 +757,7 @@ pub fn recover_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-fn worker_pool(
+pub fn worker_pool(
     configured: Option<usize>,
     limit: usize,
 ) -> Result<Option<rayon::ThreadPool>, String> {
@@ -783,8 +799,12 @@ fn execute(args: &Args) -> Result<i32, String> {
         cache_retention::scheduled(root).map_err(|error| format!("{}: {error}", root.display()))?;
         return Ok(0);
     }
-    if args.dump_config {
-        let config = crate::Config::default_toml().map_err(|error| error.to_string())?;
+    if let Some(mode) = args.dump_config {
+        let config = match mode {
+            DumpConfig::Minimal => config_io::minimal_toml(),
+            DumpConfig::Full => crate::Config::default_toml(),
+        }
+        .map_err(|error| error.to_string())?;
         let stdout = io::stdout();
         let mut output = stdout.lock();
         output
@@ -865,8 +885,8 @@ fn execute(args: &Args) -> Result<i32, String> {
         .map_err(|error| format!("stdout: {error}"))?;
         return Ok(0);
     }
-    if args.show_config {
-        return show_configuration(args, &mut loader);
+    if args.show_config || args.check_config {
+        return inspect_configuration(args, &mut loader);
     }
     if args.backup.is_some() && stdin_count > 0 {
         return Err("--backup requires an input file".into());
@@ -976,6 +996,55 @@ fn execute_files(args: &Args, mut loader: config_io::Loader) -> Result<i32, Stri
     report_files(args, target.as_ref(), results, &spool)
 }
 
+fn read_selected(
+    selected: InputPath,
+    effective: config_io::EffectiveConfig,
+    pipeline: &FilePipeline<'_>,
+    cache_enabled: bool,
+) -> SelectedWork {
+    let FilePipeline {
+        args,
+        project,
+        cache,
+        multiple,
+        ..
+    } = *pipeline;
+    let path = selected.path.clone();
+    let started = (args.trace || args.trace_detail).then(std::time::Instant::now);
+    let (dependency, mut file) = match ProjectFile::read(selected, effective, project, started) {
+        Ok(file) => file,
+        Err(error) => return SelectedWork::Result(Ok((path, Err(error)))),
+    };
+    if cache_enabled && file.effective.config.config.cache.enabled {
+        file.slot = cache.slot(
+            &file.selected.path,
+            file.selected.kind,
+            &file.effective.config,
+        );
+    }
+    if multiple {
+        if matches!(dependency, project_context::ProjectDependency::Standalone)
+            && !file
+                .input
+                .as_ref()
+                .is_some_and(|input| input.text.contains(r"\begin"))
+        {
+            let prepared = project.build(
+                &dependency,
+                Arc::clone(&file.effective.config),
+                HashSet::new(),
+            );
+            return SelectedWork::Result(process_file(
+                file,
+                FileConfig::Graph(prepared.as_ref()),
+                pipeline,
+            ));
+        }
+        file.input = None;
+    }
+    SelectedWork::Group(dependency, file)
+}
+
 fn format_selected(
     args: &Args,
     selected: Vec<(InputPath, config_io::EffectiveConfig)>,
@@ -984,6 +1053,7 @@ fn format_selected(
     git_selection: Option<&git_changes::Changes>,
     spool: &ResultSpool,
 ) -> Result<Vec<FileWork>, String> {
+    use project_context::ProjectDependency;
     let cache = persistent_cache::PersistentCache::default();
     let explicit = args.encoding.as_ref().map(|label| {
         let paths = selected
@@ -1000,6 +1070,7 @@ fn format_selected(
         explicit,
     )
     .with_chapter_context(matches!(args.paths.as_slice(), [path] if path.is_file()))
+    .with_chapter_threads(threads)
     .with_source_window(multiple);
     let pipeline = FilePipeline {
         args,
@@ -1009,38 +1080,7 @@ fn format_selected(
         spool,
         multiple,
     };
-    let read = |(selected, effective): (InputPath, config_io::EffectiveConfig)| {
-        let path = selected.path.clone();
-        let started = (args.trace || args.trace_detail).then(std::time::Instant::now);
-        let (dependency, mut file) = match ProjectFile::read(selected, effective, &project, started)
-        {
-            Ok(file) => file,
-            Err(error) => return SelectedWork::Result(Ok((path, Err(error)))),
-        };
-        if cache_enabled && file.effective.config.config.cache.enabled {
-            file.slot = cache.slot(
-                &file.selected.path,
-                file.selected.kind,
-                &file.effective.config,
-            );
-        }
-        if multiple {
-            if matches!(dependency, project_context::ProjectDependency::Standalone) {
-                let prepared = project.build(
-                    &dependency,
-                    Arc::clone(&file.effective.config),
-                    HashSet::new(),
-                );
-                return SelectedWork::Result(process_file(
-                    file,
-                    FileConfig::Graph(prepared.as_ref()),
-                    &pipeline,
-                ));
-            }
-            file.input = None;
-        }
-        SelectedWork::Group(dependency, file)
-    };
+    let read = |(selected, effective)| read_selected(selected, effective, &pipeline, cache_enabled);
     let files: Vec<_> = match &pool {
         Some(pool) => pool.install(|| selected.into_par_iter().map(read).collect()),
         None => selected.into_iter().map(read).collect(),
@@ -1053,16 +1093,40 @@ fn format_selected(
                     .as_ref()
                     .is_some_and(|input| project_context::parallel_prefixes(&input.text)) =>
         {
-            worker_pool(threads, 4)?
+            worker_pool(threads, 6)?
         }
         [SelectedWork::Group(dependency, _)] => single_input_pool(threads, dependency)?,
         _ => pool,
     };
+    // A chapter without an explicit root can inherit a reader only from a
+    // unique selected main that actually reached it after the declaration.
+    let mut reader_roots = HashMap::new();
+    for work in &files {
+        if let SelectedWork::Group(ProjectDependency::ReaderRoot(root), file) = work
+            && let Ok(members) = project.reader_members(root, &file.effective.config)
+        {
+            for path in members {
+                reader_roots
+                    .entry(path)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((root.clone(), Arc::clone(&file.effective.config))));
+            }
+        }
+    }
     let mut groups = HashMap::new();
     let mut results = Vec::new();
     for file in files {
         match file {
-            SelectedWork::Group(dependency, file) => {
+            SelectedWork::Group(mut dependency, file) => {
+                if let Some(Some((root, config))) = reader_roots.get(&file.identity)
+                    && Arc::ptr_eq(config, &file.effective.config)
+                    && (matches!(
+                        dependency,
+                        ProjectDependency::Standalone | ProjectDependency::Siblings(_)
+                    ) || matches!(&dependency, ProjectDependency::Root(path) if path == &file.identity))
+                {
+                    dependency = ProjectDependency::ReaderRoot(root.clone());
+                }
                 let base = project.group_key(&dependency, &file.effective.config);
                 groups
                     .entry((dependency, base))
@@ -1476,7 +1540,8 @@ fn format_stdin(
         if kind != FileKind::Tex {
             return Err("--pangu-only supports TeX documents".into());
         }
-        let output = crate::layout::apply_pangu_only(source, &effective.config)
+        let output = check_tex_line_endings(source)
+            .and_then(|()| crate::layout::apply_pangu_only(source, &effective.config))
             .map_err(|error| format!("{}: {error}", path.display()))?;
         (output, Vec::new(), Vec::new())
     } else {
@@ -1500,7 +1565,8 @@ fn format_stdin(
             None,
         )
         .with_chapter_context(args.stdin_filename.is_some());
-        let prepared = project.prepare_buffer(path, input, effective.config, inputs)?;
+        let prepared =
+            project.prepare_buffer(path, input, Arc::clone(&effective.config), inputs)?;
         let cache = persistent_cache::PersistentCache::default();
         let request = if cache_enabled {
             let cwd = std::env::current_dir().map_err(|e| format!("stdin: {e}"))?;
@@ -1524,7 +1590,7 @@ fn format_stdin(
         persistent_cache::PersistentCache::maintain();
         (output, trace, details)
     };
-    let encoded = input.encode(&formatted.text)?;
+    let encoded = input.encode_with_config(&formatted.text, &effective.config.config)?;
     map_report_spans(input, &mut formatted.diagnostics, &mut details);
     if args.trace || args.trace_detail {
         trace_configuration(path, &effective.sources, effective.matched_overrides);
@@ -1675,6 +1741,35 @@ type CachedFormat = (
     persistent_cache::Status,
 );
 
+fn check_tex_line_endings(source: &str) -> Result<(), crate::FormatError> {
+    let bytes = source.as_bytes();
+    let mut start = 0;
+    let mut line = 0;
+    for offset in memchr::memchr_iter(b'\r', bytes) {
+        if bytes.get(offset + 1) == Some(&b'\n') {
+            continue;
+        }
+        let prefix = &source[start..offset];
+        let current = prefix.rsplit('\n').next().unwrap_or_default();
+        let (lines, column) = crate::format_error::line_position(prefix);
+        line += lines;
+        if current
+            .trim_start_matches(['\u{feff}', ' ', '\t'])
+            .starts_with('%')
+            && source[offset + 1..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('%')
+        {
+            start = offset + 1;
+            continue;
+        }
+        return Err(crate::FormatError::Syntax(format!(
+            "Unsupported standalone CR line ending at byte {offset} (line {line}, column {column}); use LF or CRLF"
+        )));
+    }
+    Ok(())
+}
+
 fn format_cached_source(
     source: &Arc<String>,
     kind: FileKind,
@@ -1683,6 +1778,9 @@ fn format_cached_source(
     ranges: Option<&crate::LineRanges>,
     cache: Option<&persistent_cache::Request>,
 ) -> Result<CachedFormat, crate::FormatError> {
+    if kind == FileKind::Tex {
+        check_tex_line_endings(source)?;
+    }
     let Some(cache) = cache else {
         let (output, trace, details) = format_source(source, kind, config, args, ranges)?;
         return Ok((output, trace, details, persistent_cache::Status::Bypassed));
@@ -1818,9 +1916,14 @@ fn format_source(
     }
 }
 
-fn show_configuration(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
+fn inspect_configuration(args: &Args, loader: &mut config_io::Loader) -> Result<i32, String> {
     if args.paths.len() > 1 {
-        return Err("--show-config accepts at most one input path".into());
+        let option = if args.check_config {
+            "--check-config"
+        } else {
+            "--show-config"
+        };
+        return Err(format!("{option} accepts at most one input path"));
     }
     let path = match args.paths.first() {
         Some(path) if path.as_os_str() == "-" => args
@@ -1832,6 +1935,22 @@ fn show_configuration(args: &Args, loader: &mut config_io::Loader) -> Result<i32
         None => PathBuf::from("stdin.tex"),
     };
     let effective = loader.for_path(&path)?;
+    if args.check_config {
+        if !args.quiet {
+            for source in &effective.sources {
+                eprintln!("Configuration source: {}", source.display());
+            }
+            for warning in effective.warnings() {
+                eprintln!("warning: {warning}");
+            }
+            eprintln!(
+                "Configuration valid for {} ({} matched overrides).",
+                path.display(),
+                effective.matched_overrides
+            );
+        }
+        return Ok(0);
+    }
     let config = effective.config;
     let document = config
         .config
@@ -1978,9 +2097,17 @@ fn diagnostics(path: &Path, diagnostics: &[Diagnostic], quiet: bool) -> bool {
 
 fn map_report_spans(
     input: &source_encoding::SourceFile,
-    diagnostics: &mut [Diagnostic],
+    diagnostics: &mut Vec<Diagnostic>,
     details: &mut [crate::trace::DetailTrace],
 ) {
+    diagnostics.extend(input.comment_warning());
+    for diagnostic in diagnostics.iter_mut() {
+        if diagnostic.severity == Severity::Error {
+            let location = crate::format_error::source_location(&input.text, diagnostic.span.start);
+            diagnostic.message.push_str("\n  ");
+            diagnostic.message.push_str(&location);
+        }
+    }
     input.original_spans(
         diagnostics
             .iter_mut()
@@ -2017,7 +2144,9 @@ fn print_diff(
 
 fn diff_text(path: &Path, source: &str, formatted: &str) -> String {
     let name = path.display();
-    TextDiff::from_lines(source, formatted)
+    TextDiff::configure()
+        .algorithm(Algorithm::RawMyers)
+        .diff_lines(source, formatted)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{name}"), &format!("b/{name}"))
@@ -2120,52 +2249,6 @@ fn source_unchanged(path: &Path, original: ByteSnapshot<'_>) -> Result<(), Strin
     }
 }
 
-fn lock_output(path: &Path) -> Result<fs::File, String> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{}: expected an output filename", path.display()))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent =
-        fs::canonicalize(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    #[cfg(windows)]
-    let lower_name = name.to_string_lossy().to_lowercase();
-    #[cfg(windows)]
-    let name = std::ffi::OsStr::new(&lower_name);
-    let id = blake3::hash(name.as_encoded_bytes()).to_hex();
-    let lock_path = parent.join(format!(".tift-lock-{id}"));
-    let lock_error = |error: io::Error| {
-        format!(
-            "{}: cannot lock output ({}): {error}",
-            path.display(),
-            lock_path.display()
-        )
-    };
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true);
-    let lock = match options.clone().create_new(true).open(&lock_path) {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(&lock_path)
-                .map_err(lock_error)?
-                .is_file()
-            {
-                return Err(format!(
-                    "{}: output lock must be a regular file",
-                    lock_path.display()
-                ));
-            }
-            options.open(&lock_path).map_err(lock_error)?
-        }
-        Err(error) => return Err(lock_error(error)),
-    };
-    // Keep the sidecar inode stable while any process could be waiting on it.
-    fs2::FileExt::lock_exclusive(&lock).map_err(lock_error)?;
-    Ok(lock)
-}
-
 fn commit_input(
     path: &Path,
     original: ByteSnapshot<'_>,
@@ -2209,10 +2292,13 @@ fn write_target(
     source: Option<(&Path, ByteSnapshot<'_>)>,
     fallback_permissions: Option<fs::Permissions>,
 ) -> Result<(), String> {
-    if let Some((path, original)) = source {
-        source_unchanged(path, original)?;
-    }
-    target.unchanged()?;
+    let validate = || {
+        if let Some((path, original)) = source {
+            source_unchanged(path, original)?;
+        }
+        target.unchanged()
+    };
+    validate()?;
     if let Some(previous) = target.contents
         && target
             .spool
@@ -2246,11 +2332,8 @@ fn write_target(
         .as_file()
         .sync_all()
         .map_err(|error| format!("{}: {error}", target.path.display()))?;
-    if let Some((path, original)) = source {
-        source_unchanged(path, original)?;
-    }
-    target.unchanged()?;
     if target.contents.is_none() {
+        validate()?;
         temporary.persist_noclobber(&target.path).map_err(|error| {
             format!(
                 "{}: cannot create output: {}",
@@ -2259,15 +2342,32 @@ fn write_target(
             )
         })?;
     } else {
-        temporary.persist(&target.path).map_err(|error| {
-            format!(
-                "{}: cannot replace output: {}",
-                target.path.display(),
-                error.error
-            )
-        })?;
+        persist_replacing(temporary, &target.path, "output", validate)?;
     }
     Ok(())
+}
+
+fn persist_replacing(
+    mut temporary: tempfile::NamedTempFile,
+    path: &Path,
+    kind: &str,
+    validate: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut retry = output_lock::retry_windows_sharing();
+    loop {
+        validate()?;
+        match temporary.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if retry(&error.error) => temporary = error.file,
+            Err(error) => {
+                return Err(format!(
+                    "{}: cannot replace {kind}: {}",
+                    path.display(),
+                    error.error
+                ));
+            }
+        }
+    }
 }
 
 fn create_backup(path: &Path, original: ByteSnapshot<'_>, count: usize) -> Result<(), String> {
@@ -2379,18 +2479,17 @@ fn atomic_write_checked(
         .map_err(|e| format!("{}: {e}", path.display()))?;
     // Recheck immediately before the atomic rename, since formatting may have
     // run concurrently with an editor saving the source.
-    if !fs::symlink_metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .is_file()
-        || !matches_path(path, original).map_err(|e| format!("{}: {e}", path.display()))?
-    {
-        return Err(format!(
-            "{}: file changed during formatting; original content was preserved",
-            path.display()
-        ));
-    }
-    temporary
-        .persist(path)
-        .map_err(|e| format!("{}: cannot replace file: {}", path.display(), e.error))?;
-    Ok(())
+    persist_replacing(temporary, path, "file", || {
+        if !fs::symlink_metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .is_file()
+            || !matches_path(path, original).map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            return Err(format!(
+                "{}: file changed during formatting; original content was preserved",
+                path.display()
+            ));
+        }
+        Ok(())
+    })
 }

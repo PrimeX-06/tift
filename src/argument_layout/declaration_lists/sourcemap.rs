@@ -16,7 +16,7 @@ pub(super) fn format(
     let model = analysis.model();
     let call = &source[at..group.end];
     if call.contains(['%', '#'])
-        || call.contains("^^")
+        || model.document().translation_in(at..group.end)
         || !source[token.span.end..group.start]
             .trim_matches([' ', '\t'])
             .is_empty()
@@ -37,7 +37,7 @@ pub(super) fn format(
     if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
         && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
             || !call.contains('\n')
-                && column(&source[at - base.len()..group.end]) <= settings.wrap.columns)
+                && column(&source[at - base.len()..group.end]) <= settings.layout.columns)
     {
         return None;
     }

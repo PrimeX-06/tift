@@ -1,107 +1,108 @@
-use super::{Config, ImportSource, syntax};
-use std::ops::Range;
+use super::{Config, ProjectMetrics, SourceRevision};
+
+use crate::source_model::ProjectExportIndex;
 use std::sync::Arc;
 
+struct ExpansionFrontier {
+    revision: SourceRevision,
+    committed: bool,
+}
+
 #[derive(Default)]
-pub(super) struct DynamicInputProtection {
-    batch: Option<Batch>,
+pub(super) struct DynamicInputs {
+    pub(super) exports: ProjectExportIndex,
+    pub(super) projected_exports: Option<Box<ProjectExportIndex>>,
+
+    previous: Option<ExpansionFrontier>,
+    pub(super) track_reads: bool,
+    pub(super) reads: Option<Vec<String>>,
 }
 
-struct Batch {
-    tape: String,
-    options: Arc<Config>,
-    cuts: Vec<(usize, Option<Vec<Range<usize>>>)>,
-}
+impl DynamicInputs {
+    pub(super) const fn commit(&mut self, end: usize) {
+        if let Some(saved) = &mut self.previous
+            && saved.revision.end == end
+        {
+            saved.committed = true;
+        }
+    }
 
-impl DynamicInputProtection {
-    pub(super) fn ranges(
+    pub(super) fn seeded(graph: &super::InputGraph) -> Box<Self> {
+        let mut state = Box::<Self>::default();
+        state.exports =
+            ProjectExportIndex::default().with_seed(graph.export_index.seed(), graph.source.len());
+        state
+    }
+
+    pub(super) fn expand(
         &mut self,
         source: &str,
-        options: &Arc<Config>,
-        file: &ImportSource,
-        index: usize,
-        disabled_previous: bool,
-    ) -> Option<Vec<Range<usize>>> {
-        if let Some(batch) = &mut self.batch
-            && let Ok(cut) = batch.cuts.binary_search_by_key(&source.len(), |cut| cut.0)
-            && batch.tape.get(..source.len()) == Some(source)
-            && (Arc::ptr_eq(&batch.options, options)
-                || batch.options.syntax == options.syntax
-                    && batch.options.protect == options.protect)
-            && let Some(ranges) = batch.cuts[cut].1.take()
-        {
-            return Some(ranges);
-        }
-        self.batch = None;
-        if disabled_previous
-            && rayon::current_thread_index().is_some()
-            && rayon::current_num_threads() > 1
-            && let Some(mut batch) = Batch::scan(source, options, file, index)
-        {
-            let ranges = batch.cuts[0].1.take();
-            self.batch = Some(batch);
-            return ranges;
-        }
-        syntax::protected_ranges(source, options).ok()
-    }
-}
-
-impl Batch {
-    fn scan(
-        source: &str,
-        options: &Arc<Config>,
-        file: &ImportSource,
-        index: usize,
-    ) -> Option<Self> {
-        if !(super::LARGE_PROJECT_PREFIX..=1024 * 1024).contains(&source.len()) {
-            return None;
-        }
-        let mut tail = String::new();
-        let mut ends = vec![source.len()];
-        let candidates = file.candidates.get(index..)?;
-        for pair in candidates.windows(2).take(7) {
-            let current = &pair[0];
-            let next = &pair[1];
-            if !current.name.contains('\\') || !next.name.contains('\\') {
-                break;
-            }
-            let separator = file.text.get(current.span.end..next.span.start)?;
-            if !separator.bytes().all(|byte| byte.is_ascii_whitespace())
-                || next.span.start - current.span.start > 4096
-            {
-                break;
-            }
-            tail.push_str(&file.text[current.span.clone()]);
-            tail.push_str("\n\n");
-            tail.push_str(separator);
-            ends.push(source.len() + tail.len());
-        }
-        if ends.len() < 3 {
-            return None;
-        }
-        let compiled = syntax::compile(&options.syntax).ok()?;
-        let mut tape = String::with_capacity(source.len() + tail.len());
-        tape.push_str(source);
-        tape.push_str(&tail);
-        let mut cuts: Vec<_> = ends.into_iter().map(|end| (end, None)).collect();
-        let mut result_slots = std::panic::AssertUnwindSafe(cuts.as_mut_slice());
-        let text = tape.as_str();
-        let syntax = &compiled;
-        let _ = std::panic::catch_unwind(move || {
-            rayon::scope(|scope| {
-                for (end, ranges) in result_slots.iter_mut() {
-                    let prefix = &text[..*end];
-                    scope.spawn(move |_| {
-                        *ranges =
-                            syntax::protected_ranges_with_syntax(prefix, options, syntax).ok();
-                    });
-                }
-            });
+        revision: SourceRevision,
+        expression: &str,
+        base: &Config,
+        options: &Config,
+        metrics: Option<&mut ProjectMetrics>,
+    ) -> Option<String> {
+        let mut reads = self.reads.take().unwrap_or_default();
+        reads.clear();
+        let saved = self.previous.take().filter(|saved| {
+            let old = saved.revision;
+            old == revision
+                || old.end < revision.end
+                    && source.is_char_boundary(old.end)
+                    && (saved.committed || old.suffix(source).is_some())
         });
-        Some(Self {
-            tape,
-            options: Arc::clone(options),
-            cuts,
-        })
+        let previous = saved.as_ref().map(|saved| saved.revision);
+        let settled = self
+            .exports
+            .input
+            .literal_protection(source, revision, options);
+        let mut metrics = metrics;
+        if let Some(work) = &mut metrics {
+            work.dynamic_reads += 1;
+        }
+        let ranges = if let Some(ranges) = settled {
+            ranges
+        } else {
+            let visited = self.exports.protection_work().visited;
+            let result = self
+                .exports
+                .input
+                .read_literal(source, options, None, previous, revision)
+                .map(|batch| Arc::clone(&batch.output.ranges));
+            if let Some(work) = &mut metrics {
+                work.dynamic_visited += self.exports.protection_work().visited - visited;
+                work.dynamic_lexed += self.exports.last_lexed_bytes();
+            }
+            result.ok()?
+        };
+        let (index, resumed) = self
+            .exports
+            .literal_execution(source, revision, previous, base, &ranges);
+        if let Some(work) = metrics {
+            if let Some(start) = resumed {
+                work.dynamic_resume_bytes += source.len() - start;
+            } else {
+                work.dynamic_rebuilds += 1;
+                work.dynamic_rebuilt_bytes += source.len();
+            }
+        }
+        let result = if self.track_reads {
+            index.expand_observed(expression, revision.end, &mut |name| {
+                if reads.len() <= 4096 {
+                    reads.push(name.to_owned());
+                }
+            })
+        } else {
+            index.expand(expression, revision.end)
+        };
+        if !reads.is_empty() && reads.len() <= 4096 {
+            self.reads = Some(reads);
+        }
+        self.previous = Some(ExpansionFrontier {
+            revision,
+            committed: false,
+        });
+        result.filter(|name| !name.is_empty() && !name.contains(['\\', '{', '}', '%', '#']))
     }
 }

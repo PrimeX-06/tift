@@ -1,13 +1,12 @@
-# Enable only the layout changes appropriate for your project.
+# Copy the sections you need. Run tift --check-config after editing.
+# Use tift --dump-config minimal for a starter file or --dump-config full for all defaults.
+[layout]
+columns = 88 # Shared width. Math, TikZ and BibTeX can each override it.
+
 [indent]
 style = "spaces"
 width = 2
-preamble = false
-beamer-columns = true # Indent the body of a standalone column command in Beamer columns.
-pgfplots-panels = true # Indent each panel after a standalone \nextgroupplot.
 bibliography-items = true # Indent existing text lines after a standalone \bibitem.
-beamer-overprint = true # Indent overlay declarations inside overprint.
-beamer-onslide = true # Indent declarative \onslide content in ordinary flat frames.
 algpseudocode = true # Indent matched control flow inside algorithmic environments.
 fitchproof = true # Indent nested Fitch subproofs between paired \open and \close commands.
 
@@ -23,26 +22,37 @@ additional = true
 [indent.categories.loop]
 width = 2 # Each recognized \foreach loop contributes one level.
 
+[preamble]
+indent = false
+# Inserting blank lines requires breaks.enabled and a nonzero whitespace.max-blank-lines.
+groups = "preserve" # "separate" adds a blank line between groups. "compact" also closes gaps within a group.
+
 # Default alignment includes package table/math environments and TikZ \matrix.
 # Complete headers and column templates stay separate from measured cells.
 [alignment]
-enabled = true
-width = "display" # Measure Unicode display columns. "graphemes" counts grapheme clusters.
+enabled = true # Master switch for TeX column alignment, including package and command rules.
+width-mode = "display" # Measure Unicode display columns. "graphemes" counts grapheme clusters.
 spaces-before = 1
 spaces-after = 1
-align-row-terminators = true
-nested-environment-indent = "structural" # "hanging" indents nested alignment bodies from inline \begin columns.
-tikzcd-arrows = true # Give multiple outgoing arrows of a diagram node separate source lines.
-align-decimals = true # Align the mantissas in S and D columns, including 1.2(3) and -4.56e-7.
-align-equation-labels = true # Align trailing \label commands in multi-equation displays within wrap.columns.
-align-by-section = false # Measure columns independently across midrule and longtable section markers.
-wrap-rows = false # Fold wide table rows at outer cell boundaries using wrap.columns.
 # The default row regex also recognizes \tabularnewline and its modifiers.
-align-last-row-terminator = true
-align-content-after-row-break = false
+# "except-last" skips the final row. "with-content" includes following text.
+row-terminators = "all" # "preserve" skips terminator alignment.
+spaces-before-row-break = 1
+spaces-after-row-break = 1
+nested-environment-indent = "structural" # "hanging" indents nested alignment bodies from inline \begin columns.
+numbers = "all" # "tables" aligns S and D mantissas, "matrices" aligns inferred numeric columns, "preserve" disables both.
+fills = true # Align existing spaces around horizontal fills in text rows and lists.
+fill-commands = ["hfill", "hfil", "dotfill", "hrulefill"]
+equals = true # Align assignments in multiline option lists.
+consecutive = "preserve" # Select "same-command", "declarations" or "all" to align adjacent records.
+# Omit declaration-groups to include every supported group.
+# declaration-groups = ["macros", "theorems", "lengths", "counters", "dimensions", "metadata"]
+by-section = false # Measure columns independently across midrule and longtable section markers.
+wrap-rows = "off" # "auto" fits aligned rows to layout.columns; "cells" puts each cell of wide rows on its own line.
 format-children = true
+multicolumn = true
 allow-full-span-overflow = true # Let a full-width multicolumn row extend beyond the data columns. Set false to widen them.
-column-spec = "preserve" # "expand" puts each literal column on its own line; "auto" uses wrap.columns.
+column-spec = "preserve" # "expand" puts each literal column on its own line. "auto" uses layout.columns.
 short-rows = "align"
 justification = "columns" # Follow recognized l/c/r specifications; "left" uses uniform left alignment.
 regex-engine = "enhanced"
@@ -50,6 +60,18 @@ backtrack-limit = 1000000
 
 [alignment.rules.tabular]
 dont-measure = ['\\phantom\{[^}]*\}']
+# width-mode = "graphemes"
+# by-section = true
+# row-terminators = "except-last"
+
+# Per-environment overrides inherit unspecified settings.
+# [alignment.rules.pmatrix]
+# numbers = "preserve"
+# [alignment.rules.align]
+# labels = false # Override math.alignment.labels.
+# conditions = false # Override math.alignment.conditions.
+# [alignment.rules.tikzcd]
+# diagram-arrows = "preserve" # Override tikz.diagram-arrows.
 
 # Disable selected default alignment rules:
 # [alignment.rules.matrix]
@@ -58,13 +80,11 @@ dont-measure = ['\\phantom\{[^}]*\}']
 # enabled = false
 
 [wrap]
-# description-mode = "auto" # Default "inline"; "hanging" starts each body on a new line.
-# paragraph-mode = "auto" # Choose "hanging" to indent wrapped paragraph and subparagraph titles.
+paragraph-headings = "inline" # Also accepts "auto" or "hanging" for paragraph and subparagraph titles.
 mode = "preserve" # "wrap" folds long lines; "rewrap" joins then folds; "unwrap" joins prose.
 # "stable" carries overflow onto the next prose line, preserving later line breaks.
-columns = 88
-collapse-spaces = true # Collapse repeated prose spaces; set false to preserve them.
-# strategy = "balanced" # Optimize each prose paragraph. Default: "greedy".
+strategy = "greedy" # "balanced" optimizes each prose paragraph.
+stage = "before"
 prefer-sentence-ends = true # On overflow, prefer a nearby sentence end, then a Chinese comma, semicolon, or colon.
 keep-reference-names = true # Keep references such as Section \ref, Eq. \eqref and page \pageref together when they fit.
 keep-number-units = true # Keep plain quantities such as 250 ms, 37 °C, and 10 km together.
@@ -74,41 +94,47 @@ long-words = "overflow" # "break" allows grapheme-safe splitting of long plain w
 # text-commands = ['caption', 'footnote'] # Limit safe standard text parameters; [] disables them.
 # break-chars = ['-'] # Width-triggered tight breaks retain TeX spacing using %.
 
+[lists]
+labels = "inline" # "auto" aligns short \item[...] labels. "hanging" starts bodies on new lines.
+# [lists.rules.description]
+# labels = "auto"
+
 [comments]
 wrap = false # Reflow comments during prose wrapping. Lists use hanging indents and arara directives retain their lines.
-align-trailing = false # Align spaced end-of-line comments at the same indentation.
+alignment = "preserve" # "group" aligns adjacent trailing comments. "column" targets a fixed column.
+column = 60
+minimum-gap = 2 # Leave space after the source even when it runs past the target column.
 
 # Arguments expand only with an active width, or explicit mode = "expand".
-# "wrap" and "rewrap" use wrap.columns.
+# "wrap" and "rewrap" use layout.columns.
 [arguments]
 mode = "auto"
 split-commas = true
 split-equals = false
-align-consecutive = false # Align argument columns in adjacent standalone calls of the same command.
-align-equals = true # Align assignments in multiline option lists.
 listings-literate = true # Put each literal substitution rule on its own line.
-# Standalone glossary declarations expand at wrap.columns.
+# Standalone glossary declarations expand at layout.columns.
 # Hyphenation lists also expand at four words, font shapes at two font mappings.
 graphics-paths = "auto" # Expand multiline or over-width path lists. Also accepts "expand" or "preserve".
-foreach-lists = "preserve" # "expand" uses one record per line; "auto" checks wrap.columns.
 # [arguments.rules.customkeys]
 # mandatory-argument = 1 # Select the second mandatory brace group.
+# align-equals = false # Override alignment.equals for this command.
 # [arguments.rules.includegraphics]
 # optional-argument = 0 # Only needed when explicitly changing the built-in selector.
 
 [sentences]
 enabled = false
 preserve-line-breaks = true
+stage = "before"
 indent = ""
 
 [whitespace]
-index-page-spacing = false # Use one space after commas in theindex page lists.
+collapse-spaces = true # Collapse repeated prose spaces.
+index-pages = false # Use one space after commas in theindex page lists.
 pangu = false # Separate Han characters from adjacent Unicode letters and digits in prose and inline math.
-tikz = true # Normalize spacing in TikZ paths, options and PGF expressions.
 normalize-punctuation = false # Close up prose dashes and directional quotes. Remove one-sided hyphen spacing.
-remove-trailing = true
-before-processing = false
-blank-lines = 2 # Maximum consecutive blank lines. Use 0 to remove them or "unlimited" to keep all.
+trim-trailing = true
+cleanup-stage = "after" # "both" also cleans whitespace before formatting.
+max-blank-lines = 2 # Maximum consecutive blank lines. Use 0 to remove them or "unlimited" to keep all.
 
 [output]
 line-ending = "preserve"
@@ -116,11 +142,7 @@ final-newline = "always"
 
 [breaks]
 enabled = true # Environment/loop boundaries, table rules and eligible captions receive lines.
-tikz-paths = false # Split long drawing paths before line segments, curves and nodes at wrap.columns.
 split-cmidrules = false # Keep same-row cmidrules together; enable to put each rule on its own line.
-pgfplots-coordinates = false # Put each literal coordinate on its own line in addplot and addplot3.
-pgfplots-tables = true # Align whitespace-separated inline addplot table records.
-pgfplots-named-tables = true # Align existing rows in standalone pgfplotstableread declarations.
 
 # Preserve selected boundaries instead of using the environment defaults:
 # [breaks.rules.quote]
@@ -192,12 +214,11 @@ foreach = true # Set false to disable dedicated loop recognition.
 filecontents = "bibtex"
 
 [bibtex]
+# columns = 100 # Defaults to layout.columns.
 separate-entries = true # Leave one blank line between regular bibliography entries.
-compact-strings = true # Group short literal @string assignments within wrap.columns.
-wrap-name-lists = false # Wrap literal author and editor lists at wrap.columns.
-wrap-keyword-lists = false # Wrap literal keyword lists at wrap.columns.
-wrap-related-lists = false # Wrap literal related-key lists at wrap.columns.
-wrap-values = false # Wrap long literal values at wrap.columns.
+compact-strings = true # Group short literal @string assignments within the BibTeX width.
+wrap-lists = [] # Select any of "names" (authors and editors), "keywords" and "related" (related keys).
+wrap-values = false # Wrap long literal values independently of list wrapping.
 normalize = true # Normalize field assignments.
 name-case = "preserve" # "lower" or "upper" selects uniform type and field spelling.
 align-fields = true # Applied during normalization.
@@ -223,14 +244,48 @@ generate-missing-keys = false
 
 [code]
 algorithm2e = true # Expand braced control flow and separate algorithm2e statements.
-expl3 = true # Format explicit or package-declared expl3 regions.
+# For either setting, "preserve" protects the source and "normal" uses ordinary TeX formatting.
+expl3 = "format" # Use the dedicated formatter for explicit or package-declared expl3 regions.
+macro-bodies = "safe" # Format only recognized macro bodies with the dedicated rules.
 body-style = "latex3" # "inline", "newline", or "preserve" controls structured code body braces.
 
 [math]
+# columns = 100 # Defaults to layout.columns.
 enabled = true # Set false to retain formula-internal spacing and line breaks.
 spacing = true # Normalize formula whitespace independently of display wrapping.
 wrap = "break" # break, preserve, or single-line; applies to single-formula displays.
 # break-priority = ["relation", "additive", "multiplicative", "binary"] # First choice first.
+
+[math.alignment]
+labels = true # Align trailing equation tags and labels within the math width.
+conditions = true # Align trailing conditions introduced by the selected commands.
+condition-separators = ["quad", "qquad"]
+
+[tikz]
+# columns = 120 # Defaults to layout.columns.
+enabled = true # Controls TikZ, TikZ-CD and PGFPlots formatting. syntax.foreach controls loop recognition.
+spacing = true # Normalize spacing in paths, options and PGF expressions.
+alignment = true # Align matching \tikzset styles, nodes and \addplot data sources when alignment.enabled is true.
+# For paths, lists, arrows and coordinates, "auto" uses the available width and "expand" splits eligible records.
+paths = "preserve"
+foreach-lists = "preserve"
+diagram-arrows = "expand" # Give multiple outgoing arrows of a diagram node separate source lines.
+
+[tikz.pgfplots]
+coordinates = "preserve" # "expand" puts each literal coordinate on its own line in \addplot and \addplot3.
+# Table alignment requires alignment.enabled, tikz.enabled and tikz.alignment.
+tables = "all" # "inline" selects \addplot tables, "named" selects \pgfplotstableread, "preserve" skips both.
+indent-panels = true # Indent each panel after a standalone \nextgroupplot.
+
+[beamer]
+enabled = true
+indent = true # Indent columns, overprint overlays and declarative \onslide content.
+alignment = "compact" # "columns" separates commands from overlays. "preserve" skips Beamer alignment.
+breaks = true # Allow Beamer-specific line breaks when breaks.enabled is true.
+# [beamer.rules.columns]
+# indent = false
+# [beamer.rules.note]
+# alignment = "preserve"
 
 [trees]
 mode = "branches" # Split forest and qtree branches; use "expand" to split single-child chains too.
@@ -241,10 +296,7 @@ qtree = true
 [protect]
 # Package raw environments and literal code factories receive protection.
 # Physics delimited matrix arguments stay opaque to outer row/column scans.
-expl3 = true
 dynamic-catcodes = true
-macro-bodies = true
-format-macro-bodies = true
 inactive-branches = true
 
 [[replacements]]

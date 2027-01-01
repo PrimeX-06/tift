@@ -154,7 +154,6 @@ pub fn format(
 ) -> Result<RuleEdits, FormatError> {
     let mut edits = RuleEdits::default();
     if !config.config.alignment.enabled
-        || source.contains("^^")
         || source.contains("glstyle")
         || source.contains("defineglwlevels")
         || source.contains("everygl")
@@ -170,6 +169,9 @@ pub fn format(
     }
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(edits);
+    }
     let names = ["ex", "xe", "begingl", "endgl", "gla", "glb", "glc", "glft"];
     if names.iter().any(|name| {
         analysis.declared_commands().contains(*name)

@@ -15,7 +15,7 @@ pub(super) fn record(layout: &BreakLayout<'_, '_>, plan: &mut Boundaries<'_>) {
         || config.syntax.environment_arguments.contains_key("frame")
         || !config.syntax.command_import_events.is_empty()
         || config.protect.environments.iter().any(|env| env == "frame")
-        || source.contains("^^")
+        || analysis.has_translation_risk()
         || ["note", "frame", "endframe"].iter().any(|&name| {
             analysis.declared_commands().contains(name)
                 || config.syntax.commands.contains_key(name)

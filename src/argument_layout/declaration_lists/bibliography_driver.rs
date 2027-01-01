@@ -48,7 +48,7 @@ pub(super) fn format(
     if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
         && (settings.wrap.mode == crate::wrap::WrapMode::Preserve
             || !source[group.clone()].contains('\n')
-                && column(&source[line_start..group.end]) <= settings.wrap.columns)
+                && column(&source[line_start..group.end]) <= settings.layout.columns)
     {
         return None;
     }

@@ -35,6 +35,7 @@ pub(super) enum Context {
 #[derive(Clone, Copy)]
 pub(super) enum Protection {
     Opaque,
+    BibFields,
     Caption,
     Operands,
     Glossary,
@@ -42,6 +43,7 @@ pub(super) enum Protection {
 
 #[derive(Clone, Copy)]
 pub(super) enum Record {
+    Bib,
     Glossary,
     Hyphenation,
     FontShape,
@@ -117,6 +119,7 @@ use Layout::{
 // Activation remains a deliberately broader source prefilter in the parent;
 // these gates apply to individual invocations, not to whole-source detection.
 declarations! {
+    "bib" => (b"mmm", Commas, Package("amsrefs"), BibFields, Records(Record::Bib)),
     "newgeometry" => (b"m", SelectedCommas, Package("geometry"), Opaque, KeyList),
     "captionsetup" => (b"og", Commas, Package("caption"), Caption, KeyList),
     "pdfstringdefDisableCommands" => (b"m", Always, Package("hyperref"), Operands, BookmarkDefinitions),

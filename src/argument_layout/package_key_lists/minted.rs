@@ -5,9 +5,22 @@ use crate::{CompiledConfig, FormatError, packages, syntax};
 use std::ops::Range;
 
 pub(super) fn is_active(source: &str) -> bool {
-    [r"\inputminted", r"\setminted"]
+    [r"\inputminted", r"\setminted", r"\newmint"]
         .iter()
         .any(|name| source.contains(name))
+}
+
+pub(super) fn allowed_key(key: &str, value: Option<&str>) -> bool {
+    match key {
+        "gobble" => value.is_some_and(|count| {
+            !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        "linenos" | "breaklines" | "breakanywhere" | "autogobble" | "fontsize"
+        | "baselinestretch" | "numbersep" | "frame" | "tabsize" | "fontfamily" | "numbers"
+        | "firstline" | "lastline" | "firstnumber" | "samepage" | "showspaces" | "showtabs"
+        | "xleftmargin" | "xrightmargin" => true,
+        _ => false,
+    }
 }
 
 #[expect(
@@ -33,24 +46,38 @@ pub(super) fn edits(
     {
         return Ok(edits);
     }
-    for token in analysis.model().tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    let commands = parsed
+        .controls(&analysis)
+        .map(|control| (control.token.span.start, control.name, control.end, None));
+    let factories = parsed.protected.iter().filter_map(|span| {
+        let (name, end) = syntax::command_at(source, span.start)?;
+        matches!(name, "newminted" | "newmint" | "newmintinline").then_some((
+            span.start,
+            name,
+            end,
+            Some(span.end),
+        ))
+    });
+    for (at, name, end, factory_end) in commands.chain(factories) {
         let signature = match name {
             "inputminted" => "omm",
             "setminted" | "setmintedinline" => "om",
+            "newminted" | "newmint" | "newmintinline" | "newmintedfile" => "ogg",
             _ => continue,
         };
         if config.config.arguments.rules.contains_key(name)
             || !super::super::repeated::known_call(
                 source,
-                token.span.start,
+                at,
                 name,
                 "minted",
                 config,
                 &analysis,
-                &parsed.protected,
+                if factory_end.is_some() {
+                    &[]
+                } else {
+                    &parsed.protected
+                },
             )
         {
             continue;
@@ -58,6 +85,13 @@ pub(super) fn edits(
         let groups =
             crate::layout::signature_argument_ranges(source, end..source.len(), signature.bytes());
         let target = match (name, groups.as_slice()) {
+            (_, [.., language, options])
+                if signature == "ogg"
+                    && source.as_bytes()[language.start] == b'{'
+                    && !source[end..options.start].contains('\\') =>
+            {
+                options
+            }
             ("inputminted", [options, language, file])
                 if source.as_bytes()[options.start] == b'['
                     && source.as_bytes()[language.start] == b'{'
@@ -86,14 +120,16 @@ pub(super) fn edits(
             continue;
         }
         let last = groups.last().expect("complete minted header");
-        if source[end..last.end].contains(['%', '#', '^']) {
+        if factory_end.is_some_and(|finish| finish != last.end)
+            || source[end..last.end].contains(['%', '#', '^'])
+        {
             continue;
         }
-        let start = syntax::line_start(source, token.span.start);
+        let start = syntax::line_start(source, at);
         if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && !source[target.clone()].contains('\n')
             && super::super::column(&source[start..last.end], config.config.indent.width)
-                <= config.config.wrap.columns
+                <= config.config.layout.columns
         {
             continue;
         }
@@ -105,28 +141,7 @@ pub(super) fn edits(
                 let (key, value) = field.split_once('=').map_or((field, None), |(key, value)| {
                     (key.trim(), Some(value.trim()))
                 });
-                if !matches!(
-                    key,
-                    "linenos"
-                        | "breaklines"
-                        | "breakanywhere"
-                        | "autogobble"
-                        | "fontsize"
-                        | "baselinestretch"
-                        | "numbersep"
-                        | "frame"
-                        | "tabsize"
-                        | "fontfamily"
-                        | "numbers"
-                        | "firstline"
-                        | "lastline"
-                        | "firstnumber"
-                        | "samepage"
-                        | "showspaces"
-                        | "showtabs"
-                        | "xleftmargin"
-                        | "xrightmargin"
-                ) {
+                if !allowed_key(key, value) {
                     return false;
                 }
                 value.is_none_or(|value| {
@@ -167,7 +182,7 @@ pub(super) fn edits(
         {
             continue;
         }
-        let base = &source[start..token.span.start];
+        let base = &source[start..at];
         let kind = if source.as_bytes()[target.start] == b'[' {
             "optional-argument"
         } else {

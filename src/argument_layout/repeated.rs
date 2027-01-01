@@ -3,9 +3,10 @@
 use super::command_rules::PackageCalls;
 use super::{Settings, column, trim_region};
 use crate::edit_plan::EditPlan;
-use crate::parse_context::ParseContext;
+use crate::packages::context::PackageLoad;
+use crate::parse_context::{Control, ParseContext};
 use crate::source_analysis::SourceAnalysis;
-use crate::{CompiledConfig, FormatError, syntax, trivia};
+use crate::{CompiledConfig, FormatError, syntax};
 use std::ops::Range;
 
 pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
@@ -24,7 +25,7 @@ fn options(name: &str, config: &CompiledConfig) -> Option<Settings> {
         config.config.wrap.mode,
         crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
     )
-    .then_some(config.config.wrap.columns);
+    .then_some(config.config.layout.columns);
     (mode != crate::argument_layout::ArgumentsMode::Preserve
         && (mode == crate::argument_layout::ArgumentsMode::Expand || width.is_some()))
     .then_some(Settings {
@@ -53,10 +54,13 @@ pub(super) fn format<'s>(
     let mut edits = EditPlan::new();
     let mut consumed = 0;
     let mut verified_units = None;
-    for token in analysis.model().tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    for (
+        ordinal,
+        Control {
+            token, name, end, ..
+        },
+    ) in parsed.controls(&analysis).enumerate()
+    {
         if token.span.start < consumed || !matches!(name, "parencites" | "qtylist" | "numlist") {
             continue;
         }
@@ -90,7 +94,15 @@ pub(super) fn format<'s>(
                 &parsed.protected,
                 newline,
             )
-        } else if default_units(source, at, config, &analysis, &mut verified_units) {
+        } else if default_units(
+            source,
+            at,
+            config,
+            &analysis,
+            &mut verified_units,
+            parsed.controls(&analysis),
+            ordinal,
+        ) {
             number_list(
                 source,
                 at,
@@ -236,17 +248,20 @@ fn citation(
 struct VerifiedUnits {
     load: usize,
     through: usize,
+    ordinal: usize,
 }
 
 /// A definite package flag is not evidence that its unrecorded options/defaults
 /// are known. Require the actual, option-free source load at its semantic load
 /// position; project-injected package events intentionally do not qualify.
-fn default_units(
+fn default_units<'a>(
     source: &str,
     at: usize,
     config: &CompiledConfig,
     analysis: &SourceAnalysis<'_>,
     verified: &mut Option<VerifiedUnits>,
+    controls: impl Iterator<Item = Control<'a>>,
+    ordinal: usize,
 ) -> bool {
     if !config.config.protect.dynamic_catcodes
         || !config.config.syntax.package_load_events.is_empty()
@@ -274,15 +289,8 @@ fn default_units(
         return false;
     }
     let mut found = previous.is_some();
-    let tokens = analysis.model().tokens();
-    let first = tokens.partition_point(|token| token.span.start < start);
-    for token in tokens[first..]
-        .iter()
-        .take_while(|token| token.span.start < at)
-    {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    let first = previous.map_or(0, |prefix| prefix.ordinal);
+    for Control { name, end, .. } in controls.take(ordinal).skip(first) {
         if matches!(
             name,
             "sisetup"
@@ -301,20 +309,13 @@ fn default_units(
         ) {
             continue;
         }
-        let mut cursor = trivia::skip(source, end);
-        if source.as_bytes().get(cursor) == Some(&b'[') {
-            let Some(finish) = syntax::balanced_end(source, cursor, b'[', b']') else {
-                return false;
-            };
-            if !source[cursor + 1..finish - 1].trim().is_empty() {
-                return false;
-            }
-            cursor = trivia::skip(source, finish);
-        }
-        let Some(group) = brace(source, cursor) else {
+        let Some(package) = PackageLoad::read(source, end) else {
             return false;
         };
-        let names = source[group.start + 1..group.end - 1].trim();
+        if !package.options.trim().is_empty() {
+            return false;
+        }
+        let names = package.names.trim();
         if matches!(name, "documentclass" | "LoadClass") {
             if !matches!(names, "article" | "report" | "book") {
                 return false;
@@ -322,12 +323,16 @@ fn default_units(
         } else if names != "siunitx" {
             // Other source loaders may configure siunitx as an implementation detail.
             return false;
-        } else if group.end == load {
+        } else if package.finish == load {
             found = true;
         }
     }
     if found {
-        *verified = Some(VerifiedUnits { load, through: at });
+        *verified = Some(VerifiedUnits {
+            load,
+            through: at,
+            ordinal,
+        });
     }
     found
 }

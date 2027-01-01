@@ -1,28 +1,44 @@
 //! Layout for standalone package records with literal delimiters.
 use crate::edit_plan::EditPlan;
-use crate::lexical_index::SourceTokenKind;
 use crate::parse_context::ParseContext;
 use crate::{CompiledConfig, FormatError, syntax};
 use std::{borrow::Cow, ops::Range};
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("DeclareGraphicsExtensions", "graphicx"),
-    ("ex", "linguex"),
-    ("addplot", "pgfplots"),
-    ("DeclareAcronym", "acro"),
-    ("ifstrequal", "etoolbox"),
-    ("captionsetup", "subcaption"),
-    ("index", "makeidx"),
-    ("columnbreak", "multicol"),
-    ("makenomenclature", "nomencl"),
-    ("definecolorset", "xcolor"),
-];
+const fn wraps(config: &CompiledConfig) -> bool {
+    matches!(
+        config.config.wrap.mode,
+        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Rewrap | crate::wrap::WrapMode::Stable
+    )
+}
+
+fn package(name: &str, wrap: bool) -> Option<&'static str> {
+    Some(match name {
+        "DeclareGraphicsExtensions" => "graphicx",
+        "ex" => "linguex",
+        "addplot" => "pgfplots",
+        "DeclareAcronym" => "acro",
+        "ifstrequal" if wrap => "etoolbox",
+        "captionsetup" | "subcaptionbox" => "subcaption",
+        "index" if wrap => "makeidx",
+        "columnbreak" => "multicol",
+        "makenomenclature" => "nomencl",
+        "definecolorset" if wrap => "xcolor",
+        "DeclareSortingTemplate" => "biblatex",
+        "captionbox" => "caption",
+        "raisebox" => "",
+        "multirow" => "multirow",
+        "newtheoremstyle" => "amsthm",
+        _ => return None,
+    })
+}
 
 pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
+    let wrap = wraps(config);
     config.config.breaks.enabled
         && source.match_indices('\\').any(|(at, _)| {
-            syntax::command_at(source, at)
-                .is_some_and(|(name, _)| COMMANDS.iter().any(|(n, _)| *n == name))
+            syntax::command_at(source, at).is_some_and(|(name, end)| {
+                package(name, wrap).is_some() && (name != "ex" || source[end..].starts_with('.'))
+            })
         })
 }
 
@@ -47,18 +63,18 @@ pub(super) fn format<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
-    format_package_records(s, config, parsing)
-}
-
-fn format_package_records<'s>(
-    s: &'s str,
-    config: &CompiledConfig,
-    parsing: &mut ParseContext<'_>,
-) -> Result<Cow<'s, str>, FormatError> {
-    let parsed = parsing.snapshot(s, true, true)?;
+    let wrap = wraps(config);
+    let parsed = parsing.snapshot(s, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let model = analysis.model();
-    if s.contains("^^")
+    let translation_risk = analysis.has_translation_risk();
+    // The caption manual ends adjacent boxes with a literal docstrip %^^A.
+    // Keep the global guard for every other double-caret sequence.
+    if config.config.syntax.has_character_imports()
+        || model.document().custom_superscript()
+        || translation_risk
+            && s.match_indices("^^")
+                .any(|(at, _)| !s[..at].ends_with("}%") || s[at..].lines().next() != Some("^^A"))
         || !config.config.syntax.entry_short_verbs.is_empty()
         || config
             .config
@@ -70,7 +86,6 @@ fn format_package_records<'s>(
         return Ok(Cow::Borrowed(s));
     }
     let mut edits = EditPlan::new();
-    let mut depth = 0usize;
     let blocked = |name: &str, at: usize| {
         analysis.declared_commands().contains(name)
             || config.config.arguments.rules.contains_key(name)
@@ -83,29 +98,43 @@ fn format_package_records<'s>(
                 .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin)
             || model.conditionals().iter().any(|c| c.span.contains(&at))
     };
-    for token in model.tokens() {
-        match token.kind {
-            SourceTokenKind::OpenGroup => depth += 1,
-            SourceTokenKind::CloseGroup => depth = depth.saturating_sub(1),
-            _ => (),
+    for crate::parse_context::Control {
+        token,
+        name,
+        end,
+        depth,
+        ..
+    } in parsed.controls(&analysis)
+    {
+        let Some(pkg) = package(name, wrap) else {
+            continue;
+        };
+        if depth != 0 || name == "ex" && !s[end..].starts_with('.') {
+            continue;
         }
-        let Some((name, end)) = token.control(s) else {
-            continue;
-        };
-        let Some(&(_, pkg)) = COMMANDS.iter().find(|(n, _)| *n == name) else {
-            continue;
-        };
         let at = token.span.start;
         let context = model.invocation_context_at(at);
         let env = context.environment();
-        if depth != 0
+        if name == "addplot" && !config.config.tikz.enabled
+            || translation_risk && !matches!(name, "subcaptionbox" | "captionbox" | "raisebox")
             || blocked(name, at)
-            || !context.has_package(pkg)
+            || !(pkg.is_empty()
+                || context.has_package(pkg)
+                || name == "captionbox" && context.has_package("subcaption"))
             || env.is_some_and(|e| {
                 analysis.declared_environments().contains(e)
                     || config.config.syntax.environment_arguments.contains_key(e)
             })
         {
+            continue;
+        }
+        if matches!(
+            name,
+            "captionbox" | "subcaptionbox" | "raisebox" | "multirow" | "newtheoremstyle"
+        ) {
+            super::continuations::layout(s, at, config, None, |range, text| {
+                edits.replace(range, text);
+            });
             continue;
         }
         let line = &s[syntax::line_start(s, at)..syntax::line_end(s, end)];
@@ -114,15 +143,7 @@ fn format_package_records<'s>(
         let nl = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
         let unit = config.config.indent.unit("mandatory-argument", "argument");
         let inner = format!("{base}{unit}");
-        let wide = matches!(
-            config.config.wrap.mode,
-            crate::wrap::WrapMode::Wrap
-                | crate::wrap::WrapMode::Rewrap
-                | crate::wrap::WrapMode::Stable
-        ) && super::column(
-            line.trim_end_matches(['\r', '\n']),
-            config.config.indent.width,
-        ) > config.config.wrap.columns;
+        let wide = wrap && exceeds_record_width(line, name, config);
         if line.contains('%') || (name != "columnbreak" && prefix != base) {
             continue;
         }
@@ -143,6 +164,35 @@ fn format_package_records<'s>(
     edits.resolve_first_wins().apply_borrowing(s)
 }
 
+fn exceeds_record_width(line: &str, name: &str, config: &CompiledConfig) -> bool {
+    super::column(
+        line.trim_end_matches(['\r', '\n']),
+        config.config.indent.width,
+    ) > if name == "addplot" {
+        config.config.tikz_columns()
+    } else {
+        config.config.layout.columns
+    }
+}
+
+fn column_break_gap(source: &str, end: usize) -> Option<Range<usize>> {
+    let rest = &source[end..];
+    let mut start = end;
+    if rest.starts_with('[') {
+        let close = rest.find(']')?;
+        if !matches!(&rest[1..close], "0" | "1" | "2" | "3" | "4") {
+            return None;
+        }
+        start += close + 1;
+    }
+    let next = start + hspace(&source[start..]);
+    source[next..]
+        .chars()
+        .next()?
+        .is_alphabetic()
+        .then_some(start..next)
+}
+
 fn format_record_command(
     s: &str,
     config: &CompiledConfig,
@@ -155,18 +205,13 @@ fn format_record_command(
     let only_tail = |end| s[end..syntax::line_end(s, end)].trim().is_empty();
     match name {
         "columnbreak" if matches!(env, Some("multicols" | "multicols*")) => {
-            let mut p = end;
-            if rest.starts_with('[') {
-                let Some(close) = rest.find(']') else { return };
-                if !matches!(&rest[1..close], "0" | "1" | "2" | "3" | "4") {
-                    return;
-                }
-                p += close + 1;
-            }
-            let next = p + hspace(&s[p..]);
-            if s[next..].chars().next().is_some_and(char::is_alphabetic) {
-                let seam = if p != end && p == next { "%" } else { "" };
-                record(p..next, format!("{seam}{nl}{base}"));
+            if let Some(gap) = column_break_gap(s, end) {
+                let seam = if gap.start != end && gap.is_empty() {
+                    "%"
+                } else {
+                    ""
+                };
+                record(gap, format!("{seam}{nl}{base}"));
             }
         }
         "makenomenclature" if env.is_none() => {
@@ -202,6 +247,18 @@ fn format_record_command(
             format_ex_rows(s, at, inner, blocked, record);
         }
         _ if config.config.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve => (),
+        "DeclareSortingTemplate" if env.is_none() => {
+            if config.config.indent.maximum.is_none_or(|max| {
+                let tab = config.config.indent.width;
+                super::column(inner, tab) + super::column(&inner[base.len()..], tab) <= max
+            }) && let Some((body, text)) = sorting_template(s, end, base, inner, nl)
+                && (wide
+                    || s[body.clone()].contains('\n')
+                    || config.config.arguments.mode == super::ArgumentsMode::Expand)
+            {
+                record(body, text);
+            }
+        }
         "DeclareGraphicsExtensions" => format_graphics_extensions(s, end, only_tail, record),
         "ifstrequal" if wide => format_ifstrequal(s, at, end, inner, nl, only_tail, record),
         "captionsetup" | "DeclareAcronym" if config.config.arguments.split_commas => {
@@ -219,14 +276,8 @@ fn format_record_command(
             {
                 let body = content(s, &g);
                 if ((name == "captionsetup" && wide) || body.contains('\n'))
-                    && let Some(new) = fields(
-                        body,
-                        inner,
-                        base,
-                        nl,
-                        config.config.arguments.align_equals,
-                        name,
-                    )
+                    && let Some(new) =
+                        fields(body, inner, base, nl, config.config.align_equals(), name)
                 {
                     record(g.start + 1..g.end - 1, new);
                 }
@@ -249,6 +300,75 @@ fn format_record_command(
         "definecolorset" if wide => format_color_set(s, end, inner, nl, record),
         _ => (),
     }
+}
+
+fn sorting_template(
+    source: &str,
+    end: usize,
+    base: &str,
+    inner: &str,
+    nl: &str,
+) -> Option<(Range<usize>, String)> {
+    let header = syntax::arguments::braced_reader_end(source, end, "om")?;
+    let template = group(source, crate::trivia::skip(source, header))?;
+    if source[end..template.end].contains(['%', '#', '^'])
+        || source[end..template.end]
+            .lines()
+            .any(|line| line.trim().is_empty())
+        || !plain(&source[end..header])
+        || !source[template.end..syntax::line_end(source, template.end)]
+            .trim()
+            .is_empty()
+    {
+        return None;
+    }
+    let mut rest = content(source, &template).trim();
+    let mut output = String::new();
+    let unit = &inner[base.len()..];
+    let mut count = 0;
+    while !rest.is_empty() {
+        let (name, cursor) = syntax::command_at(rest, 0)?;
+        if name != "sort" {
+            return None;
+        }
+        let options = syntax::arguments::braced_reader_end(rest, cursor, "o")?;
+        if !plain(&rest[cursor..options]) {
+            return None;
+        }
+        let sort = group(rest, crate::trivia::skip(rest, options))?;
+        let mut fields = content(rest, &sort).trim();
+        if fields.is_empty() {
+            return None;
+        }
+        output.push_str(nl);
+        output.push_str(inner);
+        output.push_str(&rest[..=sort.start]);
+        while !fields.is_empty() {
+            let (field, start) = syntax::command_at(fields, 0)?;
+            let signature = match field {
+                "field" => "om",
+                "literal" => "m",
+                _ => return None,
+            };
+            let finish = syntax::arguments::braced_reader_end(fields, start, signature)?;
+            if !plain(&fields[start..finish]) {
+                return None;
+            }
+            output.push_str(nl);
+            output.push_str(inner);
+            output.push_str(unit);
+            output.push_str(&fields[..finish]);
+            fields = fields[finish..].trim_start();
+            count += 1;
+        }
+        output.push_str(nl);
+        output.push_str(inner);
+        output.push('}');
+        rest = rest[sort.end..].trim_start();
+    }
+    output.push_str(nl);
+    output.push_str(base);
+    (count > 1).then_some((template.start + 1..template.end - 1, output))
 }
 
 fn format_color_set(

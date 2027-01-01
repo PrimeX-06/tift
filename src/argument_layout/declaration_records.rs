@@ -29,13 +29,26 @@ pub(super) fn format(
     base: &str,
     newline: &str,
     expand: bool,
+    class_keywords: bool,
     config: &CompiledConfig,
 ) -> Option<String> {
     let indent = &config.config.indent;
-    let unit = indent.unit("mandatory-argument", "argument");
-    let options = &config.config.arguments;
+    let mut unit = indent.unit("mandatory-argument", "argument");
+    let align_equals = config.config.align_equals();
     let body = &group[1..group.len() - 1];
     let rows = match name {
+        "bib" if expand && !body.contains(['%', '#', '^']) => {
+            let fields = glossary(body, false)?;
+            for field in &fields {
+                let (_, value) = field.split_once('=')?;
+                let value = value.strip_suffix(',').unwrap_or(value).trim();
+                if crate::syntax::literal_group_end(value, 0)? != value.len() {
+                    return None;
+                }
+            }
+            unit = unit.repeat(2);
+            fields
+        }
         "newglossaryentry"
         | "provideglossaryentry"
         | "longnewglossaryentry"
@@ -46,17 +59,15 @@ pub(super) fn format(
                 .match_indices('%')
                 .any(|(at, _)| !crate::syntax::is_escaped(body, at))
             {
-                if !options.align_equals || body.contains("tift:") {
+                if !align_equals || body.contains("tift:") {
                     return None;
                 }
                 let aligned = super::align_group_equals(group, config, None, None)?;
                 return Some(aligned[1..aligned.len() - 1].to_owned());
             }
-            glossary(body, options.align_equals)?
+            glossary(body, align_equals)?
         }
-        "lstdefinelanguage" if expand && !body.contains('%') => {
-            glossary(body, options.align_equals)?
-        }
+        "lstdefinelanguage" if expand && !body.contains('%') => glossary(body, align_equals)?,
         "hyphenation" => {
             let words: Vec<_> = body.split_ascii_whitespace().collect();
             if (!expand && words.len() < 4)
@@ -69,7 +80,7 @@ pub(super) fn format(
             words.into_iter().map(str::to_owned).collect()
         }
         "DeclareFontShape" => {
-            let width = config.config.wrap.columns;
+            let width = config.config.layout.columns;
             let margin = super::column(base, indent.width) + super::column(&unit, indent.width);
             font_sizes(body, width.saturating_sub(margin))?
         }
@@ -92,7 +103,7 @@ pub(super) fn format(
         out.push_str(base);
         out.push_str(&unit);
         let formatted = if name == "lstdefinelanguage" {
-            keyword_row(&row, &prefix, &unit, newline, config)
+            keyword_row(&row, &prefix, &unit, newline, class_keywords, config)
         } else if wrap_description {
             description_row(&row, &prefix, newline, config)
         } else {
@@ -126,7 +137,7 @@ pub(super) fn authoring_breaks(
         || model
             .invocation_rule(at)
             .is_some_and(|r| r.origin != crate::source_model::RuleOrigin::Builtin)
-        || source[at..last.end].contains("^^")
+        || model.document().translation_in(at..last.end)
     {
         return;
     }
@@ -139,7 +150,7 @@ pub(super) fn authoring_breaks(
             && super::column(
                 &source[at - base.len()..last.end],
                 config.config.indent.width,
-            ) <= config.config.wrap.columns)
+            ) <= config.config.layout.columns)
         || (affiliation && multiline)
         || source[token.span.end..groups[0].start].contains(['%', '\n', '\r'])
     {
@@ -450,7 +461,7 @@ fn description_row(
                 } else {
                     0
                 }
-                > config.config.wrap.columns
+                > config.config.layout.columns
             {
                 out.push_str(newline);
                 out.extend(std::iter::repeat_n(' ', margin));
@@ -468,27 +479,78 @@ fn description_row(
     Some(out)
 }
 
+pub(super) fn listing_classes(
+    source: &str,
+    group: &Range<usize>,
+    base: &str,
+    protected: &[Range<usize>],
+    config: &CompiledConfig,
+    edits: &mut crate::edit_plan::EditPlan<'_>,
+) {
+    let offset = group.start + 1;
+    let body = &source[offset..group.end - 1];
+    let unit = config.config.indent.unit("mandatory-argument", "argument");
+    for entry in crate::packages::keys::definition_entries(body) {
+        let row = body[entry.clone()].trim_start();
+        let Some((header, text, _)) = braced_field(row, "morekeywords") else {
+            continue;
+        };
+        let start = offset + entry.end - row.len();
+        let value = start + header.len() - 1..start + header.len() + text.len() + 1;
+        if !text.trim_start().starts_with('[')
+            || super::protected_at(value.start, protected) != Some(&value)
+        {
+            continue;
+        }
+        let line = crate::syntax::line_start(source, start);
+        let prefix = &source[line..start];
+        let indent = if prefix.trim().is_empty() {
+            prefix
+        } else {
+            base
+        };
+        let newline = if source[line..crate::syntax::line_end(source, start)].ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if let Some(rendered) = keyword_row(row, indent, &unit, newline, true, config) {
+            edits.replace(start..offset + entry.end, rendered);
+        }
+    }
+}
+
 fn keyword_row(
     row: &str,
     prefix: &str,
     unit: &str,
     newline: &str,
+    class_keywords: bool,
     config: &CompiledConfig,
 ) -> Option<String> {
     let (header, text, tail) = braced_field(row, "morekeywords")?;
     let tab = config.config.indent.width;
     if !text.contains('\n')
-        && super::column(prefix, tab) + super::column(row, tab) <= config.config.wrap.columns
+        && super::column(prefix, tab) + super::column(row, tab) <= config.config.layout.columns
     {
         return None;
     }
     let mut out = header.to_owned();
     let margin = super::column(prefix, tab) + super::column(unit, tab);
     let mut width = 0;
-    for part in text.split_inclusive(',') {
+    for (index, part) in text.split_inclusive(',').enumerate() {
         let word = part.trim().trim_end_matches(',').trim();
-        if word.is_empty()
-            || !word
+        let identifier = if class_keywords && index == 0 && word.starts_with('[') {
+            let (class, identifier) = word[1..].split_once(']')?;
+            if class.is_empty() || !class.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            identifier
+        } else {
+            word
+        };
+        if identifier.is_empty()
+            || !identifier
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
         {
@@ -496,7 +558,7 @@ fn keyword_row(
         }
         let comma = part.trim_end().ends_with(',');
         let length = super::column(word, tab) + usize::from(comma);
-        if width == 0 || width + length > config.config.wrap.columns {
+        if width == 0 || width + length > config.config.layout.columns {
             out.push_str(newline);
             out.push_str(prefix);
             out.push_str(unit);

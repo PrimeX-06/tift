@@ -12,11 +12,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) mod beamer;
+pub(crate) mod beamer_records;
+mod box_and_language_options;
 mod command_rules;
 pub(crate) mod consecutive;
+pub(crate) mod continuations;
 mod csvsimple_reader;
 mod declaration_lists;
 mod declaration_records;
+pub(crate) mod enumitem_keys;
 mod environment_columns;
 mod institute_epigraph;
 mod listing_header;
@@ -26,7 +31,10 @@ mod nicematrix;
 mod package_calls;
 mod package_key_lists;
 mod package_records;
+pub(crate) mod plot_rows;
 mod repeated;
+mod style_declarations;
+pub(crate) mod tcb_items;
 mod tcolorbox_factory;
 mod titlesec_spacing;
 
@@ -44,10 +52,6 @@ pub enum ArgumentsMode {
 }
 
 /// Controls which command arguments may be split and how their entries are aligned.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "These independent switches are the public serialized argument-layout configuration."
-)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ArgumentLayoutConfig {
@@ -60,12 +64,6 @@ pub struct ArgumentLayoutConfig {
     /// In expanded entries, break after the first top-level `=` if the entry is too wide
     /// or the mode is `expand`.
     pub split_equals: bool,
-    /// Vertically align assignment operators in multiline key-value lists.
-    pub align_equals: bool,
-    /// Align the argument boundaries of adjacent calls with matching signatures.
-    pub align_consecutive: bool,
-    /// Layout of literal pgffor data lists; separate from command options.
-    pub foreach_lists: ForeachListMode,
     /// Layout of literal path groups in a standalone `\graphicspath` declaration.
     pub graphics_paths: ForeachListMode,
     /// Reflow literal `literate` mappings in `\lstset` and `\lstdefinestyle` declarations.
@@ -82,6 +80,7 @@ impl Default for ArgumentLayoutConfig {
             commands: [
                 "pgfkeys",
                 "tikzset",
+                "tikzstyle",
                 "ctexset",
                 "pgfplotsset",
                 "usetikzlibrary",
@@ -111,9 +110,6 @@ impl Default for ArgumentLayoutConfig {
             .into(),
             split_commas: true,
             split_equals: false,
-            align_equals: true,
-            align_consecutive: false,
-            foreach_lists: ForeachListMode::Preserve,
             graphics_paths: ForeachListMode::Auto,
             listings_literate: true,
             rules: BTreeMap::new(),
@@ -190,9 +186,55 @@ struct Settings {
     align_equals: bool,
 }
 
+fn argument_width(unstarred: &str, config: &CompiledConfig, tikz: bool) -> Option<usize> {
+    (matches!(
+        unstarred,
+        "documentclass"
+            | "usepackage"
+            | "RequirePackage"
+            | "LoadClass"
+            | "usetikzlibrary"
+            | "usepgflibrary"
+            | "usepgfplotslibrary"
+            | "pgfkeys"
+            | "tikzset"
+            | "tikzstyle"
+            | "ctexset"
+            | "pgfplotsset"
+            | "setlist"
+            | "hypersetup"
+            | "geometry"
+            | "begin{tblr}"
+            | "begin{longtblr}"
+            | "begin{talltblr}"
+            | "begin{tcolorbox}"
+    ) || matches!(
+        config.config.wrap.mode,
+        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
+    ))
+    .then_some(if tikz {
+        config.config.tikz_columns()
+    } else {
+        config.config.layout.columns
+    })
+}
+
 fn settings(name: &str, config: &CompiledConfig) -> Option<Settings> {
     let base = &config.config.arguments;
     let unstarred = name.trim_end_matches('*');
+    let tikz = matches!(
+        unstarred,
+        "tikzset"
+            | "tikzstyle"
+            | "pgfkeys"
+            | "pgfplotsset"
+            | "usepgfplotslibrary"
+            | "usetikzlibrary"
+            | "usepgflibrary"
+    );
+    if tikz && !config.config.tikz.enabled {
+        return None;
+    }
     let rule = base.rules.get(name).or_else(|| base.rules.get(unstarred));
     let builtin_optional = matches!(
         unstarred,
@@ -224,29 +266,7 @@ fn settings(name: &str, config: &CompiledConfig) -> Option<Settings> {
         return None;
     }
     let mode = rule.and_then(|r| r.mode).unwrap_or(base.mode);
-    let width = (matches!(
-        unstarred,
-        "documentclass"
-            | "usepackage"
-            | "RequirePackage"
-            | "LoadClass"
-            | "usetikzlibrary"
-            | "usepgflibrary"
-            | "usepgfplotslibrary"
-            | "pgfkeys"
-            | "tikzset"
-            | "ctexset"
-            | "pgfplotsset"
-            | "setlist"
-            | "begin{tblr}"
-            | "begin{longtblr}"
-            | "begin{talltblr}"
-            | "begin{tcolorbox}"
-    ) || matches!(
-        config.config.wrap.mode,
-        crate::wrap::WrapMode::Wrap | crate::wrap::WrapMode::Stable | crate::wrap::WrapMode::Rewrap
-    ))
-    .then_some(config.config.wrap.columns);
+    let width = argument_width(unstarred, config, tikz);
     let optional_argument = rule.and_then(|r| r.optional_argument).or_else(|| {
         rule.and_then(|r| r.mandatory_argument)
             .is_none()
@@ -260,15 +280,14 @@ fn settings(name: &str, config: &CompiledConfig) -> Option<Settings> {
             unstarred,
             "usepackage" | "RequirePackage" | "documentclass" | "LoadClass"
         );
-    let align_equals = !loader_options
+    let align_equals = config.config.alignment.enabled
+        && (!tikz || config.config.tikz_alignment())
+        && !loader_options
         && rule
             .and_then(|r| r.align_equals)
-            .unwrap_or(base.align_equals);
+            .unwrap_or(config.config.alignment.equals);
     (mode != ArgumentsMode::Preserve
-        && (mode == ArgumentsMode::Expand
-            || width.is_some()
-            || align_equals
-            || unstarred == "hypersetup"))
+        && (mode == ArgumentsMode::Expand || width.is_some() || align_equals))
         .then_some(Settings {
             mode,
             width,
@@ -513,18 +532,18 @@ fn visit_signature_groups(
     Some(cursor)
 }
 
-pub(crate) fn literal_argument_ranges(
+pub(crate) fn literal_argument_ranges<'a>(
     source: &str,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     declared: &HashSet<String>,
-    tokens: &[SourceToken],
+    controls: impl Iterator<Item = crate::parse_context::Control<'a>>,
 ) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
-    for token in tokens {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    for crate::parse_context::Control {
+        token, name, end, ..
+    } in controls
+    {
         let base = name.trim_end_matches('*');
         let signature = match base {
             "url" | "nolinkurl" | "path" | "hyperbaseurl" | "input" | "include" | "includeonly"
@@ -596,6 +615,38 @@ fn math_end(source: &str, start: usize, limit: usize, protected: &[Range<usize>]
     None
 }
 
+pub(crate) fn inline_option_candidates(source: &str, pending: bool) -> bool {
+    if !source.contains(',') {
+        return false;
+    }
+    if source.contains(r"\setlist") {
+        return true;
+    }
+    let mut checked = 0;
+    for (start, command) in source.match_indices(r"\includegraphics") {
+        if pending {
+            return true;
+        }
+        let tail = source[start + command.len()..]
+            .trim_start_matches(|ch: char| ch == '*' || ch.is_ascii_whitespace());
+        if tail.starts_with('%') {
+            return true;
+        }
+        let open = source.len() - tail.len();
+        if open < checked || !tail.starts_with('[') {
+            continue;
+        }
+        let Some(stop) = memchr::memchr3(b',', b'\r', b'\n', tail.as_bytes()) else {
+            break;
+        };
+        if tail.as_bytes()[stop] == b',' {
+            return true;
+        }
+        checked = open + stop + 1;
+    }
+    false
+}
+
 /// Separate literal keys in short graphicx and enumitem arguments.
 pub(crate) fn inline_options(
     source: &str,
@@ -605,10 +656,7 @@ pub(crate) fn inline_options(
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut plan = crate::edit_plan::RuleEdits::default();
-    for token in parsed.tokens.as_deref().expect("command tokens") {
-        if token.kind != syntax::TokenKind::Command {
-            continue;
-        }
+    for token in parsed.commands() {
         let Some((name, end)) = syntax::command_at(source, token.span.start) else {
             continue;
         };
@@ -907,6 +955,112 @@ fn format_key_entries(
     Some(output)
 }
 
+fn trims_option_spaces(
+    name: &str,
+    suffix: &str,
+    body: &str,
+    settings: &Settings,
+    context: packages::context::InvocationContext<'_>,
+) -> bool {
+    const CLASS_OPTIONS: &[&str] = &[
+        "10pt",
+        "11pt",
+        "12pt",
+        "a4paper",
+        "a5paper",
+        "b5paper",
+        "letterpaper",
+        "legalpaper",
+        "executivepaper",
+        "landscape",
+        "oneside",
+        "twoside",
+        "onecolumn",
+        "twocolumn",
+        "titlepage",
+        "notitlepage",
+        "openright",
+        "openany",
+        "leqno",
+        "fleqn",
+        "draft",
+        "final",
+        "openbib",
+    ];
+    if settings.equals
+        || !settings.commas
+        || !body.contains(',')
+        || body.contains(['%', '#', '^', '$', '&', '~'])
+        || body.lines().skip(1).any(|line| line.trim().is_empty())
+    {
+        return false;
+    }
+    let first = settings.argument == 0 && settings.optional_argument.is_none();
+    let tikz = matches!(name, "tikzstyle" | "tikzset" | "usetikzlibrary")
+        && first
+        && context.has_package("tikz");
+    let class = match name {
+        "documentclass" | "LoadClass" => {
+            if matches!(suffix, "{revtex4}" | "{revtex4-1}" | "{revtex4-2}") {
+                return body.split(',').all(|option| {
+                    let option = option.trim();
+                    !option.is_empty() && option.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                });
+            }
+            if !matches!(suffix, "{article}" | "{book}" | "{report}") {
+                return false;
+            }
+            true
+        }
+        "usepackage" | "RequirePackage"
+            if matches!(
+                suffix,
+                "{geometry}" | "{hyperref}" | "{caption}" | "{subcaption}"
+            ) =>
+        {
+            false
+        }
+        "geometry" | "hypersetup" if first => false,
+        "usetikzlibrary" if tikz => {
+            return body.split(',').all(|item| {
+                let item = item.trim();
+                !item.is_empty()
+                    && item.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                    })
+            });
+        }
+        "tikzstyle" | "tikzset" if tikz => false,
+        _ => return false,
+    };
+    let entries = packages::keys::definition_entries(body);
+    entries.len() >= 2
+        && entries.into_iter().all(|range| {
+            let entry = body[range].trim_end_matches(',').trim();
+            if class {
+                return CLASS_OPTIONS.contains(&entry);
+            }
+            let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+            let key = key.trim_end();
+            let value = value.trim();
+            if value.contains('\\')
+                && !(matches!(key, "pdfauthor" | "pdftitle" | "pdfsubject" | "pdfkeywords")
+                    && value.starts_with('{')
+                    && syntax::balanced_end(value, 0, b'{', b'}') == Some(value.len())
+                    && value
+                        .split('\\')
+                        .skip(1)
+                        .all(|part| part.starts_with(['\'', '"', '`'])))
+            {
+                return false;
+            }
+            !key.is_empty()
+                && key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'-' || tikz && byte == b' '
+                })
+        })
+}
+
 fn format_group(
     source: &str,
     candidate: &Candidate,
@@ -919,7 +1073,8 @@ fn format_group(
     let group = candidate.group.clone();
     let settings = &candidate.settings;
     let expand = settings.mode != ArgumentsMode::Auto
-        || candidate.ctex_keys && source[group.clone()].contains('\n')
+        || matches!(candidate.keys, KeyLayout::Ctex | KeyLayout::TikzStyle)
+            && source[group.clone()].contains('\n')
         || settings.width.is_some_and(|width| {
             // Sibling or nested arguments on a line share its original width,
             // even when the commands have different expansion thresholds.
@@ -944,10 +1099,18 @@ fn format_group(
             *measured_line = Some((lines, columns));
             columns > width
         });
-    if candidate.ctex_keys {
+    if candidate.keys == KeyLayout::Ctex {
         return (expand && settings.commas)
             .then(|| format_key_entries(source, group, config, newline))
             .flatten();
+    }
+    if expand
+        && children.is_empty()
+        && candidate.trim_options
+        && !syntax::overlaps(&group, protected)
+    {
+        let text = format_key_entries(source, group, config, newline);
+        return align_group_result(source, candidate, text, children, config);
     }
     if expand
         && settings.commas
@@ -970,7 +1133,7 @@ fn format_group(
             expand_group(
                 source,
                 group.clone(),
-                settings,
+                candidate,
                 config,
                 protected,
                 newline,
@@ -1116,6 +1279,13 @@ fn align_namespace_group_equals(
         }
         let key_end = key_start + key.len();
         let value_start = trivia::skip(source, equal + 1);
+        if config.config.tikz.enabled
+            && key.ends_with("/.pic")
+            && source.as_bytes().get(value_start) == Some(&b'{')
+            && source[value_start..entry.end].contains('\n')
+        {
+            continue;
+        }
         if let Some(depth) = pgf_style_depth
             && ["/.style", "/.append style", "/.prefix style"]
                 .iter()
@@ -1286,12 +1456,13 @@ fn normalize_commented_group<'a>(
 fn expand_group(
     source: &str,
     group: Range<usize>,
-    settings: &Settings,
+    candidate: &Candidate,
     config: &CompiledConfig,
     protected: &[Range<usize>],
     newline: &str,
     children: &[Replacement<'_>],
 ) -> Option<String> {
+    let settings = &candidate.settings;
     let body = group.start + 1..group.end - 1;
     let parsed = punctuation(source, body.clone(), protected)?;
     if !parsed.empty_comments.is_empty() {
@@ -1302,7 +1473,7 @@ fn expand_group(
         return expand_group(
             &normalized.source,
             normalized.group,
-            settings,
+            candidate,
             config,
             &normalized.protected,
             newline,
@@ -1383,6 +1554,19 @@ fn expand_group(
                 boundary(&mut output, value.start > equal + 1, newline, value_indent);
                 copy_children(&mut output, source, value, children);
             }
+        } else if candidate.keys == KeyLayout::TikzSet
+            && let Some((key, value)) = text.split_once('=')
+            && key.trim_end().ends_with("/.pic")
+            && !key.contains(['%', '{', '\\', '\n'])
+            && value.trim_start().starts_with("{\\")
+            && value.contains('\n')
+            && let start = trimmed.end - value.trim_start().len() + 1
+            && protected_at(start, protected).is_none()
+        {
+            copy_children(&mut output, source, trimmed.start..start, children);
+            boundary(&mut output, false, newline, &inner);
+            output.push_str(&unit);
+            copy_children(&mut output, source, start..trimmed.end, children);
         } else {
             copy_children(&mut output, source, trimmed.clone(), children);
         }
@@ -1407,7 +1591,21 @@ pub(crate) fn is_active(source: &str, config: &CompiledConfig) -> bool {
         || package_key_lists::is_active(source, config)
         || tcolorbox_factory::is_active(source, config)
         || repeated::is_active(source, config)
+        || package_argument_candidates(source, config)
         || bibliographic_list_candidates(source, config)
+}
+
+fn package_argument_candidates(source: &str, config: &CompiledConfig) -> bool {
+    config.config.breaks.enabled
+        && config.config.arguments.mode != ArgumentsMode::Preserve
+        && [
+            r"\adjustbox",
+            r"\babelprovide",
+            r"\DeclareQuoteStyle",
+            r"\SetProtrusion",
+        ]
+        .iter()
+        .any(|name| source.contains(name))
 }
 
 fn bibliographic_list_candidates(source: &str, config: &CompiledConfig) -> bool {
@@ -1457,10 +1655,7 @@ fn bibliographic_list_edits(
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut edits = EditPlan::new();
-    for token in parsed.tokens.as_deref().expect("citation tokens") {
-        if token.kind != syntax::TokenKind::Command {
-            continue;
-        }
+    for token in parsed.commands() {
         let Some((raw, end)) = syntax::command_at(source, token.span.start) else {
             continue;
         };
@@ -1555,9 +1750,18 @@ pub fn format_arguments(source: &str, config: &CompiledConfig) -> Result<String,
     format_arguments_for_kind(source, config, FileKind::Tex)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyLayout {
+    Default,
+    Ctex,
+    TikzSet,
+    TikzStyle,
+}
+
 struct Candidate {
+    trim_options: bool,
     group: Range<usize>,
-    ctex_keys: bool,
+    keys: KeyLayout,
     hyper_options: bool,
     namespaces: bool,
     settings: Settings,
@@ -1660,6 +1864,17 @@ fn format_special_arguments<'s>(
     {
         text = Cow::Owned(updated);
     }
+    if package_argument_candidates(&text, config) {
+        for collect in [
+            style_declarations::collect_edits,
+            box_and_language_options::collect_edits,
+        ] {
+            let edits = collect(&text, config, parsing)?.edits;
+            if let Cow::Owned(updated) = edits.resolve_first_wins().apply_borrowing(&text)? {
+                text = Cow::Owned(updated);
+            }
+        }
+    }
     Ok(text)
 }
 
@@ -1709,15 +1924,31 @@ fn format_width_arguments<'s>(
     }
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
-    let declared = analysis.declared_commands();
-    let lexical_tokens = analysis.model().tokens();
-    let mut protected = parsed.protected.clone();
-    let literal = literal_argument_ranges(source, config, &protected, declared, lexical_tokens);
-    protected.extend(literal);
-    crate::ranges::merge_ranges(&mut protected);
-    let (candidates, roots) = scan_candidates(source, config, &analysis, &protected, &selected);
+    let literals = parsed.literal_arguments(config);
+    let mut combined;
+    let protected = if literals.is_empty() {
+        parsed.protected.as_slice()
+    } else {
+        combined = Vec::with_capacity(parsed.protected.len() + literals.len());
+        combined.extend_from_slice(&parsed.protected);
+        combined.extend_from_slice(literals);
+        crate::ranges::merge_ranges(&mut combined);
+        combined.as_slice()
+    };
+    let (candidates, roots) = scan_candidates(source, config, &analysis, protected, |name| {
+        (empty_prefix
+            || name
+                .as_bytes()
+                .first()
+                .is_some_and(|&byte| initials[usize::from(byte)]))
+            && (selected.contains(name)
+                || name.ends_with('*') && selected.contains(name.trim_end_matches('*')))
+    });
+    if candidates.is_empty() {
+        return Ok(text);
+    }
     let (output, changed_groups) =
-        render_candidate_tree(source, config, &protected, &candidates, roots)?;
+        render_candidate_tree(source, config, protected, &candidates, roots)?;
     match output {
         Cow::Borrowed(_) => Ok(text),
         Cow::Owned(output) => {
@@ -1757,6 +1988,28 @@ fn environment_selector<'a>(
     }
 }
 
+pub(crate) fn tikz_style_arguments(
+    source: &str,
+    command_end: usize,
+    protected: &[Range<usize>],
+) -> Option<[Range<usize>; 2]> {
+    let skip = |cursor| trivia::header_trivia_end(source, cursor, source.len());
+    let start = skip(command_end)?;
+    if source.as_bytes().get(start) != Some(&b'{') || protected_at(start, protected).is_some() {
+        return None;
+    }
+    let name_end = group_end(source, start, protected)?;
+    let separator = skip(name_end)?;
+    if source.as_bytes().get(separator) != Some(&b'=') {
+        return None;
+    }
+    let open = skip(separator + 1)?;
+    if source.as_bytes().get(open) != Some(&b'[') || protected_at(open, protected).is_some() {
+        return None;
+    }
+    Some([start..name_end, open..group_end(source, open, protected)?])
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Argument selection handles syntax forms while preserving one precedence order."
@@ -1775,6 +2028,7 @@ fn selected_argument(
         base,
         "usetikzlibrary"
             | "hypersetup"
+            | "geometry"
             | "usepgflibrary"
             | "usepgfplotslibrary"
             | "documentclass"
@@ -1784,6 +2038,7 @@ fn selected_argument(
             | "pgfkeys"
             | "pgfplotsset"
             | "tikzset"
+            | "tikzstyle"
     ) && declared.contains(base)
         && !config.config.arguments.rules.contains_key(name)
     {
@@ -1800,8 +2055,17 @@ fn selected_argument(
         return None;
     }
     let optional = syntax_rule.is_none_or(|rule| rule.optional_arguments);
-    let ctex_keys = name == "ctexset";
-    if ctex_keys {
+    if name == "tikzstyle"
+        && !config.config.arguments.rules.get(name).is_some_and(|rule| {
+            rule.mandatory_argument.is_some() || rule.optional_argument.is_some()
+        })
+    {
+        if syntax_rule.is_some() {
+            return None;
+        }
+        let [_, options] = tikz_style_arguments(source, command_end, protected)?;
+        Some((options.clone(), options.end))
+    } else if name == "ctexset" {
         let start = trivia::skip(source, command_end);
         protected_at(start, protected)
             .filter(|span| {
@@ -1941,17 +2205,26 @@ fn has_literate_setting(source: &str, group: &Range<usize>) -> bool {
                     .is_some_and(|(key, _)| key.trim() == "literate")
             })
 }
+fn next_protected_end(ranges: &mut &[Range<usize>], cursor: usize) -> Option<usize> {
+    while ranges.first().is_some_and(|range| range.end <= cursor) {
+        *ranges = &ranges[1..];
+    }
+    ranges
+        .first()
+        .filter(|range| range.start <= cursor)
+        .map(|range| range.end)
+}
+
 fn scan_candidates(
     source: &str,
     config: &CompiledConfig,
     analysis: &SourceAnalysis,
     protected: &[Range<usize>],
-    selected: &HashSet<&str>,
+    selected_name: impl Fn(&str) -> bool,
 ) -> (Vec<Candidate>, Vec<usize>) {
     let declared = analysis.declared_commands();
     let lexical_tokens = analysis.model().tokens();
-    let selected_name =
-        |name: &str| selected.contains(name) || selected.contains(name.trim_end_matches('*'));
+    let mut remaining_protected = protected;
     let mut tree = CandidateTree::default();
     let mut cursor = 0;
     let mut token_index = 0;
@@ -1965,8 +2238,8 @@ fn scan_candidates(
         }
         let token = &lexical_tokens[token_index];
         cursor = cursor.max(token.span.start);
-        if let Some(range) = protected_at(cursor, protected) {
-            cursor = range.end;
+        if let Some(end) = next_protected_end(&mut remaining_protected, cursor) {
+            cursor = end;
             token_index = lexical_tokens.partition_point(|token| token.span.end <= cursor);
             continue;
         }
@@ -2019,14 +2292,30 @@ fn scan_candidates(
                     {
                         cursor = resume;
                     } else if let Some(next) = tree.insert(Candidate {
+                        trim_options: trims_option_spaces(
+                            name,
+                            source[group.end..resume].trim(),
+                            &source[group.start + 1..group.end - 1],
+                            &settings,
+                            analysis.model().invocation_context_at(token.span.start),
+                        ) && !config.config.syntax.commands.contains_key(name)
+                            && !declared.contains(name)
+                            && !analysis.has_translation_risk()
+                            && analysis
+                                .model()
+                                .invocation_rule(token.span.start)
+                                .is_none_or(|rule| rule.origin == RuleOrigin::Builtin),
                         group,
-                        ctex_keys: name == "ctexset",
+                        keys: match name {
+                            "ctexset" => KeyLayout::Ctex,
+                            "tikzset" => KeyLayout::TikzSet,
+                            "tikzstyle" => KeyLayout::TikzStyle,
+                            _ => KeyLayout::Default,
+                        },
                         hyper_options: name == "hypersetup"
                             && settings.argument == 0
                             && settings.optional_argument.is_none(),
-                        namespaces: namespace::eligible(
-                            source, token, name, &settings, config, analysis,
-                        ),
+                        namespaces: namespace::eligible(token, name, &settings, config, analysis),
                         settings,
                         children: Vec::new(),
                         resume,
@@ -2076,7 +2365,7 @@ fn render_candidate_tree<'s>(
             })
             .collect();
         let inner_protection;
-        let group_protection = if !candidate.ctex_keys
+        let group_protection = if candidate.keys != KeyLayout::Ctex
             && protected_at(candidate.group.start, protected) == Some(&candidate.group)
         {
             let local = &source[candidate.group.clone()];
@@ -2153,8 +2442,13 @@ fn normalize_load_arguments<'s>(
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut edits = EditPlan::new();
-    for token in parsed.tokens.as_deref().expect("loader tokens") {
-        if token.kind != syntax::TokenKind::Command {
+    for token in parsed.commands() {
+        let suffix = &source.as_bytes()[token.span.start + 1..];
+        if !matches!(suffix.first(), Some(b'u' | b'R' | b'd' | b'L'))
+            || !LOADERS
+                .iter()
+                .any(|name| suffix.starts_with(name.as_bytes()))
+        {
             continue;
         }
         let Some((name, after)) = analysis
@@ -2164,16 +2458,9 @@ fn normalize_load_arguments<'s>(
         else {
             continue;
         };
-        let rule = config.config.arguments.rules.get(name).or_else(|| {
-            config
-                .config
-                .arguments
-                .rules
-                .get(name.trim_end_matches('*'))
-        });
         if !LOADERS.contains(&name)
             || config.config.syntax.commands.contains_key(name)
-            || rule.is_some_and(|rule| {
+            || config.config.arguments.rules.get(name).is_some_and(|rule| {
                 rule.mode.unwrap_or(config.config.arguments.mode) == ArgumentsMode::Preserve
                     || rule.mandatory_argument.is_some()
                     || rule.optional_argument.is_some()

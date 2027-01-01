@@ -30,7 +30,7 @@ pub const LIST_ENVIRONMENTS: &[&str] = &["tablenotes", "TableNotes"];
 
 pub fn header_signature(name: &str) -> Option<&'static str> {
     Some(match name {
-        "empheq" => "om",
+        "empheq" => "og",
         name if ieee_box(name) => "ooom",
         "numcases" | "subnumcases" => "m",
         // threeparttable.sty:107,122 uses optional vertical placement.

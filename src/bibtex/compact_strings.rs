@@ -1,6 +1,6 @@
 use super::layout;
 use crate::edit_plan::EditPlan;
-use crate::{CompiledConfig, FormatError, wrap};
+use crate::{FormatError, wrap};
 use std::ops::Range;
 
 pub(super) struct Candidate {
@@ -16,15 +16,15 @@ impl Candidate {
     pub(super) fn parse(
         source: &str,
         entry: Range<usize>,
-        opening: usize,
-        base: &str,
-        config: &CompiledConfig,
+        layout: &layout::EntryLayout<'_>,
+        tab: usize,
     ) -> Option<Self> {
         let text = &source[entry.clone()];
         if text.contains('%') {
             return None;
         }
         let end = text.len() - 1;
+        let opening = layout.opening.len();
         let (key, _) = text[opening..end].split_once('=')?;
         let start = layout::skip_whitespace(text, opening + key.len() + 1, end);
         if !matches!(text.as_bytes().get(start), Some(b'{' | b'"')) {
@@ -41,12 +41,11 @@ impl Candidate {
         }
         let left = format!("{}{}", &text[..opening], key.trim());
         let right = format!("= {value}{comma}{}", &text[end..]);
-        let tab = config.config.indent.width.max(1);
-        let indent = wrap::display_width(base, 0, tab);
+        let indent = wrap::display_width(layout.base, 0, tab);
         let left_width = wrap::display_width(&left, indent, tab);
         let offset = indent + left_width + 1;
         let width = offset + wrap::display_width(&right, offset, tab);
-        (width <= config.config.wrap.columns && !right.contains('\t')).then_some(Self {
+        (width <= layout.columns && !right.contains('\t')).then_some(Self {
             entry,
             left,
             right,

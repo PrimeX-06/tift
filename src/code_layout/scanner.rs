@@ -124,12 +124,7 @@ pub(super) fn expl3_regions(source: &str, protected: &[Range<usize>]) -> Vec<Ran
             if let Some(begin) = open.take() {
                 output.push(begin..start);
             }
-        } else if open.is_none()
-            && matches!(
-                name,
-                "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
-            )
-        {
+        } else if open.is_none() && super::is_expl3_opener(name) {
             let mut end = end;
             if name != "ExplSyntaxOn" {
                 for _ in 0..4 {
@@ -219,18 +214,7 @@ pub(super) fn math_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range
                     }
                     absent_closers[slot] = true;
                 }
-            } else if super::mathematical_command(name) {
-                let shape = crate::packages::math::command(name).map_or_else(
-                    || match name {
-                        "sqrt" | "smash" => "om",
-                        "frac" | "dfrac" | "tfrac" | "binom" | "dbinom" | "tbinom" | "overset"
-                        | "underset" | "stackrel" | "sideset" => "mm",
-                        "prescript" => "mmm",
-                        "mathchoice" => "mmmm",
-                        _ => "m",
-                    },
-                    |signature| signature.shape,
-                );
+            } else if let Some(shape) = super::math_command_shape(name) {
                 let args = crate::layout::signature_argument_ranges(
                     source,
                     end..source.len(),

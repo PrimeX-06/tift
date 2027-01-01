@@ -152,7 +152,7 @@ pub(super) fn render(
                 }
                 row.separated = true;
             }
-            (Some(config.config.wrap.columns), true)
+            (Some(config.config.layout.columns), true)
         }
     };
     let target = rows

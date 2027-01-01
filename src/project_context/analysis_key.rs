@@ -10,75 +10,53 @@ pub enum ProjectAnalysisKey {
     Instance(usize),
 }
 
-pub fn fingerprint(config: &Config, include_mains: bool) -> Option<blake3::Hash> {
+pub fn fingerprint(config: &Config, in_memory: bool) -> Option<blake3::Hash> {
     let Config {
-        docinput_listing,
+        docinput_listing: _,
+        layout: _,
+        lists: _,
+        preamble: _,
+        beamer: _,
+        tikz,
         project,
         cache,
         indent: _,
-        alignment,
+        alignment: _,
         embedded: _,
-        bibtex,
-        code,
-        math,
+        bibtex: _,
+        code: _,
+        math: _,
         trees,
-        arguments,
-        wrap,
-        sentences,
-        whitespace,
-        comments,
+        arguments: _,
+        wrap: _,
+        sentences: _,
+        whitespace: _,
+        comments: _,
         output: _,
         breaks,
-        syntax,
-        protect,
-        replacements,
-        files,
-        extend,
-        overrides,
+        syntax: _,
+        protect: _,
+        replacements: _,
+        files: _,
+        extend: _,
+        overrides: _,
         replacement_only,
     } = config;
     let mut hash = blake3::Hasher::new();
-    hash.write_all(b"tift/project-analysis/v1\0").ok()?;
-    let mains = project.mains.as_ref().filter(|_| include_mains);
-    // Runtime syntax fields have #[serde(skip)] in author TOML. They are
-    // material for project analysis, including manual-specific entry events.
+    hash.write_all(b"tift/project-analysis/v25\0").ok()?;
     serde_json::to_writer(
         &mut hash,
         &(
-            (
-                docinput_listing,
-                mains,
-                &project.encoding,
-                &project.encodings,
-                cache,
-            ),
-            (
-                alignment, bibtex, code, math, trees, arguments, wrap, sentences,
-            ),
-            (
-                whitespace,
-                comments,
-                breaks,
-                syntax,
-                protect,
-                replacements,
-                files,
-                extend,
-                overrides,
-                replacement_only,
-            ),
-            (
-                &syntax.inferred_environment_aliases,
-                &syntax.environment_alias_events,
-                &syntax.inferred_environment_arguments,
-                &syntax.environment_argument_events,
-                &syntax.verbatim_environment_events,
-                &syntax.package_load_events,
-                &syntax.project_document_end,
-                &syntax.entry_short_verbs,
-                &syntax.command_import_events,
-                &syntax.column_import_events,
-            ),
+            in_memory.then_some((&project.mains, cache)),
+            &project.encoding,
+            &project.encodings,
+            replacement_only,
+            crate::source::dependencies::ReaderSettings::cache_key(config),
+            trees.forest,
+            tikz.enabled,
+            tikz.paths,
+            breaks.categories.keys().collect::<Vec<_>>(),
+            breaks.rules.keys().collect::<Vec<_>>(),
         ),
     )
     .ok()?;

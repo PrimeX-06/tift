@@ -5,11 +5,10 @@ use std::ops::Range;
 
 use crate::block_storage::{BlockName, StructuralBlock as Block};
 use crate::edit_plan::RuleEdits;
-use crate::parse_context::ParseContext;
 use crate::source_analysis::SourceAnalysis;
 use crate::source_model::{RuleOrigin, SourceModel};
-use crate::syntax::{self, BlockKind, TokenKind};
-use crate::{CompiledConfig, FormatError, tikz_scan};
+use crate::syntax::{self, BlockKind};
+use crate::{CompiledConfig, tikz_scan};
 
 struct Graph {
     begin: Range<usize>,
@@ -247,94 +246,125 @@ fn node_set(source: &str, open: usize, depth: usize, edits: &mut RuleEdits) -> O
     }
 }
 
-fn loads_graphs(source: &str, start: usize) -> bool {
-    let Some((names, _)) = source[start..]
-        .strip_prefix('{')
-        .and_then(|s| s.split_once('}'))
-    else {
-        return false;
-    };
-    !names.contains(['{', '%', '\\'])
-        && names
-            .split(',')
-            .any(|s| matches!(s.trim(), "graphs" | "graphs.standard"))
+#[derive(Default)]
+struct LibraryView {
+    graphs_from: Option<usize>,
 }
 
-pub(super) fn spacing_edits(
-    source: &str,
-    config: &CompiledConfig,
-    parsing: &mut ParseContext<'_>,
-) -> Result<RuleEdits, FormatError> {
-    let mut plan = RuleEdits::default();
-    if !config.config.whitespace.tikz || !source.contains(r"\graph") || configured_context(config) {
-        return Ok(plan);
-    }
-    let parsed = parsing.snapshot(source, true, true)?;
-    let analysis = parsed.analysis(&config.config);
-    let model = analysis.model();
-    let declared = analysis.declared_commands();
-    if ["graph", "tikz", "usetikzlibrary"]
-        .iter()
-        .any(|name| declared.contains(*name) || config.config.syntax.commands.contains_key(*name))
-    {
-        return Ok(plan);
-    }
-    let mut loaded = false;
-    let mut inline = None;
-    let mut through = 0;
-    for token in parsed.tokens.as_deref().expect("parsed tokens") {
-        let pos = token.span.start;
-        if pos < through
-            || token.kind != TokenKind::Command
-            || syntax::is_protected(pos, &parsed.protected)
-        {
-            continue;
+impl LibraryView {
+    fn observe(&mut self, source: &str, model: &SourceModel, pos: usize, start: usize) {
+        if self.graphs_from.is_some() || !model.invocation_context_at(pos).has_package("tikz") {
+            return;
         }
-        let Some((name, end)) = syntax::command_at(source, pos) else {
-            continue;
+        let Some((names, _)) = source[start..]
+            .strip_prefix('{')
+            .and_then(|rest| rest.split_once('}'))
+        else {
+            return;
         };
+        if !names.contains(['{', '%', '\\'])
+            && names
+                .split(',')
+                .any(|name| matches!(name.trim(), "graphs" | "graphs.standard"))
+            && !syntax::is_protected(pos, model.stored_argument_ranges())
+            && !syntax::is_protected(pos, model.opaque_ranges())
+            && !syntax::is_protected(pos, model.protected_ranges())
+            && !model
+                .declarations()
+                .iter()
+                .any(|declaration| declaration.span.contains(&pos))
+            && !model
+                .environment_declarations()
+                .iter()
+                .any(|declaration| declaration.span.contains(&pos))
+            && !model
+                .conditionals()
+                .iter()
+                .any(|branch| branch.span.contains(&pos))
+        {
+            self.graphs_from = Some(start + names.len() + 2);
+        }
+    }
+
+    fn graphs_at(&self, pos: usize) -> bool {
+        self.graphs_from.is_some_and(|start| start <= pos)
+    }
+}
+
+pub(super) struct GraphReader<'a> {
+    source: &'a str,
+    protected: &'a [Range<usize>],
+    model: Option<&'a SourceModel>,
+    libraries: LibraryView,
+    inline: Option<usize>,
+    through: usize,
+    pub(super) plan: RuleEdits,
+}
+
+impl<'a> GraphReader<'a> {
+    pub(super) fn new(
+        source: &'a str,
+        config: &CompiledConfig,
+        analysis: &'a SourceAnalysis<'_>,
+        protected: &'a [Range<usize>],
+    ) -> Self {
+        let declared = analysis.declared_commands();
+        let active = config.config.tikz_spacing()
+            && source.contains(r"\graph")
+            && !configured_context(config)
+            && !["graph", "tikz", "usetikzlibrary"].iter().any(|name| {
+                declared.contains(*name) || config.config.syntax.commands.contains_key(*name)
+            });
+        Self {
+            source,
+            protected,
+            model: active.then(|| analysis.model()),
+            libraries: LibraryView::default(),
+            inline: None,
+            through: 0,
+            plan: RuleEdits::default(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, pos: usize, name: &str, end: usize) {
+        let Some(model) = self.model else {
+            return;
+        };
+        if pos < self.through || !matches!(name, "graph" | "tikz" | "usetikzlibrary") {
+            return;
+        }
+        let source = self.source;
         let start = space(source, end);
         match name {
-            "usetikzlibrary" if model.invocation_context_at(pos).has_package("tikz") => {
-                if loads_graphs(source, start)
-                    && !syntax::is_protected(pos, model.stored_argument_ranges())
-                    && !model
-                        .conditionals()
-                        .iter()
-                        .any(|branch| branch.span.contains(&pos))
-                {
-                    loaded = true;
-                }
-            }
-            "tikz" => inline = option_end(source, start).map(|after| space(source, after)),
+            "usetikzlibrary" => self.libraries.observe(source, model, pos, start),
+            "tikz" => self.inline = option_end(source, start).map(|after| space(source, after)),
             "graph"
-                if loaded
-                    && (inline == Some(pos)
+                if self.libraries.graphs_at(pos)
+                    && (self.inline == Some(pos)
                         || matches!(
                             model.invocation_context_at(pos).environment(),
                             Some("tikzpicture" | "scope")
                         )) =>
             {
                 let Some(after) = option_end(source, start) else {
-                    continue;
+                    return;
                 };
                 let open = space(source, after);
-                let checkpoint = plan.edits.len();
-                if let Some(close) = node_set(source, open, 0, &mut plan)
+                let checkpoint = self.plan.edits.len();
+                if let Some(close) = node_set(source, open, 0, &mut self.plan)
                     && source.as_bytes().get(space(source, close)) == Some(&b';')
-                    && !syntax::overlaps(&(pos..close), &parsed.protected)
+                    && !syntax::overlaps(&(pos..close), self.protected)
                     && !syntax::overlaps(&(pos..close), model.stored_argument_ranges())
                 {
-                    through = close;
-                    plan.reads.push(pos..close);
+                    self.through = close;
+                    self.plan.reads.push(pos..close);
                 } else {
-                    plan.edits.truncate(checkpoint);
+                    self.plan.edits.truncate(checkpoint);
                 }
             }
             _ => {}
         }
     }
-    Ok(plan)
 }
 
 pub(super) fn add_blocks<N: BlockName>(

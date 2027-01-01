@@ -93,8 +93,8 @@ pub fn wrap_states<'s>(
             let first_column = crate::wrap::display_width(&prefix, 0, config.config.indent.width);
             continuation_width = Some(first_column);
             if crate::wrap::display_width(content, 0, config.config.indent.width)
-                <= config.config.wrap.columns
-                || first_column >= config.config.wrap.columns
+                <= config.config.layout.columns
+                || first_column >= config.config.layout.columns
             {
                 offset = end;
                 continue;
@@ -108,7 +108,7 @@ pub fn wrap_states<'s>(
             let mut column = first_column;
             for word in words {
                 let word_width = crate::wrap::display_width(word, 0, config.config.indent.width);
-                if column > first_column && column + 1 + word_width > config.config.wrap.columns {
+                if column > first_column && column + 1 + word_width > config.config.layout.columns {
                     rendered.push_str(line_ending(line));
                     rendered.push_str(&continuation);
                     rendered.push_str(word);
@@ -156,7 +156,7 @@ pub fn align_comments<'s>(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<Cow<'s, str>, FormatError> {
-    if !config.config.comments.align_trailing || !source.contains(r"\begin{algorithmic}") {
+    if !config.config.align_comments() || !source.contains(r"\begin{algorithmic}") {
         return Ok(Cow::Borrowed(source));
     }
     let parsed = parsing.snapshot(source, true, false)?;
@@ -225,7 +225,7 @@ pub fn align_comments<'s>(
     if groups.is_empty() {
         return Ok(Cow::Borrowed(source));
     }
-    let aligned = crate::wrap::align_comment_groups(source, &groups)?;
+    let aligned = crate::wrap::align_comment_groups(config, source, &groups)?;
     Ok(Cow::Owned(aligned))
 }
 
@@ -564,7 +564,7 @@ fn stored_context_uncertain(
 ) -> bool {
     // Macro expansion, external files, custom algorithm languages and uncertain
     // execution cannot establish a unique same-file save/restore history.
-    if source.contains("^^") || source.contains("tift:") {
+    if analysis.has_translation_risk() || source.contains("tift:") {
         return true;
     }
     let mut pos = 0;

@@ -26,16 +26,64 @@ impl Activity {
     }
 }
 
-/// Enables the dedicated printers for algorithm2e environments and expl3 regions independently.
+/// Layout and protection of embedded code and macro definitions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CodeConfig {
     /// Apply the algorithm2e printer to recognized algorithm environments.
     pub algorithm2e: bool,
-    /// Apply the expl3 printer to recognized `LaTeX3` code regions.
-    pub expl3: bool,
+    /// Handling of recognized expl3 regions.
+    pub expl3: Expl3Mode,
+    /// Handling of macro replacement bodies.
+    pub macro_bodies: MacroMode,
     /// Layout style for recognized structured code bodies.
     pub body_style: CodeBodyStyle,
+}
+
+/// Processing policy for expl3 regions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Expl3Mode {
+    /// Preserve the original source.
+    Preserve,
+    /// Protect the region from ordinary layout and use the expl3 printer.
+    #[default]
+    Format,
+    /// Apply ordinary TeX layout.
+    Normal,
+}
+
+impl Expl3Mode {
+    pub(crate) fn protected(self) -> bool {
+        self != Self::Normal
+    }
+
+    pub(crate) fn protects_opener(self, name: &str) -> bool {
+        match self {
+            Self::Preserve => is_expl3_opener(name),
+            Self::Format => name == "ExplSyntaxOn",
+            Self::Normal => false,
+        }
+    }
+}
+
+/// Processing policy for macro replacement bodies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MacroMode {
+    /// Preserve replacement bodies verbatim.
+    Preserve,
+    /// Protect bodies from ordinary layout and format supported definitions separately.
+    #[default]
+    Safe,
+    /// Apply ordinary TeX layout inside replacement bodies.
+    Normal,
+}
+
+impl MacroMode {
+    pub(crate) fn protected(self) -> bool {
+        self != Self::Normal
+    }
 }
 
 /// Controls whether a structured code body's opening brace stays on its call line.
@@ -57,7 +105,8 @@ impl Default for CodeConfig {
     fn default() -> Self {
         Self {
             algorithm2e: true,
-            expl3: true,
+            expl3: Expl3Mode::default(),
+            macro_bodies: MacroMode::default(),
             body_style: CodeBodyStyle::Latex3,
         }
     }
@@ -66,7 +115,7 @@ impl Default for CodeConfig {
 pub(crate) fn activity(source: &str, config: &CompiledConfig) -> Activity {
     Activity {
         algorithm2e: config.config.code.algorithm2e && has_algorithm_environment(source),
-        expl3: config.config.code.expl3 && has_expl3_marker(source),
+        expl3: config.config.code.expl3 == Expl3Mode::Format && has_expl3_marker(source),
         algpseudocode: config.config.indent.algpseudocode
             && source.contains(r"\begin")
             && source.contains("algorithmic")
@@ -88,6 +137,13 @@ fn has_algorithm_environment(source: &str) -> bool {
     false
 }
 
+pub(crate) fn is_expl3_opener(name: &str) -> bool {
+    matches!(
+        name,
+        "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
+    )
+}
+
 pub(crate) fn has_expl3_marker(source: &str) -> bool {
     if ![
         "\\ExplSyntaxOn",
@@ -100,12 +156,7 @@ pub(crate) fn has_expl3_marker(source: &str) -> bool {
     {
         return false;
     }
-    scanner::commands(source, &[]).any(|command| {
-        matches!(
-            command.name,
-            "ExplSyntaxOn" | "ProvidesExplPackage" | "ProvidesExplClass" | "ProvidesExplFile"
-        )
-    })
+    scanner::commands(source, &[]).any(|command| is_expl3_opener(command.name))
 }
 
 const fn overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
@@ -129,39 +180,15 @@ pub(crate) fn math_ranges(source: &str, protected: &[Range<usize>]) -> Vec<Range
     scanner::math_ranges(source, protected)
 }
 
-fn mathematical_command(name: &str) -> bool {
-    crate::packages::math::command(name).is_some_and(|signature| signature.domains.contains('M'))
-        || matches!(
-            name,
-            "ensuremath"
-                | "frac"
-                | "dfrac"
-                | "tfrac"
-                | "binom"
-                | "dbinom"
-                | "tbinom"
-                | "overset"
-                | "underset"
-                | "stackrel"
-                | "sqrt"
-                | "mathchoice"
-                | "boxed"
-                | "prescript"
-                | "tensor"
-                | "sideset"
-                | "mathrel"
-                | "mathbin"
-                | "mathord"
-                | "mathop"
-                | "mathopen"
-                | "mathclose"
-                | "mathpunct"
-                | "mathinner"
-                | "smash"
-                | "vphantom"
-                | "hphantom"
-                | "phantom"
-        )
+fn math_command_shape(name: &str) -> Option<&'static str> {
+    if name == "smash" {
+        return Some("om");
+    }
+    crate::math_layout::command_signature(name)
+        .filter(|signature| {
+            signature.domains.contains('M') || matches!(name, "vphantom" | "hphantom" | "phantom")
+        })
+        .map(|signature| signature.shape)
 }
 
 fn algorithm_environment(name: &str) -> bool {
@@ -172,52 +199,11 @@ fn algorithm_environment(name: &str) -> bool {
 }
 
 fn math_environment(name: &str) -> bool {
-    crate::packages::math::is_math_environment(name)
+    crate::math_layout::is_math_environment(name)
+        || crate::packages::environments::is_math(name)
         || matches!(
             name.trim_end_matches('*'),
-            "math"
-                | "displaymath"
-                | "equation"
-                | "align"
-                | "alignat"
-                | "aligned"
-                | "alignedat"
-                | "flalign"
-                | "gather"
-                | "gathered"
-                | "multline"
-                | "multlined"
-                | "split"
-                | "eqnarray"
-                | "array"
-                | "subarray"
-                | "cases"
-                | "dcases"
-                | "rcases"
-                | "drcases"
-                | "matrix"
-                | "pmatrix"
-                | "bmatrix"
-                | "Bmatrix"
-                | "vmatrix"
-                | "Vmatrix"
-                | "smallmatrix"
-                | "NiceMatrix"
-                | "pNiceMatrix"
-                | "bNiceMatrix"
-                | "BNiceMatrix"
-                | "vNiceMatrix"
-                | "VNiceMatrix"
-                | "NiceArray"
-                | "pNiceArray"
-                | "bNiceArray"
-                | "BNiceArray"
-                | "vNiceArray"
-                | "VNiceArray"
-                | "subequations"
-                | "empheq"
-                | "IEEEeqnarray"
-                | "IEEEeqnarraybox"
+            "subequations" | "IEEEeqnarray" | "IEEEeqnarraybox" | "empheq"
         )
 }
 
@@ -261,7 +247,7 @@ impl<'s> Opaque<'s> {
             }
             let full = &source[range.clone()];
             let external_indent = syntax::command_at(full, 0)
-                .is_some_and(|(name, _)| mathematical_command(name) || name == "directlua");
+                .is_some_and(|(name, _)| math_command_shape(name).is_some() || name == "directlua");
             let starts_line =
                 !external_indent && (range.start == 0 || source[..range.start].ends_with('\n'));
             let inside_group =
@@ -524,9 +510,9 @@ pub(crate) fn protected_ranges(
     allow_expl3: bool,
 ) -> Result<Vec<Range<usize>>, FormatError> {
     let overridden;
-    let protection = if allow_expl3 && config.config.protect.expl3 {
+    let protection = if allow_expl3 && config.config.code.expl3.protected() {
         let mut settings = config.config.fragment_settings(Vec::new());
-        settings.protect.expl3 = false;
+        settings.code.expl3 = Expl3Mode::Normal;
         overridden = settings;
         &overridden
     } else {
@@ -541,7 +527,7 @@ fn protected_ranges_inner(
     allow_expl3: bool,
     protection: &crate::Config,
 ) -> Result<Vec<Range<usize>>, FormatError> {
-    if allow_expl3 && protection.protect.macro_bodies {
+    if allow_expl3 && protection.code.macro_bodies.protected() {
         let mut bodies = Vec::new();
         let mut cursor = 0;
         while cursor < source.len() {
@@ -663,7 +649,7 @@ pub(crate) fn format_code_with_context<'s>(
         });
     }
     let expl3_active = activity.expl3;
-    let expl3_ranges = if expl3_active && config.config.protect.expl3 {
+    let expl3_ranges = if expl3_active {
         Some(parsing.expl3_protected_ranges(source)?)
     } else {
         None
@@ -674,25 +660,7 @@ pub(crate) fn format_code_with_context<'s>(
         extend_expl3_protection(source, config, parsed, &mut protected);
         protected = merged(protected);
     }
-    let declaration_protection = if expl3_active && !config.config.protect.expl3 {
-        let mut scope_config = config.config.clone();
-        scope_config.protect.expl3 = true;
-        Some(syntax::protected_ranges_with_syntax(
-            source,
-            &scope_config,
-            &config.syntax,
-        )?)
-    } else {
-        None
-    };
-    let fragments = code_fragments(
-        source,
-        config,
-        parsed,
-        &protected,
-        declaration_protection.as_deref(),
-        expl3_active,
-    );
+    let fragments = code_fragments(source, config, parsed, &protected, expl3_active);
     if fragments.is_empty() {
         if activity.algpseudocode {
             let text = crate::packages::code_algorithms::wrap_states(source, config, parsing)?;
@@ -779,7 +747,7 @@ fn extend_expl3_protection(
         }
     }
     protected.extend(stored);
-    if config.config.protect.macro_bodies && !config.config.protect.format_macro_bodies {
+    if config.config.code.macro_bodies == MacroMode::Preserve {
         protected.extend(model.declarations().iter().filter_map(|declaration| {
             syntax::command_at(source, declaration.span.start)
                 .filter(|(name, _)| crate::expl3_semantics::definition_variant(name).is_some())
@@ -793,7 +761,6 @@ fn code_fragments(
     config: &CompiledConfig,
     parsed: &crate::parse_context::ParsedText,
     protected: &[Range<usize>],
-    scope_protection: Option<&[Range<usize>]>,
     expl3_active: bool,
 ) -> Vec<(Range<usize>, bool)> {
     let mut fragments = Vec::new();
@@ -812,12 +779,7 @@ fn code_fragments(
                 .map(|(_, range)| (range, false)),
         );
         if !fragments.is_empty() {
-            let analysis = scope_protection.map_or_else(
-                || parsed.analysis(&config.config),
-                |ranges| {
-                    crate::source_analysis::SourceAnalysis::new(source, &config.config, ranges)
-                },
-            );
+            let analysis = parsed.analysis(&config.config);
             let declared = analysis.declared_commands();
             fragments.retain(|(range, _)| {
                 !syntax::env_at(source, range.start).is_some_and(|(name, _, _)| {
@@ -830,7 +792,7 @@ fn code_fragments(
             });
             if [
                 "For", "ForEach", "ForAll", "While", "If", "ElseIf", "Else", "eIf", "Repeat",
-                "KwIn", "KwOut",
+                "KwIn", "KwOut", "KwData", "KwResult",
             ]
             .iter()
             .any(|name| declared.contains(*name))
@@ -840,7 +802,7 @@ fn code_fragments(
         }
     }
     if expl3_active {
-        let declaration_protection = scope_protection.unwrap_or(&parsed.protected);
+        let declaration_protection = &parsed.protected;
         fragments.extend(
             scanner::expl3_regions(source, protected)
                 .into_iter()
@@ -1094,7 +1056,7 @@ fn render_fragments<'s>(
             &program.project(&fragment, |at| opaque.projected(at)),
             expl3,
             config.config.indent.width,
-            config.config.wrap.columns,
+            config.config.layout.columns,
             config.config.code.body_style,
             algorithm_statements,
         );

@@ -21,6 +21,7 @@ mod opening_line;
 mod structured_lines;
 mod table_breaks;
 mod tex_rules;
+pub(crate) use tex_rules::format_math_and_stacks;
 
 use document_trace::DocumentEndWork;
 
@@ -227,15 +228,6 @@ fn root_document(model: &crate::source_model::SourceModel) -> Option<&syntax::Sh
         .iter()
         .find(|b| b.kind == BlockKind::Environment && b.name == "document" && b.parent.is_none())
 }
-/// Match the literal document environment in an expanded stream of project inputs.
-#[must_use]
-pub fn project_document_close(
-    source: &str,
-    opener: usize,
-    config: &CompiledConfig,
-) -> Option<usize> {
-    project_document_close_in(source, opener, 0, source.len(), config, None)
-}
 
 fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
     source
@@ -251,12 +243,14 @@ fn document_ends(source: &str, start: usize) -> impl Iterator<Item = (usize, usi
         })
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// File-local literal document terminators and the input bytes scanned to build the index.
 pub(crate) struct DocumentEndIndex {
     candidates: Vec<(usize, usize)>,
     scan_bytes: usize,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl DocumentEndIndex {
     pub(crate) fn candidates(&self) -> &[(usize, usize)] {
         &self.candidates
@@ -270,12 +264,12 @@ impl DocumentEndIndex {
         self.scan_bytes
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) const fn storage_bytes(&self) -> usize {
         self.candidates.capacity() * std::mem::size_of::<(usize, usize)>()
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Index literal document terminators once for reuse across project prefixes.
 pub(crate) fn document_end_candidates(source: &str) -> DocumentEndIndex {
     DocumentEndIndex {
@@ -284,6 +278,7 @@ pub(crate) fn document_end_candidates(source: &str) -> DocumentEndIndex {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Validate only new candidates, using the entire expanded prefix for reader context.
 #[must_use]
 pub(crate) fn project_document_close_in(
@@ -315,6 +310,7 @@ pub(crate) fn project_document_close_in(
     )
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Validate indexed candidates against the expanded project prefix.
 #[must_use]
 pub(crate) fn project_document_close_in_indexed(
@@ -416,23 +412,38 @@ fn document_prefix(
     } else {
         syntax::line_end(source, last)
     };
+    let mut prepared = None;
     if start > 0 {
-        // Skip structural and semantic analysis when the reader scan already
-        // accounts for every apparent terminator in the new segment.
         let started = work.as_ref().map(|_| Instant::now());
-        let ranges = syntax::declaration_export_protection(
-            &source[..limit],
-            &config.config,
-            Some(config.compiled_syntax()),
-        );
+        let single_prefix = indexed_candidates
+            && candidates.len() == 1
+            && (last >= content_end || prefix_end(last) == limit)
+            && !config.config.syntax.has_character_imports()
+            && !crate::source_model::SourceModel::has_anchored_loader_events(&config.config);
+        let hidden = if single_prefix {
+            prepared = crate::source_model::DocumentProbe::new(&source[..limit], config).ok();
+            prepared
+                .as_ref()
+                .is_some_and(|probe| syntax::is_protected(candidates[0].0, probe.ranges()))
+        } else {
+            syntax::declaration_export_protection(
+                &source[..limit],
+                &config.config,
+                Some(config.compiled_syntax()),
+            )
+            .is_ok_and(|ranges| {
+                candidates
+                    .iter()
+                    .all(|(at, _)| syntax::is_protected(*at, &ranges))
+            })
+        };
         if let Some(work) = work.as_deref_mut() {
             work.record_protection_scan(limit, started.map(|started| started.elapsed()));
         }
-        if let Ok(ranges) = ranges
-            && candidates
-                .iter()
-                .all(|(at, _)| syntax::is_protected(*at, &ranges))
-        {
+        if single_prefix && prepared.is_none() {
+            return None;
+        }
+        if hidden {
             if let Some(work) = work.as_deref_mut() {
                 work.record_local_skip(candidates.len());
             }
@@ -443,7 +454,10 @@ fn document_prefix(
         work.record_project_fallback();
     }
     let started = work.as_ref().map(|_| Instant::now());
-    let model = input.analyze(&source[..limit], config);
+    let model = prepared.map_or_else(
+        || input.analyze(&source[..limit], config),
+        crate::source_model::DocumentProbe::analyze,
+    );
     if let Some(work) = work.as_deref_mut() {
         work.record_model_scan(limit, started.map(|started| started.elapsed()));
     }
@@ -489,6 +503,12 @@ fn document_prefix(
             continue;
         }
         let tail = prefix_end(end);
+        if tail == limit {
+            if root_document(&model).is_some_and(|block| block.end == (at..end)) {
+                return Some((tail, model));
+            }
+            continue;
+        }
         let started = work.as_ref().map(|_| Instant::now());
         let prefix = input.analyze(&source[..tail], config);
         if let Some(work) = work.as_deref_mut() {
@@ -575,6 +595,34 @@ pub(crate) fn apply_pangu_only(
     })
 }
 
+fn input_line_reader(model: &crate::source_model::SourceModel) -> Option<Range<usize>> {
+    let source = model.source();
+    source.match_indices(r"\inputlineno").find_map(|(at, _)| {
+        let ("inputlineno", end) = model.control_at(at)? else {
+            return None;
+        };
+        if syntax::is_protected(at, model.opaque_ranges())
+            || syntax::is_protected(at, model.stored_argument_ranges())
+            || model
+                .invocation_rule(at)
+                .is_some_and(|rule| rule.origin != crate::source_model::RuleOrigin::Builtin)
+            || model.declarations().iter().any(|declaration| {
+                declaration.name == "inputlineno" && declaration.span.contains(&at)
+            })
+        {
+            return None;
+        }
+        Some(at..end)
+    })
+}
+
+fn physical_layout(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.strip_suffix('\n')
+        .unwrap_or(text)
+        .bytes()
+        .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))
+}
+
 fn format_document_impl(
     input: DocumentInput<'_>,
     kind: FileKind,
@@ -618,7 +666,8 @@ fn format_document_impl(
     } else {
         FinalNewline::Preserve
     };
-    match document_stages::format_document_stages(
+    let line_reader = model.as_ref().and_then(input_line_reader);
+    let result = document_stages::format_document_stages(
         &source[..end],
         kind,
         config,
@@ -626,17 +675,24 @@ fn format_document_impl(
         final_newline,
         trace.as_deref_mut(),
         details.as_deref_mut(),
-    ) {
-        Err(message @ (FormatError::Syntax(_) | FormatError::StructuralMismatch { .. })) => {
-            if let Some(trace) = trace {
-                trace.clear();
-            }
-            if let Some(details) = details {
-                details.records.clear();
-            }
-            Ok(FormatOutput {
-                text: input.into_owned(),
-                diagnostics: vec![Diagnostic {
+    );
+    let retain = |input: DocumentInput<'_>, diagnostics| {
+        if let Some(trace) = trace {
+            trace.clear();
+        }
+        if let Some(details) = details {
+            details.records.clear();
+        }
+        Ok(FormatOutput {
+            text: input.into_owned(),
+            diagnostics,
+        })
+    };
+    match (result, line_reader) {
+        (Err(message @ (FormatError::Syntax(_) | FormatError::StructuralMismatch { .. })), _) => {
+            retain(
+                input,
+                vec![Diagnostic {
                     severity: Severity::Error,
                     message: format!(
                         "Source retained because a formatting stage could not safely analyze an \
@@ -644,9 +700,19 @@ fn format_document_impl(
                     ),
                     span: 0..end,
                 }],
-            })
+            )
         }
-        Ok(mut output) if end < source.len() => {
+        (Ok(mut output), Some(span))
+            if !physical_layout(&source[..end]).eq(physical_layout(&output.text)) =>
+        {
+            output.diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                message: r"Source retained because line changes could affect \inputlineno".into(),
+                span,
+            });
+            retain(input, output.diagnostics)
+        }
+        (Ok(mut output), _) if end < source.len() => {
             if output
                 .diagnostics
                 .iter()
@@ -663,7 +729,7 @@ fn format_document_impl(
             }
             Ok(output)
         }
-        result => result,
+        (result, _) => result,
     }
 }
 
@@ -829,6 +895,18 @@ fn marker_indent_events<'a>(
     marker_indent_events_in(source, blocks, marker, unit, events, |_| true);
 }
 
+fn previous_marker_end(source: &str, marker: &IndentMarker, mut pos: usize) -> usize {
+    if marker.environment == "overprint" {
+        let line = syntax::line_start(source, pos);
+        if let Some(separator) = source[..line].lines().next_back()
+            && separator.trim_ascii() == "%"
+        {
+            pos = syntax::line_start(source, line - 1);
+        }
+    }
+    pos
+}
+
 fn marker_indent_events_in<'a>(
     source: &str,
     blocks: &[Block],
@@ -871,8 +949,9 @@ fn marker_indent_events_in<'a>(
             }
         }
         if let Some(previous) = active.remove(&parent) {
+            let pos = previous_marker_end(source, marker, block.begin.start);
             events.push(Event {
-                pos: block.begin.start,
+                pos,
                 block: previous,
                 start: false,
                 unit: "",
@@ -959,7 +1038,7 @@ fn indentation_unit<'a>(
         && !match pattern.as_ref() {
             crate::syntax::CompiledRegex::Fast(re) => Ok(re.is_match(&block.name)),
             crate::syntax::CompiledRegex::Backtrack(re) => re
-                .is_match(&block.name)
+                .is_match(block.name.as_str())
                 .map_err(|e| FormatError::Syntax(e.to_string())),
         }?
     {
@@ -1022,8 +1101,8 @@ pub(crate) fn environment_signature(name: &str) -> Option<&'static str> {
         "math" | "split" | "cases" | "cases*" | "dcases" | "dcases*" | "rcases" | "rcases*"
         | "drcases" | "drcases*" | "document" | "abstract" | "theindex" => "",
         "table" | "table*" | "figure" | "figure*" | "enumerate*" | "itemize*" | "compactenum"
-        | "compactitem" | "compactdesc" | "tikzpicture" | "scope" | "axis" | "groupplot"
-        | "aligned" | "gathered" => "o",
+        | "compactitem" | "compactdesc" | "tikzpicture" | "scope" | "axis" | "groupplot" => "o",
+        "aligned" | "gathered" => "a",
         _ => return None,
     })
 }
@@ -1313,6 +1392,8 @@ pub(crate) fn environment_argument_range(
         return None;
     }
     let end = match slot {
+        b'a' => syntax::balanced_end(source, start, b'[', b']')
+            .filter(|&end| !bracketed_formula(source, cursor, start, end, limit)),
         b'o' | b'O' => syntax::balanced_end(source, start, b'[', b']'),
         b'p' => syntax::balanced_end(source, start, b'(', b')'),
         b'd' => syntax::balanced_end(source, start, b'<', b'>'),
@@ -1488,10 +1569,33 @@ pub(crate) fn row_terminator_end(
         && source.as_bytes()[next] == b'['
         && let Some(option_end) = syntax::balanced_end(source, next, b'[', b']')
         && option_end <= limit
+        && !bracketed_formula(source, end, next, option_end, limit)
     {
         end = option_end;
     }
     end
+}
+
+pub(crate) fn bracketed_formula(
+    source: &str,
+    cursor: usize,
+    start: usize,
+    end: usize,
+    limit: usize,
+) -> bool {
+    if end > limit || end <= start + 1 || !source[cursor..start].contains('\n') {
+        return false;
+    }
+    let tail = &source[end..limit];
+    let contents = source[start + 1..end - 1].trim_start();
+    follows_with_script(tail)
+        || contents.contains(',')
+            && contents.starts_with(|ch: char| ch.is_alphabetic() || ch == '[')
+            && tail.trim_start().starts_with(['&', '+', '-', '='])
+}
+
+pub(crate) fn follows_with_script(tail: &str) -> bool {
+    tail.trim_start_matches([' ', '\t']).starts_with(['_', '^'])
 }
 
 fn structural_bracket_events(source: &str, blocks: &[Block]) -> BTreeMap<usize, bool> {
@@ -1570,13 +1674,15 @@ impl<'a, 's> BoundaryIndex<'a, 's> {
                 .iter()
                 .map(|block| {
                     if block.kind == BlockKind::Environment {
-                        environment_header_end(
+                        let parsed = environment_header_end(
                             source,
                             block.body.clone(),
                             &block.name,
                             &config.config,
                             analysis,
-                        )
+                        );
+                        opening_line::titled_header(source, block, parsed, &config.config)
+                            .unwrap_or(parsed)
                     } else {
                         block.begin.end
                     }
@@ -1651,6 +1757,20 @@ fn environment_index(blocks: &[Block]) -> BTreeMap<usize, usize> {
         .collect()
 }
 
+pub(crate) fn next_plain_row_break(source: &str, end: usize, limit: usize) -> Option<usize> {
+    let rest = source.get(end..limit)?.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t']);
+    let next = limit - rest.len();
+    if !rest.starts_with(r"\\") || row_terminator_end(source, next + 2, limit, true) != next + 2 {
+        return None;
+    }
+    Some(next)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Row separators and surrounding trivia share a boundary cursor."
@@ -1662,6 +1782,7 @@ fn row_boundaries(
     declared_environments: &std::collections::HashSet<String>,
     index: &BoundaryIndex<'_, '_>,
     protected: &[Range<usize>],
+    edits: &mut crate::edit_plan::EditPlan<'_>,
 ) -> Vec<(usize, BreakMode, EditOrigin)> {
     use syntax::TokenKind;
     let config = index.config;
@@ -1787,6 +1908,20 @@ fn row_boundaries(
                     !source[token.span.clone()].ends_with('*'),
                 );
                 skip_until = end;
+                if !explicit
+                    && rule.row == BreakMode::Line
+                    && crate::alignment::is_tabular_environment(&block.name)
+                    && end == token.span.end
+                    && &source[token.span.clone()] == r"\\"
+                    && let Some(next) = next_plain_row_break(source, end, block.body.end)
+                    && !syntax::is_protected(next, protected)
+                    && !syntax::is_protected(token.span.start, protected)
+                {
+                    if &source[end..next] != " " {
+                        edits.replace_from(origin, end..next, " ");
+                    }
+                    continue;
+                }
                 let adjacency = !explicit
                     && (source_environment_signature(&block.name, analysis, block.begin.end)
                         .is_none()

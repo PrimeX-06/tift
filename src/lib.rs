@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-extern crate self as tift;
-
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod cache_retention;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -34,6 +32,7 @@ mod format_error;
 mod format_output;
 pub mod layout;
 pub mod literal_expansion;
+mod math_join;
 pub mod math_layout;
 mod name_filter;
 mod packages;

@@ -36,6 +36,10 @@ impl<T> PositionMap<T> {
         self.0.is_empty()
     }
 
+    pub(crate) fn last_position(&self) -> Option<usize> {
+        self.0.last().map(|entry| entry.0)
+    }
+
     pub(crate) fn insert(&mut self, at: usize, value: T) {
         if self.0.last().is_none_or(|entry| entry.0 < at) {
             self.0.push((at, value));
@@ -123,7 +127,7 @@ pub struct SemanticIndex {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) environment_declarations: Vec<EnvironmentDeclaration>,
     pub(crate) environment_declaration_names: HashSet<String>,
-    /// Scoped signature and whether the opening reads an amsthm theorem note.
+    /// Scoped signature and whether the opening reads a standard theorem note.
     pub(crate) environment_arguments: PositionMap<(EnvironmentArguments, bool)>,
     pub(crate) environment_header_starts: PositionMap<usize>,
     pub(crate) explicit_wrapper_ends: PositionMap<usize>,
@@ -133,6 +137,7 @@ pub struct SemanticIndex {
     /// Where each spanless builtin rule first entered the ordered registry.
     pub(crate) builtin_first: HashMap<String, usize>,
     pub(crate) boundaries: PositionMap<EnvironmentAlias>,
+    pub(crate) spaced_list_openers: PositionMap<()>,
     pub(crate) group_openers: PositionMap<()>,
     pub(crate) group_closers: PositionMap<()>,
     pub(crate) inline_math_shifts: PositionMap<()>,
@@ -184,6 +189,7 @@ impl SemanticIndex {
             format!("rules: {:?}", self.rules),
             map("builtin first", self.builtin_first.iter()),
             map("boundaries", self.boundaries.iter()),
+            map("spaced list openers", self.spaced_list_openers.iter()),
             map("group openers", self.group_openers.iter()),
             map("group closers", self.group_closers.iter()),
             map("inline math shifts", self.inline_math_shifts.iter()),
@@ -269,6 +275,7 @@ impl SemanticIndex {
         self.environment_header_starts.project_keys(change);
         self.explicit_wrapper_ends.project_keys(change);
         self.boundaries.project_keys(change);
+        self.spaced_list_openers.project_keys(change);
         self.invocation_arguments.project_keys(change);
         self.inferred_math_signatures.project_keys(change);
         self.constructed.project_keys(change);

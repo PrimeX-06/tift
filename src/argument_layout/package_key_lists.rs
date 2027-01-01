@@ -36,10 +36,10 @@ pub(super) fn format<'s>(
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut edits = EditPlan::new();
-    for token in analysis.model().tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    for crate::parse_context::Control {
+        token, name, end, ..
+    } in parsed.controls(&analysis)
+    {
         let at = token.span.start;
         let (package, signature, argument_start) = match name {
             "setmainfont" => ("fontspec", "ogo", end),
@@ -120,7 +120,7 @@ pub(super) fn format<'s>(
         let start = syntax::line_start(source, at);
         if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && super::column(&source[start..group.end], config.config.indent.width)
-                <= config.config.wrap.columns
+                <= config.config.layout.columns
         {
             continue;
         }
@@ -142,7 +142,7 @@ pub(super) fn format<'s>(
     {
         edits.replace(range, replacement);
     }
-    edits.apply_borrowing(source)
+    edits.resolve_first_wins().apply_borrowing(source)
 }
 
 fn render(
@@ -192,7 +192,11 @@ fn render(
             .split_once('=')
             .map_or(field, |(key, _)| key)
             .trim_end_matches([' ', '\t']);
-        if !editable_key(package, key) || spelling.contains(['%', '\\', '#', '^']) {
+        if !editable_key(package, key)
+            || spelling.contains(['%', '#', '^'])
+            || spelling.contains('\\')
+                && !(package == "acro" && config.config.breaks.enabled && acronym_value(key, field))
+        {
             return None;
         }
         out.push_str(newline);
@@ -202,6 +206,20 @@ fn render(
     out.push_str(newline);
     out.push_str(base);
     Some(out)
+}
+
+fn acronym_value(key: &str, field: &str) -> bool {
+    let Some((_, value)) = field.split_once('=') else {
+        return false;
+    };
+    match key {
+        "short-format" | "long-format" => matches!(
+            value.trim(),
+            r"\scshape" | r"\itshape" | r"\bfseries" | r"\emph"
+        ),
+        "short" | "long" => value.split(r"\TeX\ ").all(|part| !part.contains('\\')),
+        _ => false,
+    }
 }
 
 // These readers also accept code hooks and extension-defined keys. Only the

@@ -37,6 +37,71 @@ pub fn optional_bracket_end(source: &str, start: usize, absent: usize) -> Option
     }
 }
 
+pub fn fixed_reader_signature(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "documentclass"
+        | "usepackage"
+        | "RequirePackage"
+        | "LoadClass"
+        | "LoadClassWithOptions"
+        | "RequirePackageWithOptions" => "omo",
+        "NeedsTeXFormat" | "ProvidesClass" | "ProvidesPackage" | "ProvidesFile" => "mo",
+        "PassOptionsToPackage"
+        | "PassOptionsToClass"
+        | "setcounter"
+        | "addtocounter"
+        | "acroifusedT"
+        | "acroifusedF"
+        | "iffree" => "mm",
+        "input" | "include" | "SetupKeyvalOptions" | "uppercase" | "lowercase" | "expanded"
+        | "precattl_exec:n" | "linespread" | "graphicspath" => "m",
+        "IfTranslation" | "vpagerefcompare" => "mmmm",
+        "InputIfFileExists"
+        | "ifcurrentlanguage"
+        | "ifcurrentbaselanguage"
+        | "ifcurrentlang"
+        | "ifcurrentbaselang"
+        | "ifglsentryexists"
+        | "ifglsused"
+        | "acroifusedTF"
+        | "vpagerefnearby" => "mmm",
+        _ => return None,
+    })
+}
+
+pub fn braced_reader_end(source: &str, end: usize, signature: &str) -> Option<usize> {
+    braced_read(source, end, signature.bytes()).map(|read| read.end)
+}
+
+pub(super) struct BracedRead {
+    end: usize,
+    pub(super) awaiting_optional: bool,
+}
+
+pub(super) fn braced_read(
+    source: &str,
+    end: usize,
+    slots: impl Iterator<Item = u8>,
+) -> Option<BracedRead> {
+    let mut cursor = end;
+    let mut awaiting_optional = false;
+    for slot in slots {
+        let start = crate::trivia::skip(source, cursor);
+        if slot == b'o' {
+            awaiting_optional = start == source.len();
+            if source.as_bytes().get(start) == Some(&b'[') {
+                cursor = syntax::balanced_end(source, start, b'[', b']')?;
+            }
+        } else {
+            cursor = syntax::balanced_end(source, start, b'{', b'}')?;
+        }
+    }
+    Some(BracedRead {
+        end: cursor,
+        awaiting_optional,
+    })
+}
+
 /// A literal pgffor loop binds each slash-separated control sequence until the
 /// end of its braced body. Unknown list/body syntax supplies no inferred scope.
 pub struct ForeachBinding<'a> {
@@ -50,6 +115,22 @@ pub fn foreach_binding(
     end: usize,
     group_end: impl FnOnce(usize) -> Option<usize>,
 ) -> Option<ForeachBinding<'_>> {
+    match foreach_read(source, end, group_end)? {
+        ForeachRead::Braced(binding) => Some(binding),
+        ForeachRead::Unbraced => None,
+    }
+}
+
+pub enum ForeachRead<'a> {
+    Braced(ForeachBinding<'a>),
+    Unbraced,
+}
+
+pub fn foreach_read(
+    source: &str,
+    end: usize,
+    group_end: impl FnOnce(usize) -> Option<usize>,
+) -> Option<ForeachRead<'_>> {
     let mut cursor = crate::trivia::skip(source, end);
     let mut names = Vec::new();
     loop {
@@ -77,36 +158,42 @@ pub fn foreach_binding(
     }
     cursor = crate::trivia::skip(source, cursor + 2);
     cursor = crate::trivia::skip(source, syntax::balanced_end(source, cursor, b'{', b'}')?);
-    if source.as_bytes().get(cursor) != Some(&b'{') {
-        return None;
+    if *source.as_bytes().get(cursor)? != b'{' {
+        return Some(ForeachRead::Unbraced);
     }
     let end = group_end(cursor)?;
-    Some(ForeachBinding { names, end })
+    Some(ForeachRead::Braced(ForeachBinding { names, end }))
 }
 
 /// Literal argument grammars at the scanner's current TeX scope. An unknown
 /// declaration shadows an earlier grammar until its defining scope closes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SignatureBindings {
     depth: usize,
     scopes: Vec<SignatureScope>,
     names: [crate::name_filter::NameFilter; 2],
-    values: [std::collections::HashMap<String, Vec<ScopedSignature>>; 2],
+    values: [SignatureTable; 2],
 }
 
+type SignatureTable = super::reader_state::BindingPages<Vec<ScopedSignature>>;
+
+#[derive(Clone)]
 struct SignatureScope {
     depth: usize,
     names: std::collections::HashSet<(usize, String)>,
 }
 
+#[derive(Clone)]
 struct ScopedSignature {
     depth: usize,
+    starts_verbatim: bool,
     binding: Option<BoundSignature>,
     inline_code: Option<crate::packages::code::GeneratedInlineKind>,
     delimited: Option<DelimitedReader>,
     restart: Option<Box<crate::source_model::Replacement>>,
 }
 
+#[derive(Clone)]
 struct BoundSignature {
     syntax: xparse::Signature,
     math: Option<crate::packages::math::Signature>,
@@ -144,6 +231,18 @@ impl SignatureBindings {
 
     pub(super) fn math_signature(&self, name: &str) -> Option<crate::packages::math::Signature> {
         self.lookup(false, name)?.binding.as_ref()?.math
+    }
+
+    pub(super) fn signature_only(&self, name: &str) -> bool {
+        self.lookup(false, name).is_some_and(|entry| {
+            entry.inline_code.is_none()
+                && entry.delimited.is_none()
+                && entry.restart.is_none()
+                && entry
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.math.is_none())
+        })
     }
 
     pub(super) fn literal(&self, name: &str) -> bool {
@@ -203,7 +302,7 @@ impl SignatureBindings {
             });
             xparse::Signature::parse(&signature)
         });
-        self.assign(false, name.to_owned(), signature, None, command.global);
+        self.assign(false, name, signature, None, command.global);
         if let Some(binding) = self.values[0]
             .get_mut(name)
             .and_then(|values| values.last_mut())
@@ -227,6 +326,31 @@ impl SignatureBindings {
         self.values[index].get(name)?.last()
     }
 
+    pub(super) fn verb_readers(&self) -> Vec<(String, bool)> {
+        let mut active: Vec<_> = self.values[0]
+            .iter()
+            .filter_map(|(name, stack)| {
+                let binding = stack.last()?;
+                matches!(binding.delimited, Some(DelimitedReader::CopiedVerb))
+                    .then(|| (name.clone(), binding.depth == 0))
+            })
+            .collect();
+        active.sort_unstable();
+        active
+    }
+
+    pub(super) fn restore_verb_readers(&mut self, active: &[(String, bool)]) {
+        for (name, _) in self.verb_readers() {
+            if active.binary_search_by(|entry| entry.0.cmp(&name)).is_err() {
+                self.assign(false, &name, None, None, false);
+            }
+        }
+        for (name, global) in active {
+            self.assign(false, name, None, None, *global);
+            self.mark_copied_verb(name);
+        }
+    }
+
     pub(super) fn copied_verb(&self, name: &str) -> bool {
         self.lookup(false, name).map_or(name == "verb", |value| {
             matches!(value.delimited, Some(DelimitedReader::CopiedVerb))
@@ -242,10 +366,26 @@ impl SignatureBindings {
         }
     }
 
+    pub(super) fn starts_verbatim(&self, name: &str) -> bool {
+        self.lookup(false, name)
+            .map_or(name == "verbatim@start", |binding| binding.starts_verbatim)
+    }
+
+    pub(super) fn set_verbatim(&mut self, name: &str, active: bool) {
+        if let Some(binding) = self.values[0].get_mut(name).and_then(|v| v.last_mut()) {
+            binding.starts_verbatim = active;
+        }
+    }
+
     pub(super) fn observe_reader(&mut self, name: &str, body: &str) {
+        let line_reader = self
+            .get(false, name)
+            .is_some_and(xparse::Signature::is_empty)
+            && super::starts_verbatim(body, |target| self.starts_verbatim(target));
         let Some(binding) = self.values[0].get_mut(name).and_then(|v| v.last_mut()) else {
             return;
         };
+        binding.starts_verbatim = line_reader;
         if body.contains(r"\end") || body.trim_start().starts_with('\\') {
             binding.restart = binding
                 .binding
@@ -253,6 +393,33 @@ impl SignatureBindings {
                 .and_then(|b| b.syntax.compact())
                 .and_then(|shape| crate::source_model::Replacement::reader_restart(&shape, body))
                 .map(Box::new);
+        }
+        if name == "@sanitize@url"
+            && binding
+                .binding
+                .as_ref()
+                .is_some_and(|value| value.syntax.is_empty())
+            && let Some(reader) = DelimitedReader::percent_sanitizer(body)
+        {
+            binding.delimited = Some(reader);
+            return;
+        }
+        if matches!(name, "@href" | "@@href" | "@@startlink")
+            && binding
+                .binding
+                .as_ref()
+                .and_then(|value| value.syntax.compact())
+                .as_deref()
+                == Some("m")
+            && matches!(
+                (name, body.trim()),
+                ("@href", r"\@@startlink{#1}\@@href")
+                    | ("@@href", r"\endgroup#1\@@endlink")
+                    | ("@@startlink", "")
+            )
+        {
+            binding.delimited = Some(DelimitedReader::HrefContinuation);
+            return;
         }
         if !body.contains("##1#")
             && !body.contains(r"\begingroup")
@@ -308,6 +475,53 @@ impl SignatureBindings {
         }
     }
 
+    pub(super) fn sanitized_href(
+        &self,
+        source: &str,
+        end: usize,
+        config: &crate::Config,
+    ) -> Option<Range<usize>> {
+        if !matches!(
+            self.lookup(false, "href")?.delimited,
+            Some(DelimitedReader::SanitizedHref)
+        ) || self.get(false, "@href")?.compact()? != "m"
+            || ["@href", "@sanitize@url", "catcode", "begingroup", "relax"]
+                .iter()
+                .any(|key| config.syntax.commands.contains_key(*key))
+            || ["catcode", "begingroup", "relax"]
+                .iter()
+                .any(|key| self.contains(false, key))
+        {
+            return None;
+        }
+        let DelimitedReader::PercentSanitizer { literal_escape } =
+            self.lookup(false, "@sanitize@url")?.delimited.as_ref()?
+        else {
+            return None;
+        };
+        let start = super::skip_space(source, end);
+        let read = |at| {
+            if *literal_escape {
+                crate::packages::code::raw_group_end(source, at)
+            } else {
+                super::literal_group_end(source, at)
+            }
+        };
+        let mut finish = read(start)?;
+        if ["@href", "@@href", "@@startlink"].iter().all(|key| {
+            !config.syntax.commands.contains_key(*key)
+                && matches!(
+                    self.lookup(false, key)
+                        .and_then(|entry| entry.delimited.as_ref()),
+                    Some(DelimitedReader::HrefContinuation)
+                )
+        }) && let Some(after_text) = read(super::skip_space(source, finish))
+        {
+            finish = after_text;
+        }
+        Some(start..finish)
+    }
+
     pub(super) fn delimited_end<'a>(
         &'a self,
         source: &str,
@@ -316,10 +530,13 @@ impl SignatureBindings {
         tokcycle_loaded: impl Fn() -> bool,
     ) -> Option<usize> {
         let mut raw = false;
-        let mut remaining = self.values[0].len();
+        let mut remaining = self.values[0].len;
         while remaining > 0 {
             let reader = self.lookup(false, name)?.delimited.as_ref()?;
             match reader {
+                DelimitedReader::PercentSanitizer { .. }
+                | DelimitedReader::SanitizedHref
+                | DelimitedReader::HrefContinuation => return None,
                 DelimitedReader::CopiedVerb => return super::inline_end(source, "verb", at),
                 DelimitedReader::PercentGroupForward(target) => {
                     at = super::skip_trivia(source, at);
@@ -395,7 +612,7 @@ impl SignatureBindings {
         kind: crate::packages::code::GeneratedInlineKind,
         global: bool,
     ) {
-        self.assign(false, name.to_owned(), None, None, global);
+        self.assign(false, name, None, None, global);
         self.values[0]
             .get_mut(name)
             .and_then(|values| values.last_mut())
@@ -406,15 +623,15 @@ impl SignatureBindings {
     pub(super) fn assign(
         &mut self,
         environment: bool,
-        name: String,
+        name: &str,
         signature: Option<xparse::Signature>,
         math: Option<crate::packages::math::Signature>,
         global: bool,
     ) {
         let index = usize::from(environment);
-        self.names[index].insert(&name);
+        self.names[index].insert(name);
         let depth = if global { 0 } else { self.depth };
-        let values = self.values[index].entry(name.clone()).or_default();
+        let values = self.values[index].get_or_insert(name, Vec::new());
         let binding = signature.map(|syntax| BoundSignature {
             syntax,
             math,
@@ -426,12 +643,17 @@ impl SignatureBindings {
         }
         if let Some(value) = values.last_mut().filter(|value| value.depth == depth) {
             value.binding = binding;
+            value.starts_verbatim = false;
             value.inline_code = None;
             value.delimited = None;
             value.restart = None;
         } else {
+            if values.capacity() == 0 {
+                values.reserve_exact(1);
+            }
             values.push(ScopedSignature {
                 depth,
+                starts_verbatim: false,
                 binding,
                 inline_code: None,
                 delimited: None,
@@ -448,7 +670,7 @@ impl SignatureBindings {
                     .last_mut()
                     .expect("local argument scope")
                     .names
-                    .insert((index, name));
+                    .insert((index, name.to_owned()));
             }
         }
     }
@@ -457,7 +679,13 @@ impl SignatureBindings {
 /// An outer parameter supplies the final delimiter of a nested TeX reader.
 /// Forwarders are resolved at invocation so that later definitions and scopes
 /// apply.
+#[derive(Clone)]
 enum DelimitedReader {
+    PercentSanitizer {
+        literal_escape: bool,
+    },
+    SanitizedHref,
+    HrefContinuation,
     CopiedVerb,
     PercentGroupForward(String),
     TokenCycleGroup,
@@ -473,6 +701,27 @@ enum DelimitedReader {
 }
 
 impl DelimitedReader {
+    fn percent_sanitizer(body: &str) -> Option<Self> {
+        let mut cursor = super::skip_trivia(body, 0);
+        let mut percent = false;
+        let mut literal_escape = false;
+        while let Some(("catcode", end)) = syntax::command_at(body, cursor) {
+            let (character, 12, finish) = super::literal_catcode_assignment(body, end, false)?
+            else {
+                return None;
+            };
+            match char::from_u32(character)? {
+                '%' => percent = true,
+                '\\' => literal_escape = true,
+                '#' | '$' | '&' | '^' | '_' => (),
+                _ => return None,
+            }
+            cursor = super::skip_trivia(body, finish);
+        }
+        (percent && matches!(body[cursor..].trim_end(), "" | r"\relax"))
+            .then_some(Self::PercentSanitizer { literal_escape })
+    }
+
     fn percent_group_forward(body: &str) -> Option<Self> {
         // An optional setup argument selects local printing options. Require
         // both branches to consist solely of definitions before the common
@@ -524,6 +773,13 @@ impl DelimitedReader {
         }
         if shape.is_empty() {
             let body = body.trim_start();
+            if let Some(("begingroup", end)) = syntax::command_at(body, 0)
+                && let Some(("@sanitize@url", end)) =
+                    syntax::command_at(body, super::skip_trivia(body, end))
+                && body[end..].trim() == r"\@href"
+            {
+                return Some(Self::SanitizedHref);
+            }
             if let Some(("verb" | "verb*", end)) = syntax::command_at(body, 0) {
                 let mut rest = body[end..].chars();
                 if let Some(delimiter) = rest.next()
@@ -612,6 +868,10 @@ impl DelimitedReader {
 /// Accept only an uninterrupted sequence of undelimited TeX parameters.
 /// Literal suffixes and spaces after a parameter are delimiters.
 pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
+    undelimited_arity(parameter_text).map(|count| "m".repeat(count))
+}
+
+pub(super) fn undelimited_arity(parameter_text: &str) -> Option<usize> {
     let text = parameter_text.trim_start_matches([' ', '\t', '\r', '\n']);
     if text.len() > 18 || !text.len().is_multiple_of(2) {
         return None;
@@ -622,7 +882,7 @@ pub fn undelimited_signature(parameter_text: &str) -> Option<String> {
         .iter()
         .zip(b'1'..=b'9')
         .all(|(chunk, digit)| *chunk == [b'#', digit])
-        .then(|| "m".repeat(text.len() / 2))
+        .then_some(text.len() / 2)
 }
 
 /// Use established xparse spellings when they preserve the primitive reader.

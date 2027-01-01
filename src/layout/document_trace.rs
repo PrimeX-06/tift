@@ -72,6 +72,7 @@ impl DocumentEndWork {
         add_elapsed(&mut self.candidate_index_elapsed, elapsed);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn record_candidate_rescan(
         &mut self,
         bytes: usize,

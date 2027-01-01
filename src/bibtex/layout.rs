@@ -237,13 +237,11 @@ fn format_bibtex_prepared(
 ) -> Result<String, FormatError> {
     let mut prepared = prepared.into_iter().peekable();
     let protected = protected.unwrap_or_else(|| protected_ranges(source));
+    let bibtex = &config.config.bibtex;
     let mut layout = PrintedBibliography {
         output: String::with_capacity(source.len()),
-        sort: config
-            .config
-            .bibtex
-            .sort
-            .then(|| normalization::SortIndex::new(&config.config.bibtex)),
+        columns: bibtex.columns.unwrap_or(config.config.layout.columns),
+        sort: bibtex.sort.then(|| normalization::SortIndex::new(bibtex)),
         strings: Vec::new(),
     };
     let mut outside_blanks = 0;
@@ -294,7 +292,7 @@ fn format_bibtex_prepared(
         if kind.eq_ignore_ascii_case("comment") {
             previous_entry_end = None;
             layout.output.push('@');
-            layout.output.push_str(&config.config.bibtex.name(kind));
+            layout.output.push_str(&bibtex.name(kind));
             layout.output.push_str(&source[type_end..cursor]);
             outside_blanks = 0;
             continue;
@@ -305,7 +303,7 @@ fn format_bibtex_prepared(
         let regular =
             !kind.eq_ignore_ascii_case("string") && !kind.eq_ignore_ascii_case("preamble");
         if regular
-            && config.config.bibtex.separate_entries
+            && bibtex.separate_entries
             && maximum_blank_lines != Some(0)
             && let Some(start) = previous_entry_end
         {
@@ -370,6 +368,7 @@ impl<'source> EntryLocation<'source> {
 
 struct PrintedBibliography {
     output: String,
+    columns: usize,
     strings: Vec<compact_strings::Candidate>,
     sort: Option<normalization::SortIndex>,
 }
@@ -407,7 +406,7 @@ impl PrintedBibliography {
             indent: &indent,
             newline,
             config: &config.config.bibtex,
-            columns: config.config.wrap.columns,
+            columns: self.columns,
         };
         let output = &mut self.output;
         let printed_start = output.len();
@@ -453,9 +452,8 @@ impl PrintedBibliography {
             && let Some(candidate) = compact_strings::Candidate::parse(
                 output,
                 printed_start..output.len(),
-                opening.len(),
-                base,
-                config,
+                &layout,
+                config.config.indent.width.max(1),
             )
         {
             self.strings.push(candidate);
@@ -470,13 +468,14 @@ impl PrintedBibliography {
     ) -> Result<String, FormatError> {
         let Self {
             output,
+            columns,
             sort,
             strings,
         } = self;
         let text = sort.and_then(|sort| sort.render(&output, &config.config.bibtex, diagnostics));
         // Sorting only permutes runs of regular entries; every string declaration
         // still occupies its measured range. Resolve diagnostics before shrinking it.
-        compact_strings::render(text.unwrap_or(output), &strings, config.config.wrap.columns)
+        compact_strings::render(text.unwrap_or(output), &strings, columns)
     }
 }
 
@@ -1026,9 +1025,7 @@ fn format_fields(
     } = *layout;
     if !string_definition
         && (config.normalize
-            || config.wrap_name_lists
-            || config.wrap_keyword_lists
-            || config.wrap_related_lists
+            || !config.wrap_lists.is_empty()
             || config.name_case != crate::bibtex::NameCase::Preserve
             || !config.field_order.is_empty()
             || config.value_delimiters != crate::bibtex::ValueDelimiters::Preserve)

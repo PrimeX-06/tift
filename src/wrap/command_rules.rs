@@ -1,7 +1,7 @@
 //! Static command families and orthogonal prose-layout policies.
 
 macro_rules! text_argument_kind {
-    (legacy) => {
+    (custom) => {
         true
     };
     (ordinary) => {
@@ -21,7 +21,7 @@ macro_rules! text_argument_rules {
             }
         }
 
-        pub(super) fn legacy_command(name: &str) -> bool {
+        pub(super) fn custom_body_command(name: &str) -> bool {
             match name {
                 $($($name => text_argument_kind!($kind),)+)+
                 _ => false,
@@ -32,7 +32,7 @@ macro_rules! text_argument_rules {
 
 text_argument_rules! {
     ordinary, &["om"] => ["caption", "caption*", "footnote", "footnotetext", "blockquote"],
-    legacy, &["mmm"] => ["longnewglossaryentry"],
+    custom, &["mmm"] => ["longnewglossaryentry"],
     ordinary, &["mom"] => ["captionof", "captionof*"],
     ordinary, &["omm"] => ["textcolor", "href"],
     ordinary, &["om", "om"] => ["bicaption", "bisubcaption", "subbicaption"],
@@ -41,7 +41,7 @@ text_argument_rules! {
         "emph", "textbf", "textit", "textsf", "textrm", "textsc", "textnormal", "textup",
         "textsl", "underline", "author", "thanks",
     ],
-    legacy, &["m"] => ["intertext", "shortintertext"],
+    custom, &["m"] => ["intertext", "shortintertext"],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,7 +156,7 @@ package_prose_rules! {
 }
 
 pub(super) fn package_command(name: &str) -> bool {
-    legacy_command(name) || package_prose(name).is_some()
+    custom_body_command(name) || package_prose(name).is_some()
 }
 
 pub(super) fn phrase_policy(name: &str) -> PhrasePolicy {

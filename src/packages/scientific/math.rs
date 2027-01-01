@@ -20,25 +20,69 @@ pub fn tabstack_matrix(name: &str) -> bool {
     )
 }
 
+pub fn alignat_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "alignat" | "alignat*" | "xalignat" | "xalignat*" | "xxalignat"
+    )
+}
+
+pub fn display_environment(name: &str) -> bool {
+    alignat_environment(name)
+        || matches!(
+            name.trim_end_matches('*'),
+            "equation" | "displaymath" | "align" | "eqnarray" | "gather" | "multline" | "flalign"
+        )
+}
+
+pub fn core_environment(name: &str) -> bool {
+    display_environment(name)
+        || crate::config::matrix_environment(name)
+        || matches!(
+            name.trim_end_matches('*'),
+            "math"
+                | "aligned"
+                | "alignedat"
+                | "gathered"
+                | "split"
+                | "array"
+                | "subarray"
+                | "cases"
+                | "multlined"
+        )
+}
+
+pub fn is_sized_delimiter(name: &str) -> bool {
+    matches!(
+        name,
+        "left"
+            | "right"
+            | "middle"
+            | "big"
+            | "Big"
+            | "bigg"
+            | "Bigg"
+            | "bigm"
+            | "Bigm"
+            | "biggm"
+            | "Biggm"
+            | "bigl"
+            | "bigr"
+            | "Bigl"
+            | "Bigr"
+            | "biggl"
+            | "biggr"
+            | "Biggl"
+            | "Biggr"
+    )
+}
+
 pub fn is_display_block(block: &crate::syntax::SharedBlock) -> bool {
     use crate::syntax::BlockKind;
     !block.end.is_empty()
         && (block.kind == BlockKind::Special
             && matches!(block.name.as_str(), "displayMath" | "displayMathTeX")
-            || block.kind == BlockKind::Environment
-                && matches!(
-                    block.name.trim_end_matches('*'),
-                    "equation"
-                        | "displaymath"
-                        | "align"
-                        | "alignat"
-                        | "xalignat"
-                        | "xxalignat"
-                        | "eqnarray"
-                        | "gather"
-                        | "multline"
-                        | "flalign"
-                ))
+            || block.kind == BlockKind::Environment && display_environment(&block.name))
 }
 
 pub fn substack_breaks(
@@ -64,7 +108,7 @@ pub fn substack_breaks(
             call
         };
         if crate::wrap::display_width(measured, 0, config.config.indent.width)
-            <= config.config.wrap.columns
+            <= config.config.math_columns()
         {
             return None;
         }

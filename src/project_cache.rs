@@ -95,12 +95,6 @@ impl ProjectCache {
         })
     }
 
-    pub(super) fn absent(root: &Path, config: &Config) -> bool {
-        Self::path(root, config).is_some_and(|path| {
-            fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        })
-    }
-
     fn path(root: &Path, config: &Config) -> Option<PathBuf> {
         let directory = super::cache_retention::resolve_directory(
             config.cache.directory.as_deref(),
@@ -180,14 +174,38 @@ impl ProjectCache {
     }
 
     pub(super) fn put(&mut self, key: String, value: &impl Serialize) {
-        self.replace(key, value);
+        self.write_slot(key, |writer| serde_json::to_writer(writer, value));
     }
 
-    pub(super) fn contains(&self, key: &str) -> bool {
-        self.slots.entries.contains_key(key)
+    pub(super) fn publish(
+        &mut self,
+        key: String,
+        manifest: &impl Serialize,
+        value: &impl Serialize,
+    ) -> bool {
+        self.write_slot(key, |writer| {
+            serde_json::to_writer(&mut *writer, manifest)?;
+            writer.write_all(b"\n").map_err(serde_json::Error::io)?;
+            serde_json::to_writer(writer, value)
+        })
     }
 
-    pub(super) fn replace(&mut self, key: String, value: &impl Serialize) -> bool {
+    pub(super) fn validated<Manifest: DeserializeOwned, Value: DeserializeOwned>(
+        &self,
+        key: &str,
+        validate: impl FnOnce(Manifest) -> Option<()>,
+    ) -> Option<Value> {
+        let bytes = self.slots.entries.get(key)?.bytes(&self.slots.file);
+        let boundary = bytes.iter().position(|&byte| byte == b'\n')?;
+        validate(serde_json::from_slice(&bytes[..boundary]).ok()?)?;
+        serde_json::from_slice(&bytes[boundary + 1..]).ok()
+    }
+
+    fn write_slot(
+        &mut self,
+        key: String,
+        encode: impl FnOnce(&mut SlotWriter) -> serde_json::Result<()>,
+    ) -> bool {
         let Some(limit) = (MAX_PAYLOAD - SLOT_HEADER_BYTES).checked_sub(key.len()) else {
             return false;
         };
@@ -195,7 +213,7 @@ impl ProjectCache {
             data: Vec::new(),
             limit,
         };
-        if serde_json::to_writer(&mut writer, value).is_err() {
+        if encode(&mut writer).is_err() {
             return false;
         }
         let slots = &mut self.slots;

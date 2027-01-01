@@ -102,7 +102,8 @@ pub(super) fn edits(
         let line_end = syntax::line_end(source, option.end);
         let line = &source[line_start..line_end];
         if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
-            && super::super::column(line.trim_end(), settings.indent.width) <= settings.wrap.columns
+            && super::super::column(line.trim_end(), settings.indent.width)
+                <= settings.layout.columns
         {
             continue;
         }
@@ -173,28 +174,7 @@ fn allowed_entry(environment: &str, key: &str, value: Option<&str>) -> bool {
                 | "series"
                 | "start"
         ),
-        "minted" => matches!(
-            key,
-            "linenos"
-                | "breaklines"
-                | "breakanywhere"
-                | "autogobble"
-                | "fontsize"
-                | "baselinestretch"
-                | "numbersep"
-                | "frame"
-                | "tabsize"
-                | "fontfamily"
-                | "numbers"
-                | "firstline"
-                | "lastline"
-                | "firstnumber"
-                | "samepage"
-                | "showspaces"
-                | "showtabs"
-                | "xleftmargin"
-                | "xrightmargin"
-        ),
+        "minted" => super::minted::allowed_key(key, value),
         "ganttchart" => matches!(
             key,
             "vgrid"
@@ -226,6 +206,8 @@ fn allowed_entry(environment: &str, key: &str, value: Option<&str>) -> bool {
                 | "breakanywhere"
                 | "autogobble"
                 | "samepage"
+                | "showspaces"
+                | "showtabs"
                 | "vgrid"
                 | "hgrid"
                 | "resume"

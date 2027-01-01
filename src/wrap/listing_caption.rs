@@ -151,9 +151,9 @@ pub(super) fn edits(
         let line_start = syntax::line_start(source, at);
         let line_end = syntax::line_end(source, filename.end);
         let line = &source[line_start..line_end];
-        let over_width = line
-            .lines()
-            .any(|line| super::display_width(line, 0, config.config.indent.width) > wrap.columns);
+        let over_width = line.lines().any(|line| {
+            super::display_width(line, 0, config.config.indent.width) > config.config.layout.columns
+        });
         result.reads.push(line_start..line_end);
         if !over_width {
             continue;

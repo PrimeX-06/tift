@@ -55,6 +55,19 @@ impl LayoutBatch {
         self.requires_snapshot
     }
 
+    pub(crate) fn may_form_word(&self, source: &str) -> bool {
+        self.edits.edits.iter().any(|edit| {
+            if edit.replacement.is_empty() {
+                !source
+                    .as_bytes()
+                    .get(edit.range.start.wrapping_sub(1))
+                    .is_some_and(u8::is_ascii_whitespace)
+            } else {
+                !edit.replacement.trim_ascii().is_empty()
+            }
+        })
+    }
+
     pub(crate) fn observe_declarations(&mut self, model: &crate::source_model::SourceModel) {
         self.requires_snapshot |= model
             .declarations()

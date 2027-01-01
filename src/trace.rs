@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use similar::{DiffTag, TextDiff};
+use similar::{Algorithm, DiffTag, TextDiff};
 
 use crate::CompiledConfig;
 use crate::edit_plan::EditHistory;
@@ -97,7 +97,16 @@ fn action(stage: &str) -> TraceAction {
     match stage {
         "structure" | "trees" => TraceAction::Structure,
         "indentation" => TraceAction::Indentation,
-        "alignment" | "column-specs" => TraceAction::Alignment,
+        "alignment"
+        | "column-specs"
+        | "trailing-comments"
+        | "consecutive-arguments"
+        | "fill-fields"
+        | "flush-fields"
+        | "plot-rows"
+        | "beamer-rows"
+        | "pgfplots-coordinate-columns"
+        | "pgfplots-tables" => TraceAction::Alignment,
         "arguments" | "foreach-lists" => TraceAction::Arguments,
         "text-before" | "text-after" | "docstrip-text" => TraceAction::Text,
         "math" | "math-final" => TraceAction::Math,
@@ -157,12 +166,22 @@ fn context(block: &Block) -> String {
 fn rule(stage: &str, block: Option<&Block>, config: &CompiledConfig) -> Option<String> {
     let name = block.map(|block| block.name.trim_end_matches('*'));
     match stage {
-        "math" | "math-final" => {
-            Some("math.spacing / math.wrap / math.break-priority / wrap.columns".into())
+        "math" | "math-final" => Some(
+            "math.spacing / math.wrap / math.break-priority / math.columns / layout.columns".into(),
+        ),
+        "trees" => Some("trees.mode / trees.forest / trees.qtree / layout.columns".into()),
+        "column-specs" => Some("alignment.column-spec / alignment.rules / layout.columns".into()),
+        "foreach-lists" => Some("tikz.foreach-lists / tikz.columns / layout.columns".into()),
+        "trailing-comments" => Some("comments.alignment".into()),
+        "consecutive-arguments" => {
+            Some("alignment.consecutive / alignment.declaration-groups".into())
         }
-        "trees" => Some("trees.mode / trees.forest / trees.qtree / wrap.columns".into()),
-        "column-specs" => Some("alignment.column-spec / alignment.rules / wrap.columns".into()),
-        "foreach-lists" => Some("arguments.foreach-lists / wrap.columns".into()),
+        "fill-fields" | "flush-fields" => Some("alignment.fills / alignment.fill-commands".into()),
+        "description" => Some("lists.labels / lists.rules".into()),
+        "beamer-rows" | "beamer-overlay-spacing" => Some("beamer.alignment / beamer.rules".into()),
+        "plot-rows" | "pgfplots-coordinate-columns" => Some("tikz.alignment".into()),
+        "pgfplots-tables" => Some("tikz.pgfplots.tables".into()),
+        "tikz-whitespace" => Some("tikz.spacing / tikz.alignment".into()),
         "structure" => Some(name.map_or_else(
             || "breaks".into(),
             |name| {
@@ -211,10 +230,10 @@ fn rule(stage: &str, block: Option<&Block>, config: &CompiledConfig) -> Option<S
             }
             .into(),
         ),
-        "macro-bodies" => Some("protect.format-macro-bodies".into()),
+        "macro-bodies" => Some("code.macro-bodies".into()),
         "replacements-before" | "replacements-after" => Some("replacements".into()),
         "whitespace-before" | "whitespace-after" => Some("whitespace".into()),
-        "file-boundaries" => Some("whitespace.line-ending/final-newline".into()),
+        "file-boundaries" => Some("output.line-ending / output.final-newline".into()),
         "bibtex" => Some("indent/whitespace".into()),
         "bst" => Some("indent/whitespace/comments".into()),
         "ist" => Some("alignment.enabled".into()),
@@ -251,7 +270,9 @@ pub fn stage_changes(
     } else {
         Vec::new()
     };
-    let diff = TextDiff::from_lines(before, after);
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::RawMyers)
+        .diff_lines(before, after);
     let mut result = Vec::new();
     for group in diff.grouped_ops(0) {
         let Some((first, rest)) = group.split_first() else {
@@ -311,7 +332,9 @@ impl DetailJournal {
                 // coordinates when a later reader addresses one of them.
                 let old = character_offsets(&change.before);
                 let new = character_offsets(&change.after);
-                let diff = TextDiff::from_chars(&change.before, &change.after);
+                let diff = TextDiff::configure()
+                    .algorithm(Algorithm::RawMyers)
+                    .diff_chars(&change.before, &change.after);
                 for op in diff.ops() {
                     if op.tag() == DiffTag::Equal {
                         continue;

@@ -1,4 +1,6 @@
 pub mod block_storage;
+pub mod character_reader;
+pub mod dependencies;
 pub mod lexical_index;
 pub mod semantic_index;
 pub mod source_analysis;

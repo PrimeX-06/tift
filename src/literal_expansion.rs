@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::syntax::line_end as comment_end;
+use crate::trivia::skip as trivia_end;
 use crate::{Config, syntax};
 
 const MAX_DEPTH: usize = 32;
@@ -45,12 +47,57 @@ struct Event {
     binding: Option<Binding>,
 }
 
+type Scope = HashMap<String, Option<Binding>>;
+
+#[derive(Debug)]
+enum OperandUndo {
+    Event(String),
+    Enter,
+    Leave(Scope),
+    Local(String),
+    Global(usize, String, Option<Binding>),
+    Condition(String),
+    Construction(usize),
+}
+
+#[derive(Debug)]
+struct OperandJournal {
+    at: usize,
+    conditions: usize,
+    barriers: usize,
+    global_assignment: bool,
+    loops: Vec<usize>,
+    undo: Vec<OperandUndo>,
+}
+
+#[derive(Debug, Default)]
+enum OperandFrontier {
+    #[default]
+    Closed,
+    Replay(Box<OperandJournal>),
+    Uncertain,
+}
+
+impl OperandFrontier {
+    const LIMIT: usize = 2048;
+
+    fn record(&mut self, change: impl FnOnce() -> OperandUndo) {
+        if let Self::Replay(journal) = self {
+            if journal.undo.len() < Self::LIMIT {
+                journal.undo.push(change());
+            } else {
+                *self = Self::Uncertain;
+            }
+        }
+    }
+}
+
 /// An owned binding history reusable for queries at different source offsets.
 #[derive(Default, Debug)]
 pub struct LiteralExpansionIndex {
     events: HashMap<String, Vec<Event>>,
     current: HashMap<String, Binding>,
-    scopes: Vec<HashMap<String, Option<Binding>>>,
+    scopes: Vec<Scope>,
     barriers: Vec<usize>,
     constructed: HashMap<usize, (String, usize)>,
     custom_conditions: HashSet<String>,
@@ -59,6 +106,7 @@ pub struct LiteralExpansionIndex {
     global_assignment: bool,
     source_len: usize,
     disabled_at: Option<usize>,
+    operand: OperandFrontier,
     continuation_safe: bool,
 }
 
@@ -94,8 +142,114 @@ impl LiteralExpansionIndex {
             self.continuation_safe = false;
             return false;
         }
-        let mut pos = 0;
-        let mut protected_index = 0;
+        self.scan(source, config, protected, base_offset, 0)
+    }
+
+    pub(crate) fn unsettled_start(&self) -> Option<usize> {
+        match &self.operand {
+            OperandFrontier::Closed => self.disabled_at,
+            OperandFrontier::Replay(journal) => Some(journal.at),
+            OperandFrontier::Uncertain => None,
+        }
+    }
+
+    fn checkpoint_operand(
+        &mut self,
+        at: usize,
+        conditions: usize,
+        barriers: usize,
+        global_assignment: bool,
+    ) {
+        if !matches!(self.operand, OperandFrontier::Closed) {
+            return;
+        }
+        self.operand = if self.loops.len() <= OperandFrontier::LIMIT {
+            OperandFrontier::Replay(Box::new(OperandJournal {
+                at,
+                conditions,
+                barriers,
+                global_assignment,
+                loops: self.loops.clone(),
+                undo: Vec::new(),
+            }))
+        } else {
+            OperandFrontier::Uncertain
+        };
+    }
+
+    fn restore_operand(&mut self, journal: OperandJournal) {
+        self.conditions = journal.conditions;
+        self.barriers.truncate(journal.barriers);
+        self.global_assignment = journal.global_assignment;
+        self.loops = journal.loops;
+        for change in journal.undo.into_iter().rev() {
+            match change {
+                OperandUndo::Event(name) => {
+                    let history = self.events.get_mut(&name).expect("recorded literal write");
+                    history.pop();
+                    let previous = history.last().and_then(|event| event.binding.clone());
+                    if history.is_empty() {
+                        self.events.remove(&name);
+                    }
+                    if let Some(binding) = previous {
+                        self.current.insert(name, binding);
+                    } else {
+                        self.current.remove(&name);
+                    }
+                }
+                OperandUndo::Enter => {
+                    self.scopes.pop();
+                }
+                OperandUndo::Leave(scope) => self.scopes.push(scope),
+                OperandUndo::Local(name) => {
+                    self.scopes.last_mut().expect("local write").remove(&name);
+                }
+                OperandUndo::Global(depth, name, prior) => {
+                    self.scopes[depth].insert(name, prior);
+                }
+                OperandUndo::Condition(name) => {
+                    self.custom_conditions.remove(&name);
+                }
+                OperandUndo::Construction(at) => {
+                    self.constructed.remove(&at);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn extend_project(
+        &mut self,
+        source: &str,
+        config: &Config,
+        protected: &[Range<usize>],
+    ) -> Option<usize> {
+        if source.len() == self.source_len {
+            return Some(source.len());
+        }
+        let start = self
+            .unsettled_start()
+            .or_else(|| self.continuation_safe.then_some(self.source_len))?;
+        if !source.is_char_boundary(start) || source.len() < self.source_len {
+            return None;
+        }
+        if let OperandFrontier::Replay(journal) = std::mem::take(&mut self.operand) {
+            self.restore_operand(*journal);
+        }
+        self.disabled_at = None;
+        self.source_len = source.len();
+        self.scan(source, config, protected, 0, start);
+        Some(start)
+    }
+
+    fn scan(
+        &mut self,
+        source: &str,
+        config: &Config,
+        protected: &[Range<usize>],
+        base_offset: usize,
+        mut pos: usize,
+    ) -> bool {
+        let mut protected_index = protected.partition_point(|range| range.end <= pos);
         while pos < source.len() {
             while protected
                 .get(protected_index)
@@ -138,14 +292,42 @@ impl LiteralExpansionIndex {
                 continue;
             }
             match source.as_bytes()[pos] {
-                b'{' => self.scopes.push(HashMap::new()),
+                b'{' => self.push_scope(),
                 b'}' => self.pop_scope(base_offset + pos + 1),
                 _ => (),
             }
             pos = source.ceil_char_boundary(pos + 1);
         }
-        self.continuation_safe = source.is_empty() || source.ends_with('\n');
+        self.continuation_safe = matches!(self.operand, OperandFrontier::Closed)
+            && (source.is_empty() || source.ends_with('\n'));
         self.continuation_safe
+    }
+
+    fn declare_condition(&mut self, condition: &str, after: usize) {
+        if self.custom_conditions.insert(condition.to_owned()) {
+            self.operand
+                .record(|| OperandUndo::Condition(condition.to_owned()));
+        }
+        self.assign(
+            condition,
+            Replacement::Unknown { effectful: false },
+            false,
+            after,
+        );
+    }
+
+    fn assign_alias(&mut self, target: &str, replacement: Replacement, after: usize) {
+        self.assign(
+            target,
+            if self.conditions == 0 {
+                replacement
+            } else {
+                Replacement::Unknown { effectful: true }
+            },
+            self.global_assignment,
+            after,
+        );
+        self.global_assignment = false;
     }
 
     fn scan_command(
@@ -171,44 +353,44 @@ impl LiteralExpansionIndex {
             return Some(end);
         }
         if definition_command(name) && !overridden {
-            let definition = definition(source, name, end)?;
+            let definition = syntax::DeclarationEvent::read(source, pos, name, end)?;
+            if definition.name.len() > 1 && definition.name.ends_with('*') {
+                return None;
+            }
             self.record_definition(source, config, name, &definition, at, base_offset);
             self.global_assignment = false;
-            return Some(definition.end);
+            return Some(definition.declaration.span.end);
         }
         if matches!(name, "let" | "futurelet")
             && !overridden
             && let Some((target, target_end)) = control_token(source, trivia_end(source, end))
         {
             let (replacement, finish) = self.alias_value(source, name, target_end, at)?;
-            self.assign(
-                target,
-                if self.conditions == 0 {
-                    replacement
-                } else {
-                    Replacement::Unknown { effectful: true }
-                },
-                self.global_assignment,
-                base_offset + finish,
-            );
-            self.global_assignment = false;
+            self.assign_alias(target, replacement, base_offset + finish);
             return Some(finish);
         }
-        self.global_assignment = false;
+        let global_assignment = std::mem::take(&mut self.global_assignment);
+        let mut pending = false;
         if !overridden {
-            if let Some(finish) = syntax::primitive_data_end(source, command, end) {
-                return Some(finish);
+            match syntax::primitive_data(source, command, end) {
+                syntax::PrimitiveData::Complete(finish) => return Some(finish),
+                syntax::PrimitiveData::Pending => {
+                    self.checkpoint_operand(
+                        at,
+                        self.conditions,
+                        self.barriers.len(),
+                        global_assignment,
+                    );
+                }
+                syntax::PrimitiveData::Ordinary => (),
+            }
+            if matches!(name, "let" | "futurelet") && trivia_end(source, end) == source.len() {
+                pending = true;
             }
             if name == "newif"
                 && let Some((condition, finish)) = control_token(source, trivia_end(source, end))
             {
-                self.custom_conditions.insert(condition.to_owned());
-                self.assign(
-                    condition,
-                    Replacement::Unknown { effectful: false },
-                    false,
-                    base_offset + finish,
-                );
+                self.declare_condition(condition, base_offset + finish);
                 return Some(finish);
             }
             if matches!(name, "csname" | "ifcsname")
@@ -217,22 +399,38 @@ impl LiteralExpansionIndex {
                 self.record_csname(name, &tokens, at, base_offset + finish, config);
                 return Some(finish);
             }
-            if let Some((_, begin, finish)) = environment(source, pos) {
+            if let Some((_, begin, finish)) = syntax::env_after_command(source, command, end) {
                 if begin {
-                    self.scopes.push(HashMap::new());
+                    self.push_scope();
                 } else {
                     self.pop_scope(base_offset + finish);
                 }
                 return Some(finish);
             }
+            if matches!(name, "begin" | "end" | "newif" | "csname" | "ifcsname") {
+                pending = true;
+            }
             match name {
-                "begingroup" | "bgroup" => self.scopes.push(HashMap::new()),
+                "begingroup" | "bgroup" => self.push_scope(),
                 "endgroup" | "egroup" => self.pop_scope(base_offset + end),
                 _ => (),
             }
         }
+        let conditions = self.conditions;
+        let barriers = self.barriers.len();
         self.condition_command(name, config);
-        Some(self.invocation_end(source, name, at, end))
+        let finish = if !overridden && matches!(name, "ifx" | "ifdefined" | "ifprimitive") {
+            syntax::test_operand_end(source, command, end).unwrap_or_else(|| {
+                pending = true;
+                end
+            })
+        } else {
+            self.invocation_end(source, name, at, end, &mut pending)
+        };
+        if pending {
+            self.checkpoint_operand(at, conditions, barriers, global_assignment);
+        }
+        Some(finish)
     }
 
     fn record_definition(
@@ -240,7 +438,7 @@ impl LiteralExpansionIndex {
         source: &str,
         config: &Config,
         name: &str,
-        definition: &Definition<'_>,
+        definition: &syntax::DeclarationEvent<'_>,
         at: usize,
         base_offset: usize,
     ) {
@@ -254,8 +452,8 @@ impl LiteralExpansionIndex {
             _ => true,
         };
         if install {
-            let text = &source[definition.body.clone()];
-            let mut replacement = if definition.zero_arguments {
+            let text = &source[definition.declaration.body.clone()];
+            let mut replacement = if definition.arguments == Some(0) && !definition.optional {
                 tokenize(text).map_or_else(
                     || Replacement::Unknown {
                         effectful: text.contains('\\'),
@@ -287,7 +485,7 @@ impl LiteralExpansionIndex {
                 definition.name,
                 replacement,
                 global,
-                base_offset + definition.end,
+                base_offset + definition.declaration.span.end,
             );
         }
     }
@@ -333,7 +531,7 @@ impl LiteralExpansionIndex {
         finish: usize,
         config: &Config,
     ) {
-        let Some(mut value) = self.expand_tokens(tokens, at) else {
+        let Some(mut value) = self.expand_tokens(tokens, at, &mut |_| {}) else {
             self.barriers.push(at);
             if name == "ifcsname" {
                 self.conditions += 1;
@@ -366,13 +564,21 @@ impl LiteralExpansionIndex {
                     finish,
                 );
             }
+            self.operand.record(|| OperandUndo::Construction(at));
             self.constructed.insert(at, (value, finish));
         } else {
             self.conditions += 1;
         }
     }
 
-    fn invocation_end(&mut self, source: &str, name: &str, at: usize, end: usize) -> usize {
+    fn invocation_end(
+        &mut self,
+        source: &str,
+        name: &str,
+        at: usize,
+        end: usize,
+        pending: &mut bool,
+    ) -> usize {
         if matches!(
             name,
             "expandafter"
@@ -396,14 +602,21 @@ impl LiteralExpansionIndex {
                 let mut count = arguments;
                 if optional {
                     finish = trivia_end(source, finish);
+                    *pending |= finish == source.len();
                     if source.as_bytes().get(finish) == Some(&b'[') {
-                        finish = syntax::balanced_end(source, finish, b'[', b']')
-                            .unwrap_or(source.len());
+                        finish =
+                            syntax::balanced_end(source, finish, b'[', b']').unwrap_or_else(|| {
+                                *pending = true;
+                                source.len()
+                            });
                     }
                     count = count.saturating_sub(1);
                 }
                 for _ in 0..count {
-                    finish = argument_end(source, finish).unwrap_or(source.len());
+                    finish = argument_end(source, finish).unwrap_or_else(|| {
+                        *pending = true;
+                        source.len()
+                    });
                 }
                 if effectful {
                     self.barriers.push(at);
@@ -419,16 +632,25 @@ impl LiteralExpansionIndex {
                 self.barriers.push(at);
             }
         }
-        condition_operand_end(source, name, end).unwrap_or(end)
+        end
     }
 
     /// Resolve an expression using bindings visible immediately before `at`.
     #[must_use]
     pub fn expand(&self, expression: &str, at: usize) -> Option<String> {
+        self.expand_observed(expression, at, &mut |_| {})
+    }
+
+    pub(crate) fn expand_observed(
+        &self,
+        expression: &str,
+        at: usize,
+        observe: &mut impl FnMut(&str),
+    ) -> Option<String> {
         if at > self.source_len || self.disabled_at.is_some_and(|start| start <= at) {
             return None;
         }
-        self.expand_tokens(&tokenize(expression)?, at)
+        self.expand_tokens(&tokenize(expression)?, at, observe)
     }
 
     /// Resolved csname controls and their original source end offsets.
@@ -443,10 +665,22 @@ impl LiteralExpansionIndex {
         self.constructed
     }
 
-    fn expand_tokens(&self, tokens: &[Token], at: usize) -> Option<String> {
+    fn expand_tokens(
+        &self,
+        tokens: &[Token],
+        at: usize,
+        observe: &mut impl FnMut(&str),
+    ) -> Option<String> {
         let mut output = String::new();
         let mut steps = MAX_STEPS;
-        self.write_tokens(tokens, at, &mut output, &mut Vec::new(), &mut steps)?;
+        self.write_tokens(
+            tokens,
+            at,
+            &mut output,
+            &mut Vec::new(),
+            &mut steps,
+            observe,
+        )?;
         Some(output)
     }
 
@@ -457,6 +691,7 @@ impl LiteralExpansionIndex {
         output: &mut String,
         stack: &mut Vec<String>,
         steps: &mut usize,
+        observe: &mut impl FnMut(&str),
     ) -> Option<()> {
         if stack.len() >= MAX_DEPTH {
             return None;
@@ -470,12 +705,12 @@ impl LiteralExpansionIndex {
                     }
                     output.push_str(text);
                 }
-                Token::Macro(name) => self.write_macro(name, at, output, stack, steps)?,
+                Token::Macro(name) => self.write_macro(name, at, output, stack, steps, observe)?,
                 Token::CsName(parts) => {
                     let mut name = String::new();
-                    self.write_tokens(parts, at, &mut name, stack, steps)?;
+                    self.write_tokens(parts, at, &mut name, stack, steps, observe)?;
                     name.retain(|character| !character.is_whitespace());
-                    self.write_macro(&name, at, output, stack, steps)?;
+                    self.write_macro(&name, at, output, stack, steps, observe)?;
                 }
             }
         }
@@ -489,7 +724,9 @@ impl LiteralExpansionIndex {
         output: &mut String,
         stack: &mut Vec<String>,
         steps: &mut usize,
+        observe: &mut impl FnMut(&str),
     ) -> Option<()> {
+        observe(name);
         if stack.iter().any(|pending| pending == name) {
             return None;
         }
@@ -497,7 +734,7 @@ impl LiteralExpansionIndex {
             return None;
         };
         stack.push(name.into());
-        let result = self.write_tokens(tokens, at, output, stack, steps);
+        let result = self.write_tokens(tokens, at, output, stack, steps, observe);
         stack.pop();
         result
     }
@@ -512,15 +749,20 @@ impl LiteralExpansionIndex {
 
     fn assign(&mut self, name: &str, replacement: Replacement, global: bool, at: usize) {
         if global {
-            for scope in &mut self.scopes {
-                scope.remove(name);
+            for (depth, scope) in self.scopes.iter_mut().enumerate() {
+                if let Some(prior) = scope.remove(name) {
+                    self.operand
+                        .record(|| OperandUndo::Global(depth, name.to_owned(), prior));
+                }
             }
-        } else {
-            self.scopes
-                .last_mut()
-                .expect("root scope")
-                .entry(name.into())
-                .or_insert_with(|| self.current.get(name).cloned());
+        } else if let std::collections::hash_map::Entry::Vacant(slot) = self
+            .scopes
+            .last_mut()
+            .expect("root scope")
+            .entry(name.into())
+        {
+            self.operand.record(|| OperandUndo::Local(name.to_owned()));
+            slot.insert(self.current.get(name).cloned());
         }
         let binding = Binding {
             replacement,
@@ -531,24 +773,42 @@ impl LiteralExpansionIndex {
     }
 
     fn record(&mut self, name: &str, binding: Option<Binding>, at: usize) {
+        self.operand.record(|| OperandUndo::Event(name.to_owned()));
         self.events
             .entry(name.into())
             .or_default()
             .push(Event { at, binding });
     }
 
+    fn push_scope(&mut self) {
+        self.operand.record(|| OperandUndo::Enter);
+        self.scopes.push(HashMap::new());
+    }
+
     fn pop_scope(&mut self, at: usize) {
         if self.scopes.len() <= 1 {
             return;
         }
-        for (name, previous) in self.scopes.pop().expect("local scope") {
-            if let Some(binding) = &previous {
-                self.current.insert(name.clone(), binding.clone());
-            } else {
-                self.current.remove(&name);
+        let scope = self.scopes.pop().expect("local scope");
+        if matches!(self.operand, OperandFrontier::Replay(_)) {
+            for (name, previous) in &scope {
+                self.restore_local(name, previous.clone(), at);
             }
-            self.record(&name, previous, at);
+            self.operand.record(|| OperandUndo::Leave(scope));
+        } else {
+            for (name, previous) in scope {
+                self.restore_local(&name, previous, at);
+            }
         }
+    }
+
+    fn restore_local(&mut self, name: &str, previous: Option<Binding>, at: usize) {
+        if let Some(binding) = &previous {
+            self.current.insert(name.to_owned(), binding.clone());
+        } else {
+            self.current.remove(name);
+        }
+        self.record(name, previous, at);
     }
 
     fn condition_command(&mut self, name: &str, config: &Config) {
@@ -571,15 +831,6 @@ impl LiteralExpansionIndex {
             self.conditions += 1;
         }
     }
-}
-
-struct Definition<'s> {
-    name: &'s str,
-    body: Range<usize>,
-    end: usize,
-    zero_arguments: bool,
-    arguments: Option<usize>,
-    optional: bool,
 }
 
 fn changes_catcodes(name: &str) -> bool {
@@ -606,81 +857,6 @@ pub(crate) fn definition_command(name: &str) -> bool {
             | "DeclareRobustCommand"
             | "DeclareMathOperator"
     )
-}
-
-fn definition<'s>(source: &'s str, command: &str, end: usize) -> Option<Definition<'s>> {
-    let primitive = matches!(command, "def" | "gdef" | "edef" | "xdef");
-    let mut cursor = trivia_end(source, end);
-    let (name, target_end) = if !primitive && source.as_bytes().get(cursor) == Some(&b'{') {
-        let finish = syntax::balanced_end(source, cursor, b'{', b'}')?;
-        let (name, target_end) = control_token(source, trivia_end(source, cursor + 1))?;
-        (trivia_end(source, target_end) == finish - 1).then_some((name, finish))?
-    } else {
-        control_token(source, cursor)?
-    };
-    cursor = trivia_end(source, target_end);
-    let mut zero_arguments = true;
-    let mut arguments = Some(0);
-    let mut optional = false;
-    if primitive {
-        let header_end = source[cursor..].find('{')? + cursor;
-        zero_arguments = source[cursor..header_end].trim().is_empty();
-        let header = &source[cursor..header_end];
-        arguments = if zero_arguments {
-            Some(0)
-        } else {
-            let count = header.len() / 2;
-            (count <= 9
-                && header.len() == count * 2
-                && header.bytes().enumerate().all(|(at, byte)| {
-                    if at % 2 == 0 {
-                        byte == b'#'
-                    } else {
-                        usize::from(byte) == usize::from(b'1') + at / 2
-                    }
-                }))
-            .then_some(count)
-        };
-        cursor = header_end;
-    } else if command.ends_with("DocumentCommand") {
-        let finish = syntax::balanced_end(source, cursor, b'{', b'}')?;
-        zero_arguments = source[cursor + 1..finish - 1].trim().is_empty();
-        let signature = source[cursor + 1..finish - 1].trim();
-        arguments = signature
-            .bytes()
-            .all(|byte| byte == b'm')
-            .then_some(signature.len());
-        cursor = trivia_end(source, finish);
-    } else {
-        if source.as_bytes().get(cursor) == Some(&b'[') {
-            let finish = syntax::balanced_end(source, cursor, b'[', b']')?;
-            zero_arguments = source[cursor + 1..finish - 1].trim() == "0";
-            arguments = source[cursor + 1..finish - 1]
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|count| *count <= 9);
-            cursor = trivia_end(source, finish);
-            if source.as_bytes().get(cursor) == Some(&b'[') {
-                zero_arguments = false;
-                optional = true;
-                cursor = trivia_end(source, syntax::balanced_end(source, cursor, b'[', b']')?);
-            }
-        }
-        zero_arguments &= !matches!(command, "DeclareRobustCommand" | "DeclareMathOperator");
-        if matches!(command, "DeclareRobustCommand" | "DeclareMathOperator") {
-            arguments = None;
-        }
-    }
-    let finish = syntax::balanced_end(source, cursor, b'{', b'}')?;
-    Some(Definition {
-        name,
-        body: cursor + 1..finish - 1,
-        end: finish,
-        zero_arguments,
-        arguments,
-        optional,
-    })
 }
 
 fn tokenize(source: &str) -> Option<Vec<Token>> {
@@ -807,60 +983,6 @@ fn control_token(source: &str, pos: usize) -> Option<(&str, usize)> {
         }
     }
     Some((&source[pos + 1..end], end))
-}
-
-fn comment_end(source: &str, pos: usize) -> usize {
-    source[pos..]
-        .find('\n')
-        .map_or(source.len(), |end| pos + end + 1)
-}
-
-fn trivia_end(source: &str, mut pos: usize) -> usize {
-    loop {
-        while source
-            .as_bytes()
-            .get(pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            pos += 1;
-        }
-        if source.as_bytes().get(pos) == Some(&b'%') {
-            pos = comment_end(source, pos);
-        } else {
-            return pos;
-        }
-    }
-}
-
-fn environment(source: &str, pos: usize) -> Option<(String, bool, usize)> {
-    let (command, end) = syntax::command_at(source, pos)?;
-    if !matches!(command, "begin" | "end") {
-        return None;
-    }
-    let start = trivia_end(source, end);
-    let finish = syntax::balanced_end(source, start, b'{', b'}')?;
-    Some((
-        source[start + 1..finish - 1].trim().into(),
-        command == "begin",
-        finish,
-    ))
-}
-
-fn condition_operand_end(source: &str, name: &str, end: usize) -> Option<usize> {
-    let count = match name {
-        "ifx" => 2,
-        "ifdefined" | "ifprimitive" => 1,
-        _ => return None,
-    };
-    let mut pos = end;
-    for _ in 0..count {
-        pos = trivia_end(source, pos);
-        pos = control_token(source, pos).map_or_else(
-            || source[pos..].chars().next().map(|c| pos + c.len_utf8()),
-            |(_, end)| Some(end),
-        )?;
-    }
-    Some(pos)
 }
 
 fn argument_end(source: &str, pos: usize) -> Option<usize> {

@@ -1,5 +1,9 @@
-//! Align only the separators between complete, adjacent command calls.
+//! Align separators in complete, adjacent command calls.
 
+mod beamer;
+mod declarations;
+
+use crate::alignment::Consecutive;
 use crate::edit_plan::{EditOrigin, EditPlan, RuleEdits};
 use crate::parse_context::ParseContext;
 use crate::source_model::{RuleMeaning, SourceModel};
@@ -7,6 +11,7 @@ use crate::{CompiledConfig, FormatError, syntax, wrap};
 use std::ops::Range;
 
 struct Row<'source> {
+    declaration: Option<declarations::Kind>,
     name: &'source str,
     family: Option<&'static str>,
     group_key: Option<&'source str>,
@@ -18,9 +23,24 @@ struct Row<'source> {
 }
 
 impl Row<'_> {
-    fn matches(&self, other: &Self) -> bool {
-        self.indent == other.indent
-            && self.group_key == other.group_key
+    fn column(&self, index: usize) -> usize {
+        if self.declaration.is_some() {
+            self.slots[index]
+        } else {
+            index
+        }
+    }
+
+    fn matches(&self, other: &Self, mode: Consecutive) -> bool {
+        if self.indent != other.indent
+            || mode == Consecutive::SameCommand && self.name != other.name
+        {
+            return false;
+        }
+        if self.declaration.is_some() || other.declaration.is_some() {
+            return self.declaration == other.declaration;
+        }
+        self.group_key == other.group_key
             && self.signature == other.signature
             && self.slots == other.slots
             && self.cells.len() == other.cells.len()
@@ -32,12 +52,28 @@ pub fn collect_edits(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
+    if !config.config.consecutive() {
+        return Ok(RuleEdits::default());
+    }
+    let mode = config.config.alignment.consecutive;
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
-    let limit = config.config.wrap.columns;
+    let limit = config.config.layout.columns;
     let tab = config.config.indent.width.max(1);
     let mut group: Vec<Row<'_>> = Vec::new();
     let mut plan = RuleEdits::default();
+    if mode != Consecutive::Declarations
+        && config.config.beamer.enabled
+        && analysis.model().document_class() == Some("beamer")
+    {
+        let calls = super::command_rules::PackageCalls {
+            source,
+            config,
+            analysis: &analysis,
+            protected: &parsed.protected,
+        };
+        beamer::collect(&calls, parsed.controls(&analysis), &mut plan);
+    }
     let mut offset = 0usize;
     let mut all_share_family = true;
     let mut mixed_names = false;
@@ -49,8 +85,9 @@ pub fn collect_edits(
         }
         let next = row(source, line, offset, &analysis, config, &mut plan.reads);
         if !group.last().zip(next.as_ref()).is_some_and(|(last, next)| {
-            last.matches(next)
-                && ((last.name == next.name && !mixed_names)
+            last.matches(next, mode)
+                && (last.declaration.is_some()
+                    || (last.name == next.name && !mixed_names)
                     || (all_share_family && next.family.is_some() && last.family == next.family))
         }) {
             align(source, &group, limit, tab, &mut plan.edits);
@@ -107,8 +144,16 @@ fn row<'a>(
     let (control, end) = syntax::command_at(line, indent.len())?;
     let name = control.trim_end_matches('*');
     let at = offset + indent.len();
-    if syntax::is_protected(at, model.protected_ranges())
-        || config.config.protect.commands.iter().any(|n| n == name)
+    if (model.document_class() == Some("beamer")
+        && (beamer::kind(name).is_some()
+            || super::beamer::owns_content(config, name, &line[end..])))
+        || syntax::is_protected(at, model.protected_ranges())
+        || config
+            .config
+            .protect
+            .commands
+            .iter()
+            .any(|n| n == name || n == control)
         || config
             .config
             .syntax
@@ -118,88 +163,131 @@ fn row<'a>(
     {
         return None;
     }
-    if name == "let" && control == name && !config.config.syntax.commands.contains_key(name) {
-        return let_row(line, offset, indent, end);
-    }
     let row_source = RowSource {
         line,
         offset,
         indent,
         name,
     };
-    let rule = model.invocation_rule(at)?;
-    let RuleMeaning::Arguments(arguments) = &rule.meaning else {
-        return None;
-    };
-    let raw: String = arguments.slots().map(char::from).collect();
-    let spec = alignment_signature(raw)?;
-    let grammar = syntax::xparse::Signature::parse(&spec)?;
-    let spacing = grammar.alignment_slots()?;
-    let start = grammar.invocation_cursor(line, end);
-    if control.ends_with('*') && start == end {
+    let alignment = &config.config.alignment;
+    if let Some(kind) = declarations::builtin_kind(name, control, at, analysis, config) {
+        // Excluded declarations must not fall through to generic argument alignment.
+        if !alignment.declaration_groups.contains(&kind.group()) {
+            return None;
+        }
+        let row = declarations::parse(&row_source, kind, control, end, model)?;
+        if kind == declarations::Kind::Theorem && row.slots == [0, 2] {
+            // The reset counter may follow a line break or a comment.
+            let start = offset + line.len();
+            let next = crate::trivia::skip(source, start);
+            reads.push(start..source.ceil_char_boundary((next + 1).min(source.len())));
+            if source.as_bytes().get(next) == Some(&b'[') {
+                return None;
+            }
+        }
+        return Some(row);
+    }
+    if alignment.consecutive == Consecutive::Declarations {
         return None;
     }
-    let args = grammar.slot_ranges(line, start..line.len())?;
-    let tail =
-        row_source.trailing_comment(source, &grammar, start, args.last()?, spacing.len(), reads)?;
-    // A domain reader can consume different boundaries from its shorthand
-    // signature. Use only a matching interpretation of this actual call.
-    if !matches_domain_arguments(model, at, offset, &args) {
-        return None;
+    if name == "let" && control == name && !config.config.syntax.commands.contains_key(name) {
+        return let_row(line, offset, indent, end);
     }
-    if name == "DeclareSIUnit"
-        && args
-            .iter()
-            .rev()
-            .nth(1)
-            .is_some_and(|arg| line[arg.range.clone()].starts_with('\\'))
-    {
-        if rule.origin != crate::source_model::RuleOrigin::Builtin
-            || !model.invocation_context_at(at).has_package("siunitx")
-            || analysis.declared_commands().contains(name)
-            || config.config.syntax.commands.contains_key(name)
-            || config.config.arguments.rules.contains_key(name)
+    row_source.parse_arguments(source, control, end, analysis, config, reads)
+}
+
+impl<'a> RowSource<'a> {
+    fn parse_arguments(
+        self,
+        source: &str,
+        control: &str,
+        end: usize,
+        analysis: &crate::source_analysis::SourceAnalysis<'_>,
+        config: &CompiledConfig,
+        reads: &mut Vec<Range<usize>>,
+    ) -> Option<Row<'a>> {
+        let Self {
+            line,
+            offset,
+            indent,
+            name,
+        } = self;
+        let at = offset + indent.len();
+        let model = analysis.model();
+        let rule = model.invocation_rule(at)?;
+        let RuleMeaning::Arguments(arguments) = &rule.meaning else {
+            return None;
+        };
+        let raw: String = arguments.slots().map(char::from).collect();
+        let spec = alignment_signature(raw)?;
+        let grammar = syntax::xparse::Signature::parse(&spec)?;
+        let spacing = grammar.alignment_slots()?;
+        let start = grammar.invocation_cursor(line, end);
+        if control.ends_with('*') && start == end {
+            return None;
+        }
+        let args = grammar.slot_ranges(line, start..line.len())?;
+        let tail =
+            self.trailing_comment(source, &grammar, start, args.last()?, spacing.len(), reads)?;
+        // A domain reader can consume different boundaries from its shorthand
+        // signature. Use only a matching interpretation of this actual call.
+        if !matches_domain_arguments(model, at, offset, &args) {
+            return None;
+        }
+        if name == "DeclareSIUnit"
+            && args
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|arg| line[arg.range.clone()].starts_with('\\'))
+        {
+            if rule.origin != crate::source_model::RuleOrigin::Builtin
+                || !model.invocation_context_at(at).has_package("siunitx")
+                || analysis.declared_commands().contains(name)
+                || config.config.syntax.commands.contains_key(name)
+                || config.config.arguments.rules.contains_key(name)
+            {
+                return None;
+            }
+            return self.unit_row(&args, spec);
+        }
+        if matches!(name, "crefname" | "Crefname")
+            && (rule.origin != crate::source_model::RuleOrigin::Builtin
+                || !model.invocation_context_at(at).has_package("cleveref")
+                || config.config.arguments.rules.contains_key(name)
+                || analysis.declared_commands().contains(name)
+                || !tail.is_empty()
+                || !args.iter().all(|arg| {
+                    let value = &line[arg.body.clone()];
+                    !value.is_empty()
+                        && value
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\''))
+                }))
         {
             return None;
         }
-        return row_source.unit_row(&args, spec);
-    }
-    if matches!(name, "crefname" | "Crefname")
-        && (rule.origin != crate::source_model::RuleOrigin::Builtin
-            || !model.invocation_context_at(at).has_package("cleveref")
-            || config.config.arguments.rules.contains_key(name)
-            || analysis.declared_commands().contains(name)
-            || !tail.is_empty()
-            || !args.iter().all(|arg| {
-                let value = &line[arg.body.clone()];
-                !value.is_empty()
-                    && value
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '.' | '\''))
-            }))
-    {
-        return None;
-    }
-    let mut row = row_source.argument_row(
-        &args,
-        &spacing,
-        spec,
-        start,
-        grammar.boolean_slots() & 1 != 0,
-    )?;
-    if name == "definecolor"
-        && rule.origin == crate::source_model::RuleOrigin::Builtin
-        && model.invocation_context_at(at).has_package("xcolor")
-        && let [.., color_model, _] = args.as_slice()
-    {
-        let key = &line[color_model.body.clone()];
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
+        let mut row = self.argument_row(
+            &args,
+            &spacing,
+            spec,
+            start,
+            grammar.boolean_slots() & 1 != 0,
+        )?;
+        if name == "definecolor"
+            && rule.origin == crate::source_model::RuleOrigin::Builtin
+            && model.invocation_context_at(at).has_package("xcolor")
+            && let [.., color_model, _] = args.as_slice()
+        {
+            let key = &line[color_model.body.clone()];
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            row.group_key = Some(key);
         }
-        row.group_key = Some(key);
+        row.family = row_family(name, rule.origin, &row.slots, &row.gaps, tail);
+        Some(row)
     }
-    row.family = row_family(name, rule.origin, &row.slots, &row.gaps, tail);
-    Some(row)
 }
 
 struct RowSource<'a> {
@@ -259,6 +347,7 @@ impl<'a> RowSource<'a> {
         let key = options.first().map_or("", |opt| &line[opt.range.clone()]);
         let (left, right) = (unit.range.end, symbol.range.start);
         Some(Row {
+            declaration: None,
             name,
             family: None,
             group_key: Some(key),
@@ -318,6 +407,7 @@ impl<'a> RowSource<'a> {
         cells.push(&line[from..]);
 
         Some(Row {
+            declaration: None,
             name,
             family: None,
             group_key: None,
@@ -382,6 +472,7 @@ fn let_row<'a>(line: &'a str, offset: usize, indent: &'a str, end: usize) -> Opt
         return None;
     }
     Some(Row {
+        declaration: None,
         name: "let",
         group_key: None,
         family: None,
@@ -395,6 +486,9 @@ fn let_row<'a>(line: &'a str, offset: usize, indent: &'a str, end: usize) -> Opt
 
 // Measure from the actual column so embedded tabs and wide glyphs align.
 fn fitting_column_starts(rows: &[Row<'_>], limit: usize, tab: usize) -> Option<Vec<usize>> {
+    if let Some(kind) = rows.first()?.declaration {
+        return declarations::column_starts(rows, kind, limit, tab);
+    }
     let mut result = vec![0];
     let mut start = 0;
     for col in 0..rows.first()?.cells.len() {
@@ -445,9 +539,10 @@ fn align(source: &str, mut rows: &[Row<'_>], limit: usize, tab: usize, edits: &m
         }
         let (group, rest) = rows.split_at(count);
         for row in group {
-            for (col, gap) in row.gaps.iter().enumerate() {
-                let end = columns[col] + wrap::display_width(row.cells[col], columns[col], tab);
-                let spaces = columns[col + 1] - end;
+            for (index, gap) in row.gaps.iter().enumerate() {
+                let start = columns[row.column(index)];
+                let end = start + wrap::display_width(row.cells[index], start, tab);
+                let spaces = columns[row.column(index + 1)] - end;
                 if gap.len() != spaces || source[gap.clone()].contains('\t') {
                     edits.replace_from(
                         EditOrigin::ConsecutiveArguments,

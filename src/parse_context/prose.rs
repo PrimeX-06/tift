@@ -197,6 +197,7 @@ impl ParsedText {
                             .iter()
                             .enumerate()
                             .take_while(|(_, w)| w.span.start < token.span.end)
+                            .filter(|(_, window)| !window.drawing)
                         {
                             let span = token.span.start.max(window.span.start).max(operand_end)
                                 ..token.span.end.min(window.span.end);
@@ -246,7 +247,11 @@ impl ParseContext<'_> {
         else {
             return false;
         };
-        if model.has_errors() {
+        if model.has_errors()
+            || model.document().has_inherited_characters()
+            || model.document().custom_superscript()
+            || document.custom_superscript()
+        {
             return false;
         }
         if parsed.can_project_comment(document, change, self.config)
@@ -254,6 +259,13 @@ impl ParseContext<'_> {
         {
             self.project_inert_text(document, change);
             return true;
+        }
+        let affected = |text: &str, span: &Range<usize>| {
+            text[syntax::line_start(text, span.start)..syntax::line_end(text, span.end)]
+                .contains("^^")
+        };
+        if affected(&parsed.document, &change.old) || affected(document, &change.new) {
+            return false;
         }
         let old = &parsed.document.as_str()[change.old.clone()];
         let new = &document.as_str()[change.new.clone()];
@@ -311,11 +323,6 @@ impl ParseContext<'_> {
     fn project_inert_text(&mut self, document: &SourceDocument, change: &SourceChange) {
         let parsed = self.parsed.as_mut().expect("validated reader");
         let updated = parsed.project_model(document, change);
-        parsed.protected.clear();
-        parsed
-            .protected
-            .extend_from_slice(updated.protected_ranges());
-        parsed.metadata = Rc::new(AnalysisMemo::with_model(updated));
         for token in parsed.tokens.iter_mut().flatten() {
             change.project(&mut token.span);
         }
@@ -330,9 +337,11 @@ impl ParseContext<'_> {
         for checkpoint in parsed.text_readers.get_mut().into_iter().flatten() {
             change.project(&mut checkpoint.span);
         }
-        parsed.document = document.clone();
-        parsed.environment_ranges.take();
-        parsed.expl3_protected = None;
+        parsed.publish_model(
+            document.clone(),
+            updated,
+            super::Projection::StableTokenOrder,
+        );
     }
 
     /// Reparse a complete plain group when its delimiters stay outside the
@@ -570,14 +579,10 @@ impl ParseContext<'_> {
             }
         }
         blocks.splice(children, local_blocks);
-        parsed.protected.clear();
-        parsed
-            .protected
-            .extend_from_slice(updated.protected_ranges());
-        parsed.document = updated.document().clone();
-        parsed.metadata = Rc::new(AnalysisMemo::with_model(updated));
-        parsed.text_readers.take();
-        parsed.environment_ranges.take();
-        parsed.expl3_protected = None;
+        parsed.publish_model(
+            updated.document().clone(),
+            updated,
+            super::Projection::SplicedTokens,
+        );
     }
 }

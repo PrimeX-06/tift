@@ -972,7 +972,7 @@ pub fn source_declaration(source: &str, command: &str, end: usize) -> Option<Ver
             Some(VerbatimDeclaration {
                 names: vec![name.into(), format!("{name}*")],
                 end: cursor,
-                terminator: VerbatimTerminator::AnyPosition,
+                terminator: VerbatimTerminator::IndentedLine,
             })
         }
         // codehigh.sty creates each starred or unstarred name separately.

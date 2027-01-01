@@ -95,7 +95,7 @@ pub fn preamble_edits(
         if mode == ColumnSpecLayout::Auto
             && !source[line..body.end]
                 .lines()
-                .any(|line| UnicodeWidthStr::width(line) > config.config.wrap.columns)
+                .any(|line| UnicodeWidthStr::width(line) > config.config.layout.columns)
         {
             continue;
         }

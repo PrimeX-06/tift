@@ -33,6 +33,20 @@ struct Slot {
     skip_space: bool,
 }
 
+impl Slot {
+    fn compact(&self) -> Option<char> {
+        match &self.kind {
+            Kind::Mandatory => Some('m'),
+            Kind::Optional {
+                open,
+                close,
+                required: false,
+            } if open == "[" && close == "]" && self.skip_space => Some('o'),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Slots {
     Static(&'static [Slot]),
@@ -432,6 +446,13 @@ impl Signature {
             .collect()
     }
 
+    pub(crate) fn is_verbatim_slot(&self, index: usize) -> bool {
+        self.slots
+            .as_slice()
+            .get(index)
+            .is_some_and(|slot| matches!(slot.kind, Kind::Verbatim))
+    }
+
     pub(crate) fn boolean_slots(&self) -> u16 {
         self.slots
             .as_slice()
@@ -450,7 +471,7 @@ impl Signature {
         }
         for slot in self.slots.as_slice() {
             match &slot.kind {
-                Kind::Primitive(_) | Kind::Until(_) => return end - 1,
+                Kind::Primitive(_) | Kind::Until(_) | Kind::Verbatim => return end - 1,
                 Kind::Token(token) if token == "*" => return end - 1,
                 Kind::Optional {
                     open,
@@ -504,19 +525,27 @@ impl Signature {
 
     /// Retain compact signatures for existing m/o/O declaration consumers.
     pub(crate) fn compact(&self) -> Option<String> {
-        self.slots
-            .as_slice()
+        self.slots.as_slice().iter().map(Slot::compact).collect()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.as_slice().is_empty()
+    }
+
+    pub(super) fn checkpoint_slots(&self) -> Option<impl Iterator<Item = u8> + '_> {
+        let slots = self.slots.as_slice();
+        slots
             .iter()
-            .map(|slot| match &slot.kind {
-                Kind::Mandatory => Some('m'),
-                Kind::Optional {
-                    open,
-                    close,
-                    required: false,
-                } if open == "[" && close == "]" && slot.skip_space => Some('o'),
-                _ => None,
+            .all(|slot| slot.skip_space && slot.compact().is_some())
+            .then(|| {
+                slots.iter().map(|slot| {
+                    if matches!(slot.kind, Kind::Mandatory) {
+                        b'm'
+                    } else {
+                        b'o'
+                    }
+                })
             })
-            .collect()
     }
 
     pub(crate) fn ranges(&self, source: &str, body: Range<usize>) -> Option<Vec<Range<usize>>> {
@@ -876,6 +905,9 @@ fn delimited_end(
     close: &str,
 ) -> Option<usize> {
     let mut cursor = start + open.len();
+    if super::no_closing_bracket(source, cursor, close) {
+        return None;
+    }
     let mut depth = 1;
     while cursor < limit {
         if source.as_bytes()[cursor] == b'%' {
@@ -977,7 +1009,7 @@ fn literal_end(source: &str, start: usize, limit: usize, delimiter: &str) -> Opt
     if delimiter.is_empty() {
         return Some(start);
     }
-    if delimiter == "]" && super::no_closing_bracket(source, start) {
+    if delimiter == "]" && super::no_closing_bracket(source, start, delimiter) {
         return None;
     }
     let mut cursor = start;

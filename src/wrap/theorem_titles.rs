@@ -21,7 +21,7 @@ pub(super) fn collect<'s>(
     for env in blocks.iter().filter(|b| b.kind == BlockKind::Environment) {
         let at = env.begin.start;
         let name = env.name.as_str();
-        if !model.amsthm_theorem_at(at)
+        if !model.standard_theorem_at(at)
             || !model.invocation_context_at(at).has_package("amsthm")
             || (config
                 .config
@@ -68,7 +68,7 @@ pub(super) fn collect<'s>(
         }
         let header = &source[syntax::line_start(source, at)..close];
         if header.lines().any(|line| {
-            display_width(line, 0, config.config.indent.width) > config.config.wrap.columns
+            display_width(line, 0, config.config.indent.width) > config.config.layout.columns
         }) {
             arguments.push((NOTE, open + 1..close - 1));
         }

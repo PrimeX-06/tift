@@ -37,6 +37,7 @@ struct MathInvocation {
 #[derive(Default)]
 pub struct MathModes {
     pub regions: Vec<MathRegion>,
+    pub(super) beamer: bool,
     pub declared: HashSet<String>,
     source_overrides: HashSet<usize>,
     pub(super) relation_joins: HashSet<usize>,
@@ -179,9 +180,20 @@ impl MathModes {
         };
         let mut result = Self {
             declared: analysis.declared_commands().clone(),
+            beamer: analysis.model().document_class() == Some("beamer")
+                || analysis
+                    .model()
+                    .invocation_context_at(source.len())
+                    .has_package("beamerarticle"),
             ..Self::default()
         };
-        result.collect_blocks(source, config, blocks, protected);
+        result.collect_blocks(
+            source,
+            config,
+            blocks,
+            protected,
+            analysis.declared_environments(),
+        );
         result.collect_invocations(source, config, analysis.model(), tokens);
         result.index_environments();
         Ok(result)
@@ -196,6 +208,7 @@ impl MathModes {
         config: &CompiledConfig,
         blocks: &[SharedBlock],
         protected: &[Range<usize>],
+        declared_environments: &HashSet<String>,
     ) {
         let mut calc_openings = HashSet::new();
         for path in blocks.iter().filter(|block| {
@@ -265,6 +278,7 @@ impl MathModes {
                     .environment_arguments
                     .contains_key(block.name.as_str())
                 && is_math_environment(&block.name)
+                && !declared_environments.contains(block.name.as_str())
                 && block.name != "tikzcd";
             if special || environment {
                 let mut body = block.body.clone();
@@ -273,8 +287,8 @@ impl MathModes {
                         .or_else(|| math::header_signature(&block.name))
                         .or_else(|| match block.name.trim_end_matches('*') {
                             "array" | "subarray" | "alignedat" => Some("om"),
-                            "alignat" => Some("m"),
-                            "aligned" | "gathered" => Some("o"),
+                            _ if math::alignat_environment(&block.name) => Some("m"),
+                            "aligned" | "gathered" => Some("a"),
                             _ => None,
                         });
                     if let Some(signature) = signature {
@@ -423,35 +437,16 @@ impl MathModes {
 }
 
 pub fn is_math_environment(name: &str) -> bool {
-    math::is_math_environment(name)
+    math::core_environment(name)
+        || math::is_math_environment(name)
         || matches!(name, "empheq" | "numcases" | "subnumcases")
-        || crate::config::matrix_environment(name)
-        || matches!(
-            name.trim_end_matches('*'),
-            "math"
-                | "displaymath"
-                | "equation"
-                | "align"
-                | "alignat"
-                | "aligned"
-                | "alignedat"
-                | "flalign"
-                | "gather"
-                | "gathered"
-                | "multline"
-                | "multlined"
-                | "split"
-                | "eqnarray"
-                | "array"
-                | "subarray"
-                | "cases"
-        )
 }
 
 pub fn command_signature(name: &str) -> Option<math::Signature> {
-    if let Some(signature) = math::command(name) {
-        return Some(signature);
-    }
+    math::command(name).or_else(|| core_command_signature(name))
+}
+
+pub(super) fn core_command_signature(name: &str) -> Option<math::Signature> {
     let (shape, domains) = match name.trim_end_matches('*') {
         "frac" | "dfrac" | "tfrac" | "binom" | "dbinom" | "tbinom" | "overset" | "underset"
         | "stackrel" => ("mm", "MM"),
@@ -467,7 +462,7 @@ pub fn command_signature(name: &str) -> Option<math::Signature> {
         | "underleftarrow" | "vphantom" | "hphantom" | "phantom" | "smash" => ("m", "I"),
         "text" | "textrm" | "textsf" | "texttt" | "textnormal" | "textbf" | "textit" | "textmd"
         | "textup" | "textsl" | "emph" | "mbox" | "hbox" | "operatorname" | "label" | "tag"
-        | "ref" | "eqref" | "hspace" | "vspace" | "kern" | "mkern" => ("m", "U"),
+        | "ref" | "eqref" | "hspace" | "mspace" | "vspace" | "kern" | "mkern" => ("m", "U"),
         "qopname" => ("mmm", "UUU"),
         "sideset" => ("mmm", "MMM"),
         _ => return None,

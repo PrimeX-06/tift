@@ -1,5 +1,3 @@
-//! Math font declarations and symbol alphabets.
-
 specifications! {
     // bm: optional math version, target control sequence, and stored symbol.
     "DeclareBoldMathCommand" => ("omm", "UUU", "omm"),
@@ -23,7 +21,6 @@ specifications! {
     "DeclareMathVersion" => ("m", "U", "m"),
     // unicode-math changes the mathematical operator alphabet by name.
     "setoperatorfont" => ("m", "U", "m"),
-    // isomath math alphabets and semantic vector/matrix/tensor wrappers.
     "mathbfit" | "mathsfit" | "mathsfbfit" | "vectorsym" | "matrixsym" | "tensorsym"
         => ("m", "M", ""),
     "mathbold" | "EuScript" | "EuFrak" | "CMcal" => ("m", "M", ""),

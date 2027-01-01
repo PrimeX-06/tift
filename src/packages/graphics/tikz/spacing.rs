@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::{Block, BlockName, expressions, statement};
 use crate::edit_plan::RuleEdits;
 use crate::parse_context::ParseContext;
-use crate::syntax::{self, BlockKind, TokenKind};
+use crate::syntax::{self, BlockKind};
 use crate::{CompiledConfig, FileKind, FormatError, tikz_scan, trivia};
 
 struct Drawing<'a> {
@@ -31,6 +31,7 @@ struct Layout<'a> {
     changes: BTreeMap<usize, (usize, String)>,
     previous_curve: Option<(usize, usize, usize)>,
     drawings: Vec<Drawing<'a>>,
+    spacing: bool,
     align: bool,
     wrap_width: Option<usize>,
     newline: &'static str,
@@ -38,6 +39,7 @@ struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     fn new(source: &'a str, protected: &'a [Range<usize>], config: &CompiledConfig) -> Self {
+        let spacing = config.config.tikz_spacing();
         Self {
             source,
             protected,
@@ -45,14 +47,16 @@ impl<'a> Layout<'a> {
             changes: BTreeMap::new(),
             previous_curve: None,
             drawings: Vec::new(),
-            align: config.config.alignment.enabled,
-            wrap_width: matches!(
-                config.config.wrap.mode,
-                crate::wrap::WrapMode::Wrap
-                    | crate::wrap::WrapMode::Stable
-                    | crate::wrap::WrapMode::Rewrap
-            )
-            .then_some(config.config.wrap.columns),
+            spacing,
+            align: config.config.tikz_alignment(),
+            wrap_width: (spacing
+                && matches!(
+                    config.config.wrap.mode,
+                    crate::wrap::WrapMode::Wrap
+                        | crate::wrap::WrapMode::Stable
+                        | crate::wrap::WrapMode::Rewrap
+                ))
+            .then_some(config.config.tikz_columns()),
             newline: crate::layout::preferred_ending(source, config),
         }
     }
@@ -83,25 +87,79 @@ impl<'a> Layout<'a> {
 
     fn gap(&mut self, start: usize, pos: usize, anchor: Option<usize>) {
         let gap = &self.source[start..pos];
-        if let Some(column) = anchor
+        if self.align
+            && let Some(column) = anchor
             && let Some(nl) = gap.rfind('\n')
         {
             self.replace(start + nl + 1..pos, " ".repeat(column));
-        } else if gap != " " && !gap.contains(['\n', '\r']) {
+        } else if self.spacing && gap != " " && !gap.contains(['\n', '\r']) {
             self.replace(start..pos, " ".into());
         }
     }
 
     fn expression(&mut self, body: Range<usize>, calc: bool) {
-        if !syntax::overlaps(&body, self.protected)
+        if self.spacing
+            && !syntax::overlaps(&body, self.protected)
             && let Some(text) = expressions::format_expression(&self.source[body.clone()], calc)
         {
             self.replace(body, text);
         }
     }
 
+    fn key_spaces(&mut self, body: Range<usize>) {
+        let list = &self.source[body.clone()];
+        if !self.spacing || !list.contains("  ") && !list.contains('\t') {
+            return;
+        }
+        for entry in crate::packages::keys::definition_entries(list) {
+            let raw = list[entry.clone()].trim_end_matches(',');
+            let key = raw.split_once('=').map_or(raw, |(name, _)| name).trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b" \t/-_.".contains(&byte))
+                || !(key.contains("  ") || key.contains('\t'))
+            {
+                continue;
+            }
+            let start = body.start + entry.start + raw.len() - raw.trim_start().len();
+            let span = start..start + key.len();
+            if !syntax::overlaps(&span, self.protected) {
+                self.replace(
+                    span,
+                    key.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+                );
+            }
+        }
+    }
+
+    fn plot_keys(&mut self, name: &str, end: usize) {
+        let mut open = trivia::skip(self.source, end);
+        if name == "addplot" {
+            for suffix in b"3+" {
+                if self.source.as_bytes().get(open) == Some(suffix) {
+                    open = trivia::skip(self.source, open + 1);
+                }
+            }
+        }
+        let (left, right) = if name == "pgfplotsset" {
+            (b'{', b'}')
+        } else {
+            (b'[', b']')
+        };
+        if self.source.as_bytes().get(open) == Some(&left)
+            && !syntax::is_protected(open, self.protected)
+            && let Some(close) = syntax::balanced_end(self.source, open, left, right)
+        {
+            self.key_spaces(open + 1..close - 1);
+        }
+    }
+
     fn options(&mut self, body: Range<usize>, depth: usize) {
         let list = &self.source[body.clone()];
+        if depth == 0 && !list.contains(['"', '%']) {
+            self.key_spaces(body.clone());
+        }
         if depth >= 32 || list.contains(['"', '%']) || !list.contains(',') {
             return;
         }
@@ -117,9 +175,15 @@ impl<'a> Layout<'a> {
             let pos = start + content.len() - field.len();
             if entry.start == 0 {
                 if !self.source[start..pos].contains('\n')
-                    && (list.contains('\n') || self.wrap_width.is_some())
+                    && (self.align && list.contains('\n') || self.wrap_width.is_some())
                 {
-                    first = Some(self.column(pos));
+                    first = Some(if self.align {
+                        self.column(pos)
+                    } else {
+                        let line = &self.source[syntax::line_start(self.source, pos)..pos];
+                        let indent = &line[..line.len() - line.trim_start().len()];
+                        crate::wrap::display_width(indent, 0, self.tab) + self.tab
+                    });
                 }
             } else if depth > 0 || !syntax::is_protected(pos, self.protected) {
                 self.gap(start, pos, first);
@@ -202,7 +266,7 @@ impl<'a> Layout<'a> {
             let expand = match arguments.mode {
                 crate::argument_layout::ArgumentsMode::Expand => true,
                 crate::argument_layout::ArgumentsMode::Auto => {
-                    crate::wrap::display_width(line, 0, self.tab) > config.config.wrap.columns
+                    crate::wrap::display_width(line, 0, self.tab) > config.config.tikz_columns()
                 }
                 crate::argument_layout::ArgumentsMode::Preserve => false,
             };
@@ -217,6 +281,17 @@ impl<'a> Layout<'a> {
         }
     }
 
+    // Alignment without spacing must keep the existing gap, including tabs.
+    fn pad(&mut self, gap: Range<usize>, extra: usize) {
+        if self.spacing {
+            self.replace(gap, " ".repeat(extra + 1));
+        } else if extra > 0 {
+            let mut text = self.source[gap.clone()].to_owned();
+            text.extend(std::iter::repeat_n(' ', extra));
+            self.replace(gap, text);
+        }
+    }
+
     // Pad the same field only on consecutive rows of the same path.
     fn align_rows(&mut self, fields: &[Range<usize>]) {
         for rows in fields.chunk_by(|a, b| self.source[a.end..b.start].matches('\n').count() == 1) {
@@ -225,10 +300,7 @@ impl<'a> Layout<'a> {
             }
             let target = rows.iter().map(|gap| self.column(gap.end)).max().unwrap();
             for gap in rows {
-                let width = target - self.column(gap.end) + 1;
-                if width > 1 {
-                    self.replace(gap.clone(), " ".repeat(width));
-                }
+                self.pad(gap.clone(), target - self.column(gap.end));
             }
         }
     }
@@ -338,10 +410,10 @@ impl<'a> Layout<'a> {
         for group in drawings.chunk_by(|first, next| {
             first.name == next.name
                 && first.operation() == next.operation()
-                && first.end <= next.command
                 && !loop_ends.contains(&first.end)
-                && source[first.end..next.command].trim().is_empty()
-                && source[first.end..next.command].matches('\n').count() == 1
+                && source
+                    .get(first.end..next.command)
+                    .is_some_and(|gap| gap.trim().is_empty() && gap.matches('\n').count() == 1)
         }) {
             self.align_fields(group, 0);
         }
@@ -365,7 +437,7 @@ impl<'a> Layout<'a> {
                 continue;
             }
             for (row, column) in group.iter().zip(columns) {
-                self.replace(row.fields[index].1.clone(), " ".repeat(target - column + 1));
+                self.pad(row.fields[index].1.clone(), target - column);
             }
             self.align_fields(group, index + 1);
         }
@@ -373,7 +445,7 @@ impl<'a> Layout<'a> {
 
     fn coordinate(&mut self, body: Range<usize>) {
         let text = &self.source[body.clone()];
-        if !text.contains(',') || syntax::overlaps(&body, self.protected) {
+        if !self.spacing || !text.contains(',') || syntax::overlaps(&body, self.protected) {
             return;
         }
         let mut components = text.split(',');
@@ -404,7 +476,8 @@ impl<'a> Layout<'a> {
 
     fn loop_list(&mut self, list: Range<usize>) {
         let source = self.source;
-        if !source[list.clone()].starts_with('{')
+        if !self.spacing
+            || !source[list.clone()].starts_with('{')
             || source[list.clone()].contains(['%', '#'])
             || syntax::overlaps(&list, self.protected)
         {
@@ -647,7 +720,7 @@ impl<'a> Layout<'a> {
                 "edge" | "to" => edge,
                 _ => None,
             };
-            if multiline && !gap.contains(['%', '\n']) {
+            if self.align && multiline && !gap.contains(['%', '\n']) {
                 match kind {
                     "node" => nodes.push(start..cursor),
                     "text" if in_node => labels.push(start..cursor),
@@ -656,7 +729,8 @@ impl<'a> Layout<'a> {
                     _ => (),
                 }
             }
-            if multiline
+            if self.align
+                && multiline
                 && kind == "point"
                 && origin.is_none()
                 && matches!(previous, "command" | "options")
@@ -680,7 +754,7 @@ impl<'a> Layout<'a> {
                 && origin == Some(point)
                 && self.column(cursor) < target
             {
-                self.replace(start..cursor, " ".repeat(target - self.column(cursor) + 1));
+                self.pad(start..cursor, target - self.column(cursor));
             }
             match kind {
                 "node" => in_node = true,
@@ -751,7 +825,9 @@ impl<'a> Layout<'a> {
         self.align_rows(&labels);
         self.align_rows(&conjunctions);
         self.align_rows(&endings);
-        if let (Some(point), Some(dots)) = (origin, curve) {
+        if self.align
+            && let (Some(point), Some(dots)) = (origin, curve)
+        {
             self.previous_curve = Some((body.end + 1, point, dots));
         }
     }
@@ -765,13 +841,14 @@ pub(super) fn over_width<N: BlockName>(
     config: &CompiledConfig,
     protected: &[Range<usize>],
 ) -> bool {
+    let columns = config.config.tikz_columns();
     let exceeds = |text: &str| {
         text.lines().any(|line| {
-            unicode_width::UnicodeWidthStr::width(line.trim_start()) > config.config.wrap.columns
+            crate::wrap::display_width(line.trim_start(), 0, config.config.indent.width) > columns
         })
     };
     let original = &source[block.begin.start..block.end.end];
-    if !config.config.whitespace.tikz {
+    if block.name == "addplot" || !config.config.tikz_spacing() && !config.config.tikz_alignment() {
         return exceeds(original);
     }
     let mut layout = Layout::new(source, protected, config);
@@ -791,87 +868,130 @@ pub(super) fn over_width<N: BlockName>(
     exceeds(&text)
 }
 
+enum DrawingHeader {
+    Loop(usize),
+    Environment(usize, usize),
+}
+
+#[derive(Default)]
+pub struct DrawingFacts {
+    headers: Vec<DrawingHeader>,
+    pictures: Vec<Range<usize>>,
+    paths: Vec<(usize, Range<usize>)>,
+    loop_ends: HashSet<usize>,
+}
+
+impl DrawingFacts {
+    pub(crate) fn collect(
+        source: &str,
+        blocks: &[syntax::SharedBlock],
+        config: &CompiledConfig,
+        analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    ) -> Self {
+        let mut facts = Self::default();
+        let envs = analysis.declared_environments();
+        let declared = analysis.declared_commands();
+        for (index, block) in blocks.iter().enumerate() {
+            let name = block.name.as_str();
+            match block.kind {
+                BlockKind::Environment
+                    if !envs.contains(name)
+                        && !config
+                            .config
+                            .syntax
+                            .environment_arguments
+                            .contains_key(name) =>
+                {
+                    if tikz_scan::environment(name) {
+                        facts.pictures.push(block.body.clone());
+                    }
+                    if (matches!(name, "tikzpicture" | "scope")
+                        || crate::packages::pgfplots_options::plot_environment(name)
+                            && analysis
+                                .model()
+                                .invocation_context_at(block.begin.start)
+                                .has_package("pgfplots"))
+                        && let Some(offset) = source[block.begin.clone()].find('}')
+                    {
+                        facts.headers.push(DrawingHeader::Environment(
+                            index,
+                            block.begin.start + offset + 1,
+                        ));
+                    }
+                }
+                BlockKind::Command if name == "tikz" && !declared.contains(name) => {
+                    facts.pictures.push(block.body.clone());
+                }
+                BlockKind::Loop if name == "foreach" => {
+                    facts.headers.push(DrawingHeader::Loop(index));
+                    if block.end.is_empty() {
+                        facts.loop_ends.insert(block.body.end);
+                    }
+                }
+                BlockKind::TikzPath
+                    if !block.begin.is_empty()
+                        && (tikz_scan::path_command(name) || name == "tikz-inline")
+                        && name != "addplot" =>
+                {
+                    facts
+                        .paths
+                        .push((block.begin.start, block.begin.end..block.end.start));
+                }
+                _ => {}
+            }
+        }
+        crate::ranges::merge_ranges(&mut facts.pictures);
+        facts.paths.sort_unstable_by_key(|(pos, _)| *pos);
+        facts
+    }
+}
+
 pub fn spacing_edits(
     source: &str,
     kind: FileKind,
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
-    let mut plan = super::graphs::spacing_edits(source, config, parsing)?;
+    if !config.config.tikz_spacing() && !config.config.tikz_alignment() {
+        return Ok(RuleEdits::default());
+    }
     let parsed = parsing.snapshot(source, true, true)?;
     let analysis = parsed.analysis(&config.config);
     let declared = analysis.declared_commands();
-    let envs = analysis.declared_environments();
+    let facts = parsed.drawings(config);
+    let blocks = parsed.blocks.as_deref().expect("drawing structure");
+    let mut graph = super::graphs::GraphReader::new(source, config, &analysis, &parsed.protected);
     let mut layout = Layout::new(source, &parsed.protected, config);
-    let mut paths = Vec::new();
-    let mut loop_ends = HashSet::new();
-    let blocks = parsed.blocks.as_deref().expect("parsed structure");
-    let mut pictures = Vec::new();
-    if source.contains(r"\foreach") {
-        for block in blocks {
-            let name = block.name.as_str();
-            if block.kind == BlockKind::Environment
-                && tikz_scan::environment(name)
-                && !envs.contains(name)
-                && !config
-                    .config
-                    .syntax
-                    .environment_arguments
-                    .contains_key(name)
-                || block.kind == BlockKind::Command && name == "tikz" && !declared.contains(name)
-            {
-                pictures.push(block.body.clone());
-            }
-        }
-        crate::ranges::merge_ranges(&mut pictures);
-    }
-    for block in blocks {
-        let name = block.name.as_str();
-        if block.kind == BlockKind::Loop && name == "foreach" {
-            if block.end.is_empty() {
-                loop_ends.insert(block.body.end);
-            }
-            if (kind == FileKind::Tikz || syntax::is_protected(block.begin.start, &pictures))
-                && let Some((_, list)) = crate::packages::foreach::path_header(
-                    source,
-                    block.begin.start + r"\foreach".len(),
-                    block.begin.end,
-                    &parsed.protected,
-                )
-            {
-                layout.loop_list(list.clone());
-                if !block.end.is_empty() && !source[list.end..block.body.start - 1].contains('%') {
-                    layout.gap(list.end, block.body.start - 1, None);
+    for header in &facts.headers {
+        let block = match *header {
+            DrawingHeader::Loop(index) => &blocks[index],
+            DrawingHeader::Environment(index, end) => {
+                let name = blocks[index].name.as_str();
+                if crate::packages::pgfplots_options::plot_environment(name) {
+                    layout.plot_keys(name, end);
+                } else {
+                    layout.command(name, end, config);
                 }
+                continue;
+            }
+        };
+        if (kind == FileKind::Tikz || syntax::is_protected(block.begin.start, &facts.pictures))
+            && let Some((_, list)) = crate::packages::foreach::path_header(
+                source,
+                block.begin.start + r"\foreach".len(),
+                block.begin.end,
+                &parsed.protected,
+            )
+        {
+            layout.loop_list(list.clone());
+            if !block.end.is_empty() && !source[list.end..block.body.start - 1].contains('%') {
+                layout.gap(list.end, block.body.start - 1, None);
             }
         }
-        if block.kind == BlockKind::Environment
-            && matches!(name, "tikzpicture" | "scope")
-            && !envs.contains(name)
-            && !config
-                .config
-                .syntax
-                .environment_arguments
-                .contains_key(name)
-            && let Some(offset) = source[block.begin.clone()].find('}')
-        {
-            layout.command(name, block.begin.start + offset + 1, config);
-        }
-        if block.kind == BlockKind::TikzPath
-            && !block.begin.is_empty()
-            && (tikz_scan::path_command(name) || name == "tikz-inline")
-            && name != "addplot"
-        {
-            paths.push((block.begin.start, block.begin.end..block.end.start));
-        }
     }
-    paths.sort_unstable_by_key(|(pos, _)| *pos);
     let mut through = 0;
-    let mut paths = paths.into_iter().peekable();
-    for token in parsed.tokens.as_deref().expect("parsed tokens") {
-        if token.kind != TokenKind::Command {
-            continue;
-        }
+    let mut paths = facts.paths.iter().cloned().peekable();
+    for token in parsed.commands() {
         let pos = token.span.start;
         let Some((name, end)) = syntax::command_at(source, pos) else {
             continue;
@@ -881,6 +1001,15 @@ pub fn spacing_edits(
             || syntax::is_protected(pos, &parsed.protected)
         {
             continue;
+        }
+        graph.observe(pos, name, end);
+        if matches!(name, "addplot" | "pgfplotsset")
+            && analysis
+                .model()
+                .invocation_context_at(pos)
+                .has_package("pgfplots")
+        {
+            layout.plot_keys(name, end);
         }
         if name == "tikz" || name == "tikzset" || name.starts_with("pgfmath") {
             layout.command(name, end, config);
@@ -908,7 +1037,8 @@ pub fn spacing_edits(
             layout.path(end..through - 1, 0);
         }
     }
-    layout.align_drawings(&loop_ends);
+    layout.align_drawings(&facts.loop_ends);
+    let mut plan = graph.plan;
     for (start, (end, value)) in layout.changes {
         plan.edits.replace(start..end, value);
     }

@@ -239,7 +239,11 @@ pub fn render_matrix(
 ) -> Option<String> {
     let settings = &config.config.alignment;
     let unit = config.config.indent.unit("environment", name);
-    let rows = xy_rows(&source[literal.start + 1..literal.end - 1])?;
+    let body = &source[literal.start + 1..literal.end - 1];
+    if config.config.syntax.may_translate_fragment(body) {
+        return None;
+    }
+    let rows = xy_rows(body)?;
     let mut widths = vec![0; rows.iter().map(Vec::len).max().unwrap_or(0)];
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {

@@ -148,7 +148,6 @@ fn indent_group(
 }
 
 pub(super) fn eligible(
-    source: &str,
     token: &crate::lexical_index::SourceToken,
     name: &str,
     options: &Settings,
@@ -166,7 +165,7 @@ pub(super) fn eligible(
             .model()
             .invocation_rule(at)
             .is_some_and(|rule| rule.origin != RuleOrigin::Builtin)
-        || source.contains("^^")
+        || analysis.has_translation_risk()
     {
         return false;
     }
@@ -182,19 +181,20 @@ pub(super) fn eligible(
 pub fn namespace_indent_ranges(
     source: &str,
     config: &CompiledConfig,
-    protected: &[Range<usize>],
+    parsed: &crate::parse_context::ParsedText,
     analysis: &SourceAnalysis<'_>,
 ) -> Vec<Range<usize>> {
+    let protected = &parsed.protected;
     let Some(options) = settings("pgfkeys", config) else {
         return Vec::new();
     };
     let mut output: Vec<Range<usize>> = Vec::new();
-    for token in analysis.model().tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    for crate::parse_context::Control {
+        token, name, end, ..
+    } in parsed.controls(analysis)
+    {
         if protected_at(token.span.start, protected).is_some()
-            || !eligible(source, token, name, &options, config, analysis)
+            || !eligible(token, name, &options, config, analysis)
         {
             continue;
         }

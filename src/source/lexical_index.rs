@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Deref, Range};
+use std::sync::Arc;
 
 use crate::source_document::SourceDocument;
 use crate::syntax;
@@ -39,12 +40,276 @@ pub struct SourceToken {
     pub span: Range<usize>,
 }
 
+const PAGE: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct LocalToken {
+    start: u16,
+    len: u8,
+    kind: SourceTokenKind,
+}
+
+impl LocalToken {
+    fn expand(self, origin: usize) -> SourceToken {
+        let start = origin + usize::from(self.start);
+        SourceToken {
+            kind: self.kind,
+            span: start..start + usize::from(self.len),
+        }
+    }
+}
+
+enum TokenPage {
+    Local {
+        origin: usize,
+        entries: Vec<LocalToken>,
+    },
+    Wide(Vec<SourceToken>),
+}
+
+impl TokenPage {
+    const fn bytes(&self) -> usize {
+        match self {
+            Self::Local { entries, .. } => entries.capacity() * size_of::<LocalToken>(),
+            Self::Wide(entries) => entries.capacity() * size_of::<SourceToken>(),
+        }
+    }
+
+    fn at(&self, index: usize) -> SourceToken {
+        match self {
+            Self::Local { origin, entries } => entries[index].expand(*origin),
+            Self::Wide(entries) => entries[index].clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TokenPages {
+    pages: std::collections::VecDeque<TokenPage>,
+    head: usize,
+    len: usize,
+    bytes: usize,
+    pub(crate) work: TokenStorageWork,
+}
+
+impl TokenPages {
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.bytes + self.pages.capacity() * size_of::<TokenPage>()
+    }
+
+    fn at(&self, index: usize) -> SourceToken {
+        let position = self.head + index;
+        self.pages[position / PAGE].at(position % PAGE)
+    }
+
+    pub(crate) fn push(&mut self, token: &SourceToken) {
+        if self.head + self.len == self.pages.len() * PAGE {
+            let page = TokenPage::Local {
+                origin: token.span.start,
+                entries: Vec::with_capacity(PAGE),
+            };
+            self.bytes += page.bytes();
+            self.pages.push_back(page);
+            self.work.resizes += 1;
+            self.work.resize_bound = self.work.resize_bound.max(self.capacity_bytes());
+        }
+        let page = self.pages.back_mut().expect("allocated token page");
+        self.len += 1;
+        match page {
+            TokenPage::Wide(entries) => entries.push(token.clone()),
+            TokenPage::Local { origin, entries } => {
+                if let Some(start) = token
+                    .span
+                    .start
+                    .checked_sub(*origin)
+                    .and_then(|offset| u16::try_from(offset).ok())
+                    && let Ok(len) = u8::try_from(token.span.len())
+                {
+                    entries.push(LocalToken {
+                        start,
+                        len,
+                        kind: token.kind,
+                    });
+                    return;
+                }
+                let mut wide = Vec::with_capacity(PAGE);
+                wide.extend(entries.iter().map(|entry| entry.expand(*origin)));
+                wide.push(token.clone());
+                let old_bytes = entries.capacity() * size_of::<LocalToken>();
+                self.work.resizes += 1;
+                self.work.relocations += usize::from(!entries.is_empty());
+                self.work.copied_bytes += entries.len() * size_of::<SourceToken>();
+                *page = TokenPage::Wide(wide);
+                self.bytes = self.bytes - old_bytes + page.bytes();
+                self.work.resize_bound = self
+                    .work
+                    .resize_bound
+                    .max(self.capacity_bytes() + old_bytes);
+            }
+        }
+    }
+
+    pub(crate) fn retire(&mut self, count: usize) {
+        self.len -= count;
+        self.head += count;
+        for page in self.pages.drain(..self.head / PAGE) {
+            self.bytes -= page.bytes();
+            self.work.retired_bytes += page.bytes();
+        }
+        self.head %= PAGE;
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = len;
+        let end = self.head + len;
+        for page in self.pages.drain(end.div_ceil(PAGE)..) {
+            self.bytes -= page.bytes();
+        }
+        let remain = end % PAGE;
+        if remain != 0 {
+            match self.pages.back_mut().expect("retained token page") {
+                TokenPage::Local { entries, .. } => entries.truncate(remain),
+                TokenPage::Wide(entries) => entries.truncate(remain),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum TokenView<'a> {
+    Slice(&'a [SourceToken]),
+    Pages(&'a TokenPages),
+}
+
+impl TokenView<'_> {
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Slice(tokens) => tokens.len(),
+            Self::Pages(pages) => pages.len(),
+        }
+    }
+
+    pub(crate) fn at(self, index: usize) -> SourceToken {
+        match self {
+            Self::Slice(tokens) => tokens[index].clone(),
+            Self::Pages(pages) => pages.at(index),
+        }
+    }
+
+    pub(crate) fn get(self, index: usize) -> Option<SourceToken> {
+        (index < self.len()).then(|| self.at(index))
+    }
+
+    pub(crate) fn last(self) -> Option<SourceToken> {
+        Some(self.at(self.len().checked_sub(1)?))
+    }
+
+    pub(crate) fn iter_from(
+        self,
+        first: usize,
+    ) -> impl DoubleEndedIterator<Item = SourceToken> + ExactSizeIterator {
+        (first..self.len()).map(move |index| self.at(index))
+    }
+
+    pub(crate) fn reader_candidates(
+        self,
+        first: usize,
+        mut visit: impl FnMut(usize, &SourceToken),
+    ) {
+        let candidate = |kind| matches!(kind, SourceTokenKind::Control | SourceTokenKind::Opaque);
+        match self {
+            Self::Slice(tokens) => {
+                for (index, token) in tokens.iter().enumerate().skip(first) {
+                    if candidate(token.kind) {
+                        visit(index, token);
+                    }
+                }
+            }
+            Self::Pages(store) => {
+                let position = store.head + first;
+                let mut skip = position % PAGE;
+                let mut index = first;
+                for page in store.pages.range(position / PAGE..) {
+                    match page {
+                        TokenPage::Local { origin, entries } => {
+                            for entry in &entries[skip..] {
+                                if candidate(entry.kind) {
+                                    visit(index, &entry.expand(*origin));
+                                }
+                                index += 1;
+                            }
+                        }
+                        TokenPage::Wide(entries) => {
+                            for token in &entries[skip..] {
+                                if candidate(token.kind) {
+                                    visit(index, token);
+                                }
+                                index += 1;
+                            }
+                        }
+                    }
+                    skip = 0;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn partition_point(self, before: impl Fn(&SourceToken) -> bool) -> usize {
+        match self {
+            Self::Slice(tokens) => tokens.partition_point(before),
+            Self::Pages(_) => self.lower_bound(0..self.len(), before),
+        }
+    }
+
+    pub(crate) fn lower_bound(
+        self,
+        range: Range<usize>,
+        before: impl Fn(&SourceToken) -> bool,
+    ) -> usize {
+        let mut left = range.start;
+        let mut right = range.end;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            if before(&self.at(mid)) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        left
+    }
+}
+
 /// Caches matched brace pairs as the indexed token prefix grows.
 #[derive(Default)]
 pub struct PrefixGroupPairs {
     scanned: usize,
     open: Vec<usize>,
     pairs: HashMap<usize, usize>,
+}
+
+fn short_group_close(tokens: TokenView<'_>, start: usize) -> Option<usize> {
+    if tokens.get(start)?.kind != SourceTokenKind::OpenGroup {
+        return None;
+    }
+    let mut depth = 1;
+    for (offset, token) in tokens.iter_from(start + 1).take(64).enumerate() {
+        match token.kind {
+            SourceTokenKind::OpenGroup => depth += 1,
+            SourceTokenKind::CloseGroup => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + 1 + offset);
+                }
+            }
+            _ => (),
+        }
+    }
+    None
 }
 
 impl PrefixGroupPairs {
@@ -56,7 +321,7 @@ impl PrefixGroupPairs {
         }
     }
 
-    pub(crate) fn closing_group(&mut self, tokens: &[SourceToken], start: usize) -> Option<usize> {
+    pub(crate) fn closing_group(&mut self, tokens: TokenView<'_>, start: usize) -> Option<usize> {
         if tokens.get(start)?.kind != SourceTokenKind::OpenGroup {
             return None;
         }
@@ -65,7 +330,11 @@ impl PrefixGroupPairs {
         {
             return Some(end);
         }
-        for (index, token) in tokens.iter().enumerate().skip(self.scanned) {
+        if let Some(end) = short_group_close(tokens, start) {
+            return Some(end);
+        }
+        for index in self.scanned..tokens.len() {
+            let token = tokens.at(index);
             match token.kind {
                 SourceTokenKind::OpenGroup => self.open.push(index),
                 SourceTokenKind::CloseGroup => {
@@ -132,6 +401,10 @@ impl<'a> RawTokenStream<'a> {
         }
     }
 
+    pub(crate) fn cursor_at(&self, at: usize) -> usize {
+        self.tokens.partition_point(|token| token.span.end <= at)
+    }
+
     pub(crate) fn control_at(&mut self, at: usize, cursor: &mut usize) -> Option<(&'a str, usize)> {
         while self.reader.position <= at {
             let token = self.reader.next()?;
@@ -150,7 +423,19 @@ impl<'a> RawTokenStream<'a> {
             .and_then(|token| token.control(self.reader.source))
     }
 
+    pub(crate) fn partition(&self) -> &[SourceToken] {
+        &self.tokens
+    }
+
     pub(crate) fn complete(&mut self) -> &[SourceToken] {
+        if self
+            .tokens
+            .first()
+            .is_some_and(|token| token.span.start != 0)
+        {
+            self.tokens = Cow::Owned(SourceTokens::new(self.reader.source, &[]).collect());
+            self.reader.position = self.reader.source.len();
+        }
         if self.reader.position < self.reader.source.len() {
             self.tokens.to_mut().extend(self.reader.by_ref());
         }
@@ -189,7 +474,9 @@ impl LexicalIndex {
             return self;
         }
         let mut tokens = Vec::with_capacity(self.tokens.len());
-        project_tail(source, ranges, &self.tokens, &mut tokens);
+        project_tail(source, ranges, &self.tokens, 0, |slice| {
+            tokens.extend_from_slice(slice);
+        });
         Self {
             tokens,
             protected: ranges.into(),
@@ -395,23 +682,23 @@ impl LexicalIndex {
         let mut reader = SourceTokens::new(new, protected);
         let mut tokens = Vec::with_capacity(self.tokens.len());
         let (mut old_base, mut new_base) = (0, 0);
+        let mut first = 0;
         let tail = (old.len()..old.len(), new.len()..new.len());
         for (before, after) in edits.runs.iter().chain(std::iter::once(&tail)) {
             while reader.position < after.start {
                 if reader.position >= new_base {
                     let aligned = old_base + (reader.position - new_base);
-                    let first = self
-                        .tokens
-                        .partition_point(|token| token.span.start < aligned);
+                    first += covered_tokens(&self.tokens[first..], aligned);
                     if self
                         .tokens
                         .get(first)
                         .is_some_and(|token| token.span.start == aligned)
                     {
-                        let count = self.tokens[first..]
-                            .partition_point(|token| token.span.end < before.start);
+                        let count =
+                            covered_tokens(&self.tokens[first..], before.start.saturating_sub(1));
                         let retained = &self.tokens[first..first + count];
                         if let Some(last) = retained.last() {
+                            first += count;
                             if old_base == new_base {
                                 tokens.extend_from_slice(retained);
                             } else {
@@ -450,13 +737,29 @@ impl LexicalIndex {
     }
 }
 
-fn project_tail(
+fn covered_tokens(tokens: &[SourceToken], through: usize) -> usize {
+    if tokens.first().is_none_or(|token| token.span.end > through) {
+        return 0;
+    }
+    if tokens.last().is_some_and(|token| token.span.end <= through) {
+        return tokens.len();
+    }
+    let mut bound = 1;
+    while bound < tokens.len() && tokens[bound].span.end <= through {
+        bound = bound.saturating_mul(2);
+    }
+    let start = bound / 2 + 1;
+    start
+        + tokens[start..bound.min(tokens.len())].partition_point(|token| token.span.end <= through)
+}
+
+pub fn project_tail(
     source: &str,
     ranges: &[Range<usize>],
     raw: &[SourceToken],
-    tokens: &mut Vec<SourceToken>,
+    position: usize,
+    mut emit: impl FnMut(&[SourceToken]),
 ) {
-    let position = tokens.last().map_or(0, |token| token.span.end);
     let mut reader = SourceTokens {
         source,
         ranges,
@@ -464,9 +767,25 @@ fn project_tail(
         protected_index: ranges.partition_point(|range| range.end <= position),
     };
     let mut raw_index = raw.partition_point(|token| token.span.end <= position);
+    let buffered = raw
+        .get(raw_index)
+        .map_or(source.len(), |token| token.span.start);
+    if buffered.saturating_sub(position) >= 4096 {
+        let mut batch = Vec::with_capacity(512);
+        while reader.position < buffered {
+            batch.push(reader.next().expect("remaining source"));
+            if batch.len() == 512 {
+                emit(&batch);
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            emit(&batch);
+        }
+    }
     while reader.position < source.len() {
         let pos = reader.position;
-        raw_index += raw[raw_index..].partition_point(|token| token.span.end <= pos);
+        raw_index += covered_tokens(&raw[raw_index..], pos);
         while ranges
             .get(reader.protected_index)
             .is_some_and(|range| range.end <= pos)
@@ -480,17 +799,51 @@ fn project_tail(
             .get(raw_index)
             .is_some_and(|token| token.span.start == pos)
         {
-            raw[raw_index..].partition_point(|token| token.span.end <= limit)
+            covered_tokens(&raw[raw_index..], limit)
         } else {
             0
         };
         if count > 0 {
-            tokens.extend_from_slice(&raw[raw_index..raw_index + count]);
+            emit(&raw[raw_index..raw_index + count]);
             raw_index += count;
             reader.position = raw[raw_index - 1].span.end;
         } else {
-            tokens.push(reader.next().expect("remaining source"));
+            emit(&[reader.next().expect("remaining source")]);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DefinitionTokens<'a> {
+    pub(crate) tokens: &'a [SourceToken],
+    pub(crate) sites: Option<&'a [u32]>,
+}
+
+impl<'a> DefinitionTokens<'a> {
+    pub(crate) const fn full(tokens: &'a [SourceToken]) -> Self {
+        Self {
+            tokens,
+            sites: None,
+        }
+    }
+
+    pub(crate) fn events_from(
+        self,
+        start: usize,
+    ) -> impl DoubleEndedIterator<Item = &'a SourceToken> {
+        let count = self.sites.map_or(self.tokens.len(), <[u32]>::len);
+        let first = if start == 0 {
+            0
+        } else if let Some(sites) = self.sites {
+            sites.partition_point(|&index| self.tokens[index as usize].span.start < start)
+        } else {
+            self.tokens
+                .partition_point(|token| token.span.start < start)
+        };
+        (first..count).map(move |index| {
+            let position = self.sites.map_or(index, |sites| sites[index] as usize);
+            &self.tokens[position]
+        })
     }
 }
 
@@ -502,10 +855,16 @@ pub struct AppendProtectedTokens {
 }
 
 impl AppendProtectedTokens {
+    pub(crate) const fn reserved_bytes(&self) -> usize {
+        self.tokens.capacity() * size_of::<SourceToken>()
+            + self.ranges.capacity() * size_of::<Range<usize>>()
+    }
+
     pub(crate) fn update(
         &mut self,
         source: &str,
         ranges: &[Range<usize>],
+        raw: &[SourceToken],
     ) -> (&[SourceToken], usize, usize) {
         let end = self.tokens.last().map_or(0, |token| token.span.end);
         assert!(
@@ -549,11 +908,8 @@ impl AppendProtectedTokens {
         }
         self.tokens.truncate(keep);
         let position = self.tokens.last().map_or(0, |token| token.span.end);
-        self.tokens.extend(SourceTokens {
-            source,
-            ranges,
-            position,
-            protected_index: ranges.partition_point(|range| range.end <= position),
+        project_tail(source, ranges, raw, position, |part| {
+            self.tokens.extend_from_slice(part);
         });
         self.ranges.truncate(common);
         self.ranges.extend_from_slice(&ranges[common..]);
@@ -561,28 +917,193 @@ impl AppendProtectedTokens {
     }
 }
 
+#[derive(Default)]
+pub struct TokenStorageWork {
+    pub(crate) resizes: usize,
+    pub(crate) relocations: usize,
+    pub(crate) copied_bytes: usize,
+    pub(crate) retired_bytes: usize,
+    pub(crate) resize_bound: usize,
+}
+
+impl TokenStorageWork {
+    pub(crate) fn resize(&mut self, tokens: &mut Vec<SourceToken>, target: usize) {
+        let capacity = tokens.capacity();
+        let address = tokens.as_ptr();
+        if target < capacity {
+            tokens.shrink_to(target);
+        } else {
+            tokens.reserve_exact(target - tokens.len());
+        }
+        if tokens.capacity() == capacity {
+            return;
+        }
+        self.resizes += 1;
+        let relocated = capacity != 0 && address != tokens.as_ptr();
+        if relocated {
+            self.relocations += 1;
+            self.copied_bytes += tokens.len() * size_of::<SourceToken>();
+        }
+        let bound = if relocated {
+            capacity + tokens.capacity()
+        } else {
+            capacity.max(tokens.capacity())
+        };
+        self.resize_bound = self.resize_bound.max(bound * size_of::<SourceToken>());
+    }
+
+    pub(crate) fn retire(&mut self, tokens: &mut Vec<SourceToken>, count: usize) {
+        tokens.drain(..count);
+        self.retired_bytes += count * size_of::<SourceToken>();
+        self.copied_bytes += tokens.len() * size_of::<SourceToken>();
+    }
+}
+
 /// Tracks raw and projected tokens for append-only project export scans.
 #[derive(Default)]
 pub struct AppendLexicalIndex {
     raw: Vec<SourceToken>,
-    protected: Vec<Range<usize>>,
-    projected: Vec<SourceToken>,
+    shared: Option<(Arc<Vec<SourceToken>>, usize)>,
+    pub(crate) storage_work: TokenStorageWork,
+}
+
+pub enum ReaderPositions<'a> {
+    Indexed(&'a [SourceToken]),
+    Streaming(SourceTokens<'a>),
+}
+
+impl<'a> ReaderPositions<'a> {
+    pub(crate) fn new(source: &'a str, start: usize, raw: Option<&'a [SourceToken]>) -> Self {
+        if let Some(all) = raw {
+            let tail = &all[all.partition_point(|token| token.span.end <= start)..];
+            if tail.first().is_some_and(|token| token.span.start == start)
+                && tail
+                    .last()
+                    .is_some_and(|token| token.span.end == source.len())
+            {
+                return Self::Indexed(tail);
+            }
+        }
+        let mut stream = SourceTokens::new(source, &[]);
+        stream.position = start;
+        Self::Streaming(stream)
+    }
+
+    pub(crate) fn next_before(&mut self, start: usize, limit: usize) -> Option<usize> {
+        let candidate = |token: &SourceToken| {
+            matches!(
+                token.kind,
+                SourceTokenKind::Control
+                    | SourceTokenKind::Comment
+                    | SourceTokenKind::OpenGroup
+                    | SourceTokenKind::CloseGroup
+            )
+        };
+        match self {
+            Self::Indexed(tokens) => {
+                if tokens.get(8).is_some_and(|token| token.span.start < start) {
+                    *tokens = &tokens[tokens.partition_point(|token| token.span.start < start)..];
+                }
+                while let Some((token, rest)) = tokens.split_first() {
+                    if token.span.start >= limit {
+                        break;
+                    }
+                    *tokens = rest;
+                    if token.span.start >= start && candidate(token) {
+                        return Some(token.span.start);
+                    }
+                }
+            }
+            Self::Streaming(stream) => {
+                while stream.position < limit {
+                    let token = stream.next()?;
+                    if token.span.start >= start && candidate(&token) {
+                        return Some(token.span.start);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 impl AppendLexicalIndex {
-    pub(crate) fn raw(&self) -> &[SourceToken] {
-        &self.raw
+    pub(crate) const WINDOW_BYTES: usize = 768 * 1024;
+    const WINDOW_TOKENS: usize = 512 * 1024;
+
+    fn retire_prefix(&mut self) -> usize {
+        let retired = self.raw.len() - 1024;
+        self.storage_work.retire(&mut self.raw, retired);
+        if self.raw.capacity() > Self::WINDOW_TOKENS {
+            self.storage_work.resize(&mut self.raw, Self::WINDOW_TOKENS);
+        }
+        retired
     }
 
-    pub(crate) fn append_raw(&mut self, source: &str) -> (usize, usize) {
-        let end = self.raw.last().map_or(0, |token| token.span.end);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        let capacity = self
+            .shared
+            .as_ref()
+            .map_or_else(|| self.raw.capacity(), |(tokens, _)| tokens.capacity());
+        capacity * size_of::<SourceToken>()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn from_tape(tokens: Arc<Vec<SourceToken>>) -> Self {
+        Self {
+            shared: Some((tokens, 0)),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn share_prefix(&mut self, tokens: &Arc<Vec<SourceToken>>) {
+        if self.shared.is_none() && tokens.starts_with(&self.raw) {
+            self.shared = Some((Arc::clone(tokens), self.raw.len()));
+            self.raw = Vec::new();
+        }
+    }
+
+    pub(crate) fn raw(&self) -> &[SourceToken] {
+        self.shared
+            .as_ref()
+            .map_or(&self.raw, |(tokens, count)| &tokens[..*count])
+    }
+
+    fn extend_shared(&mut self, end: usize, length: usize) -> Option<usize> {
+        let (tokens, count) = self.shared.as_mut()?;
+        let next = tokens.partition_point(|token| token.span.end <= length);
+        if next > *count && tokens[next - 1].span.end == length {
+            let restart = tokens[..*count]
+                .last()
+                .filter(|token| token.kind == SourceTokenKind::Control)
+                .map_or(end, |token| token.span.start);
+            *count = next;
+            return Some(restart);
+        }
+        self.raw.extend_from_slice(&tokens[..*count]);
+        self.shared = None;
+        None
+    }
+
+    pub(crate) fn append_raw(&mut self, source: &str, windowed: bool) -> (usize, usize, usize) {
+        let end = self.raw().last().map_or(0, |token| token.span.end);
         if source.len() == end {
-            return (end, 0);
+            return (end, 0, 0);
         }
         assert!(
             source.len() > end,
             "project export source must retain its prefix"
         );
+        if let Some(restart) = self.extend_shared(end, source.len()) {
+            return (restart, 0, 0);
+        }
+        let mut retired = if windowed && self.raw.len() >= Self::WINDOW_TOKENS {
+            self.retire_prefix()
+        } else {
+            0
+        };
         let mut reader = SourceTokens::new(source, &[]);
         reader.position = end;
         let mut restart = end;
@@ -621,52 +1142,49 @@ impl AppendLexicalIndex {
                 _ => (),
             }
         }
-        self.raw.extend(reader);
-        (restart, source.len() - scanned_from)
-    }
-
-    pub(crate) fn project(
-        &mut self,
-        source: &str,
-        ranges: &[Range<usize>],
-        restart: usize,
-    ) -> (&[SourceToken], usize) {
-        if ranges.is_empty() {
-            let restart = if self.protected.is_empty() {
-                restart
-            } else {
-                0
-            };
-            self.protected.clear();
-            self.projected.clear();
-            return (
-                &self.raw,
-                self.raw.partition_point(|token| token.span.end <= restart),
-            );
+        if windowed && source.len() - reader.position >= Self::WINDOW_BYTES {
+            let tail = source.len() - 16 * 1024;
+            retired += self.raw.len();
+            let discard = self.raw.len();
+            self.storage_work.retire(&mut self.raw, discard);
+            if !(16 * 1024..=32 * 1024).contains(&self.raw.capacity()) {
+                self.storage_work.resize(&mut self.raw, 16 * 1024);
+            }
+            while reader.position < tail {
+                let token = reader.next().expect("remaining raw input");
+                if token.span.end >= tail {
+                    self.raw.push(token);
+                    break;
+                }
+                retired += 1;
+            }
         }
-        let common = self
-            .protected
-            .iter()
-            .zip(ranges)
-            .take_while(|(old, new)| old == new)
-            .count();
-        if restart == source.len() && common == ranges.len() && common == self.protected.len() {
-            return (&self.projected, self.projected.len());
+        if windowed
+            && self
+                .raw
+                .capacity()
+                .min(Self::WINDOW_TOKENS)
+                .saturating_sub(self.raw.len())
+                < source.len() - reader.position
+        {
+            while reader.position < source.len() {
+                if self.raw.len() >= Self::WINDOW_TOKENS {
+                    retired += self.retire_prefix();
+                }
+                let available = self.raw.capacity() - self.raw.len();
+                if available == 0 {
+                    let remaining = source.len() - reader.position;
+                    let growth = self.raw.len().max((remaining / 4).clamp(4, 32 * 1024));
+                    let target = (self.raw.len() + growth).min(Self::WINDOW_TOKENS);
+                    self.storage_work.resize(&mut self.raw, target);
+                }
+                let count = self.raw.capacity().min(Self::WINDOW_TOKENS) - self.raw.len();
+                self.raw.extend(reader.by_ref().take(count));
+            }
+        } else {
+            self.raw.extend(reader);
         }
-        let change = self
-            .protected
-            .get(common)
-            .into_iter()
-            .chain(ranges.get(common))
-            .fold(restart, |at, range| at.min(range.start));
-        let keep = self
-            .projected
-            .partition_point(|token| token.span.end < change);
-        self.projected.truncate(keep);
-        self.protected.truncate(common);
-        self.protected.extend_from_slice(&ranges[common..]);
-        project_tail(source, ranges, &self.raw, &mut self.projected);
-        (&self.projected, keep)
+        (restart, source.len() - scanned_from, retired)
     }
 }
 

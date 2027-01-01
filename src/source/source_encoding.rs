@@ -218,14 +218,35 @@ impl SourceFile {
                 Err(error) => return Err((error, bytes)),
             };
         if codec == Codec::Utf8 {
-            return String::from_utf8(bytes)
-                .map(|text| Self {
+            return match String::from_utf8(bytes) {
+                Ok(text) => Ok(Self {
                     text: Arc::new(text),
                     original: None,
                     codec,
                     fallback,
-                })
-                .map_err(|error| (invalid_utf8(error.utf8_error()), error.into_bytes()));
+                }),
+                Err(error) => {
+                    let bytes = error.as_bytes();
+                    if matches!(
+                        crate::FileKind::from_path(path),
+                        Some(
+                            crate::FileKind::Tex
+                                | crate::FileKind::Tikz
+                                | crate::FileKind::Style
+                                | crate::FileKind::Class
+                        )
+                    ) && let Some(text) = mask_comment_bytes(bytes)
+                    {
+                        return Ok(Self {
+                            text: Arc::new(text),
+                            original: Some(OriginalBytes::Encoded(Arc::new(error.into_bytes()))),
+                            codec,
+                            fallback,
+                        });
+                    }
+                    Err((invalid_utf8(bytes, error.utf8_error()), error.into_bytes()))
+                }
+            };
         }
         let text = match codec.decode_lossless(&bytes) {
             Ok(text) => text,
@@ -261,7 +282,7 @@ impl SourceFile {
                 OriginalBytes::Text(text) => text,
                 OriginalBytes::Encoded(bytes) => Arc::new(
                     std::str::from_utf8(&bytes)
-                        .map_err(invalid_utf8)?
+                        .map_err(|error| invalid_utf8(&bytes, error))?
                         .to_owned(),
                 ),
             };
@@ -354,7 +375,27 @@ impl SourceFile {
     }
 
     pub fn is_utf8(&self) -> bool {
-        self.codec == Codec::Utf8
+        self.codec == Codec::Utf8 && self.original.is_none()
+    }
+
+    fn masked_comments(&self) -> bool {
+        self.codec == Codec::Utf8 && self.original.is_some()
+    }
+
+    pub(crate) fn comment_warning(&self) -> Option<crate::Diagnostic> {
+        if !self.masked_comments() {
+            return None;
+        }
+        let start = self.text.find(char::REPLACEMENT_CHARACTER)?;
+        let (line, column) = crate::format_error::line_position(&self.text[..start]);
+        let count = (self.text.len() - self.original_bytes().len()) / 2;
+        Some(crate::Diagnostic {
+            severity: crate::Severity::Warning,
+            message: format!(
+                "invalid UTF-8 only in TeX comments; preserved {count} original byte(s) without transcoding (first at line {line}, column {column})"
+            ),
+            span: start..start + char::REPLACEMENT_CHARACTER.len_utf8(),
+        })
     }
 
     pub fn encoding(&self) -> &'static str {
@@ -362,6 +403,39 @@ impl SourceFile {
     }
 
     pub fn encode<'a>(&'a self, text: &'a str) -> Result<Cow<'a, [u8]>, String> {
+        if self.masked_comments() {
+            return self.encode_comments(text, &crate::Config::default());
+        }
+        self.encode_text(text)
+    }
+
+    pub(crate) fn encode_with_config<'a>(
+        &'a self,
+        text: &'a str,
+        config: &crate::Config,
+    ) -> Result<Cow<'a, [u8]>, String> {
+        if self.masked_comments() {
+            self.encode_comments(text, config)
+        } else {
+            self.encode(text)
+        }
+    }
+
+    fn encode_comments<'a>(
+        &'a self,
+        text: &'a str,
+        config: &crate::Config,
+    ) -> Result<Cow<'a, [u8]>, String> {
+        let before = affected_comments(&self.text, config);
+        if before.is_none() || before != affected_comments(text, config) {
+            return Err(
+                "invalid UTF-8 comment changed or became ambiguous; original bytes retained".into(),
+            );
+        }
+        self.encode_text(text)
+    }
+
+    fn encode_text<'a>(&'a self, text: &'a str) -> Result<Cow<'a, [u8]>, String> {
         if text == self.text.as_str() {
             return Ok(Cow::Borrowed(self.original_bytes()));
         }
@@ -382,6 +456,21 @@ impl SourceFile {
             return Err(
                 "formatting changed the encoding magic comment; original bytes retained".into(),
             );
+        }
+        if self.masked_comments() {
+            let mut bytes = Vec::with_capacity(text.len());
+            let mut pieces = text.split(char::REPLACEMENT_CHARACTER);
+            for byte in self
+                .original_bytes()
+                .utf8_chunks()
+                .flat_map(|chunk| chunk.invalid())
+            {
+                bytes
+                    .extend_from_slice(pieces.next().expect("validated comment marker").as_bytes());
+                bytes.push(*byte);
+            }
+            bytes.extend_from_slice(pieces.next().expect("validated comment tail").as_bytes());
+            return Ok(Cow::Owned(bytes));
         }
         let bytes = self.codec.encode(text)?;
         if !self.is_utf8() && self.codec.decode(&bytes)?.as_str() != text {
@@ -504,6 +593,9 @@ impl SourceFile {
                         }
                     }
                 }
+            } else if self.masked_comments() {
+                byte_offset +=
+                    segment.len() - 2 * segment.matches(char::REPLACEMENT_CHARACTER).count();
             } else if matches!(self.codec, Codec::Utf16Le | Codec::Utf16Be) {
                 byte_offset += segment.encode_utf16().count() * 2;
             } else {
@@ -516,10 +608,57 @@ impl SourceFile {
     }
 }
 
-fn invalid_utf8(error: std::str::Utf8Error) -> String {
+fn mask_comment_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) || !bytes.contains(&b'%') {
+        return None;
+    }
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        if chunk.valid().contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n(
+            char::REPLACEMENT_CHARACTER,
+            chunk.invalid().len(),
+        ));
+    }
+    affected_comments(&text, &crate::Config::default())?;
+    Some(text)
+}
+
+fn affected_comments<'a>(text: &'a str, config: &crate::Config) -> Option<Vec<&'a str>> {
+    let protected = crate::syntax::protected_ranges(text, config).ok()?;
+    let tree = crate::tex_cst::Cst::lex(text, false, &protected);
+    let mut comments = Vec::new();
+    let mut end = 0;
+    for (at, _) in text.match_indices(char::REPLACEMENT_CHARACTER) {
+        if at < end {
+            continue;
+        }
+        let token = tree.token_at(at)?;
+        let comment = token.text(text);
+        if token.kind != crate::tex_cst::Kind::Comment || !comment.starts_with('%') {
+            return None;
+        }
+        end = token.range.end;
+        comments.push(comment.trim_end_matches([' ', '\t']));
+    }
+    Some(comments)
+}
+
+fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
+    let at = error.valid_up_to();
+    let prefix = std::str::from_utf8(&bytes[..at]).expect("validated UTF-8 prefix");
+    let (line, column) = crate::format_error::line_position(prefix);
+    let hint = if prefix.trim_start_matches('\u{feff}').is_ascii() {
+        "check the file encoding"
+    } else {
+        "check for mixed encodings"
+    };
     format!(
-        "invalid UTF-8 at byte {}; declare a different encoding with a header magic comment",
-        error.valid_up_to()
+        "invalid UTF-8 at byte {at} (0x{:02X}, line {line}, column {column}); {hint} or specify a single encoding with --encoding or a header magic comment",
+        bytes[at]
     )
 }
 
@@ -1036,7 +1175,7 @@ fn magic_encodings(bytes: &[u8]) -> Result<Vec<String>, String> {
         }
         if line_number < 2
             && ascii_only
-            && let Some(modeline) = lower
+            && let Some(modeline) = banner
                 .strip_prefix("-*-")
                 .and_then(|s| s.strip_suffix("-*-"))
         {

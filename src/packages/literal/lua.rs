@@ -1,8 +1,3 @@
-//! Literal luadraw and luacode grammar from their installed package sources.
-//!
-//! luadraw.sty 3.7 (2026/11/05) delegates its Lua body to luacode's
-//! line reader, with a soft TeX catcode table or the all-other starred table.
-
 use crate::config::CommandRule;
 use std::collections::BTreeMap;
 
@@ -30,9 +25,7 @@ pub(super) fn add_command_rules(commands: &mut BTreeMap<String, CommandRule>) {
     super::extend_commands(
         commands,
         &[
-            // luadraw.sty: literal PDF drawing instructions passed to pgfsys.
             ("luadrawLiteral", 1, false),
-            // luacode.sty: execution aliases and quoted TeX-to-Lua string helpers.
             ("luaexec", 1, false),
             ("luadirect", 1, false),
             ("luastring", 1, false),

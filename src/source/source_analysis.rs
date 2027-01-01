@@ -31,7 +31,7 @@ pub struct AnalysisMemo {
     model: OnceCell<Rc<SourceModel>>,
     exposed_model: RefCell<Option<Rc<SourceModel>>>,
     declaration_tokens: OnceCell<bool>,
-    double_caret: OnceCell<bool>,
+    translation_risk: OnceCell<bool>,
     boxes: OnceCell<HashMap<String, EnvironmentArguments>>,
     arguments: OnceCell<HashMap<String, EnvironmentArguments>>,
     definitions: OnceCell<Vec<MacroDefinition>>,
@@ -44,12 +44,6 @@ pub struct AnalysisMemo {
 impl AnalysisMemo {
     pub(crate) fn existing_model(&self) -> Option<&SourceModel> {
         self.model.get().map(Rc::as_ref)
-    }
-
-    pub(crate) fn exclusive_model(&self) -> bool {
-        self.model
-            .get()
-            .is_some_and(|model| Rc::strong_count(model) == 1 && Rc::weak_count(model) == 0)
     }
 
     pub(crate) fn take_model(&mut self) -> Option<SourceModel> {
@@ -133,11 +127,27 @@ impl<'a> SourceAnalysis<'a> {
         })
     }
 
-    pub(crate) fn has_double_caret(&self) -> bool {
-        *self
-            .memo
-            .double_caret
-            .get_or_init(|| self.source.contains("^^"))
+    pub(crate) fn has_translation_risk(&self) -> bool {
+        *self.memo.translation_risk.get_or_init(|| {
+            if let Some(document) = self
+                .model_ref
+                .map(SourceModel::document)
+                .or_else(|| self.memo.document.get())
+            {
+                if self.config.syntax.has_character_imports()
+                    && !document.has_inherited_characters()
+                {
+                    return true;
+                }
+                document.custom_superscript()
+                    || document.has_carets()
+                        && syntax::has_exposed_carets(self.source, self.protected)
+            } else {
+                self.config.syntax.has_character_imports()
+                    || syntax::has_exposed_carets(self.source, self.protected)
+                    || syntax::has_custom_superscript(self.source)
+            }
+        })
     }
 
     fn has_declaration_tokens(&self) -> bool {
@@ -185,6 +195,19 @@ impl<'a> SourceAnalysis<'a> {
             .and_then(|headers| headers.get(&begin_end))
             .copied()
             .unwrap_or(false)
+    }
+
+    pub(crate) fn projected(
+        original: &'a SourceDocument,
+        config: &'a Config,
+        protected: &'a [Range<usize>],
+    ) -> Self {
+        let buffer = original.analysis_buffer();
+        let memo = AnalysisMemo {
+            document: OnceCell::from(SourceDocument::from_shared(std::sync::Arc::clone(buffer))),
+            ..AnalysisMemo::default()
+        };
+        Self::with_memo(buffer, config, protected, Rc::new(memo))
     }
 
     pub(crate) fn new(source: &'a str, config: &'a Config, protected: &'a [Range<usize>]) -> Self {

@@ -301,7 +301,7 @@ fn layout_functions(tokens: &mut [Token<'_>], config: &CompiledConfig) {
             branch_depth_changes[index] -= 1;
         }
         if tokens[index].text.eq_ignore_ascii_case("FUNCTION") && tokens[index].depth == 0 {
-            compact_string_function(&mut tokens[index..], config);
+            compact_simple_function(&mut tokens[index..], config);
         }
     }
     let mut extra_depth = 0usize;
@@ -313,7 +313,7 @@ fn layout_functions(tokens: &mut [Token<'_>], config: &CompiledConfig) {
     }
 }
 
-fn compact_string_function(tokens: &mut [Token<'_>], config: &CompiledConfig) {
+fn compact_simple_function(tokens: &mut [Token<'_>], config: &CompiledConfig) {
     let [
         command,
         name_open,
@@ -327,23 +327,28 @@ fn compact_string_function(tokens: &mut [Token<'_>], config: &CompiledConfig) {
     else {
         return;
     };
-    if command.line != body_close.line
+    if command.line != name_close.line
+        || body_open.line != body_close.line
         || [
             name_open.text,
             name_close.text,
             body_open.text,
             body_close.text,
         ] != ["{", "}", "{", "}"]
-        || !literal.text.starts_with('"')
+        || !(literal.text.starts_with('"') || instruction(literal.text))
         || rest
             .first()
-            .is_some_and(|next| next.line == command.line && next.text.starts_with('%'))
+            .is_some_and(|next| next.line == body_close.line && next.text.starts_with('%'))
     {
         return;
     }
-    let line = format!("{} {{{}}} {{ {} }}", command.text, name.text, literal.text);
+    let line = if command.line == body_open.line {
+        format!("{} {{{}}} {{ {} }}", command.text, name.text, literal.text)
+    } else {
+        format!("{{ {} }}", literal.text)
+    };
     if crate::wrap::display_width(&line, 0, config.config.indent.width)
-        <= config.config.wrap.columns
+        <= config.config.layout.columns
     {
         body_open.after = Gap::Space;
         body_close.before = Gap::Space;
@@ -491,10 +496,7 @@ pub fn format_style(source: &str, config: &CompiledConfig) -> Result<FormatOutpu
         &tokens,
         &opaque,
         config,
-        config
-            .config
-            .comments
-            .align_trailing
+        (config.config.comments.alignment != crate::config::CommentAlignment::Preserve)
             .then_some(&mut comment_rows),
     );
     if !comment_rows.is_empty() {
@@ -540,5 +542,5 @@ fn align_comments(
             groups.push((start, end, indent, start + code.len()..comment_start, width));
         }
     }
-    crate::wrap::align_comment_groups(source, &groups)
+    crate::wrap::align_comment_groups(config, source, &groups)
 }

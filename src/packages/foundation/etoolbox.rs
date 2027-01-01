@@ -21,8 +21,7 @@ pub fn expression_edits(
     {
         return Ok(edits);
     }
-    if source.contains("^^")
-        || !config.config.syntax.entry_short_verbs.is_empty()
+    if !config.config.syntax.entry_short_verbs.is_empty()
         || config
             .config
             .syntax
@@ -34,6 +33,9 @@ pub fn expression_edits(
     }
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(edits);
+    }
     for token in parsed.tokens.as_deref().expect("etoolbox tokens") {
         if token.kind != syntax::TokenKind::Command {
             continue;
@@ -106,7 +108,7 @@ pub fn expression_edits(
             && source[syntax::line_start(source, token.span.start)..call.end]
                 .lines()
                 .all(|line| {
-                    display_width(line, config.config.indent.width) <= config.config.wrap.columns
+                    display_width(line, config.config.indent.width) <= config.config.layout.columns
                 })
         {
             continue;

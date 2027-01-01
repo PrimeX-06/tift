@@ -9,7 +9,7 @@ use crate::{CompiledConfig, FileKind, FormatError, syntax};
 macro_rules! tex_rules {
     (
         context($state:ident, $source:ident, $kind:ident, $config:ident, $parsing:ident,
-            $joined:ident, $combine_columns:ident, $settings:ident);
+            $joined:ident, $combine_columns:ident, $settings:ident, $batch:ident);
         $(
             $variant:ident($name:literal) {
                 $(configured: $configured:expr,)?
@@ -67,7 +67,13 @@ macro_rules! tex_rules {
                 }
             }
 
-            fn enabled(&mut $state, rule: TexRule, $source: &str, $config: &CompiledConfig) -> bool {
+            fn enabled(
+                &mut $state,
+                rule: TexRule,
+                $source: &str,
+                $config: &CompiledConfig,
+                $batch: &crate::edit_plan::LayoutBatch,
+            ) -> bool {
                 let $settings = &$config.config;
                 match rule {
                     $(TexRule::$variant => tex_rules!(@gate $($enabled)?)),+
@@ -114,7 +120,7 @@ macro_rules! tex_rules {
 }
 
 tex_rules! {
-    context(self, source, kind, config, parsing, joined, combine_columns, settings);
+    context(self, source, kind, config, parsing, joined, combine_columns, settings, batch);
     Macros("macro-bodies") {
         enabled: syntax::macro_layout_active(source, config),
         dispatch: nonlocal(syntax::format_macro_definitions_with_context(source, config, parsing))
@@ -124,26 +130,27 @@ tex_rules! {
         dispatch: nonlocal(format_math_rule(source, kind, config, parsing))
     },
     TikzWhitespace("tikz-whitespace") {
-        configured: settings.whitespace.tikz
+        configured: (settings.tikz_spacing() || settings.tikz_alignment())
             && matches!(kind, FileKind::Tex | FileKind::Tikz | FileKind::Style | FileKind::Class),
         enabled: [
             r"\tikz", r"\draw", r"\path", r"\fill", r"\filldraw", r"\shade",
             r"\shadedraw", r"\clip", r"\useasboundingbox", r"\node", r"\coordinate",
             r"\matrix", r"\pic", r"\pgfmath", "{tikzpicture}", "{scope}",
+            r"\addplot", r"\pgfplotsset", "{axis}",
         ]
         .iter()
         .any(|command| source.contains(command)),
         dispatch: local(true, crate::tikz::spacing_edits(source, kind, config, parsing))
     },
     DiagramOptions("tikzcd-options") {
-        configured: settings.whitespace.tikz,
+        configured: settings.tikz_spacing(),
         enabled: source.contains("{tikzcd}") && source.contains(','),
         dispatch: local(true, crate::packages::tikz_diagrams::option_spacing(source, config, parsing))
     },
     InlineOptions("inline-options") {
         configured: settings.arguments.split_commas
             && settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve,
-        enabled: source.contains(',') && (source.contains(r"\includegraphics") || source.contains(r"\setlist")),
+        enabled: crate::argument_layout::inline_option_candidates(source, !batch.is_empty()),
         dispatch: local(true, crate::argument_layout::inline_options(source, config, parsing))
     },
     Arguments("arguments") {
@@ -153,7 +160,7 @@ tex_rules! {
     ProseSpaces("prose-spaces") {
         configured: kind == FileKind::Tex
             && settings.wrap.mode == crate::wrap::WrapMode::Preserve
-            && settings.wrap.collapse_spaces,
+            && settings.whitespace.collapse_spaces,
         enabled: source.contains("  "),
         dispatch: local(true, crate::wrap::prose_spacing(source, config, parsing, false, false))
     },
@@ -162,11 +169,13 @@ tex_rules! {
             && (settings.whitespace.pangu || settings.whitespace.normalize_punctuation),
         dispatch: local(false, crate::wrap::prose_spacing(source, config, parsing, true, false))
     },
+    OverlaySpacing("beamer-overlay-spacing") {
+        configured: settings.alignment.enabled && settings.beamer.enabled,
+        enabled: crate::argument_layout::beamer::has_spacing(source),
+        dispatch: local(true, crate::argument_layout::beamer::spacing(source, config, parsing))
+    },
     Description("description") {
-        enabled: ["description", "compactdesc", "asparadesc"]
-            .iter()
-            .any(|name| source.contains(name))
-            && source.contains(r"\item"),
+        enabled: crate::description::list_candidates(source, config, batch),
         dispatch: local(true, crate::description::list_edits(source, config, parsing))
     },
     TextBefore("text-before") {
@@ -242,7 +251,7 @@ tex_rules! {
         dispatch: local(true, crate::alignment::preamble_edits(source, config, parsing))
     },
     FlushFields("flush-fields") {
-        configured: settings.alignment.enabled,
+        configured: settings.alignment.enabled && settings.alignment.fills && settings.alignment.fill_commands.iter().any(|name|name=="hfill"),
         enabled: ["flushleft", "flushright"]
             .iter()
             .any(|name| source.contains(name) && super::flush_layout::enabled(config, name)),
@@ -284,18 +293,18 @@ tex_rules! {
         dispatch: local(true, crate::tree_layout::tree_edits(source, config, parsing))
     },
     PlotCoordinates("pgfplots-coordinate-columns") {
-        configured: settings.alignment.enabled,
+        configured: settings.tikz_alignment(),
         enabled: source.contains(r"\addplot") && source.contains("coordinates"),
         dispatch: local(true, crate::pgfplots_table::coordinate_edits(source, config, parsing))
     },
     PlotTables("pgfplots-tables") {
-        configured: settings.breaks.enabled
-            && (settings.breaks.pgfplots_tables || settings.breaks.pgfplots_named_tables),
-        enabled: settings.breaks.pgfplots_tables && source.contains(r"\addplot")
-            || settings.breaks.pgfplots_named_tables && source.contains(r"\pgfplotstableread"),
+        configured: settings.plot_tables() != crate::config::PlotTables::Preserve,
+        enabled: settings.plot_tables().inline() && source.contains(r"\addplot")
+            || settings.plot_tables().named() && source.contains(r"\pgfplotstableread"),
         dispatch: local(true, crate::pgfplots_table::table_edits(source, config, parsing))
     },
     PlotOptions("pgfplots-error-bar-options") {
+        configured: settings.tikz.enabled,
         enabled: source.contains(r"\addplot") && source.contains("error bars/")
             || [
                 r"\begin{axis}",
@@ -317,11 +326,31 @@ tex_rules! {
         dispatch: local(true, crate::packages::etoolbox::expression_edits(source, config, parsing))
     },
     Foreach("foreach-lists") {
-        configured: settings.arguments.foreach_lists != crate::argument_layout::ForeachListMode::Preserve,
+        configured: settings.tikz.enabled && settings.tikz.foreach_lists != crate::argument_layout::ForeachListMode::Preserve,
         dispatch: local(true, crate::foreach::list_edits(source, config, parsing))
     },
+    RasterItems("raster-items") {
+        configured: settings.breaks.enabled && settings.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve,
+        enabled: source.contains(r"\tcbitem"),
+        dispatch: local(true, crate::argument_layout::tcb_items::collect_edits(source, config, parsing))
+    },
+    BeamerRows("beamer-rows") {
+        configured: settings.alignment.enabled && settings.beamer.enabled,
+        enabled: crate::argument_layout::beamer::has_rows(source),
+        dispatch: local(true, crate::argument_layout::beamer::collect_edits(source, config, parsing))
+    },
+    FillFields("fill-fields") {
+        configured: settings.alignment.enabled && settings.alignment.fills,
+        enabled: super::flush_layout::has_fill(source),
+        dispatch: local(true, super::flush_layout::text_rows(source, config, parsing))
+    },
+    PlotRows("plot-rows") {
+        configured: settings.tikz_alignment(),
+        enabled: source.contains(r"\addplot") || source.contains(r"\tikzset"),
+        dispatch: local(true, crate::argument_layout::plot_rows::collect_edits(source, config, parsing))
+    },
     Consecutive("consecutive-arguments") {
-        configured: settings.arguments.align_consecutive,
+        configured: settings.consecutive(),
         dispatch: local(true, {
             let plan =
                 crate::argument_layout::consecutive::collect_edits(source, config, parsing)?;
@@ -338,7 +367,7 @@ tex_rules! {
         dispatch: local(true, crate::easylist::collect_edits(source, config, parsing))
     },
     TrailingComments("trailing-comments") {
-        configured: settings.comments.align_trailing,
+        configured: settings.align_comments(),
         dispatch: local(true, {
             let output =
                 crate::packages::code_algorithms::align_comments(source, config, parsing)?;
@@ -383,7 +412,8 @@ fn format_math_rule<'s>(
 ) -> Result<std::borrow::Cow<'s, str>, FormatError> {
     let formatted = format_math_and_stacks(source, kind, config, parsing)?;
     if config.config.breaks.enabled
-        && config.config.breaks.tikz_paths
+        && config.config.tikz.enabled
+        && config.config.tikz.paths != crate::argument_layout::ArgumentsMode::Preserve
         && formatted.contains('$')
         && (formatted.contains("\\draw")
             || formatted.contains("\\path")
@@ -399,7 +429,7 @@ fn format_math_rule<'s>(
     Ok(formatted)
 }
 
-fn format_math_and_stacks<'s>(
+pub(crate) fn format_math_and_stacks<'s>(
     source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,
@@ -446,8 +476,7 @@ pub(super) fn format_tex_rules(
     let mut batch = crate::edit_plan::LayoutBatch::default();
     let settings = &config.config;
     let batchable = trace.is_none() && crate::parse_context::position_independent_grammar(config);
-    let combine_columns =
-        batchable && settings.arguments.align_consecutive && settings.comments.align_trailing;
+    let combine_columns = batchable && settings.consecutive() && settings.align_comments();
     for &rule in TexRule::ORDER {
         if matches!(rule, WhitespaceAfter) && state.changed & CLEANUP_INPUTS == 0 {
             continue;
@@ -461,7 +490,7 @@ pub(super) fn format_tex_rules(
                 WhitespaceAfter | WhitespaceFinal => {
                     !super::whitespace_cleanup_in(batch.fragments(text), config)
                 }
-                Code if !batch.requires_snapshot() => !state.enabled(rule, text, config),
+                Code if !batch.requires_snapshot() => !state.enabled(rule, text, config, &batch),
                 MacrosFinal if !batch.requires_snapshot() => {
                     !syntax::macro_layout_active(text, config)
                 }
@@ -478,7 +507,7 @@ pub(super) fn format_tex_rules(
             flush_batch(&mut batch, text, parsing)?;
         }
         text.bind(parsing);
-        let enabled = configured && state.enabled(rule, text, config);
+        let enabled = configured && state.enabled(rule, text, config, &batch);
         if local && enabled {
             let mut joined = false;
             let proposals =

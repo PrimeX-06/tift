@@ -150,7 +150,7 @@ pub(super) fn fitchproof_events<'a>(
     events: &mut Vec<super::Event<'a>>,
 ) {
     let analysis = parsed.analysis(&config.config);
-    if source.contains("^^")
+    if analysis.has_translation_risk()
         || analysis.declared_environments().contains("fitchproof")
         || config
             .config

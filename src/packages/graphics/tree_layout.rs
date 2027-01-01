@@ -465,7 +465,7 @@ fn forest_option_edits(
         );
     if options.is_empty()
         || options.contains(['\n', '\r', '%'])
-        || header_width <= config.config.wrap.columns
+        || header_width <= config.config.layout.columns
     {
         return None;
     }
@@ -708,7 +708,7 @@ fn render(
         &root,
         branches.then(|| {
             (
-                config.config.wrap.columns,
+                config.config.layout.columns,
                 indent_width(prefix),
                 indent_width(&unit),
             )

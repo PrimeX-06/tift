@@ -9,6 +9,9 @@ pub(super) fn is_active(source: &str) -> bool {
         r"\DeclareFloatingEnvironment",
         r"\DeclareCaptionStyle",
         r"\todo",
+        r"\bookmark",
+        r"\acsetup",
+        r"\setbeamercolor",
     ]
     .iter()
     .any(|command| source.contains(command))
@@ -35,14 +38,49 @@ pub(super) fn edits(
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
     let mut edits = Vec::new();
-    for token in analysis.model().tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
+    for crate::parse_context::Control {
+        token,
+        name,
+        end,
+        depth,
+        ..
+    } in parsed.controls(&analysis)
+    {
+        let name = if name == "setbeamercolor*" {
+            if settings.arguments.rules.contains_key(name)
+                || settings.syntax.commands.contains_key(name)
+                || settings
+                    .protect
+                    .commands
+                    .iter()
+                    .any(|command| command == name)
+            {
+                continue;
+            }
+            "setbeamercolor"
+        } else {
+            name
         };
+        if matches!(
+            name,
+            "bookmark" | "bookmarksetup" | "acsetup" | "setbeamercolor"
+        ) && (depth != 0 || settings.breaks.rules.contains_key(name))
+        {
+            continue;
+        }
         let (package, signature) = match name {
             "DeclareFloatingEnvironment" => ("newfloat", "om"),
             "DeclareCaptionStyle" => ("caption", "mom"),
             "todo" => ("todonotes", "om"),
+            "bookmark" => ("bookmark", "om"),
+            "bookmarksetup" => ("bookmark", "m"),
+            "acsetup" => ("acro", "m"),
+            "setbeamercolor"
+                if settings.beamer.breaks_for(name)
+                    && analysis.model().document_class() == Some("beamer") =>
+            {
+                ("beamer", "mm")
+            }
             _ => continue,
         };
         if config.config.arguments.rules.contains_key(name)
@@ -85,7 +123,13 @@ pub(super) fn edits(
             {
                 vec![settings]
             }
-            ("todo", [keys, note])
+            ("bookmarksetup" | "acsetup", [keys]) if is_group(source, keys, b'{') => vec![keys],
+            ("setbeamercolor", [id, keys])
+                if is_group(source, id, b'{') && is_group(source, keys, b'{') =>
+            {
+                vec![keys]
+            }
+            ("todo" | "bookmark", [keys, note])
                 if is_group(source, keys, b'[') && is_group(source, note, b'{') =>
             {
                 vec![keys]
@@ -116,7 +160,7 @@ pub(super) fn edits(
         }
         let line_start = syntax::line_start(source, token.span.start);
         let over_width = source[line_start..last_end].lines().any(|line| {
-            super::super::column(line, config.config.indent.width) > config.config.wrap.columns
+            super::super::column(line, config.config.indent.width) > config.config.layout.columns
         });
         if config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
             && (config.config.wrap.mode == crate::wrap::WrapMode::Preserve
@@ -151,7 +195,10 @@ fn render(
     analysis: &crate::source_analysis::SourceAnalysis<'_>,
 ) -> Option<String> {
     let body = &source[group.start + 1..group.end - 1];
-    if body.contains(['%', '#', '^', '$', '&', '~', '[', ']']) || body.contains("\n\n") {
+    if body.contains(['%', '#', '^', '$', '&', '~'])
+        || (body.contains(['[', ']']) && command != "bookmarksetup")
+        || body.contains("\n\n")
+    {
         return None;
     }
     let entries = packages::keys::definition_entries(body);
@@ -212,6 +259,37 @@ fn safe_entry(
     if !allowed_key(command, key) {
         return false;
     }
+    if value.is_none()
+        && matches!(
+            (command, key),
+            ("acsetup", "index" | "list/local" | "make-links")
+                | (
+                    "bookmark" | "bookmarksetup",
+                    "keeplevel" | "bold" | "italic" | "startatroot" | "open"
+                )
+        )
+    {
+        return true;
+    }
+    if command == "bookmarksetup"
+        && key == "color"
+        && let Some(rgb) = value.and_then(|text| text.strip_prefix("[rgb]{")?.strip_suffix('}'))
+    {
+        return rgb.split(',').count() == 3
+            && rgb.split(',').all(|part| {
+                part.trim()
+                    .parse::<f64>()
+                    .is_ok_and(|component| (0.0..=1.0).contains(&component))
+            });
+    }
+    if command == "acsetup"
+        && key == "format"
+        && let Some(selector) = value.and_then(|text| text.strip_prefix('\\'))
+    {
+        return matches!(selector, "emph" | "itshape" | "bfseries" | "scshape")
+            && !analysis.declared_commands().contains(selector)
+            && !config.config.syntax.commands.contains_key(selector);
+    }
     if matches!(
         (command, key),
         (
@@ -271,8 +349,78 @@ fn safe_entry(
         })
 }
 
+fn todo_key(key: &str) -> bool {
+    matches!(
+        key,
+        "inline"
+            | "noinline"
+            | "fancyline"
+            | "noline"
+            | "line"
+            | "nofancyline"
+            | "list"
+            | "nolist"
+            | "color"
+            | "linecolor"
+            | "textcolor"
+            | "bordercolor"
+            | "backgroundcolor"
+            | "author"
+            | "caption"
+            | "size"
+            | "prepend"
+            | "noprepend"
+            | "noauthor"
+            | "nocaption"
+            | "disable"
+            | "nodisable"
+            | "shadow"
+            | "noshadow"
+            | "inlinepar"
+            | "noinlinepar"
+            | "inlinewidth"
+            | "tickmarkheight"
+            | "figwidth"
+            | "figheight"
+            | "figcolor"
+    )
+}
+
 fn allowed_key(command: &str, key: &str) -> bool {
     match command {
+        "bookmark" | "bookmarksetup" => matches!(
+            key,
+            "level"
+                | "rellevel"
+                | "keeplevel"
+                | "startatroot"
+                | "dest"
+                | "named"
+                | "page"
+                | "view"
+                | "uri"
+                | "gotor"
+                | "color"
+                | "bold"
+                | "italic"
+                | "open"
+                | "openlevel"
+        ),
+        "setbeamercolor" => matches!(key, "use" | "parent" | "fg" | "bg"),
+        "acsetup" => matches!(
+            key,
+            "make-links"
+                | "index"
+                | "index/use"
+                | "format"
+                | "list/local"
+                | "list/display"
+                | "list/exclude"
+                | "list/include"
+                | "list/name"
+                | "first-style"
+                | "single-style"
+        ),
         "DeclareFloatingEnvironment" => matches!(
             key,
             "fileext"
@@ -305,40 +453,7 @@ fn allowed_key(command: &str, key: &str) -> bool {
                 | "hangindent"
                 | "singlelinecheck"
         ),
-        "todo" => matches!(
-            key,
-            "inline"
-                | "noinline"
-                | "fancyline"
-                | "noline"
-                | "line"
-                | "nofancyline"
-                | "list"
-                | "nolist"
-                | "color"
-                | "linecolor"
-                | "textcolor"
-                | "bordercolor"
-                | "backgroundcolor"
-                | "author"
-                | "caption"
-                | "size"
-                | "prepend"
-                | "noprepend"
-                | "noauthor"
-                | "nocaption"
-                | "disable"
-                | "nodisable"
-                | "shadow"
-                | "noshadow"
-                | "inlinepar"
-                | "noinlinepar"
-                | "inlinewidth"
-                | "tickmarkheight"
-                | "figwidth"
-                | "figheight"
-                | "figcolor"
-        ),
+        "todo" => todo_key(key),
         _ => false,
     }
 }

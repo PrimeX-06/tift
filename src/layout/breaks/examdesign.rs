@@ -9,7 +9,7 @@ pub(super) fn record(layout: &BreakLayout<'_, '_>, plan: &mut Boundaries<'_>) {
     let source = layout.source;
     if analysis.model().document_class() != Some("examdesign")
         || !source.contains(r"\choice")
-        || source.contains("^^")
+        || analysis.has_translation_risk()
         || !config.syntax.command_import_events.is_empty()
         || config.breaks.categories.contains_key("command")
         || ["question", "multiplechoice"].iter().any(|&name| {

@@ -1,15 +1,14 @@
 //! Align exam choice text and full names in `acronym` entries.
 use crate::edit_plan::EditPlan;
-use crate::lexical_index::SourceTokenKind;
 use crate::parse_context::ParseContext;
 use crate::source_model::RuleOrigin;
 use crate::{CompiledConfig, FormatError, syntax, trivia};
 use std::{borrow::Cow, ops::Range};
 
 pub(super) fn active(source: &str, config: &CompiledConfig) -> bool {
-    config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
+    config.config.alignment.enabled
+        && config.config.arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && (source.contains(r"\begin{choices}") || source.contains(r"\acro"))
-        && !source.contains("^^")
 }
 
 pub(super) fn format<'s>(
@@ -19,9 +18,11 @@ pub(super) fn format<'s>(
 ) -> Result<Cow<'s, str>, FormatError> {
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(Cow::Borrowed(source));
+    }
     let model = analysis.model();
     let mut edits = EditPlan::new();
-    let mut depth = 0usize;
     let mut acronym_rows = Vec::<AcronymRow>::new();
     let mut choice_rows = Vec::<ChoiceRow>::new();
     let acronym_context = AcronymContext {
@@ -32,18 +33,17 @@ pub(super) fn format<'s>(
         protected: &parsed.protected,
     };
 
-    for token in model.tokens() {
-        match token.kind {
-            SourceTokenKind::OpenGroup => depth += 1,
-            SourceTokenKind::CloseGroup => depth = depth.saturating_sub(1),
-            _ => (),
-        }
+    for crate::parse_context::Control {
+        token,
+        name,
+        end,
+        depth,
+        ..
+    } in parsed.controls(&analysis)
+    {
         if depth != 0 || syntax::is_protected(token.span.start, &parsed.protected) {
             continue;
         }
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
         let at = token.span.start;
         let context = model.invocation_context_at(at);
         let Some(environment) = context.environment() else {
@@ -223,7 +223,7 @@ fn align_acronym_runs(
                 let new_width = current
                     .saturating_sub(display_width(old_gap, config.config.indent.width))
                     .saturating_add(padding);
-                if new_width <= config.config.wrap.columns {
+                if new_width <= config.config.layout.columns {
                     edits.replace(row.gap.clone(), " ".repeat(padding));
                 }
             }
@@ -304,7 +304,7 @@ fn align_choice_run(
         let resulting_width = current_width
             .saturating_sub(display_width(marker_gap, config.config.indent.width))
             .saturating_add(desired);
-        if resulting_width <= config.config.wrap.columns {
+        if resulting_width <= config.config.layout.columns {
             if display_width(marker_gap, config.config.indent.width) < desired {
                 row.aligned_body_column = aligned_body_column;
                 edits.replace(row.marker_end..row.body, " ".repeat(desired));
@@ -360,7 +360,7 @@ fn align_choice_continuation_lines(
                 let mut replacement = line[..leading].to_owned();
                 replacement.push_str(&" ".repeat(marker_column - current));
                 if display_width(&replacement, config.config.indent.width)
-                    <= config.config.wrap.columns
+                    <= config.config.layout.columns
                 {
                     edits.replace(cursor..cursor + leading, replacement);
                 }

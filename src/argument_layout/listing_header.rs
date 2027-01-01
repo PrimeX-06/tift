@@ -33,10 +33,10 @@ pub(super) fn format<'s>(
     };
     let unit = config.config.indent.unit("mandatory-argument", "argument");
 
-    for token in model.tokens() {
-        let Some((name, end)) = token.control(source) else {
-            continue;
-        };
+    for crate::parse_context::Control {
+        token, name, end, ..
+    } in parsed.controls(&analysis)
+    {
         if name != "begin" {
             continue;
         }
@@ -72,14 +72,16 @@ pub(super) fn format<'s>(
                     .unwrap_or_default()
                     .chars()
                     .count()
-                <= config.config.wrap.columns
+                <= config.config.layout.columns
         {
             continue;
         }
-        let max_key_width = row_bounds.iter().map(|row| row.2).max().unwrap_or(0);
-        for &(key_end, eq, key_width) in &row_bounds {
-            let padding = " ".repeat(max_key_width - key_width + 1);
-            edits.replace(key_end..eq, padding);
+        if config.config.align_equals() {
+            let max_key_width = row_bounds.iter().map(|row| row.2).max().unwrap_or(0);
+            for &(key_end, eq, key_width) in &row_bounds {
+                let padding = " ".repeat(max_key_width - key_width + 1);
+                edits.replace(key_end..eq, padding);
+            }
         }
         let first_line = syntax::line_start(source, token.span.start);
         let prefix = &source[first_line..token.span.start];

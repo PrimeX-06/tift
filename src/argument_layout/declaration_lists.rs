@@ -16,6 +16,10 @@ pub(super) fn is_active(source: &str, config: &CompiledConfig) -> bool {
     let arguments = &config.config.arguments;
     arguments.mode != crate::argument_layout::ArgumentsMode::Preserve
         && (source.contains(r"\lstdefinelanguage")
+            || arguments.split_commas
+                && (source.contains(r"\bib{")
+                    || source.contains(r"\bib ")
+                    || source.contains(r"\lstdefinestyle") && source.contains("morekeywords"))
             || package_options::is_active(source, config)
             || source.contains(r"\newgeometry")
             || source.contains(r"\captionsetup")
@@ -48,8 +52,8 @@ pub(super) fn format<'s>(
     let options = &config.config.arguments;
     let mut edits = EditPlan::new();
     let mut consumed = 0;
-    for token in parsed.tokens.as_deref().expect("parsed tokens") {
-        if token.kind != syntax::TokenKind::Command || token.span.start < consumed {
+    for token in parsed.commands() {
+        if token.span.start < consumed {
             continue;
         }
         let raw_name = &source[token.span.start + 1..token.span.end];
@@ -127,9 +131,59 @@ fn format_declaration(
         token,
         base,
         groups,
-        arity,
+        ..
     } = *call;
     let name = declaration.name;
+    let settings = &config.config;
+    let known = |package| {
+        settings.arguments.split_commas
+            && settings.breaks.enabled
+            && !settings.breaks.rules.contains_key(name)
+            && super::repeated::known_call(
+                source,
+                token.span.start,
+                name,
+                package,
+                config,
+                analysis,
+                protected,
+            )
+    };
+    if matches!(declaration.layout, Layout::Records(Record::Bib))
+        && (!known("amsrefs")
+            || groups.len() != 3
+            || source[token.span.end..groups[2].start].contains(['%', '#', '\\', '^']))
+    {
+        return None;
+    }
+    let class_keywords = matches!(
+        declaration.layout,
+        Layout::ListingsSet | Layout::ListingsStyle | Layout::Records(Record::ListingsLanguage)
+    ) && groups.last().is_some_and(|group| {
+        let body = &source[group.clone()];
+        body.contains("morekeywords") && body.contains('[') && !body.contains(['%', '#', '^'])
+    }) && known("listings");
+    if class_keywords
+        && matches!(
+            declaration.layout,
+            Layout::ListingsSet | Layout::ListingsStyle
+        )
+    {
+        let group = groups.last()?;
+        let tail = source[group.end..].split('\n').next()?.trim();
+        if (tail.is_empty() || tail.starts_with('%'))
+            && groups.len() == if name == "lstset" { 1 } else { 2 }
+            && groups
+                .iter()
+                .all(|span| source[span.clone()].starts_with('{'))
+            && !source[token.span.end..group.start].contains(['%', '#', '\\', '^'])
+        {
+            super::declaration_records::listing_classes(
+                source, group, base, protected, config, edits,
+            );
+        }
+        return Some(group.end);
+    }
     if matches!(declaration.layout, Layout::BibliographyDriver) {
         let (target, text) =
             bibliography_driver::format(source, token, groups, protected, analysis, config)?;
@@ -147,6 +201,34 @@ fn format_declaration(
     if matches!(declaration.layout, Layout::PackageOptions) {
         return None;
     }
+    format_editable_group(
+        source,
+        call,
+        protected,
+        analysis,
+        config,
+        edits,
+        class_keywords,
+    )
+}
+
+fn format_editable_group(
+    source: &str,
+    call: &DeclarationCall<'_>,
+    protected: &[Range<usize>],
+    analysis: &crate::source_analysis::SourceAnalysis<'_>,
+    config: &CompiledConfig,
+    edits: &mut EditPlan<'_>,
+    class_keywords: bool,
+) -> Option<usize> {
+    let DeclarationCall {
+        declaration,
+        token,
+        base,
+        groups,
+        ..
+    } = *call;
+    let name = declaration.name;
     let group =
         editable_declaration_group(source, declaration, token.span.start, groups, protected)?;
     match declaration.layout {
@@ -195,15 +277,7 @@ fn format_declaration(
                     return Some(group.end);
                 }
             }
-            render_declaration(
-                source,
-                config,
-                declaration,
-                token.span.start - base.len()..token.span.start,
-                groups,
-                arity,
-                edits,
-            );
+            render_declaration(source, config, call, class_keywords, edits);
         }
     }
     Some(group.end)
@@ -228,6 +302,9 @@ fn editable_declaration_group<'g>(
     }
     if syntax::overlaps(&header, protected) {
         let editable = match declaration.protection {
+            Protection::BibFields => {
+                super::command_rules::operand_protection(protected, groups, header)
+            }
             Protection::Caption => protected
                 .iter()
                 .filter(|span| span.start < header.end && header.start < span.end)
@@ -507,7 +584,7 @@ fn chemical_chain(
     let initial_width = command_prefix
         + crate::wrap::display_width(body, command_prefix, tab)
         + crate::wrap::display_width("}", 0, tab);
-    if initial_width <= config.config.wrap.columns {
+    if initial_width <= config.config.layout.columns {
         return None;
     }
     let continuation = format!("{newline}{base}{unit}");
@@ -525,13 +602,13 @@ fn chemical_chain(
         let current_width = line_prefix_width
             + crate::wrap::display_width(&body[line_start..next_atom_end], line_prefix_width, tab)
             + usize::from(final_segment);
-        if current_width > config.config.wrap.columns {
+        if current_width > config.config.layout.columns {
             if gap.start <= line_start {
                 return None;
             }
             let previous_width = line_prefix_width
                 + crate::wrap::display_width(&body[line_start..gap.start], line_prefix_width, tab);
-            if previous_width > config.config.wrap.columns {
+            if previous_width > config.config.layout.columns {
                 return None;
             }
             edits.push((gap, continuation.clone()));
@@ -544,7 +621,7 @@ fn chemical_chain(
                     tab,
                 )
                 + usize::from(final_segment);
-            if continued_width > config.config.wrap.columns {
+            if continued_width > config.config.layout.columns {
                 return None;
             }
         }
@@ -579,11 +656,11 @@ fn long_key_list(
         || super::column(
             &source[syntax::line_start(source, group.start)..group.end],
             config.config.indent.width,
-        ) <= config.config.wrap.columns
+        ) <= config.config.layout.columns
     {
         return None;
     }
-    if config.config.arguments.align_equals
+    if config.config.align_equals()
         && let Some(text) = super::literal_list::render(
             source,
             group,
@@ -613,10 +690,9 @@ fn long_key_list(
     {
         let aligned = config
             .config
-            .arguments
-            .align_equals
+            .align_equals()
             .then(|| {
-                super::align_group_equals(&text, config, Some(config.config.wrap.columns), None)
+                super::align_group_equals(&text, config, Some(config.config.layout.columns), None)
             })
             .flatten();
         return Some(aligned.unwrap_or(text));
@@ -627,15 +703,19 @@ fn long_key_list(
 fn render_declaration(
     source: &str,
     config: &CompiledConfig,
-    declaration: Declaration<'_>,
-    prefix: Range<usize>,
-    groups: &[Range<usize>],
-    arity: usize,
+    call: &DeclarationCall<'_>,
+    class_keywords: bool,
     edits: &mut EditPlan<'_>,
 ) {
+    let DeclarationCall {
+        declaration,
+        token,
+        base,
+        groups,
+        arity,
+    } = *call;
     let name = declaration.name;
-    let start = prefix.end;
-    let base = &source[prefix];
+    let start = token.span.start;
     let options = &config.config.arguments;
     let group = groups.last().expect("parsed declaration argument");
     let ending = source[start..]
@@ -669,9 +749,9 @@ fn render_declaration(
             let target = match record {
                 Record::Glossary => &groups[1],
                 Record::FontShape => &groups[4],
-                Record::Hyphenation | Record::ListingsLanguage => group,
+                Record::Bib | Record::Hyphenation | Record::ListingsLanguage => group,
             };
-            let width = config.config.wrap.columns;
+            let width = config.config.layout.columns;
             let expand = options.mode == crate::argument_layout::ArgumentsMode::Expand
                 || source[target.clone()].contains('\n')
                 || source[start - base.len()..target.end]
@@ -684,6 +764,7 @@ fn render_declaration(
                 base,
                 newline,
                 expand,
+                class_keywords,
                 config,
             ) {
                 edits.replace(body, text);
@@ -707,7 +788,7 @@ fn render_declaration(
                 &source[start - base.len()..group.end],
                 config.config.indent.width,
             ),
-            config.config.wrap.columns,
+            config.config.layout.columns,
         ) {
             edits.replace(body, rendered);
         }

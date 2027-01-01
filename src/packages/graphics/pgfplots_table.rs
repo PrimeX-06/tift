@@ -256,6 +256,9 @@ pub fn coordinate_edits(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
+    if !config.config.tikz_alignment() {
+        return Ok(RuleEdits::default());
+    }
     let parsed = parsing.snapshot(source, true, true)?;
     let analysis = parsed.analysis(&config.config);
     let mut plan = RuleEdits::default();
@@ -669,6 +672,10 @@ pub fn table_edits(
     config: &CompiledConfig,
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
+    let tables = config.config.plot_tables();
+    if tables == crate::config::PlotTables::Preserve {
+        return Ok(RuleEdits::default());
+    }
     let parsed = parsing.snapshot(source, true, false)?;
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -708,10 +715,10 @@ pub fn table_edits(
         }
         let named = name == "pgfplotstableread";
         let args = match name {
-            "addplot" if config.config.breaks.pgfplots_tables => {
+            "addplot" if tables.inline() => {
                 crate::packages::circuits_timing::plot_table(source, command_end)
             }
-            "pgfplotstableread" if config.config.breaks.pgfplots_named_tables => {
+            "pgfplotstableread" if tables.named() => {
                 crate::packages::circuits_timing::table_arguments(source, command_end)
             }
             _ => continue,

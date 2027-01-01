@@ -17,7 +17,8 @@ pub fn error_bar_option_edits(
 ) -> Result<RuleEdits, FormatError> {
     let mut edits = RuleEdits::default();
     let settings = &config.config;
-    if !settings.breaks.enabled
+    if !settings.tikz.enabled
+        || !settings.breaks.enabled
         || !settings.arguments.split_commas
         || settings.arguments.mode == crate::argument_layout::ArgumentsMode::Preserve
         || settings
@@ -27,12 +28,16 @@ pub fn error_bar_option_edits(
             .any(|name| name == "addplot")
         || !settings.syntax.entry_short_verbs.is_empty()
         || settings.syntax.special.iter().any(|rule| rule.verbatim)
-        || source.contains("^^")
     {
         return Ok(edits);
     }
+    let align = settings.tikz_alignment() && settings.alignment.equals;
+    let columns = settings.tikz_columns();
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(settings);
+    if analysis.has_translation_risk() {
+        return Ok(edits);
+    }
     let mut prefix_matches = None;
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -128,7 +133,7 @@ pub fn error_bar_option_edits(
             && display_width(
                 source[line_start..syntax::line_end(source, end)].trim_end(),
                 settings.indent.width,
-            ) <= settings.wrap.columns
+            ) <= columns
         {
             continue;
         }
@@ -138,8 +143,7 @@ pub fn error_bar_option_edits(
         }) {
             continue;
         }
-        if let Some(rendered) =
-            render_options(body, base, &unit, newline, settings.arguments.align_equals)
+        if let Some(rendered) = render_options(body, base, &unit, newline, align)
             && rendered != body
         {
             edits.edits.replace(options, rendered);
@@ -191,7 +195,7 @@ pub fn error_bar_option_edits(
             let body = &source[option.start + 1..option.end - 1];
             if settings.arguments.mode != crate::argument_layout::ArgumentsMode::Expand
                 && !body.contains(['\r', '\n'])
-                && display_width(original_line, settings.indent.width) <= settings.wrap.columns
+                && display_width(original_line, settings.indent.width) <= columns
             {
                 continue;
             }
@@ -200,7 +204,7 @@ pub fn error_bar_option_edits(
                 base,
                 &settings.indent.unit("optional-argument", "argument"),
                 newline,
-                settings.arguments.align_equals,
+                align,
             ) else {
                 continue;
             };
@@ -327,7 +331,7 @@ fn reader_override_needles() -> Vec<String> {
         .collect()
 }
 
-fn plot_environment(name: &str) -> bool {
+pub fn plot_environment(name: &str) -> bool {
     matches!(
         name,
         "axis"

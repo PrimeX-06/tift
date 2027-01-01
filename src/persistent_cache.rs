@@ -213,6 +213,7 @@ impl PersistentCache {
                 serde_json::to_writer(&mut fingerprint, &options.syntax.entry_short_verbs).ok()?;
             }
             fingerprint.update(b"project-command-import-events");
+            serde_json::to_writer(&mut fingerprint, &options.syntax.verb_reader_events).ok()?;
             serde_json::to_writer(&mut fingerprint, &options.syntax.command_import_events).ok()?;
             serde_json::to_writer(&mut fingerprint, &options.syntax.column_import_events).ok()?;
             Some(fingerprint.finalize())

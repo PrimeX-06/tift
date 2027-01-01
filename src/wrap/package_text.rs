@@ -49,16 +49,13 @@ pub(super) fn arguments<'s>(
         let Some((name, end)) = syntax::command_at(source, block.begin.start) else {
             continue;
         };
-        let package_owned = !command_rules::legacy_command(name);
-        if !command_rules::package_command(name)
-            || (!package_owned && !is_wrappable_command(name, config, declared))
-            || (package_owned && !is_configured_text_command(name, config))
-            || !builtin_binding(block.begin.start, name, config, &analysis)
-        {
-            continue;
-        }
-        if package_owned {
-            if let Some(bodies) = prose_bodies(source, end, block, blocks, config, &analysis) {
+        if let Some(rule) = command_rules::package_prose(name) {
+            if is_configured_text_command(name, config)
+                && builtin_binding(block.begin.start, name, config, &analysis)
+                && block.name == name
+                && let Some(bodies) =
+                    prose_bodies(source, end, block, blocks, config, &analysis, rule)
+            {
                 arguments.extend(
                     bodies
                         .into_iter()
@@ -69,6 +66,12 @@ pub(super) fn arguments<'s>(
                         .map(|body| (name, body)),
                 );
             }
+            continue;
+        }
+        if !command_rules::custom_body_command(name)
+            || !is_wrappable_command(name, config, declared)
+            || !builtin_binding(block.begin.start, name, config, &analysis)
+        {
             continue;
         }
         let body = if name == "longnewglossaryentry" {
@@ -93,18 +96,13 @@ fn prose_bodies(
     blocks: &[SharedBlock],
     config: &CompiledConfig,
     analysis: &SourceAnalysis<'_>,
+    rule: PackageProse,
 ) -> Option<Vec<Range<usize>>> {
-    let name = block.name.as_str();
     let model = analysis.model();
     if end < block.begin.end || end > source.len() {
         return None;
     }
-    let (invocation_name, _) = syntax::command_at(source, block.begin.start)?;
-    if invocation_name != name {
-        return None;
-    }
     let context = model.invocation_context_at(block.begin.start);
-    let rule = command_rules::package_prose(name)?;
     let overlay = rule.shape == BodyShape::Overlay;
     let overlay_class = matches!(model.document_class(), Some("beamer" | "ltx-talk"));
     let unsupported_context = if overlay {
@@ -223,7 +221,7 @@ fn eligible_lines(
                 source[line].trim_end_matches(['\r', '\n']),
                 0,
                 config.config.indent.width,
-            ) > config.config.wrap.columns)
+            ) > config.config.layout.columns)
         && (rule.phrases != PhrasePolicy::Components || source[body.clone()].contains(", "))
 }
 

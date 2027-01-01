@@ -60,6 +60,7 @@ struct Printer<'a> {
     expl3_scope_depth: usize,
     marker_prefix: &'a str,
     algorithm_statements: bool,
+    line_ending: &'static str,
 }
 
 impl Printer<'_> {
@@ -130,8 +131,10 @@ impl Printer<'_> {
         while self.output.ends_with([' ', '\t']) {
             self.output.pop();
         }
-        if !self.output.is_empty() && !self.output.ends_with('\n') {
+        if self.output.ends_with('\r') {
             self.output.push('\n');
+        } else if !self.output.is_empty() && !self.output.ends_with('\n') {
+            self.output.push_str(self.line_ending);
         }
     }
 
@@ -159,6 +162,7 @@ impl Printer<'_> {
                     expl3_scope_depth: self.expl3_scope_depth,
                     marker_prefix: self.marker_prefix,
                     algorithm_statements: self.algorithm_statements,
+                    line_ending: self.line_ending,
                 };
                 preview.body(body, expl3, statements, depth + 1);
                 let mut compact_body = String::new();
@@ -269,7 +273,7 @@ impl Printer<'_> {
             "Else" => Some((1, 0)),
             _ => None,
         };
-        if statements && matches!(name, "KwIn" | "KwOut" | "caption") {
+        if statements && matches!(name, "KwIn" | "KwOut" | "KwData" | "KwResult" | "caption") {
             let signature = if name == "caption" { "om" } else { "m" };
             let args = crate::layout::signature_argument_ranges(
                 source,
@@ -324,6 +328,29 @@ impl Printer<'_> {
         None
     }
 
+    fn keep_definition_body(&self, body: &str) -> bool {
+        if self.body_style != CodeBodyStyle::Latex3 {
+            return false;
+        }
+        let expression = body.trim_ascii();
+        let start = expression.as_ptr() as usize - self.root.as_ptr() as usize;
+        let end = start + expression.len();
+        if let Some((&position, node)) = self.program.nodes.range(start..end).next() {
+            if position != start || node.end < end {
+                return false;
+            }
+            if matches!(node.role, expl3::Role::Unknown | expl3::Role::Error) {
+                return true;
+            }
+            if node.role != expl3::Role::Expansion {
+                return false;
+            }
+        }
+        let current = self.output.rsplit('\n').next().unwrap_or_default();
+        !body.contains(['\n', '\r'])
+            && UnicodeWidthStr::width(current) + UnicodeWidthStr::width(body) + 3 <= self.line_width
+    }
+
     fn expl3_arguments(
         &mut self,
         source: &str,
@@ -364,6 +391,13 @@ impl Printer<'_> {
                     self.level += 1;
                     self.keys_group(body);
                     self.level -= 1;
+                } else if call.base.starts_with("cs_")
+                    && expl3::is_code_argument(call, slot)
+                    && !source[finish..range.start].contains(['\n', '\r'])
+                    && self.keep_definition_body(body)
+                {
+                    self.argument_space();
+                    self.append(&source[range.clone()]);
                 } else if expl3::is_code_argument(call, slot) {
                     self.level += 1;
                     let inline_open = self.body_opens_inline(
@@ -595,6 +629,11 @@ pub(super) fn format(
         expl3_scope_depth: 0,
         marker_prefix: opaque.marker_prefix.trim_start_matches('\\'),
         algorithm_statements,
+        line_ending: if (expl3 || algorithm_statements) && opaque.source().contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        },
     };
     printer.body(opaque.source(), expl3, false, 0);
     printer.newline();

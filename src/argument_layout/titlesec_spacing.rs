@@ -21,11 +21,12 @@ pub(super) fn format<'s>(
     let parsed = parsing.snapshot(source, false, false)?;
     let analysis = parsed.analysis(settings);
     let mut edits = crate::edit_plan::EditPlan::new();
-    for token in analysis.model().tokens() {
-        let at = token.span.start;
-        let Some(("titlespacing", end)) = syntax::command_at(source, at) else {
+    for control in parsed.controls(&analysis) {
+        if control.name != "titlespacing" {
             continue;
-        };
+        }
+        let at = control.token.span.start;
+        let end = control.end;
         if syntax::is_protected(at, &parsed.protected)
             || analysis.declared_commands().contains("titlespacing")
             || settings.syntax.commands.contains_key("titlespacing")
@@ -61,7 +62,7 @@ pub(super) fn format<'s>(
                 source[line_start..line_end].trim_end(),
                 0,
                 settings.indent.width,
-            ) <= settings.wrap.columns
+            ) <= settings.layout.columns
         {
             continue;
         }

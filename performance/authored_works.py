@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Benchmark tift on 14 authored works from 13 pinned public repositories (Python 3.10+).
+"""Benchmark tift on 18 authored works from 17 pinned public repositories (Python 3.10+).
 
-verify checks the corpus without invoking tift. formal measures ten passes after
+verify checks the corpus without invoking tift. formal measures twelve passes after
 one warm-up; local defaults to five measured passes and accepts --runs/--threads.
 Each pass launches one read-only process per work, serially, in a deterministic
 order. Times are wall-clock milliseconds including CLI startup. Per-work ranges
@@ -42,6 +42,10 @@ REPOS = {
     "mavam/stat-cookbook": ("09bd804a5251911088d55f8ce787a991b8b4ba15", "12feb3378d4a125f9bf7d565eab39c905e92ba94fbfdcc5ffb5d07e98102d1b7"),
     "langsci/25": ("59eec1d2f610ef92a57aee8dddba66df82047677", "3c621918f01567d90804039d1340608f35dd8dd76a341a5fcb9b4b8022d03e1b"),
     "cldf-datasets/wals": ("81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd", "015c0b4bc01f12ac90cd98ed62746d3551ba5198a9a43d55237896c38cacb8db"),
+    "plk/biblatex": ("2fb895dc79f512f88c5febff996c3bae72b9eeb3", "7f9e48718f1abbbe4104e10e3ca94173948dfce131e32c734de65bd00498fa35"),
+    "huangxg/lnotes": ("9f03c8404663ffa3b5ed4bd9fddafadfc722c8b6", "ecfeff55beac30e74b476fac2a235f49247375e76754ee7cab97b51d5bbe930e"),
+    "moderncv/moderncv": ("10c5a416718489d486fe6276b332d48755a98d29", "c0260cadee2cf27900edf3b885507651f64f7709727dc1ab5895c54e7d50fdce"),
+    "rafaelbailo/betterposter-latex-template": ("30baa8ea30da2a75fbcd69b3772071ea87e52648", "ce0faf250f553f9d4883fb22df10fdb89433c5d561114a04b290d4b128b23223"),
 }
 
 RAW = {"langsci/25": "gt.bib", "cldf-datasets/wals": "cldf/sources.bib"}
@@ -123,6 +127,50 @@ WORKS = {
     ]),
     "WALS Online": ("bibliography", "cldf-datasets/wals", "cldf", [
         ("sources.bib", 3042068, REPOS["cldf-datasets/wals"][1]),
+    ]),
+    "biblatex": ("package documentation and bibliography", "plk/biblatex", ".", [
+        ("doc/latex/biblatex/biblatex.tex", 1081782, "ac125fe7cb2afb9de044392f4b7bdfe90a8cd442cbfb3e8900643009c98af817"),
+        ("bibtex/bib/biblatex/biblatex-examples.bib", 68013, "e7b05fc8d5bc12f9c41e62abc0b9bf6d22198d7e3b780cae24140cb45355f3cc"),
+        ("bibtex/bst/biblatex/biblatex.bst", 65510, "85f4be6e078cafe594ce82ac603b713174d5b4d3a051119e02f5d1b70bb7e211"),
+    ]),
+    "LaTeX Notes": ("book", "huangxg/lnotes", "src", [
+        ("lnotes2.tex", 7451, "ef46eddb77b8a0652214b512e37a52f211d388833e885ad8f1c65dfa8a738069"),
+        ("lang.tex", 819, "03987056bdf497cf508e5633cc175e347d02ab807489d0b7dee491a40e1b21f0"),
+        ("front.tex", 1610, "2fdecfc18d534c687d0124e616e8e37472e6512e10c07c897fcea7fff319227d"),
+        ("copyright.tex", 950, "ced96a1f01462aa6c4cfb0df680f957eb2e044a1162f0f332d5edce78c9547b9"),
+        ("dedication.tex", 123, "b5e6c2336cb6db8b70bc0f511001c29ca7ecc9758e661909178131208d272301"),
+        ("forward.tex", 1038, "230d1fa4b7952cf0f54e93ab072ff26e910a94303872affbd807a057d2852916"),
+        ("preface-fan.tex", 2665, "15b01995c6533c5c30716f3114ec7938e03d26102b61d2a363e2ddfd3d0d113a"),
+        ("preface.tex", 4156, "a859770b3db83665858344967aba6a322137f85b8917c82eab074ced9aaab7f3"),
+        ("preface-old.tex", 3317, "fe7e23df329c702c87ab354509de445dd304045f272943905a22ac613509fac1"),
+        ("acknowledgements.tex", 1865, "93ec96e1a33d71ee19604002588a25e97a8bd8aef8289865718efd4dd6a795b4"),
+        ("index.tex", 19674, "6de71621c6f19e3b7759cd4989d5375081f22e57c34a20e605641ebd1ae5078c"),
+        ("introduction.tex", 36549, "a286659907a514a7c42ca55fb5329f92142d15ddd438a189234cecb4658d7d47"),
+        ("basics.tex", 26584, "9bc85fb13416b526c25c73f3bc5ded566e2ffc0034ea4be72218e4d5bf6c823f"),
+        ("fonts.tex", 19022, "6020418fc2c8da44c5700643608ec9c976c22fb0c67c7924b9228099997d27b6"),
+        ("math.tex", 17677, "9ce173b25a840eced7707ca3933b8483519264e5c60b5b08a0a00e102d6956c4"),
+        ("graphics.tex", 33775, "650c667c6170883e9c63208974cddc05aa0b20d1dd3effafc69a0cf139796899"),
+        ("gra-mp.tex", 16435, "3d6907ca2ac203156c318a135903ea2d5b19f2a51f682f13e6c08044c643e199"),
+        ("gra-pst.tex", 13014, "90f71127841135268042318e877245e529c95aa1d38e86e1e31a402246ff121e"),
+        ("gra-pgf.tex", 15278, "e776b5de4f42fd4759440b23009b5381ed9e3a0f1232cb9d445047c84c60839b"),
+        ("tables.tex", 10126, "2682decc191e1d4a75e9c312ade023e21ab103aaa9f5c47c30abab35c25a10f9"),
+        ("structure.tex", 21396, "d5a8c1ae7605c583d56579455b37f15e97197d68b39a29b46b5905994720d93b"),
+        ("layout.tex", 17772, "71c4d65d3e450a6498fb394056fdc266d9e84e2298323381dfcaa4e89496afc3"),
+        ("apps.tex", 22259, "219ee5487ca10baa266276e641a17323e4653bf6b7af218aaf9fdc99c018177c"),
+        ("software.tex", 3490, "7468b7c12f2288bdf0ff249522be47dff3a0c7b6a3df1147ee3c3bbb5810a93e"),
+        ("printing.tex", 26473, "9673802e61d5d69965d599b59baba50ed97b4790feac77eb5f034427947a33b8"),
+        ("postscript.tex", 1750, "d628626ed981421a93685799a9aa852dab094bddbd31f1993508420fa0f1e711"),
+        ("postscript-old.tex", 1351, "ceae7e52f5f83cb4975f0721788c2a6254d21066ca7e055c89628eead9ca54c0"),
+        ("back.tex", 1319, "674008923886828b9e9543a1501a3ec78e354b4a6b7a86cac6f5bcc2da942ddd"),
+    ]),
+    "ModernCV": ("CV template and user guide", "moderncv/moderncv", ".", [
+        ("template.tex", 19675, "5f16c6ef0338dc50d96bb25c117d7f474e2648c670bd8dcf5ef919ba866bb689"),
+        ("manual/moderncv_userguide.tex", 51981, "8bb4ee5eabd5c7b00458827a91e94e64eb9f821659bc3b4a7c049298bef42e4d"),
+        ("publications.bib", 877, "4aaf4a7c5c12f97e755275e3f65910e9605de2b6611a150318fce32f7449046c"),
+    ]),
+    "Better Poster": ("poster", "rafaelbailo/betterposter-latex-template", ".", [
+        ("example.tex", 4162, "e61fe64884ce0fba6fdfb62b8ab54d1ca743be2d8fbfd18978f1f306e22ee7c2"),
+        ("betterposter.cls", 5529, "4324a962ca2f3fb7cb26a1b696335d7379bb2312a14ef975f86ba2604b5ba77d"),
     ]),
 }
 
@@ -236,7 +284,7 @@ def benchmark(args, binary, roots, report, work):
     threads = str(args.threads)
     flags = ["--check", "--no-cache", "--no-config", "--threads", threads]
     env = dict(os.environ, RAYON_NUM_THREADS=threads, TMP=str(work), TEMP=str(work), TMPDIR=str(work))
-    measured = 10 if args.mode == "formal" else args.runs or 5
+    measured = 12 if args.mode == "formal" else args.runs or 5
     report.update(binary=str(binary), binary_sha256=sha(binary), flags=flags, RAYON_NUM_THREADS=threads,
                   warmups=1, measured=measured, concurrent_cli=1, passes=[])
     report["version"] = subprocess.check_output([binary, "--version"], cwd=work, env=env, text=True, timeout=30).strip()

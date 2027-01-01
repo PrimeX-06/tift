@@ -43,7 +43,7 @@ pub fn flush_markers_enabled(
         .model()
         .invocation_context_at(at)
         .has_package("mathtools")
-        && !analysis.has_double_caret()
+        && !analysis.has_translation_risk()
         && !analysis
             .model()
             .conditionals()
@@ -135,6 +135,12 @@ pub(super) struct Layout<'opaque> {
 
 const COMMANDS: [&str; 5] = ["label", "tag", "tag*", "notag", "nonumber"];
 
+#[derive(Clone, Copy)]
+pub(super) struct Annotation<'source> {
+    pub(super) text: &'source str,
+    second: Option<usize>,
+}
+
 pub fn annotation_name(text: &str) -> Option<&str> {
     syntax::command_at(text, 0)
         .map(|(name, _)| name)
@@ -193,7 +199,9 @@ impl<'opaque> Layout<'opaque> {
             }
             let offset = cell.source.start + raw.len()
                 - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-            if let Some(start) = trailing_annotations(text, offset, self.opaque, self.enabled) {
+            if let Some((start, second)) =
+                trailing_annotations(text, offset, self.opaque, self.enabled)
+            {
                 let formula = super::trim_cell_end(&text[..start]);
                 if formula.is_empty() && row.delimiters.is_empty() {
                     continue;
@@ -203,7 +211,10 @@ impl<'opaque> Layout<'opaque> {
                     .strip_suffix(&text[start..])
                     .map(|prefix| &raw[prefix.len()..raw.trim_end().len()]);
                 let Some(label) = label else { continue };
-                row.equation_label = Some(label);
+                row.equation_label = Some(Annotation {
+                    text: label,
+                    second: second.map(|pos| pos - start),
+                });
                 cell.width = super::measure_width(formula, width);
                 let end = formula.len();
                 match &mut cell.text {
@@ -227,9 +238,10 @@ fn trailing_annotations(
     offset: usize,
     opaque: &[Range<usize>],
     enabled: [bool; 5],
-) -> Option<usize> {
+) -> Option<(usize, Option<usize>)> {
     let mut pos = 0;
     let mut start = None;
+    let mut second = None;
     let mut numbered = false;
     let mut labeled = false;
     let mut spans = opaque[opaque.partition_point(|r| r.end <= offset)..]
@@ -258,7 +270,11 @@ fn trailing_annotations(
                         return None;
                     }
                     *seen = true;
-                    start.get_or_insert(pos);
+                    if start.is_some() {
+                        second = Some(pos);
+                    } else {
+                        start = Some(pos);
+                    }
                     pos = if matches!(name, "label" | "tag" | "tag*") {
                         let group = crate::trivia::skip(text, end);
                         syntax::balanced_end(text, group, b'{', b'}')?
@@ -277,14 +293,15 @@ fn trailing_annotations(
             _ => pos += text[pos..].chars().next()?.len_utf8(),
         }
     }
-    start
+    Some((start?, second))
 }
 
 struct Line<'source> {
     indent: usize,
     gap: Range<usize>,
     column: usize,
-    label: Option<&'source str>,
+    label: Option<Annotation<'source>>,
+    padding: usize,
     label_width: usize,
     align_break: bool,
     has_break: bool,
@@ -318,21 +335,61 @@ impl<'source> Labels<'source> {
             gap: end..output.len(),
             column,
             label: row.equation_label,
+            padding: 0,
             label_width: row
                 .equation_label
-                .map_or(0, |s| super::measure_width(s, settings.width)),
+                .map_or(0, |s| super::measure_width(s.text, settings.width)),
             align_break,
             has_break: row.has_row_break(),
             break_width: super::measure_width(&row.suffix[..row.terminator_length], settings.width),
         });
     }
 
+    // Opposite command orders have separate targets. A lone pair keeps its original gap.
+    fn align_pairs(&mut self, settings: &AlignmentConfig) {
+        let mut targets = [(0, 0); 2];
+        let mut pairs = Vec::new();
+        for line in &mut self.lines {
+            let Some(Annotation {
+                text,
+                second: Some(at),
+            }) = line.label
+            else {
+                continue;
+            };
+            let first = super::measure_width(text[..at].trim_end(), settings.width);
+            let second = super::measure_width(&text[at..], settings.width);
+            let tail = if line.has_break {
+                settings.spaces_before_row_break + line.break_width
+            } else {
+                0
+            };
+            let fixed = line.column + 1 + second + tail;
+            if fixed + first + 1 > self.limit {
+                continue;
+            }
+            let order = usize::from(text.starts_with(r"\label"));
+            let (count, target) = &mut targets[order];
+            *count += 1;
+            *target = (*target).max(first + 1);
+            pairs.push((line, order, first, second, fixed));
+        }
+        for (line, order, first, second, fixed) in pairs {
+            let (count, target) = targets[order];
+            if count >= 2 && fixed + target <= self.limit {
+                line.padding = target - first;
+                line.label_width = target + second;
+            }
+        }
+    }
+
     pub(super) fn write(
-        self,
+        mut self,
         output: &mut String,
         settings: &AlignmentConfig,
         newline: Option<&str>,
     ) {
+        self.align_pairs(settings);
         let tail_width = |line: &Line<'_>| {
             line.label_width
                 + if line.has_break {
@@ -383,7 +440,13 @@ impl<'source> Labels<'source> {
             tail.push_str(&output[pos..line.gap.start]);
             if let Some(label) = line.label {
                 tail.extend(std::iter::repeat_n(' ', label_start(line) - line.column));
-                tail.push_str(label);
+                if let Some(at) = label.second.filter(|_| line.padding > 0) {
+                    tail.push_str(label.text[..at].trim_end());
+                    tail.extend(std::iter::repeat_n(' ', line.padding));
+                    tail.push_str(&label.text[at..]);
+                } else {
+                    tail.push_str(label.text);
+                }
             }
             if line.has_break {
                 let natural = natural_break(line);

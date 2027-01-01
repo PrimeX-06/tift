@@ -31,7 +31,8 @@ command_signatures! {
     "setheaderspaces" | "setmarginnotes" => "mmm",
     // memoir.cls pagestyle construction and rule geometry.
     "makerunningwidth" => "mom",
-    "makepagestyle" | "makepsmarks" => "m",
+    "makepagestyle" => "m",
+    "makepsmarks" => "mm",
     "aliaspagestyle" | "copypagestyle" => "mm",
     "makeheadrule" => "mmm",
     "makefootrule" => "mmmm",
@@ -182,7 +183,7 @@ pub fn command_header_end(source: &str, name: &str, cursor: usize) -> Option<usi
                 "o"
             }
         }
-        "textmicrotypecontext" | "IfFontExistsTF" | "IfFontFeatureActiveTF" => "m",
+        "textmicrotypecontext" | "IfFontExistsTF" | "IfFontFeatureActiveTF" | "makepsmarks" => "m",
         "fancyhdrbox" | "fancycenter" => "oo",
         "captionof"
         // KOMAoptions feeds the ordinary key-value argument formatter.

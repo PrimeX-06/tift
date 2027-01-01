@@ -19,10 +19,7 @@ pub fn collect_edits(
     parsing: &mut ParseContext<'_>,
 ) -> Result<RuleEdits, FormatError> {
     let mut plan = RuleEdits::default();
-    if !config.config.breaks.enabled
-        || source.contains("^^")
-        || !source.contains(r"\begin{easylist}")
-    {
+    if !config.config.breaks.enabled || !source.contains(r"\begin{easylist}") {
         return Ok(plan);
     }
 
@@ -33,6 +30,9 @@ pub fn collect_edits(
         return Ok(plan);
     };
     let analysis = parsed.analysis(&config.config);
+    if analysis.has_translation_risk() {
+        return Ok(plan);
+    }
     let model = analysis.model();
 
     for environment in environments.iter().filter(|env| env.name == "easylist") {

@@ -106,8 +106,8 @@ pub fn list_edits(
     {
         return Ok(RuleEdits::default());
     }
-    let settings = &config.config.arguments;
-    let width = config.config.wrap.columns;
+    let settings = &config.config.tikz;
+    let width = config.config.tikz_columns();
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -218,7 +218,7 @@ fn list_boundary(output: &mut String, gap: &str, newline: &str, indent: &str) {
     output.push_str(indent);
 }
 
-pub(crate) fn list_items(
+pub(super) fn list_items(
     source: &str,
     body: Range<usize>,
     protected: &[Range<usize>],

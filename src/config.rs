@@ -81,6 +81,12 @@ impl FileKind {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    pub layout: LayoutConfig,
+    pub lists: ListConfig,
+    pub beamer: BeamerConfig,
+    pub tikz: TikzConfig,
+    pub preamble: PreambleConfig,
+
     /// A sibling documentation driver typesets this DTX file.
     #[serde(skip)]
     pub docinput_listing: bool,
@@ -105,7 +111,7 @@ pub struct Config {
     pub trees: crate::tree_layout::TreeConfig,
     /// Layout of argument lists and their contents.
     pub arguments: crate::argument_layout::ArgumentLayoutConfig,
-    /// Paragraph wrapping and target display width.
+    /// Paragraph wrapping and heading layout.
     pub wrap: crate::wrap::WrapConfig,
     /// Recognition and placement of prose sentence boundaries.
     pub sentences: crate::wrap::SentenceConfig,
@@ -162,6 +168,7 @@ pub struct ProjectConfig {
     /// Explicit main document paths, when provided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mains: Option<Vec<PathBuf>>,
+    pub engine: EngineProfile,
     /// Fallback encoding when neither the file nor its loader supplies one.
     pub encoding: Option<String>,
     /// Encoding overrides keyed by exact path or directory prefix ending in `/`.
@@ -251,7 +258,7 @@ impl Default for CacheConfig {
 pub struct ConfigError(pub String);
 
 /// Validated settings together with the compiled patterns used by the formatter.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompiledConfig {
     /// Settings used to build this snapshot. Recompile after changing pattern definitions.
     pub config: Config,
@@ -290,9 +297,7 @@ impl CompiledConfig {
             DocstripCode | EmbeddedFile => Arc::clone(&self.text),
         };
         let alignment = match policy {
-            MacroBody => {
-                Arc::new(crate::alignment::compile(&settings.alignment).map_err(ConfigError)?)
-            }
+            MacroBody => Arc::new(crate::alignment::compile_for(&settings).map_err(ConfigError)?),
             _ => Arc::clone(&self.alignment),
         };
         if matches!(policy, DocstripStructure) {
@@ -328,6 +333,17 @@ impl CompiledConfig {
     /// # Errors
     /// Returns an error for invalid settings, patterns, or syntax definitions.
     pub fn try_new(config: Config) -> Result<Self, ConfigError> {
+        for (name, width) in [
+            ("layout.columns", Some(config.layout.columns)),
+            ("tikz.columns", config.tikz.columns),
+            ("math.columns", config.math.columns),
+            ("comments.column", Some(config.comments.column)),
+            ("comments.minimum-gap", Some(config.comments.minimum_gap)),
+        ] {
+            if width.is_some_and(|n| !(1..=1_000_000).contains(&n)) {
+                return Err(ConfigError(format!("{name} must be between 1 and 1000000")));
+            }
+        }
         if config.files.threads == Some(0) {
             return Err(ConfigError("files.threads must be positive".into()));
         }
@@ -355,6 +371,27 @@ impl CompiledConfig {
                 )));
             }
         }
+        if let Some(name) = config
+            .alignment
+            .fill_commands
+            .iter()
+            .find(|name| !matches!(name.as_str(), "hfill" | "hfil" | "dotfill" | "hrulefill"))
+        {
+            return Err(ConfigError(format!(
+                "unsupported alignment.fill-commands entry {name:?}"
+            )));
+        }
+        if let Some(name) = config
+            .math
+            .alignment
+            .condition_separators
+            .iter()
+            .find(|name| name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphabetic()))
+        {
+            return Err(ConfigError(format!(
+                "math.alignment.condition-separators requires command names without a backslash, got {name:?}"
+            )));
+        }
         validate_environment_arguments(&config)?;
         crate::bibtex::validate(&config.bibtex).map_err(ConfigError)?;
         crate::argument_layout::validate(&config.arguments).map_err(ConfigError)?;
@@ -363,35 +400,13 @@ impl CompiledConfig {
             replacements: Arc::new(
                 crate::replacements::compile(&config.replacements).map_err(ConfigError)?,
             ),
-            alignment: Arc::new(crate::alignment::compile(&config.alignment).map_err(ConfigError)?),
+            alignment: Arc::new(crate::alignment::compile_for(&config).map_err(ConfigError)?),
             text: Arc::new(
                 crate::wrap::compile(&config.wrap, &config.sentences).map_err(ConfigError)?,
             ),
             syntax: Arc::new(crate::syntax::compile(&config.syntax).map_err(ConfigError)?),
             config,
         })
-    }
-
-    /// Reuse unchanged compiled rules when project declarations only change syntax.
-    ///
-    /// # Errors
-    /// Returns an error if the settings cannot be serialized for comparison or
-    /// the updated configuration fails validation.
-    pub fn with_declaration_config(&self, config: Config) -> Result<Self, ConfigError> {
-        let mut before =
-            toml::Value::try_from(&self.config).map_err(|e| ConfigError(e.to_string()))?;
-        let mut after = toml::Value::try_from(&config).map_err(|e| ConfigError(e.to_string()))?;
-        for value in [&mut before, &mut after] {
-            let table = value
-                .as_table_mut()
-                .ok_or_else(|| ConfigError("expected a configuration table".into()))?;
-            table.remove("syntax");
-            table.remove("protect");
-        }
-        if before != after {
-            return Self::try_new(config);
-        }
-        self.with_project_syntax(config.syntax, config.protect)
     }
 
     /// Apply inferred syntax while retaining all of this configuration's
@@ -539,6 +554,11 @@ impl Config {
         Self {
             syntax,
             protect,
+            layout: self.layout.clone(),
+            lists: self.lists.clone(),
+            beamer: self.beamer.clone(),
+            tikz: self.tikz.clone(),
+            preamble: self.preamble.clone(),
             docinput_listing: self.docinput_listing,
             project: self.project.clone(),
             cache: self.cache.clone(),
@@ -575,6 +595,11 @@ impl Config {
         let root = value
             .as_table_mut()
             .ok_or_else(|| ConfigError("expected a configuration table".into()))?;
+        root.insert(
+            "project".into(),
+            toml::Value::try_from(ProjectConfig::default())
+                .map_err(|error| ConfigError(error.to_string()))?,
+        );
         for (section, field) in [
             ("alignment", "environments"),
             ("syntax", "list-environments"),
@@ -607,6 +632,11 @@ impl Config {
             }
         }
         for (name, description) in [
+            ("layout", "Layout"),
+            ("lists", "Lists"),
+            ("beamer", "Beamer"),
+            ("tikz", "TikZ and PGFPlots"),
+            ("preamble", "Preamble"),
             ("indent", "Indentation"),
             ("whitespace", "Whitespace cleanup"),
             ("output", "File endings"),
@@ -621,6 +651,10 @@ impl Config {
             ("code", "Package source and algorithm layout"),
             ("embedded", "Embedded file formatting"),
             ("bibtex", "Bibliography layout and optional data cleanup"),
+            (
+                "project",
+                "TeX engine for the whole project; auto reads the root's % !TeX program",
+            ),
             ("syntax", "Source recognition and custom grammar"),
             ("protect", "Literal source and conservative parsing"),
             ("files", "Project file selection and workers"),
@@ -662,6 +696,15 @@ impl Config {
     /// Returns an error if the defaults cannot be serialized or the merged
     /// value contains unknown fields or incompatible values.
     pub fn from_value(value: toml::Value) -> Result<Self, ConfigError> {
+        if value
+            .get("syntax")
+            .and_then(|syntax| syntax.get("engine"))
+            .is_some()
+        {
+            return Err(ConfigError(
+                "syntax.engine is not supported; set project.engine outside [[overrides]]".into(),
+            ));
+        }
         let mut defaults = Self::default().document()?;
         merge_values(&mut defaults, value);
         Self::deserialize(defaults).map_err(|e| ConfigError(e.to_string()))
@@ -692,11 +735,15 @@ fn append_config_section(
 
 /// Tables merge recursively; scalars and arrays replace their inherited value.
 pub fn merge_values(base: &mut toml::Value, overlay: toml::Value) {
+    merge_table_values(base, overlay);
+}
+
+fn merge_table_values(base: &mut toml::Value, overlay: toml::Value) {
     match (base, overlay) {
         (toml::Value::Table(base), toml::Value::Table(overlay)) => {
             for (key, value) in overlay {
                 if let Some(current) = base.get_mut(&key) {
-                    merge_values(current, value);
+                    merge_table_values(current, value);
                 } else {
                     base.insert(key, value);
                 }
@@ -718,10 +765,6 @@ pub enum IndentStyle {
 }
 
 /// Indentation defaults and construct-specific exceptions.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "These independent settings describe indentation behavior in the public config schema."
-)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct IndentConfig {
@@ -729,19 +772,8 @@ pub struct IndentConfig {
     pub style: IndentStyle,
     /// Spaces per indentation level in spaces mode.
     pub width: usize,
-    /// Enable indentation in the document preamble.
-    pub preamble: bool,
-    /// Indent content belonging to a Beamer column.
-    pub beamer_columns: bool,
-    /// Indent plot panel contents in `PGFPlots`.
-    pub pgfplots_panels: bool,
     /// Indent content under bibliography item markers.
     pub bibliography_items: bool,
-    /// Indent Beamer overprint material by overlay.
-    pub beamer_overprint: bool,
-    /// Indent material following standalone `onslide` declarations in flat,
-    /// non-fragile Beamer frames, independently of overprint layout.
-    pub beamer_onslide: bool,
     /// Indent nested `algpseudocode` statements.
     pub algpseudocode: bool,
     /// Indent balanced subproofs in the Fitch package's `fitchproof` environment.
@@ -767,6 +799,9 @@ impl Default for IndentConfig {
             );
         }
         let mut rules = BTreeMap::new();
+        for name in ["begingroup", "bgroup"] {
+            rules.insert(name.into(), IndentRule::default());
+        }
         rules.insert(
             "document".into(),
             IndentRule {
@@ -777,12 +812,7 @@ impl Default for IndentConfig {
         Self {
             style: IndentStyle::Spaces,
             width: 2,
-            preamble: false,
-            beamer_columns: true,
-            pgfplots_panels: true,
             bibliography_items: true,
-            beamer_overprint: true,
-            beamer_onslide: true,
             algpseudocode: true,
             fitchproof: true,
             maximum: None,
@@ -866,19 +896,21 @@ impl IndentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WhitespaceConfig {
-    /// Normalize whitespace in recognized `TikZ` syntax.
-    pub tikz: bool,
     /// Use one space after commas in recognized theindex page lists.
+    #[serde(rename = "index-pages")]
     pub index_page_spacing: bool,
+    pub collapse_spaces: bool,
     /// Normalize spaces around prose dashes and inside directional quotes.
     pub normalize_punctuation: bool,
     /// Separate Han characters from adjacent letters and digits in prose.
     pub pangu: bool,
     /// Remove whitespace at the ends of eligible lines.
+    #[serde(rename = "trim-trailing")]
     pub remove_trailing: bool,
     /// Apply whitespace cleanup before layout as well as during final cleanup.
-    pub before_processing: bool,
+    pub cleanup_stage: CleanupStage,
     /// Limit on consecutive blank lines.
+    #[serde(rename = "max-blank-lines")]
     pub blank_lines: BlankLines,
 }
 
@@ -904,12 +936,12 @@ impl BlankLines {
 impl Default for WhitespaceConfig {
     fn default() -> Self {
         Self {
-            tikz: true,
             index_page_spacing: false,
+            collapse_spaces: true,
             normalize_punctuation: false,
             pangu: false,
             remove_trailing: true,
-            before_processing: false,
+            cleanup_stage: CleanupStage::After,
             blank_lines: BlankLines::Limit(2),
         }
     }
@@ -926,15 +958,24 @@ pub struct OutputConfig {
 }
 
 /// Options for the layout of comments.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CommentConfig {
-    /// Allow comment text to wrap at the configured width.
     pub wrap: bool,
-    /// Align trailing comments on neighboring lines.
-    pub align_trailing: bool,
+    pub alignment: CommentAlignment,
+    pub column: usize,
+    pub minimum_gap: usize,
 }
-
+impl Default for CommentConfig {
+    fn default() -> Self {
+        Self {
+            wrap: false,
+            alignment: CommentAlignment::Preserve,
+            column: 60,
+            minimum_gap: 2,
+        }
+    }
+}
 /// Physical representation of a line break.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -1004,23 +1045,11 @@ pub struct BoundaryRules {
 }
 
 /// Structural line breaks, from construct defaults to named overrides.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Flags independently enable supported break categories in the public config schema."
-)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BreakConfig {
     /// Enable structural line breaking.
     pub enabled: bool,
-    /// Break long `TikZ` drawing operations at `wrap.columns`.
-    pub tikz_paths: bool,
-    /// Put each `PGFPlots` coordinate record on a separate source line.
-    pub pgfplots_coordinates: bool,
-    /// Lay out literal inline plot tables in rows and columns.
-    pub pgfplots_tables: bool,
-    /// Lay out rows of named `PGFPlots` tables.
-    pub pgfplots_named_tables: bool,
     /// Put adjacent `\cmidrule` commands on separate lines.
     pub split_cmidrules: bool,
     /// Overrides shared by all constructs in a category.
@@ -1032,10 +1061,6 @@ impl Default for BreakConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            tikz_paths: false,
-            pgfplots_coordinates: false,
-            pgfplots_tables: true,
-            pgfplots_named_tables: true,
             split_cmidrules: false,
             categories: BTreeMap::new(),
             rules: BTreeMap::new(),
@@ -1126,6 +1151,20 @@ pub enum ProjectDocumentEnd {
     Child(usize),
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineProfile {
+    #[default]
+    Auto,
+    Common,
+    #[serde(alias = "pdflatex")]
+    PdfTeX,
+    #[serde(alias = "xelatex")]
+    XeTeX,
+    #[serde(alias = "lualatex")]
+    LuaTeX,
+}
+
 /// Rules for recognizing source structure, including declarations imported from project files.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -1176,6 +1215,9 @@ pub struct SyntaxConfig {
     /// Active shortvrb delimiter inherited from the manual's preamble.
     #[serde(skip)]
     pub entry_short_verbs: Vec<char>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub verb_reader_events: Vec<VerbReaderEvent>,
     /// Command bindings visible at file entry or after a project input.
     #[serde(skip)]
     pub command_import_events: Vec<CommandImportEvent>,
@@ -1195,6 +1237,23 @@ pub struct SyntaxConfig {
     /// Regular expression matching separators allowed between command arguments.
     pub argument_between: Option<String>,
 }
+impl SyntaxConfig {
+    pub(crate) fn may_translate_fragment(&self, fragment: &str) -> bool {
+        crate::source::character_reader::CharacterState::imported_sequence(
+            self.verb_reader_events
+                .iter()
+                .filter_map(|event| event.characters.as_deref()),
+            fragment,
+        )
+    }
+
+    pub(crate) fn has_character_imports(&self) -> bool {
+        self.verb_reader_events
+            .iter()
+            .any(|event| event.characters.is_some())
+    }
+}
+
 impl Default for SyntaxConfig {
     fn default() -> Self {
         let mut headings = BTreeMap::new();
@@ -1249,6 +1308,7 @@ impl Default for SyntaxConfig {
             package_load_events: Vec::new(),
             project_document_end: None,
             entry_short_verbs: Vec::new(),
+            verb_reader_events: Vec::new(),
             command_import_events: Vec::new(),
             column_import_events: Vec::new(),
             special: Vec::new(),
@@ -1372,6 +1432,16 @@ pub struct PackageLoadEvent {
     pub packages: BTreeMap<String, bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[doc(hidden)]
+pub struct VerbReaderEvent {
+    pub(crate) at: usize,
+    pub(crate) loader: Option<(String, usize)>,
+    pub(crate) characters: Option<Box<crate::source::character_reader::CharacterState>>,
+    pub(crate) active: Option<Vec<(String, bool)>>,
+    pub(crate) short_verbs: Option<Vec<char>>,
+}
+
 /// Argument, wrapper, and scope information exported by a command declaration.
 #[expect(
     clippy::struct_excessive_bools,
@@ -1476,10 +1546,6 @@ where
 }
 
 /// Source regions that ordinary layout passes must leave intact.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "The switches independently control protection sources in the public config schema."
-)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ProtectConfig {
@@ -1491,14 +1557,8 @@ pub struct ProtectConfig {
     pub no_indent_blocks: Vec<String>,
     /// Environments that write their contents to a file and preserve the payload.
     pub file_contents: Vec<String>,
-    /// Protect regions between `\ExplSyntaxOn` and `\ExplSyntaxOff` from ordinary layout.
-    pub expl3: bool,
     /// Protect source whose tokenization depends on changes to TeX category codes.
     pub dynamic_catcodes: bool,
-    /// Protect recognized macro definition bodies from ordinary layout.
-    pub macro_bodies: bool,
-    /// Permit formatting of supported macro bodies while body protection is enabled.
-    pub format_macro_bodies: bool,
     /// Protect branches that a known TeX conditional skips.
     pub inactive_branches: bool,
 }
@@ -1526,10 +1586,7 @@ impl Default for ProtectConfig {
                 .to_vec(),
             no_indent_blocks: ["noindent", "cmhtest"].map(String::from).to_vec(),
             file_contents: ["filecontents", "filecontents*"].map(String::from).to_vec(),
-            expl3: true,
             dynamic_catcodes: true,
-            macro_bodies: true,
-            format_macro_bodies: true,
             inactive_branches: true,
         }
     }
@@ -1543,4 +1600,216 @@ pub struct FilesConfig {
     pub exclude: Vec<String>,
     /// Configured worker count; `None` leaves thread selection to the CLI.
     pub threads: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreambleGroups {
+    #[default]
+    Preserve,
+    Separate,
+    Compact,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupStage {
+    #[default]
+    After,
+    Both,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommentAlignment {
+    #[default]
+    Preserve,
+    Group,
+    Column,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlotTables {
+    Preserve,
+    Inline,
+    Named,
+    #[default]
+    All,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LayoutConfig {
+    pub columns: usize,
+}
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self { columns: 88 }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ListConfig {
+    pub labels: crate::wrap::LabelMode,
+    pub rules: BTreeMap<String, ListRule>,
+}
+impl Default for ListConfig {
+    fn default() -> Self {
+        Self {
+            labels: crate::wrap::LabelMode::Inline,
+            rules: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PreambleConfig {
+    pub indent: bool,
+    pub groups: PreambleGroups,
+}
+impl Default for PreambleConfig {
+    fn default() -> Self {
+        Self {
+            indent: false,
+            groups: PreambleGroups::Preserve,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ListRule {
+    pub labels: Option<crate::wrap::LabelMode>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BeamerRule {
+    pub indent: Option<bool>,
+    pub alignment: Option<crate::alignment::BeamerLayout>,
+    pub breaks: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BeamerConfig {
+    pub enabled: bool,
+    pub indent: bool,
+    pub alignment: crate::alignment::BeamerLayout,
+    pub breaks: bool,
+    pub rules: BTreeMap<String, BeamerRule>,
+}
+impl Default for BeamerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            indent: true,
+            alignment: crate::alignment::BeamerLayout::Compact,
+            breaks: true,
+            rules: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TikzConfig {
+    pub enabled: bool,
+    pub columns: Option<usize>,
+    pub spacing: bool,
+    pub alignment: bool,
+    pub paths: crate::argument_layout::ArgumentsMode,
+    pub foreach_lists: crate::argument_layout::ForeachListMode,
+    pub diagram_arrows: crate::argument_layout::ArgumentsMode,
+    pub pgfplots: PgfplotsConfig,
+}
+impl Default for TikzConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            columns: None,
+            spacing: true,
+            alignment: true,
+            paths: crate::argument_layout::ArgumentsMode::Preserve,
+            foreach_lists: crate::argument_layout::ForeachListMode::Preserve,
+            diagram_arrows: crate::argument_layout::ArgumentsMode::Expand,
+            pgfplots: PgfplotsConfig::default(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PgfplotsConfig {
+    pub coordinates: crate::argument_layout::ArgumentsMode,
+    pub tables: PlotTables,
+    pub indent_panels: bool,
+}
+impl Default for PgfplotsConfig {
+    fn default() -> Self {
+        Self {
+            coordinates: crate::argument_layout::ArgumentsMode::Preserve,
+            tables: PlotTables::All,
+            indent_panels: true,
+        }
+    }
+}
+
+impl BeamerConfig {
+    pub(crate) fn indent_for(&self, name: &str) -> bool {
+        self.enabled
+            && self
+                .rules
+                .get(name)
+                .and_then(|r| r.indent)
+                .unwrap_or(self.indent)
+    }
+    pub(crate) fn breaks_for(&self, name: &str) -> bool {
+        self.enabled
+            && self
+                .rules
+                .get(name)
+                .and_then(|r| r.breaks)
+                .unwrap_or(self.breaks)
+    }
+    pub(crate) fn alignment_for(&self, name: &str) -> crate::alignment::BeamerLayout {
+        if !self.enabled {
+            return crate::alignment::BeamerLayout::Preserve;
+        }
+        self.rules
+            .get(name.trim_end_matches('*'))
+            .and_then(|r| r.alignment)
+            .unwrap_or(self.alignment)
+    }
+}
+impl PlotTables {
+    pub(crate) const fn inline(self) -> bool {
+        matches!(self, Self::Inline | Self::All)
+    }
+    pub(crate) const fn named(self) -> bool {
+        matches!(self, Self::Named | Self::All)
+    }
+}
+impl Config {
+    pub(crate) fn tikz_columns(&self) -> usize {
+        self.tikz.columns.unwrap_or(self.layout.columns)
+    }
+    pub(crate) fn math_columns(&self) -> usize {
+        self.math.columns.unwrap_or(self.layout.columns)
+    }
+    pub(crate) const fn tikz_spacing(&self) -> bool {
+        self.tikz.enabled && self.tikz.spacing
+    }
+    pub(crate) const fn tikz_alignment(&self) -> bool {
+        self.tikz.enabled && self.tikz.alignment && self.alignment.enabled
+    }
+    pub(crate) const fn plot_tables(&self) -> PlotTables {
+        if self.tikz_alignment() {
+            self.tikz.pgfplots.tables
+        } else {
+            PlotTables::Preserve
+        }
+    }
+    pub(crate) fn consecutive(&self) -> bool {
+        self.alignment.enabled
+            && self.alignment.consecutive != crate::alignment::Consecutive::Preserve
+    }
+    pub(crate) fn align_comments(&self) -> bool {
+        self.alignment.enabled && self.comments.alignment != CommentAlignment::Preserve
+    }
+    pub(crate) const fn align_equals(&self) -> bool {
+        self.alignment.enabled && self.alignment.equals
+    }
 }

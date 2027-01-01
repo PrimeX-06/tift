@@ -1,8 +1,9 @@
 //! Literal `TikZ` statement boundaries. TeX node text and option values stay
 //! opaque.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use crate::argument_layout::ArgumentsMode;
 use crate::block_storage::{BlockName, StructuralBlock as Block};
 use crate::config::BreakMode;
 use crate::source_analysis::SourceAnalysis;
@@ -12,9 +13,10 @@ use crate::{CompiledConfig, tikz_scan, trivia};
 mod expressions;
 mod graphs;
 mod spacing;
+pub use spacing::DrawingFacts;
 pub use spacing::spacing_edits;
 
-pub(crate) fn literal_branch(source: &str, case_tail: bool) -> bool {
+pub fn literal_branch(source: &str, case_tail: bool) -> bool {
     if source.contains(['#', '^'])
         || source.lines().any(|line| {
             line.split_once('%')
@@ -121,6 +123,121 @@ fn literal_path(
         return (trivia::skip_until(source, path.end, limit) == limit).then_some(close);
     }
     Some(path.end)
+}
+
+pub(crate) fn foreach_path_breaks(
+    source: &str,
+    blocks: &[syntax::SharedBlock],
+    config: &CompiledConfig,
+    protected: &[Range<usize>],
+    analysis: &SourceAnalysis<'_>,
+) -> HashSet<usize> {
+    let rules = &config.config.breaks;
+    let mut breaks = HashSet::new();
+    if !config.config.tikz.enabled
+        || !source.contains(r"\foreach")
+        || rules.categories.contains_key("loop")
+        || rules.categories.contains_key("tikz-path")
+        || rules.rules.contains_key("foreach")
+        || !blocks.iter().any(|block| block.kind == BlockKind::Loop)
+    {
+        return breaks;
+    }
+    let paths: HashMap<_, _> = blocks
+        .iter()
+        .filter(|block| {
+            block.kind == BlockKind::TikzPath
+                && !block.begin.is_empty()
+                && matches!(
+                    block.name.as_str(),
+                    "draw" | "fill" | "filldraw" | "path" | "node" | "coordinate" | "clip"
+                )
+                && !rules.rules.contains_key(block.name.as_str())
+        })
+        .map(|block| (block.begin.start, block))
+        .collect();
+    for block in blocks.iter().filter(|block| {
+        block.kind == BlockKind::Loop
+            && block.name == "foreach"
+            && !block.end.is_empty()
+            && block.parent.is_some_and(|parent| {
+                blocks[parent].kind == BlockKind::Environment
+                    && blocks[parent].name == "tikzpicture"
+            })
+            && !syntax::is_protected(block.begin.start, analysis.model().stored_argument_ranges())
+            && !syntax::overlaps(&(block.begin.start..block.end.end), protected)
+    }) {
+        let Some((_, end)) = syntax::command_at(source, block.begin.start) else {
+            continue;
+        };
+        let Some((at, list)) =
+            crate::foreach::path_header(source, end, block.body.start, protected)
+        else {
+            continue;
+        };
+        let variables: HashSet<_> = source[end..at]
+            .split('/')
+            .map(|var| var.trim().trim_start_matches('\\'))
+            .collect();
+        if variables
+            .iter()
+            .any(|var| var.is_empty() || !var.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            || source[list].contains(['\\', '#', '^', '~'])
+        {
+            continue;
+        }
+        let known = |name: &str| {
+            variables.contains(name.trim_end_matches(['_', '*']))
+                || !analysis.declared_commands().contains(name)
+                    && !config.config.syntax.commands.contains_key(name)
+                    && !config.config.arguments.rules.contains_key(name)
+                    && matches!(
+                        name,
+                        "normalfont"
+                            | "rmfamily"
+                            | "sffamily"
+                            | "ttfamily"
+                            | "bfseries"
+                            | "mdseries"
+                            | "itshape"
+                            | "slshape"
+                            | "scshape"
+                            | "upshape"
+                            | "tiny"
+                            | "scriptsize"
+                            | "footnotesize"
+                            | "small"
+                            | "normalsize"
+                            | "large"
+                            | "Large"
+                            | "LARGE"
+                            | "huge"
+                            | "Huge"
+                    )
+        };
+        let mut cursor = trivia::skip_until(source, block.body.start, block.body.end);
+        let mut edges = Vec::new();
+        while let Some(path) = paths.get(&cursor) {
+            if path.end.end > block.body.end
+                || variables.contains(path.name.as_str())
+                || !source[path.begin.end..path.end.start]
+                    .match_indices('\\')
+                    .all(|(index, _)| {
+                        syntax::command_at(source, path.begin.end + index)
+                            .is_some_and(|(name, _)| known(name))
+                    })
+            {
+                break;
+            }
+            edges.extend([cursor, path.end.end]);
+            cursor = trivia::skip_until(source, path.end.end, block.body.end);
+        }
+        if cursor == block.body.end && !edges.is_empty() {
+            breaks.insert(block.body.start);
+            breaks.extend(edges);
+        }
+    }
+    breaks
 }
 
 fn math_end(source: &str, start: usize, limit: usize) -> Option<usize> {
@@ -436,7 +553,8 @@ impl<N: BlockName> Scanner<'_, N> {
                         break;
                     };
                     skip = end;
-                    if name == "tikzset" && self.config.config.breaks.tikz_paths {
+                    if name == "tikzset" && self.config.config.tikz.paths != ArgumentsMode::Preserve
+                    {
                         self.collect_pic_values(cursor + 1..end - 1, depth);
                     }
                     cursor = trivia::skip_until(self.source, end, scope.end);
@@ -636,6 +754,9 @@ pub fn add_blocks<N: BlockName>(
     protected: &[Range<usize>],
     analysis: &SourceAnalysis<'_>,
 ) {
+    if !config.config.tikz.enabled {
+        return;
+    }
     graphs::add_blocks(source, blocks, config, protected, analysis);
     if !source.contains("\\tikz")
         && !tokens.iter().any(|token| {
@@ -920,6 +1041,49 @@ fn matrix_regions<N: BlockName>(blocks: &[Block<N>]) -> Vec<Range<usize>> {
     matrix_regions
 }
 
+fn matrix_row_breaks(
+    source: &str,
+    body: Range<usize>,
+    protected: &[Range<usize>],
+) -> Option<Vec<usize>> {
+    if syntax::overlaps(&body, protected) {
+        return None;
+    }
+    let mut breaks = vec![body.start];
+    let mut cursor = body.start;
+    while cursor < body.end {
+        match source.as_bytes()[cursor] {
+            b'%' => cursor = tikz_scan::comment_end(source, cursor, body.end),
+            b'{' | b'[' | b'(' => {
+                cursor = tikz_scan::group_end(source, cursor, body.end, protected)?;
+            }
+            b'$' => cursor = math_end(source, cursor, body.end)?,
+            b'\\' => {
+                let (name, end) = syntax::command_at(source, cursor)?;
+                cursor = end;
+                match name {
+                    "begin" | "end" | "matrix" | "verb" | "cr" => return None,
+                    "\\" => {
+                        let next = trivia::skip_until(source, end, body.end);
+                        if source.as_bytes().get(next) == Some(&b'[') {
+                            cursor = tikz_scan::group_end(source, next, body.end, protected)?;
+                        }
+                        breaks.push(cursor);
+                    }
+                    _ => {}
+                }
+            }
+            _ => cursor += 1,
+        }
+    }
+    // TikZ requires a terminator even on the last row. Keep comments attached.
+    if breaks.len() < 2 || trivia::skip_until(source, *breaks.last()?, body.end) != body.end {
+        return None;
+    }
+    breaks.retain(|&pos| !source[pos..body.end].trim_start().starts_with('%'));
+    Some(breaks)
+}
+
 fn circuit_series_breaks<N: BlockName>(
     source: &str,
     block: &Block<N>,
@@ -961,7 +1125,8 @@ pub fn boundaries<N: BlockName>(
     interior_only: bool,
 ) -> Vec<(usize, BreakMode, bool)> {
     let mut result = Vec::new();
-    if !config.config.breaks.enabled {
+    let settings = &config.config;
+    if !settings.tikz.enabled || !settings.breaks.enabled {
         return result;
     }
     if !interior_only {
@@ -1012,8 +1177,22 @@ pub fn boundaries<N: BlockName>(
         } else {
             block.name.as_str()
         };
-        if config.config.breaks.pgfplots_coordinates
-            && name == "addplot"
+        let expand = |mode| match mode {
+            ArgumentsMode::Preserve => false,
+            ArgumentsMode::Auto => spacing::over_width(source, block, config, protected),
+            ArgumentsMode::Expand => true,
+        };
+        if settings.tikz_spacing()
+            && matches!(name, "matrix" | "node")
+            && let Ok(index) =
+                matrix_regions.binary_search_by_key(&(block.body.end + 1), |r| r.start)
+            && spacing::over_width(source, block, config, protected)
+            && let Some(rows) = matrix_row_breaks(source, matrix_regions[index].clone(), protected)
+        {
+            result.extend(rows.into_iter().map(|pos| (pos, BreakMode::Line, false)));
+        }
+        if name == "addplot"
+            && expand(settings.tikz.pgfplots.coordinates)
             && let Some(points) =
                 coordinate_breaks(source, block.begin.end, block.end.start, protected)
         {
@@ -1024,7 +1203,7 @@ pub fn boundaries<N: BlockName>(
         {
             result.extend(points.into_iter().map(|pos| (pos, BreakMode::Line, true)));
         }
-        if config.config.whitespace.tikz
+        if settings.tikz_spacing()
             && matches!(name, "node" | "draw" | "path")
             && source[block.begin.end..block.end.start].contains("child")
             && spacing::over_width(source, block, config, protected)
@@ -1050,19 +1229,17 @@ pub fn boundaries<N: BlockName>(
                 }
             }
         }
-        if config.config.breaks.tikz_paths
-            && matches!(
-                name,
-                "draw"
-                    | "path"
-                    | "fill"
-                    | "filldraw"
-                    | "shade"
-                    | "shadedraw"
-                    | "clip"
-                    | "useasboundingbox"
-            )
-            && spacing::over_width(source, block, config, protected)
+        if matches!(
+            name,
+            "draw"
+                | "path"
+                | "fill"
+                | "filldraw"
+                | "shade"
+                | "shadedraw"
+                | "clip"
+                | "useasboundingbox"
+        ) && expand(settings.tikz.paths)
         {
             statement(
                 source,

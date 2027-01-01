@@ -7,8 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-struct DocumentStages<'a, 't, 'd> {
-    config: &'a CompiledConfig,
+struct FormatterSession<'a, 't, 'd> {
     kind: FileKind,
     parsing: ParseContext<'a>,
     bom: bool,
@@ -55,8 +54,7 @@ pub(super) fn format_document_stages(
             kind,
             FileKind::Bibtex | FileKind::Bst | FileKind::Ist | FileKind::Dtx | FileKind::Ins
         );
-    let mut stages = DocumentStages {
-        config,
+    let mut stages = FormatterSession {
         kind,
         parsing,
         bom,
@@ -162,7 +160,7 @@ fn recover_document(
     Ok(FormatOutput { text, diagnostics })
 }
 
-impl DocumentStages<'_, '_, '_> {
+impl FormatterSession<'_, '_, '_> {
     fn has_errors(&self) -> bool {
         self.diagnostics
             .iter()
@@ -174,7 +172,7 @@ impl DocumentStages<'_, '_, '_> {
         source: &'s str,
     ) -> Result<Cow<'s, str>, FormatError> {
         let kind = self.kind;
-        let config = self.config;
+        let config = self.parsing.config();
         let detailed = self.details.is_some();
         if config.config.embedded.filecontents != crate::config::EmbeddedFilecontents::Preserve
             && !config.config.replacement_only
@@ -230,7 +228,7 @@ impl DocumentStages<'_, '_, '_> {
 
     fn replacements_before<'s>(&mut self, source: &'s str) -> Result<Cow<'s, str>, FormatError> {
         let kind = self.kind;
-        let config = self.config;
+        let config = self.parsing.config();
         let detailed = self.details.is_some();
         super::stage_recording(
             "replacements-before",
@@ -263,7 +261,7 @@ impl DocumentStages<'_, '_, '_> {
         name: &'static str,
         formatter: StyleFormatter,
     ) -> Result<String, FormatError> {
-        let config = self.config;
+        let config = self.parsing.config();
         super::stage(
             name,
             text,
@@ -285,7 +283,7 @@ impl DocumentStages<'_, '_, '_> {
 
     fn docstrip(&mut self, text: &str) -> Result<Option<String>, FormatError> {
         let kind = self.kind;
-        let config = self.config;
+        let config = self.parsing.config();
         let mut syntax_error = false;
         let formatted = super::stage(
             "docstrip",
@@ -362,8 +360,8 @@ impl DocumentStages<'_, '_, '_> {
 
     fn tex<'s>(&mut self, mut text: DocumentInput<'s>) -> Result<DocumentInput<'s>, FormatError> {
         let kind = self.kind;
-        let config = self.config;
-        if config.config.whitespace.before_processing {
+        let config = self.parsing.config();
+        if config.config.whitespace.cleanup_stage == crate::config::CleanupStage::Both {
             text.bind(&mut self.parsing);
             super::planned_stage(
                 "whitespace-before",
@@ -424,7 +422,7 @@ impl DocumentStages<'_, '_, '_> {
         mut text: DocumentInput<'s>,
     ) -> Result<DocumentInput<'s>, FormatError> {
         let kind = self.kind;
-        let config = self.config;
+        let config = self.parsing.config();
         if crate::replacements::is_active(config, crate::replacements::When::After) {
             text.bind(&mut self.parsing);
             super::planned_stage(
@@ -460,7 +458,7 @@ impl DocumentStages<'_, '_, '_> {
         &'a mut self,
         text: &str,
     ) -> Result<Cow<'a, [Range<usize>]>, FormatError> {
-        let config = self.config;
+        let config = self.parsing.config();
         Ok(match self.kind {
             FileKind::Dtx => {
                 Cow::Owned(crate::docstrip::dtx_protection(text, &config.config, config)?.0)
@@ -478,7 +476,7 @@ impl DocumentStages<'_, '_, '_> {
         source: &str,
         final_newline: FinalNewline,
     ) -> Result<String, FormatError> {
-        let config = self.config;
+        let config = self.parsing.config();
         let detailed = self.details.is_some();
         let final_started = self.trace.is_some().then(Instant::now);
         let before_final = self.details.is_some().then(|| text.clone());

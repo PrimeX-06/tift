@@ -6,10 +6,81 @@ use unicode_width::UnicodeWidthStr;
 
 const MAX_DP_ATOMS: usize = 8192;
 const MAX_DP_EDGES: usize = 131_072;
+const MU_SCALE: i32 = 65_536;
+const BREAK_SKIP: i64 = 9 * MU_SCALE as i64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MathSkip {
+    None,
+    Unknown,
+    Width(i32),
+}
+
+impl MathSkip {
+    pub(super) fn wide(self) -> bool {
+        matches!(self, Self::Width(width) if i64::from(width) >= BREAK_SKIP)
+    }
+
+    pub(super) fn command(name: &str, argument: &str) -> Self {
+        let mu = match name {
+            "hspace" | "mspace" => {
+                return literal_skip(name, argument).map_or(Self::Unknown, Self::Width);
+            }
+            _ if !argument.is_empty() => return Self::None,
+            "," | "thinspace" => 3,
+            ":" | ">" | "medspace" => 4,
+            ";" | "thickspace" => 5,
+            "!" | "negthinspace" => -3,
+            "negmedspace" => -4,
+            "negthickspace" => -5,
+            "enspace" | "enskip" => 9,
+            "quad" => 18,
+            "qquad" => 36,
+            _ => return Self::None,
+        };
+        Self::Width(mu * MU_SCALE)
+    }
+}
+
+fn literal_skip(name: &str, argument: &str) -> Option<i32> {
+    const NOMINAL_PT_PER_EM: f64 = 10.0;
+    let length = argument.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    let (number, unit) = length.split_at_checked(length.len().checked_sub(2)?)?;
+    let number = number.trim_end();
+    if !number
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let amount = number.parse::<f64>().ok()?;
+    let mu = match (name, unit) {
+        ("mspace", "mu") => amount,
+        ("mspace", _) => return None,
+        (_, "em") => amount * 18.0,
+        _ => {
+            let points = match unit {
+                "pt" => 1.0,
+                "pc" => 12.0,
+                "in" => 72.27,
+                "bp" => 72.27 / 72.0,
+                "cm" => 72.27 / 2.54,
+                "mm" => 72.27 / 25.4,
+                "dd" => 1238.0 / 1157.0,
+                "cc" => 12.0 * 1238.0 / 1157.0,
+                "sp" => 1.0 / 65_536.0,
+                _ => return None,
+            };
+            amount * points * 18.0 / NOMINAL_PT_PER_EM
+        }
+    };
+    let scaled = (mu * f64::from(MU_SCALE)).round();
+    (scaled.abs() <= f64::from(i32::MAX)).then_some(scaled as i32)
+}
 
 #[derive(Default)]
 pub(super) struct Scratch {
-    boundaries: Vec<(usize, usize)>,
+    boundaries: Vec<(usize, (usize, usize))>,
     stack: Vec<usize>,
 }
 
@@ -36,7 +107,8 @@ struct Anchors {
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
     nested: usize,
-    breaks: [usize; 4],
+    breaks: [usize; 5],
+    detached: usize,
     raggedness: u64,
 }
 
@@ -55,11 +127,12 @@ struct Path {
 }
 
 // Keep authored bytes within each group, including line endings around opaque atoms.
-fn conservative(
+pub(super) fn conservative(
     source: &str,
     atoms: &[Atom],
     outer: &[bool],
     layout: &BreakLayout<'_>,
+    join: bool,
 ) -> Option<String> {
     let first = atoms.first()?;
     let mut output = format!("{}{}", layout.prefix, layout.unit);
@@ -88,6 +161,11 @@ fn conservative(
         } else {
             layout.line_width
         };
+        let joined = (join && text.contains('\n'))
+            .then(|| crate::math_join::flatten(text, !layout.spacing))
+            .flatten()
+            .filter(|value| value.width() + layout.unit_width <= limit);
+        let text = joined.as_deref().unwrap_or(text);
         let first_line = text.split(['\r', '\n']).next().unwrap_or_default();
         if group > 0
             && !gap.contains(['\r', '\n'])
@@ -105,19 +183,19 @@ fn conservative(
                 .map_or_else(|| column + gap.width(), |(_, tail)| tail.width());
         }
         output.push_str(text);
-        // A preserved line inside a nested block may be indented further
-        // than the enclosing display. Carry that indent to new breaks.
-        if let Some((_, tail)) = source[previous_end..atoms[end - 1].range.end].rsplit_once('\n') {
-            let indent = &tail[..tail.len() - tail.trim_start_matches([' ', '\t']).len()];
-            continuation = indent
-                .strip_prefix(layout.prefix)
-                .and_then(|s| s.strip_prefix(layout.unit))
-                .unwrap_or_default();
+        for atom in &atoms[group..end] {
+            let outer_gap = &source[previous_end..atom.range.start];
+            if let Some((_, indent)) = outer_gap.rsplit_once('\n') {
+                continuation = indent
+                    .strip_prefix(layout.prefix)
+                    .and_then(|suffix| suffix.strip_prefix(layout.unit))
+                    .unwrap_or_default();
+            }
+            previous_end = atom.range.end;
         }
         column = text
             .rsplit_once('\n')
             .map_or_else(|| column + text.width(), |(_, tail)| tail.width());
-        previous_end = atoms[end - 1].range.end;
         group = end;
     }
     Some(output)
@@ -131,7 +209,7 @@ pub(super) fn layout(
     scratch: &mut Scratch,
 ) -> Option<String> {
     let Some(mut pieces) = measure(source, atoms, outer, layout, &mut scratch.boundaries) else {
-        return conservative(source, atoms, outer, layout);
+        return conservative(source, atoms, outer, layout, true);
     };
     select_boundaries(&mut pieces, layout, &mut scratch.stack);
     let lines = if atoms.len() <= MAX_DP_ATOMS {
@@ -171,24 +249,49 @@ fn rank(kind: MathBreakKind, priority: &[MathBreakKind]) -> usize {
         .expect("all operator classes have a rank")
 }
 
-fn measure<'a>(
-    source: &'a str,
+fn find_boundaries(
+    source: &str,
     atoms: &[Atom],
     outer: &[bool],
     layout: &BreakLayout<'_>,
-    boundaries: &mut Vec<(usize, usize)>,
-) -> Option<Vec<Piece<'a>>> {
+    boundaries: &mut Vec<(usize, (usize, usize))>,
+) -> Option<()> {
     atoms.first()?;
     boundaries.clear();
-    boundaries.push((0, 0));
+    boundaries.push((0, (0, 0)));
     let mut depth = 0usize;
     let mut conditional = None;
+    let mut clause = 0;
+    let mut run = None;
     for (i, atom) in atoms.iter().enumerate() {
         if atom.barrier {
             return None;
         }
         let text = &source[atom.range.clone()];
-        if i > 0 && i + 1 < atoms.len() && super::can_break_after(source, &atoms[i - 1]) {
+        if depth == 0 && atom.spacing != MathSkip::None {
+            let (_, width) = run.get_or_insert((i, Some(0i64)));
+            *width = match (*width, atom.spacing) {
+                (Some(total), MathSkip::Width(skip)) => total.checked_add(i64::from(skip)),
+                _ => None,
+            };
+            continue;
+        }
+        let separated = run
+            .take()
+            .filter(|&(start, width)| start > clause && width.is_some_and(|mu| mu >= BREAK_SKIP));
+        if let Some((start, _)) = separated {
+            let preceding = &source[atoms[clause].range.start..atoms[i - 1].range.end];
+            let before = preceding.width() + layout.unit_width > layout.line_width
+                && super::can_break_after(source, &atoms[start - 1]);
+            clause = if before { start } else { i };
+            boundaries.push((clause, (0, 0)));
+            conditional = None;
+        }
+        if separated.is_none()
+            && i > 0
+            && i + 1 < atoms.len()
+            && super::can_break_after(source, &atoms[i - 1])
+        {
             let left = &atoms[i - 1];
             let slash = text == "/"
                 && left.delimiter != Some(DelimiterRole::Open)
@@ -208,7 +311,8 @@ fn measure<'a>(
             {
                 // longmath explicitly marks this operator as a continuation point.
                 let marked = slash && &source[left.range.clone()] == "\\mmbin";
-                boundaries.push((i, if marked { 0 } else { depth }));
+                let rank = 1 + rank(super::break_kind(source, atom), layout.priority);
+                boundaries.push((i, (if marked { 0 } else { depth }, rank)));
             }
         }
         if text == "\\mid" && conditional.is_none() {
@@ -228,19 +332,30 @@ fn measure<'a>(
     if depth != 0 {
         return None;
     }
-    boundaries.push((atoms.len(), 0));
+    boundaries.push((atoms.len(), (0, 0)));
+    Some(())
+}
+
+fn measure<'a>(
+    source: &'a str,
+    atoms: &[Atom],
+    outer: &[bool],
+    layout: &BreakLayout<'_>,
+    boundaries: &mut Vec<(usize, (usize, usize))>,
+) -> Option<Vec<Piece<'a>>> {
+    find_boundaries(source, atoms, outer, layout, boundaries)?;
     let mut pieces = Vec::with_capacity(boundaries.len() - 1);
     let mut column = 0;
     for pair in boundaries.windows(2) {
-        let (i, depth) = pair[0];
+        let (i, tier) = pair[0];
         let atom = &atoms[i];
         let range = atom.range.start..atoms[pair[1].0 - 1].range.end;
-        let text = super::flat_piece(source, atoms, &range)?;
+        let text = super::flat_piece(source, atoms, &range, layout)?;
         let gap = if i == 0 {
             ""
         } else {
             let authored = &source[atoms[i - 1].range.end..range.start];
-            if layout.spacing && &source[atom.range.clone()] != "/" {
+            if layout.spacing && tier.1 != 0 && &source[atom.range.clone()] != "/" {
                 " "
             } else if authored.contains(['\r', '\n']) {
                 if super::compact_continuation(&text) {
@@ -264,7 +379,7 @@ fn measure<'a>(
             gap,
             start,
             end: column,
-            tier: (depth, rank(kind, layout.priority)),
+            tier,
             rhs_offset,
             min_end: 0,
         });
@@ -292,6 +407,7 @@ fn select_boundaries(pieces: &mut [Piece<'_>], layout: &BreakLayout<'_>, stack: 
         && pieces[1].rhs_offset.is_some()
         && pieces[0].end <= (layout.line_width.saturating_sub(layout.unit_width) / 4)
         && let Some(next) = (2..n).find(|&i| pieces[i].tier.0 == 0)
+        && pieces[next].tier.1 != 0
         && pieces[next].rhs_offset.is_none()
         && pieces[next - 1].end + layout.unit_width <= layout.line_width
     {
@@ -342,17 +458,24 @@ fn lines_from<'a>(
     mut anchors: Anchors,
 ) -> impl Iterator<Item = (Line, Anchors, usize)> + 'a {
     let first = &pieces[start];
-    let preferred = if first.rhs_offset.is_some() {
+    let preferred = if first.tier.1 == 0 {
+        layout.unit_width
+    } else if first.rhs_offset.is_some() {
         anchors.relation.unwrap_or(layout.unit_width)
     } else {
         anchors.rhs
     };
     let minimum = pieces[first.min_end - 1].end - first.start;
-    let indent = if preferred + minimum <= limit(layout, first.min_end, pieces.len()) {
+    let budget = (layout.line_width.saturating_sub(layout.unit_width) / 3).clamp(12, 24);
+    let deep = preferred.saturating_sub(layout.unit_width) > budget;
+    let indent = if !deep && preferred + minimum <= limit(layout, first.min_end, pieces.len()) {
         preferred
     } else {
         layout.unit_width
     };
+    if deep && first.rhs_offset.is_some() {
+        anchors.relation = Some(indent);
+    }
     let mut at = start;
     std::iter::from_fn(move || {
         let end = pieces.get(at)?.min_end;
@@ -362,6 +485,10 @@ fn lines_from<'a>(
             return None;
         }
         for piece in &pieces[at..end] {
+            if piece.tier.1 == 0 {
+                anchors.relation = None;
+                anchors.rhs = layout.unit_width;
+            }
             if let Some(offset) = piece.rhs_offset {
                 let column = indent + (piece.start - first.start);
                 anchors.relation.get_or_insert(column);
@@ -395,10 +522,17 @@ fn optimal_breaks(pieces: &[Piece<'_>], layout: &BreakLayout<'_>) -> Option<Vec<
                     return None;
                 }
                 let mut score = path.score;
+                if pieces[start].rhs_offset.is_some()
+                    && previous
+                        .relation
+                        .is_some_and(|column| column != line.indent)
+                {
+                    score.detached += 1;
+                }
                 if line.end < n {
                     let (depth, rank) = pieces[line.end].tier;
                     score.nested += depth;
-                    score.breaks[3 - rank] += 1;
+                    score.breaks[4 - rank] += 1;
                 } else if layout.final_width < layout.line_width {
                     // A row terminator shares the final cell line. Fill the
                     // earlier lines first, while discouraging tiny tails.

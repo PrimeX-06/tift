@@ -24,7 +24,6 @@ pub(super) fn collect(
     let name = "newcolumntype";
     if mode == ColumnSpecLayout::Preserve
         || !source.contains(r"\newcolumntype")
-        || source.contains("^^")
         || settings.syntax.commands.contains_key(name)
         || settings.arguments.rules.contains_key(name)
         || settings
@@ -40,7 +39,7 @@ pub(super) fn collect(
     let parsed = parsing.snapshot(source, true, false)?;
     let analysis = parsed.analysis(settings);
     let model = analysis.model();
-    if analysis.declared_commands().contains(name) {
+    if analysis.has_translation_risk() || analysis.declared_commands().contains(name) {
         return Ok(plan);
     }
     let newline = if source.contains("\r\n") {
@@ -112,7 +111,7 @@ pub(super) fn collect(
         if mode == ColumnSpecLayout::Auto
             && !source[line..body.end]
                 .lines()
-                .any(|line| line.width() > settings.wrap.columns)
+                .any(|line| line.width() > settings.layout.columns)
         {
             continue;
         }

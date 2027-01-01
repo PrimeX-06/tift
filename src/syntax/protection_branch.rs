@@ -4,6 +4,24 @@ use std::sync::LazyLock;
 
 const MAX_CLOSES: usize = 2048;
 
+pub(super) struct Window {
+    pub(super) limit: usize,
+    pub(super) may_construct: bool,
+    pub(super) last_condition: usize,
+    pub(super) visited: usize,
+}
+
+impl Window {
+    pub(super) const fn new(limit: usize, may_construct: bool) -> Self {
+        Self {
+            limit,
+            may_construct,
+            last_condition: usize::MAX,
+            visited: 0,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ClosingIndex {
     closes: Vec<usize>,
@@ -51,20 +69,20 @@ impl ClosingIndex {
     }
 }
 
-pub(super) struct EnvironmentBranch {
+pub(super) struct EnvironmentBranch<'source> {
     pub(super) start: usize,
-    name: String,
-    entered: Vec<Vec<String>>,
-    outcomes: Vec<Vec<String>>,
+    allows_or: bool,
+    entered: Vec<Vec<&'source str>>,
+    outcomes: Vec<Vec<&'source str>>,
     has_alternative: bool,
     has_else: bool,
 }
 
-impl EnvironmentBranch {
-    pub(super) fn new(start: usize, name: &str, states: &[Vec<String>]) -> Self {
+impl<'source> EnvironmentBranch<'source> {
+    pub(super) fn new(start: usize, name: &str, states: &[Vec<&'source str>]) -> Self {
         Self {
             start,
-            name: name.into(),
+            allows_or: !syntax::primitive_condition(name) || syntax::case_condition(name),
             entered: states.to_vec(),
             outcomes: Vec::new(),
             has_alternative: false,
@@ -72,12 +90,8 @@ impl EnvironmentBranch {
         }
     }
 
-    pub(super) fn switch(&mut self, base: &str, states: &mut Vec<Vec<String>>) -> bool {
-        if self.has_else
-            || base == "or"
-                && syntax::primitive_condition(&self.name)
-                && !syntax::case_condition(&self.name)
-        {
+    pub(super) fn switch(&mut self, base: &str, states: &mut Vec<Vec<&'source str>>) -> bool {
+        if self.has_else || base == "or" && !self.allows_or {
             return false;
         }
         self.outcomes.append(states);
@@ -87,7 +101,7 @@ impl EnvironmentBranch {
         true
     }
 
-    pub(super) fn finish(mut self, mut states: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    pub(super) fn finish(mut self, mut states: Vec<Vec<&'source str>>) -> Vec<Vec<&'source str>> {
         self.outcomes.append(&mut states);
         if !self.has_alternative {
             self.outcomes.append(&mut self.entered);
@@ -98,21 +112,71 @@ impl EnvironmentBranch {
     }
 }
 
-pub(super) fn close_environment(
-    states: &mut Vec<Vec<String>>,
-    name: &str,
-    in_branch: bool,
-) -> bool {
+pub(super) fn close_environment(states: &mut Vec<Vec<&str>>, name: &str, in_branch: bool) -> bool {
     let matching = states
         .iter()
-        .filter(|s| s.last().is_some_and(|n| n == name))
+        .filter(|s| s.last().is_some_and(|current| *current == name))
         .count();
     if matching == 0 || matching != states.len() && !in_branch {
         return false;
     }
-    states.retain(|state| state.last().is_some_and(|n| n == name));
+    states.retain(|state| state.last().is_some_and(|current| *current == name));
     for state in states {
         state.pop();
     }
     true
+}
+
+#[derive(Default)]
+pub(super) struct Balance {
+    groups: Vec<bool>,
+    math: Vec<&'static str>,
+    specials: Vec<usize>,
+    invalid: bool,
+}
+
+impl Balance {
+    pub(super) fn reset(&mut self) {
+        self.groups.clear();
+        self.math.clear();
+        self.specials.clear();
+        self.invalid = false;
+    }
+
+    pub(super) const fn complete(&self) -> bool {
+        !self.invalid && self.groups.is_empty() && self.math.is_empty() && self.specials.is_empty()
+    }
+
+    pub(super) fn observe(&mut self, kind: &syntax::TokenKind, command: &str, width: usize) {
+        use syntax::TokenKind;
+        if self.invalid {
+            return;
+        }
+        match kind {
+            TokenKind::OpenBrace => self.groups.push(false),
+            TokenKind::CloseBrace => self.invalid = self.groups.pop() != Some(false),
+            TokenKind::Command => match command {
+                "bgroup" => self.groups.push(false),
+                "begingroup" => self.groups.push(true),
+                "egroup" => self.invalid = self.groups.pop() != Some(false),
+                "endgroup" => self.invalid = self.groups.pop() != Some(true),
+                "[" => self.math.push("displayMath"),
+                "(" => self.math.push("inlineMath"),
+                "]" => self.invalid = self.math.pop() != Some("displayMath"),
+                ")" => self.invalid = self.math.pop() != Some("inlineMath"),
+                _ => (),
+            },
+            TokenKind::Math => {
+                let delimiter = if width == 2 { "$$" } else { "$" };
+                if self.math.last() == Some(&delimiter) {
+                    self.math.pop();
+                } else {
+                    self.math.push(delimiter);
+                }
+            }
+            TokenKind::SpecialBegin(rule) => self.specials.push(*rule),
+            TokenKind::SpecialEnd(rule) => self.invalid = self.specials.pop() != Some(*rule),
+            _ => (),
+        }
+    }
 }

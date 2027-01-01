@@ -62,18 +62,18 @@ pub(super) fn emit(
         continuation,
         newline,
     } = *lines;
-    let wrap = &config.config.wrap;
+    let columns = config.config.layout.columns;
     let tab = config.config.indent.width;
     let first_width = display_width(prefix, 0, tab);
     let source = &text.text[range.clone()];
-    if fits_first_line(source, first_width, wrap.columns, tab) {
+    if fits_first_line(source, first_width, columns, tab) {
         output.push_str(source);
         return Ok(Some(None));
     }
     // Tabs have position-dependent widths. Grapheme splitting inside long words
     // is handled by the streaming emitter, which tracks the actual start column.
     if source.contains('\t')
-        || (wrap.huge == crate::wrap::LongWordsMode::Break
+        || (config.config.wrap.huge == crate::wrap::LongWordsMode::Break
             && matches!(domain, Domain::Prose { .. }))
     {
         return Ok(None);
@@ -92,7 +92,7 @@ pub(super) fn emit(
         breaks,
         first_width,
         continuation_width,
-        wrap.columns,
+        columns,
         costs,
         next,
     )
