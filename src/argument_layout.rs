@@ -1061,6 +1061,10 @@ fn trims_option_spaces(
         })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Layout alternatives share the measured line and nested replacement boundaries."
+)]
 fn format_group(
     source: &str,
     candidate: &Candidate,
@@ -1228,6 +1232,10 @@ fn align_group_equals(
     align_namespace_group_equals(source, config, width, pgf_style_depth, false)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Namespace transitions and assignment widths use the same ordered entries."
+)]
 fn align_namespace_group_equals(
     source: &str,
     config: &CompiledConfig,
@@ -1453,6 +1461,10 @@ fn normalize_commented_group<'a>(
         children: local_children,
     }
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Group expansion interleaves source gaps with replacements for nested arguments."
+)]
 fn expand_group(
     source: &str,
     group: Range<usize>,
@@ -2215,6 +2227,10 @@ fn next_protected_end(ranges: &mut &[Range<usize>], cursor: usize) -> Option<usi
         .map(|range| range.end)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scanner tracks protected ranges and candidate positions in a single traversal."
+)]
 fn scan_candidates(
     source: &str,
     config: &CompiledConfig,

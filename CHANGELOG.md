@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.6.0
+
+### Project parsing and file handling
+
+- **TeX engines** — Interpret `^^` sequences according to `project.engine`. The default `"auto"` reads the root document's `% !TeX program` comment and falls back to `"common"`. An explicit `"pdftex"`, `"xetex"`, `"luatex"` or `"common"` setting takes precedence.
+- **Multi-file documents** — Follow `\InputIfFileExists`, track category codes and verbatim delimiters across files, and reuse analysis of unchanged project sections after edits. Choose the input branch according to file availability. Preserve nested ConTeXt MetaPost blocks.
+- **Diagnostics** — Preserve invalid UTF-8 bytes confined to TeX comments and report their count and first location. Recognize `inputenc` after common Beamer theme settings and flag unsupported standalone carriage returns.
+- **File writes** — Remove newly created output locks after writes and project initialization. Wait up to 30 seconds for occupied locks. On Windows, retry temporary sharing failures and recheck the source before replacing it in place.
+
+### Formatting changes
+
+- **Wide tables** — Set `alignment.wrap-rows = "auto"` to reduce excess padding before wrapping complete cells at `layout.columns` (default 88). The default `"off"` and the one-cell-per-line mode `"cells"` also accept `false` and `true` respectively.
+- **Math** — Keep compound relations such as `<=` and `:=` together. Prefer breaks at explicit spacing runs totaling at least 9 mu. Align equation annotations and numeric matrix columns, respecting explicit column specifications.
+- **TikZ and PGFPlots** — Align matching path fields, style keys and adjacent `\addplot` table sources. Normalize spacing in coordinates and `\foreach` lists, keep `-- node` together and recheck path breaks after formatting inline math.
+- **Beamer and lists** — Align overlays, notes, transitions, item labels and fills. Improve indentation inside columns and line breaks around `\pause` and `\onslide`.
+- **Declarations and comments** — Optionally group preamble declarations, align consecutive commands and place trailing comments at a fixed column. Wrap long `\adjustbox` and `\babelprovide` options and format `\SetProtrusion` and `\DeclareQuoteStyle` at the configured width. Indent continued arguments in macro definitions and `\multirow` cells.
+
+### Breaking configuration changes
+
+- Migrate retired keys in project files, `extend` chains, `[[overrides]]` and named rules using the reference below. Use `tift --check-config [file]` to diagnose inactive settings, `--show-config [file]` to inspect effective values or `--dump-config minimal` for a starter file.
+- **Rust API** — Update configuration structs to use `config.layout.columns`, `alignment::WrapRows` and `Vec<WrapList>`. Replace `compiled.with_declaration_config(config)` with `CompiledConfig::try_new(config)`. Upgrade `toml` to 1.2 when sharing TOML values.
+- **VS Code** — Rename `tift.format.wrapColumns` to `tift.format.layoutColumns` and `tift.format.alignTables` to `tift.format.alignmentEnabled` in user and workspace settings.
+
+<details>
+<summary>Configuration migration reference</summary>
+
+#### Layout and whitespace
+
+| Previous key | New setting and default |
+|---|---|
+| `wrap.columns` | `layout.columns = 88`; optional `math.columns`, `tikz.columns` and `bibtex.columns` inherit it; `--wrap-width` sets it |
+| `indent.preamble` | `preamble.indent = false` |
+| `breaks.preamble-groups` | `preamble.groups = "preserve"`; use `"separate"` for true, or `"compact"` to also remove blank lines within declaration groups |
+| `wrap.description-mode`, `wrap.item-label-mode` | `lists.labels = "inline"`; copy `"inline"`, `"auto"` or `"hanging"`; override one environment with `lists.rules.<env>.labels` |
+| `wrap.paragraph-mode` | `wrap.paragraph-headings = "inline"` |
+| `wrap.collapse-spaces` | `whitespace.collapse-spaces = true` |
+| `whitespace.blank-lines` | `whitespace.max-blank-lines = 2`; use `0` to remove blank lines or `"unlimited"` to keep them |
+| `whitespace.remove-trailing` | `whitespace.trim-trailing = true` |
+| `whitespace.before-processing` | `whitespace.cleanup-stage = "after"`; use `"both"` for true |
+| `whitespace.index-page-spacing` | `whitespace.index-pages = false` |
+| `comments.align-trailing` | `comments.alignment = "preserve"`; use `"group"` for true; `"column"` targets `comments.column = 60` with at least `comments.minimum-gap = 2` spaces |
+
+#### TeX alignment
+
+`alignment.enabled = true` now controls all TeX column alignment, including tables, matrices, equation annotations, fills, assignments, consecutive commands, list labels, trailing comments, TikZ, PGFPlots and Beamer. Disabling it overrides local rules. `math.enabled` controls formula formatting separately.
+
+| Previous key | New setting and default |
+|---|---|
+| `alignment.width` | `alignment.width-mode = "display"`; use `"display"` or `"graphemes"` |
+| `alignment.align-by-section` | `alignment.by-section = false` |
+| `alignment.align-decimals` | `alignment.numbers = "all"`; use `"preserve"` for false, `"tables"` for S/D columns or `"matrices"` for inferred numeric columns |
+| `alignment.align-row-terminators`, `alignment.align-last-row-terminator`, `alignment.align-content-after-row-break` | `alignment.row-terminators = "all"`; choose `"with-content"`, `"preserve"`, `"except-last"` or `"all"` |
+| `alignment.fill-fields` | `alignment.fills = true`; `alignment.fill-commands` defaults to `["hfill", "hfil", "dotfill", "hrulefill"]` |
+| `arguments.align-equals` | `alignment.equals = true`; keep local `arguments.rules.<command>.align-equals` and `arguments.split-equals` |
+| `arguments.align-consecutive` | `alignment.consecutive = "preserve"`; use `"all"` for true, or `"same-command"` / `"declarations"` to restrict |
+| `alignment.align-equation-labels` | `math.alignment.labels = true` |
+| `alignment.align-math-conditions` | `math.alignment.conditions = true`; `math.alignment.condition-separators` defaults to `["quad", "qquad"]` |
+
+Inside `[alignment.rules.<env>]`, use `width-mode`, `by-section`, `numbers` and `row-terminators`, and rename `align-equation-labels`, `align-math-conditions` and `tikzcd-arrows` to `labels`, `conditions` and `diagram-arrows`. `alignment.declaration-groups` defaults to all six groups and accepts a subset of `macros`, `theorems`, `lengths`, `counters`, `dimensions` and `metadata`.
+
+#### TikZ, PGFPlots and Beamer
+
+| Previous key | New setting and default |
+|---|---|
+| `whitespace.tikz` | `tikz.spacing = true` and `tikz.alignment = true`; set both to false to disable both |
+| `breaks.tikz-paths` | `tikz.paths = "preserve"`; use `"auto"` for true |
+| `arguments.foreach-lists` | `tikz.foreach-lists = "preserve"` |
+| `alignment.tikzcd-arrows` | `tikz.diagram-arrows = "expand"`; use `"preserve"` for false |
+| `breaks.pgfplots-coordinates` | `tikz.pgfplots.coordinates = "preserve"`; use `"expand"` for true |
+| `breaks.pgfplots-tables`, `breaks.pgfplots-named-tables` | `tikz.pgfplots.tables = "all"`; use `"all"`, `"inline"`, `"named"` or `"preserve"` |
+| `indent.pgfplots-panels` | `tikz.pgfplots.indent-panels = true` |
+| `alignment.beamer` | `beamer.alignment = "compact"`; use `"compact"`, `"columns"` or `"preserve"` |
+| `indent.beamer-columns`, `indent.beamer-overprint`, `indent.beamer-onslide` | `beamer.indent = true`; set exceptions in `beamer.rules.<kind>.indent` |
+
+Paths, loop lists, diagram arrows and coordinates accept `"preserve"`, `"auto"` and `"expand"`. `tikz.enabled` and `beamer.enabled` control their package formatting; TikZ column alignment also requires `alignment.enabled`, and PGFPlots table alignment is independent of `breaks.enabled`.
+
+#### Code and BibTeX
+
+| Previous key(s) | New setting and default |
+|---|---|
+| `protect.macro-bodies`, `protect.format-macro-bodies` | `code.macro-bodies = "safe"`; use `"safe"` when both were on, `"preserve"` for protection alone or `"normal"` for ordinary TeX formatting |
+| `protect.expl3`, boolean `code.expl3` | `code.expl3 = "format"`; use `"format"` when both were on, `"preserve"` for protection alone or `"normal"` for ordinary TeX processing |
+| `bibtex.wrap-name-lists`, `bibtex.wrap-keyword-lists`, `bibtex.wrap-related-lists` | `bibtex.wrap-lists = []`; include `"names"`, `"keywords"` and `"related"` for the enabled switches; `bibtex.wrap-values = false` controls ordinary values separately |
+
+Where a dedicated formatter was enabled with protection off, choose `"safe"` or `"format"` to retain it, or `"normal"` for the general TeX rules.
+
+</details>
+
 ## 0.5.0
 
 - **Breaking changes:** remove support for `tex-fmt:` directives in TeX and BibTeX. Add `body_style` to Rust's `CodeConfig`, `tikz` to `WhitespaceConfig`, and `fitchproof` to `IndentConfig`.
@@ -172,4 +260,19 @@
 - Added `tift --dump-config` to export a complete starting configuration.
 - Added optional cleanup for BibTeX entries, fields, titles, and URLs.
 
-[Earlier releases](https://github.com/PrimeX-06/tift/releases)
+## 0.1.2
+
+- Recognize literal xparse argument specifications, including delimited, optional and verbatim arguments, when parsing custom commands.
+- Expand support for CJK packages including ctex, xeCJK and xpinyin. Recognize Unicode math symbols and distinguish text arguments inside formulas.
+
+## 0.1.1
+
+- Follow recognized table column specifications by default and add `wrap.mode = "rewrap"` to join and refold prose.
+- Add controls for BibTeX normalization, field order, value delimiters and entry sorting.
+- Add dedicated layout for formulas, algorithm2e, expl3 and DocStrip sources.
+
+## 0.1.0
+
+- Release the LaTeX and BibTeX formatter for Windows, Linux and macOS with configurable indentation, table and equation alignment, and prose wrapping. Preserve prose line breaks by default.
+
+[All releases](https://github.com/PrimeX-06/tift/releases)

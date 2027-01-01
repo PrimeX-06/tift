@@ -1463,6 +1463,10 @@ impl BreakLayout<'_, '_> {
             && !syntax::is_protected(at, model.stored_argument_ranges())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Block-specific rules contribute to one ordered set of line boundaries."
+    )]
     fn block_boundaries(&self, block_index: usize, block: &Block, plan: &mut Boundaries<'_>) {
         let config = self.index.config;
         let blocks = self.blocks;

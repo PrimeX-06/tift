@@ -81,10 +81,15 @@ impl FileKind {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    /// Shared width settings for source layout.
     pub layout: LayoutConfig,
+    /// List label layout and overrides.
     pub lists: ListConfig,
+    /// Formatting rules for `Beamer` constructs.
     pub beamer: BeamerConfig,
+    /// Graphics and plot formatting rules for `TikZ` and `pgfplots`.
     pub tikz: TikzConfig,
+    /// Indentation and declaration grouping before the document body.
     pub preamble: PreambleConfig,
 
     /// A sibling documentation driver typesets this DTX file.
@@ -168,6 +173,7 @@ pub struct ProjectConfig {
     /// Explicit main document paths, when provided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mains: Option<Vec<PathBuf>>,
+    /// Engine profile used to interpret source characters.
     pub engine: EngineProfile,
     /// Fallback encoding when neither the file nor its loader supplies one.
     pub encoding: Option<String>,
@@ -899,6 +905,7 @@ pub struct WhitespaceConfig {
     /// Use one space after commas in recognized theindex page lists.
     #[serde(rename = "index-pages")]
     pub index_page_spacing: bool,
+    /// Reduce runs of spaces in eligible prose to a single space.
     pub collapse_spaces: bool,
     /// Normalize spaces around prose dashes and inside directional quotes.
     pub normalize_punctuation: bool,
@@ -961,9 +968,13 @@ pub struct OutputConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CommentConfig {
+    /// Wrap eligible comment paragraphs to the configured width.
     pub wrap: bool,
+    /// Position trailing comments relative to the code they follow.
     pub alignment: CommentAlignment,
+    /// One-based target column for the comment marker in column mode.
     pub column: usize,
+    /// Minimum number of spaces before the comment marker in column mode.
     pub minimum_gap: usize,
 }
 impl Default for CommentConfig {
@@ -1151,16 +1162,22 @@ pub enum ProjectDocumentEnd {
     Child(usize),
 }
 
+/// Character reading rules for the selected `TeX` engine.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineProfile {
+    /// Read a leading `% !TeX program` directive and fall back to `Common`.
     #[default]
     Auto,
+    /// Use the shared character reading rules across engines.
     Common,
+    /// Interpret character escapes using `pdfTeX` rules.
     #[serde(alias = "pdflatex")]
     PdfTeX,
+    /// Interpret character escapes using `XeTeX` rules.
     #[serde(alias = "xelatex")]
     XeTeX,
+    /// Interpret character escapes using `LuaTeX` rules.
     #[serde(alias = "lualatex")]
     LuaTeX,
 }
@@ -1602,41 +1619,59 @@ pub struct FilesConfig {
     pub threads: Option<usize>,
 }
 
+/// Controls line breaks between recognized preamble declarations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PreambleGroups {
+    /// Leave declaration boundaries to the general layout rules.
     #[default]
     Preserve,
+    /// Separate declaration families with blank lines when allowed.
     Separate,
+    /// Normalize group boundaries and remove blank lines within each family.
     Compact,
 }
+/// Selects when the formatter cleans up whitespace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CleanupStage {
+    /// Run cleanup after layout.
     #[default]
     After,
+    /// Run cleanup before and after layout.
     Both,
 }
+/// Alignment policy for trailing comments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CommentAlignment {
+    /// Skip trailing comment alignment.
     #[default]
     Preserve,
+    /// Align consecutive comments at the same indentation after the widest code line.
     Group,
+    /// Aim for a fixed column while respecting the minimum gap after code.
     Column,
 }
+/// Selects which `pgfplots` data tables receive column alignment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlotTables {
+    /// Skip data table alignment.
     Preserve,
+    /// Align only tables embedded directly in plots.
     Inline,
+    /// Align only tables loaded into named commands.
     Named,
+    /// Align both inline and named tables.
     #[default]
     All,
 }
+/// Width settings shared by layout passes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct LayoutConfig {
+    /// Default target line width in display columns.
     pub columns: usize,
 }
 impl Default for LayoutConfig {
@@ -1644,10 +1679,13 @@ impl Default for LayoutConfig {
         Self { columns: 88 }
     }
 }
+/// Default and per-list policies for laying out item labels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ListConfig {
+    /// Default layout of labels and their item bodies.
     pub labels: crate::wrap::LabelMode,
+    /// Overrides keyed by list environment name.
     pub rules: BTreeMap<String, ListRule>,
 }
 impl Default for ListConfig {
@@ -1658,10 +1696,13 @@ impl Default for ListConfig {
         }
     }
 }
+/// Layout of the source preceding `\begin{document}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PreambleConfig {
+    /// Apply indentation rules to the preamble.
     pub indent: bool,
+    /// Spacing between families of preamble declarations.
     pub groups: PreambleGroups,
 }
 impl Default for PreambleConfig {
@@ -1672,25 +1713,37 @@ impl Default for PreambleConfig {
         }
     }
 }
+/// Overrides for the layout of a list.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListRule {
+    /// Override the default list label layout.
     pub labels: Option<crate::wrap::LabelMode>,
 }
+/// Overrides for a named `Beamer` construct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BeamerRule {
+    /// Override indentation for this construct.
     pub indent: Option<bool>,
+    /// Override the layout of overlay and body columns.
     pub alignment: Option<crate::alignment::BeamerLayout>,
+    /// Override automatic line breaks for this construct.
     pub breaks: Option<bool>,
 }
+/// Layout of `Beamer` constructs and overlays.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BeamerConfig {
+    /// Enable `Beamer`-specific formatting.
     pub enabled: bool,
+    /// Indent eligible `Beamer` bodies.
     pub indent: bool,
+    /// Default alignment of overlay specifications and command bodies.
     pub alignment: crate::alignment::BeamerLayout,
+    /// Apply `Beamer`-specific line break rules.
     pub breaks: bool,
+    /// Overrides keyed by construct name.
     pub rules: BTreeMap<String, BeamerRule>,
 }
 impl Default for BeamerConfig {
@@ -1704,16 +1757,25 @@ impl Default for BeamerConfig {
         }
     }
 }
+/// Layout of `TikZ` graphics and embedded plots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TikzConfig {
+    /// Enable `TikZ`-specific formatting.
     pub enabled: bool,
+    /// Override `layout.columns` for graphics layout.
     pub columns: Option<usize>,
+    /// Normalize spacing in recognized graphics syntax.
     pub spacing: bool,
+    /// Allow graphics alignment when the global alignment pass is enabled.
     pub alignment: bool,
+    /// Line-breaking policy for paths.
     pub paths: crate::argument_layout::ArgumentsMode,
+    /// Layout policy for lists in `\foreach` loops.
     pub foreach_lists: crate::argument_layout::ForeachListMode,
+    /// Layout policy for diagram arrow arguments.
     pub diagram_arrows: crate::argument_layout::ArgumentsMode,
+    /// Layout of plot coordinates, data tables, and panels.
     pub pgfplots: PgfplotsConfig,
 }
 impl Default for TikzConfig {
@@ -1730,11 +1792,15 @@ impl Default for TikzConfig {
         }
     }
 }
+/// Formatting options for `pgfplots` constructs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PgfplotsConfig {
+    /// Layout policy for coordinate lists.
     pub coordinates: crate::argument_layout::ArgumentsMode,
+    /// Data tables eligible for column alignment.
     pub tables: PlotTables,
+    /// Indent plot panel contents.
     pub indent_panels: bool,
 }
 impl Default for PgfplotsConfig {

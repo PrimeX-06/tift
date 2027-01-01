@@ -28,7 +28,7 @@ pub enum FormatError {
 
 const BYTE_OFFSET_PREFIX: &str = " at byte ";
 
-pub(crate) fn line_position(prefix: &str) -> (usize, usize) {
+pub fn line_position(prefix: &str) -> (usize, usize) {
     let prefix = prefix.strip_prefix('\u{feff}').unwrap_or(prefix);
     let line = memchr::memchr_iter(b'\n', prefix.as_bytes()).count() + 1;
     let tail = prefix.rsplit('\n').next().unwrap_or_default();
@@ -36,7 +36,7 @@ pub(crate) fn line_position(prefix: &str) -> (usize, usize) {
     (line, column)
 }
 
-pub(crate) fn source_location(source: &str, at: usize) -> String {
+pub fn source_location(source: &str, at: usize) -> String {
     let at = source.floor_char_boundary(at.min(source.len()));
     let prefix = &source[..at];
     let (line, column) = line_position(prefix);

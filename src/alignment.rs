@@ -182,12 +182,16 @@ pub enum ShortRows {
     Preserve,
 }
 
+/// Controls how wide table rows can break across source lines.
 #[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WrapRows {
+    /// Disable explicit row folding. Nested tables may still use their default layout.
     #[default]
     Off,
+    /// Allow wide rows to break at cell boundaries.
     Cells,
+    /// Choose a layout adaptively for eligible tables with standard delimiters.
     Auto,
 }
 
@@ -250,41 +254,63 @@ pub enum BeamerLayout {
     Columns,
 }
 
+/// Selects which existing row terminators receive alignment padding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RowTerminators {
+    /// Skip alignment padding for row terminators.
     Preserve,
+    /// Align terminators except on the last data row.
     ExceptLast,
+    /// Align all existing row terminators.
     #[default]
     All,
+    /// Align terminators and normalize the gap before trailing content on the same line.
     WithContent,
 }
+/// Selects where numeric cells can align on their decimal markers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Numbers {
+    /// Use ordinary cell justification without decimal alignment.
     Preserve,
+    /// Align numbers in table columns that specify a decimal marker.
     Tables,
+    /// Align decimal points in eligible numeric matrix columns.
     Matrices,
+    /// Enable decimal alignment in both tables and matrices.
     #[default]
     All,
 }
+/// Controls argument alignment across consecutive command calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Consecutive {
+    /// Skip alignment across consecutive calls.
     #[default]
     Preserve,
+    /// Require adjacent calls to use the same command name.
     SameCommand,
+    /// Align only compatible declarations in the selected groups.
     Declarations,
+    /// Align compatible calls and declarations even when command names differ.
     All,
 }
+/// Family of declarations eligible for argument alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DeclarationGroup {
+    /// Classic macro definitions and document command declarations.
     Macros,
+    /// Theorem declarations made with `\newtheorem`.
     Theorems,
+    /// Length assignments and increments such as `\setlength`.
     Lengths,
+    /// Counter assignments and increments such as `\addtocounter`.
     Counters,
+    /// Direct assignments to registers such as `\textwidth`.
     Dimensions,
+    /// Document metadata such as titles, authors, and dates.
     Metadata,
 }
 /// Default row and column layout, with optional overrides for individual environments.
@@ -297,9 +323,13 @@ pub enum DeclarationGroup {
 pub struct AlignmentConfig {
     /// Enable the alignment pass for configured blocks.
     pub enabled: bool,
+    /// Align equals signs in eligible key-value lists.
     pub equals: bool,
+    /// Select which adjacent command calls can share argument columns.
     pub consecutive: Consecutive,
+    /// Declaration families eligible for consecutive alignment.
     pub declaration_groups: Vec<DeclarationGroup>,
+    /// Command names recognized as horizontal fills, without the leading backslash.
     pub fill_commands: Vec<String>,
     /// Align explicit horizontal fills in adjacent text rows and list items.
     pub fills: bool,
@@ -326,6 +356,7 @@ pub struct AlignmentConfig {
     pub spaces_after: usize,
     /// Gap between the last cell and its row terminator, before any extra alignment padding.
     pub spaces_before_row_break: usize,
+    /// Select which row terminators to align.
     pub row_terminators: RowTerminators,
     /// Gap before nonempty same-line content in with-content mode.
     pub spaces_after_row_break: usize,
@@ -458,6 +489,7 @@ pub struct AlignmentRule {
     pub spaces_after: Option<usize>,
     /// Base spacing between a row's last cell and its terminator.
     pub spaces_before_row_break: Option<usize>,
+    /// Override the row terminator alignment policy for this rule.
     pub row_terminators: Option<RowTerminators>,
     /// Gap before same-line content when alignment after the terminator is enabled.
     pub spaces_after_row_break: Option<usize>,
@@ -1942,9 +1974,7 @@ impl AlignmentDocument<'_> {
         } else {
             header
         };
-        if block.name != "alignedat" {
-            rest.is_empty()
-        } else {
+        if block.name == "alignedat" {
             rest.strip_prefix('{')
                 .and_then(|rest| rest.strip_suffix('}'))
                 .map(str::trim)
@@ -1953,6 +1983,8 @@ impl AlignmentDocument<'_> {
                         && pairs.bytes().all(|byte| byte.is_ascii_digit())
                         && pairs.bytes().any(|byte| byte != b'0')
                 })
+        } else {
+            rest.is_empty()
         }
     }
 
@@ -2615,7 +2647,7 @@ fn align_bracketed_formulas(
             continue;
         }
         let text = crate::math_join::flatten_cell(&left.text, false, false)
-            .map_or(Cow::Borrowed(left.text.as_ref()), Cow::Owned);
+            .map_or_else(|| Cow::Borrowed(left.text.as_ref()), Cow::Owned);
         let mut start = 0;
         while let Some(end) = syntax::balanced_end(&text, start, b'[', b']') {
             let rest = text[end..].trim_start();
@@ -3166,7 +3198,10 @@ struct MathCells<'layout> {
 impl MathCells<'_> {
     fn literal_math_atom(&self, body: &str) -> bool {
         let mut atom = body.trim();
-        while let Some(inner) = atom.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')) {
+        while let Some(inner) = atom
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+        {
             atom = inner.trim();
         }
         if let Some((name, end)) = syntax::command_at(atom, 0) {
@@ -3179,10 +3214,23 @@ impl MathCells<'_> {
             if atom.is_empty() {
                 return crate::math_layout::greek_letter(name);
             }
-            if !matches!(name, "rm" | "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "mathbb" | "mathfrak") {
+            if !matches!(
+                name,
+                "rm" | "mathrm"
+                    | "mathbf"
+                    | "mathit"
+                    | "mathsf"
+                    | "mathtt"
+                    | "mathcal"
+                    | "mathbb"
+                    | "mathfrak"
+            ) {
                 return false;
             }
-            if let Some(inner) = atom.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')) {
+            if let Some(inner) = atom
+                .strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+            {
                 atom = inner.trim();
             }
         }
@@ -3216,7 +3264,8 @@ impl MathCells<'_> {
                 let rule = model.invocation_rule(at);
                 if let Some(rule) = rule
                     && matches!(&rule.meaning, crate::source_model::RuleMeaning::Arguments(args) if args.slots().next().is_none())
-                    && let Some(crate::source_model::BindingSite::Declaration(index)) = rule.expansion.as_deref().map(|expansion| &expansion.site)
+                    && let Some(crate::source_model::BindingSite::Declaration(index)) =
+                        rule.expansion.as_deref().map(|expansion| &expansion.site)
                     && let Some(definition) = model.declarations().get(*index)
                     && self.literal_math_atom(&source[definition.body.clone()])
                 {
@@ -3387,15 +3436,15 @@ impl MathCells<'_> {
         if !row.starts_physical_line || cell.relative_lines {
             return;
         }
-        let annotation_start = if !self.align_pairs {
+        let annotation_start = if self.align_pairs {
+            None
+        } else {
             cell.text
                 .match_indices(self.newline)
                 .find_map(|(index, ending)| {
                     let line = cell.text[index + ending.len()..].trim_start_matches([' ', '\t']);
                     annotation_name(line).map(|_| index)
                 })
-        } else {
-            None
         };
         let (formula, annotations) = cell
             .text
@@ -4137,6 +4186,10 @@ impl RowLayoutContext<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Row measurement and rendering share the same source ranges and alignment context."
+)]
 fn format_rows(
     source: &str,
     rows: AlignmentRows,
@@ -4887,11 +4940,10 @@ impl<'source> SectionWriter<'source, '_> {
                 i == 0 && row.starts_physical_line && cell.text.is_empty() && base_indent.is_none();
             let target = widths[column..column + span].iter().sum::<usize>() + gap * (span - 1);
             let cell_justification = cell_justification(settings, cell);
+            let multiline_math =
+                self.math_grid && row.columns == 1 && !cell.measure && cell.text.contains('\n');
             let pad_cell = !preserve_empty_prefix
-                && !(self.math_grid
-                    && row.columns == 1
-                    && !cell.measure
-                    && cell.text.contains('\n'))
+                && !multiline_math
                 && (i < row.delimiters.len()
                     || align_row_break
                     || settings.justification == Justification::Columns
@@ -5081,34 +5133,21 @@ impl<'source> SectionWriter<'source, '_> {
         }
     }
 
-    fn write(
+    fn prepare_grid(
         &self,
         measured: &mut [MeasuredRow<'source, '_>],
+        columns: usize,
         last_data: Option<usize>,
-        rendered: &mut RowOutput,
-    ) {
+    ) -> (SectionGrid, Option<equation_labels::Labels<'source>>) {
         let Self {
             source,
             settings,
-            children,
             fold,
             math_cells,
             tab_width,
             label_layout,
             ..
         } = *self;
-        let columns = measured
-            .iter()
-            .filter(|r| r.eligible())
-            .map(|r| r.columns)
-            .max()
-            .unwrap_or(0);
-        if columns == 0 {
-            for row in measured {
-                rendered.preserve(source, row.original.clone(), children, false);
-            }
-            return;
-        }
         let contains_last_row = measured
             .last()
             .is_some_and(|row| last_data.is_some_and(|pos| pos < row.original.end));
@@ -5144,7 +5183,7 @@ impl<'source> SectionWriter<'source, '_> {
                     && matches!(&*row.cells, [cell] if cell.text.contains('\n')
                         && cell_justification(settings, cell) == Justification::Right)
             });
-        let mut labels = if multiline_formulas {
+        let labels = if multiline_formulas {
             for row in measured.iter_mut().filter(|row| row.eligible()) {
                 if let [cell] = &mut *row.cells
                     && cell_justification(settings, cell) == Justification::Right
@@ -5183,6 +5222,37 @@ impl<'source> SectionWriter<'source, '_> {
                 grid = self.grid(measured, columns, grid.indent, last_data);
             }
         }
+        (grid, labels)
+    }
+
+    fn write(
+        &self,
+        measured: &mut [MeasuredRow<'source, '_>],
+        last_data: Option<usize>,
+        rendered: &mut RowOutput,
+    ) {
+        let Self {
+            source,
+            settings,
+            children,
+            fold,
+            math_cells,
+            tab_width,
+            ..
+        } = *self;
+        let columns = measured
+            .iter()
+            .filter(|r| r.eligible())
+            .map(|r| r.columns)
+            .max()
+            .unwrap_or(0);
+        if columns == 0 {
+            for row in measured {
+                rendered.preserve(source, row.original.clone(), children, false);
+            }
+            return;
+        }
+        let (grid, mut labels) = self.prepare_grid(measured, columns, last_data);
         let plans = fold
             .filter(|layout| layout.adaptive)
             .map(|layout| adaptive::plan(measured, self, &grid, layout))

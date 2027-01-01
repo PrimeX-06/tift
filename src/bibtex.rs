@@ -15,9 +15,12 @@ pub(crate) use layout::{format_embedded_filecontents, protected_ranges};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NameCase {
+    /// Keep the original spelling.
     #[default]
     Preserve,
+    /// Convert ASCII letters to lowercase.
     Lower,
+    /// Convert ASCII letters to uppercase.
     Upper,
 }
 
@@ -25,9 +28,12 @@ pub enum NameCase {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ValueDelimiters {
+    /// Keep the original literal delimiters.
     #[default]
     Preserve,
+    /// Enclose eligible literals in braces.
     Braces,
+    /// Enclose eligible literals in double quotes.
     Quotes,
 }
 
@@ -37,7 +43,9 @@ pub enum ValueDelimiters {
 pub enum WrapList {
     /// Author and editor names separated by `and`.
     Names,
+    /// Keyword lists in the `keywords` field.
     Keywords,
+    /// Lists of citation keys in the `related` field.
     Related,
 }
 
@@ -51,7 +59,9 @@ pub enum WrapList {
 pub struct BibtexConfig {
     /// Normalize assignment layout. Field alignment also requires `align_fields`.
     pub normalize: bool,
+    /// Case policy for entry types and regular field names.
     pub name_case: NameCase,
+    /// Align field assignment operators within normalized entries.
     pub align_fields: bool,
     /// Separate regular entries with a blank line when blank lines are allowed.
     pub separate_entries: bool,
@@ -59,7 +69,9 @@ pub struct BibtexConfig {
     pub compact_strings: bool,
     /// Override `layout.columns` for wrapping and compact string definitions.
     pub columns: Option<usize>,
+    /// Literal list types that may wrap between items.
     pub wrap_lists: Vec<WrapList>,
+    /// Wrap eligible literal text and concatenated values to the configured width.
     pub wrap_values: bool,
     /// Delimiters for safe literal values.
     pub value_delimiters: ValueDelimiters,
@@ -73,7 +85,9 @@ pub struct BibtexConfig {
     pub sort: bool,
     /// Citation `key` or field names; a leading `-` reverses that criterion.
     pub sort_by: Vec<String>,
+    /// Distinguish letter case when comparing entry sort keys.
     pub case_sensitive: bool,
+    /// Optional edits to bibliography data.
     pub cleanup: CleanupConfig,
 }
 

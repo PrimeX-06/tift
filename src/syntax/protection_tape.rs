@@ -135,6 +135,7 @@ struct TapeReader {
 }
 
 impl ProtectionTape {
+    /// Take ownership of the source text for repeated prefix scans.
     #[must_use]
     pub fn new(text: String) -> Self {
         Self {
@@ -155,6 +156,8 @@ impl ProtectionTape {
         Arc::ptr_eq(text, &self.text)
     }
 
+    /// Return the prefix ending at byte offset `end`.
+    /// Return `None` if `end` is out of bounds or splits a UTF-8 character.
     pub fn prefix(&self, end: usize) -> Option<&str> {
         self.text.get(..end)
     }

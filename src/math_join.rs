@@ -86,15 +86,11 @@ impl Scope {
     }
 }
 
-pub(crate) fn flatten(text: &str, compact_math: bool) -> Option<String> {
+pub fn flatten(text: &str, compact_math: bool) -> Option<String> {
     flatten_cell(text, compact_math, true)
 }
 
-pub(crate) fn flatten_cell(
-    text: &str,
-    compact_math: bool,
-    keep_annotation_lines: bool,
-) -> Option<String> {
+pub fn flatten_cell(text: &str, compact_math: bool, keep_annotation_lines: bool) -> Option<String> {
     if !text.contains('\n') || text.contains("^^") {
         return None;
     }

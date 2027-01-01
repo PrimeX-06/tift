@@ -752,6 +752,10 @@ impl DelimitedReader {
             .then(|| Self::PercentGroupForward(target.to_owned()))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Forwarding patterns are tested in precedence order against the same macro body."
+    )]
     fn from_body(body: &str, shape: &str) -> Option<Self> {
         if shape == "o" && body.contains(r"\catcode") {
             return Self::percent_group_forward(body);

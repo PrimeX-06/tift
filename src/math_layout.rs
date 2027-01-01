@@ -30,11 +30,15 @@ pub(crate) fn passive_math_command(name: &str) -> bool {
         || known_math_command(name)
 }
 
+/// Alignment of labels and trailing conditions in mathematical rows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MathAlignment {
+    /// Align equation labels across eligible rows.
     pub labels: bool,
+    /// Align trailing conditions across eligible rows.
     pub conditions: bool,
+    /// Command names such as `quad` that introduce conditions, without a backslash.
     pub condition_separators: Vec<String>,
 }
 impl Default for MathAlignment {
@@ -50,7 +54,9 @@ impl Default for MathAlignment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MathConfig {
+    /// Override `layout.columns` for mathematical layout.
     pub columns: Option<usize>,
+    /// Alignment rules for labels and conditions.
     pub alignment: MathAlignment,
     /// Master switch for mathematical whitespace and display layout.
     pub enabled: bool,
@@ -959,6 +965,10 @@ impl<'document> Editor<'document> {
             range.end = value.range.end;
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The atom scanner shares a cursor across command, script and delimiter cases."
+    )]
     fn atom_inner(&mut self, cursor: usize, end: usize, script: bool) -> Atom {
         let character = self.source[cursor..]
             .chars()
@@ -1659,6 +1669,10 @@ fn display_overflows(body: &str, first_prefix: &str, columns: usize) -> bool {
             > columns
     })
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Display regions share source offsets and an output cursor across layout modes."
+)]
 fn layout_displays<'s>(
     source: &'s str,
     config: &CompiledConfig,

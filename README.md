@@ -19,7 +19,7 @@ tift keeps the source of a shared paper easy to review. Equations and table colu
 
 ## Install
 
-[Download the tift 0.5.0 archive for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.5.0), extract the executable and add its directory to `PATH`.
+[Download the tift 0.6.0 archive for your platform](https://github.com/PrimeX-06/tift/releases/tag/v0.6.0), extract the executable and add its directory to `PATH`.
 
 With Rust 1.99.1 or later, you can also install tift using Cargo.
 
@@ -45,38 +45,11 @@ You can also pass a bibliography (`references.bib`) or a BibTeX style file (`jou
 
 ## Performance
 
-tift 0.5.0 took **22 ms** to check the *Web Scraping with R* slides, **158 ms** for the single-file *Think Python* book, and **655 ms** for ten files from *Roots of Language*. These are single-threaded medians on Windows 11, including CLI startup. The median total for all 14 workloads was **3.283 s** per pass. All 14 workloads completed (49 input files from 13 repositories).
-
-<details>
-<summary>All 14 results and how to reproduce them</summary>
-
-| LaTeX project | Input files | Median (ms) | Range (ms) |
-| --- | ---: | ---: | ---: |
-| [emcee](https://github.com/dfm/emcee/tree/ff3dc94006167397e4ee2814fea9cb9532caeecc/document) | 1 | 53 | 51–57 |
-| [Lomb–Scargle](https://github.com/jakevdp/PracticalLombScargle/tree/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e) | 1 | 81 | 77–83 |
-| [Tidy Data](https://github.com/hadley/tidy-data/tree/5623c7a302977e8c88f623a08556d5c08e940d8c) | 1 | 145 | 140–151 |
-| [Think Python](https://github.com/AllenDowney/ThinkPython2/tree/cf3d99c002933e1829e4aa89109d2e1dae809de0/book) | 1 | 158 | 154–166 |
-| [lshort-zh-cn](https://github.com/CTeX-org/lshort-zh-cn/tree/3b6fbb2f88f81eb12a405db0988e53702cac10ee/src) | 17 | 1217 | 1203–1251 |
-| [Roots of Language](https://github.com/langsci/91/tree/bca083ed2f5f30dd4c2d6587366e8e0f649285c3) | 10 | 655 | 640–665 |
-| [Lung tomography thesis](https://github.com/habi/PhD-Thesis/tree/2453f652da5d90887e494d01727e8c3cc474f567) | 10 | 631 | 626–666 |
-| [Web Scraping with R](https://github.com/eduardszoecs/talk_webscrapingr/tree/61587ea5dca920edf0d71ddfc12c9c4bda77b53c) | 1 | 22 | 21–29 |
-| [TeXConf 2022 slides](https://github.com/t-tk/upmendex-package/tree/6850a15281169e1976a2e9dd20fea7fe331052c9/doc/present/src) | 1 | 35 | 34–49 |
-| [Résumé](https://github.com/billryan/resume/tree/eadc3955cf006254dc8f2419e971fbe3f5bab413) | 1 | 46 | 45–58 |
-| [Statistical cookbook](https://github.com/mavam/stat-cookbook/tree/09bd804a5251911088d55f8ce787a991b8b4ba15) | 2 | 168 | 162–182 |
-
-| BibTeX bibliography | Input files | Median (ms) | Range (ms) |
-| --- | ---: | ---: | ---: |
-| [Lomb–Scargle references](https://github.com/jakevdp/PracticalLombScargle/blob/5f4ca27deefa7d4edc68da3c92d34f484c5bc98e/PracticalLombScargle.bib) | 1 | 13 | 12–17 |
-| [Grammatical Theory references](https://github.com/langsci/25/blob/59eec1d2f610ef92a57aee8dddba66df82047677/gt.bib) | 1 | 16 | 16–31 |
-| [WALS Online](https://github.com/cldf-datasets/wals/blob/81298aa26d01fdc11b769bcc7fa87ad9e43d7ccd/cldf/sources.bib) | 1 | 26 | 26–28 |
-
-Each row is one `tift --check` invocation in the original project directory, with one worker and tift's configuration files and cache disabled. On a Core i9-14900HX, each workload ran once for warm-up and ten times for measurement. The range is the fastest to slowest measured check. The total is the median of the ten per-pass sums of CLI times. Downloading and unpacking the pinned sources are outside the timer.
+The [benchmark](https://github.com/PrimeX-06/tift/blob/v0.6.0/performance/authored_works.py) checks 85 files across 18 workloads from 17 pinned repositories. It runs each workload with one worker, includes CLI startup and measures 12 passes after a warm-up. [Results and methodology](https://github.com/PrimeX-06/tift/wiki/Performance)
 
 ```sh
 python performance/authored_works.py --mode formal --tift path/to/tift
 ```
-
-</details>
 
 ## Configuration
 
@@ -87,7 +60,7 @@ tift uses two-space indentation and preserves prose line breaks by default. To e
 mode = "wrap"
 ```
 
-tift loads the file automatically when you format the project. [Annotated configuration](https://github.com/PrimeX-06/tift/blob/main/examples/tift.toml)
+Run `tift --check-config main.tex` to validate your settings. If you are upgrading from 0.5, move `wrap.columns` to `layout.columns`. [Migration reference](https://github.com/PrimeX-06/tift/blob/v0.6.0/CHANGELOG.md#breaking-configuration-changes) · [Annotated configuration](https://github.com/PrimeX-06/tift/blob/main/examples/tift.toml)
 
 ## Editor
 

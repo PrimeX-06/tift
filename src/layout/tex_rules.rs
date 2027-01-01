@@ -429,7 +429,7 @@ fn format_math_rule<'s>(
     Ok(formatted)
 }
 
-pub(crate) fn format_math_and_stacks<'s>(
+pub fn format_math_and_stacks<'s>(
     source: &'s str,
     kind: FileKind,
     config: &CompiledConfig,

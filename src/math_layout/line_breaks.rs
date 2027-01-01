@@ -75,7 +75,15 @@ fn literal_skip(name: &str, argument: &str) -> Option<i32> {
         }
     };
     let scaled = (mu * f64::from(MU_SCALE)).round();
-    (scaled.abs() <= f64::from(i32::MAX)).then_some(scaled as i32)
+    if scaled.abs() > f64::from(i32::MAX) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The value is rounded and range-checked above."
+    )]
+    let fixed = scaled as i32;
+    Some(fixed)
 }
 
 #[derive(Default)]

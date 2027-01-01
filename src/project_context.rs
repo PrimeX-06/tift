@@ -5221,6 +5221,10 @@ impl ProjectContext {
         Ok(current)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The input stack shares active paths, pending children and timing across traversal steps."
+    )]
     fn expand_inputs(
         &mut self,
         root: &Path,

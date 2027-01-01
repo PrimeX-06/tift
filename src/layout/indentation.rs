@@ -814,6 +814,10 @@ impl<'a> IndentLayout<'a> {
             || in_configuration && line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Indentation decisions share line state and edit boundaries."
+    )]
     fn line_edits(
         &self,
         parsed: &ParsedText,

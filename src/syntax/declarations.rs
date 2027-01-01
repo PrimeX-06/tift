@@ -1081,6 +1081,10 @@ impl DeclarationCommand<'_> {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Declaration forms update visibility and binding state in source order."
+    )]
     fn parsed(
         self,
         state: &DeclarationScanState,

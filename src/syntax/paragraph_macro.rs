@@ -74,7 +74,7 @@ fn local_definition(group: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn guard(adjacent: bool) -> &'static str {
+const fn guard(adjacent: bool) -> &'static str {
     if adjacent { "%" } else { "" }
 }
 

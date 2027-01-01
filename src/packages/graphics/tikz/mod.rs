@@ -125,7 +125,11 @@ fn literal_path(
     Some(path.end)
 }
 
-pub(crate) fn foreach_path_breaks(
+#[expect(
+    clippy::too_many_lines,
+    reason = "Loop boundaries and path candidates are checked against the same drawing context."
+)]
+pub fn foreach_path_breaks(
     source: &str,
     blocks: &[syntax::SharedBlock],
     config: &CompiledConfig,

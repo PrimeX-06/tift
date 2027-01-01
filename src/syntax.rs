@@ -15628,7 +15628,7 @@ pub(crate) fn inspect_declaration_segment<'a>(
             let base = conditions::canonical_condition_control(name.trim_end_matches('*'));
             let conditional =
                 inferred_condition(base, source, end) || matches!(base, "fi" | "else" | "or");
-            if context_declaration_command(base)
+            !(context_declaration_command(base)
                 || declaration_cross_segment_command(base) && !conditional
                 || matches!(
                     base,
@@ -15639,11 +15639,7 @@ pub(crate) fn inspect_declaration_segment<'a>(
                         | "detokenize"
                         | "showtokens"
                         | "newcolumntype"
-                )
-            {
-                return false;
-            }
-            true
+                ))
         };
         let mut controls = project_events::projected_controls(source, ranges, tokens);
         inspect(

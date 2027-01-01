@@ -23,6 +23,7 @@ pub use cli::run as run_cli;
 
 pub mod alignment;
 pub mod argument_layout;
+/// Formatting, sorting, and optional cleanup of `BibTeX` entries.
 pub mod bibtex;
 pub mod code_layout;
 pub mod config;
